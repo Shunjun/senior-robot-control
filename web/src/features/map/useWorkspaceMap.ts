@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import type { RobotLink } from "../../api/client";
 import type { MapRef, RobotSnapshot } from "../../api/protocol";
@@ -6,12 +6,14 @@ import { getMapManifest, getMapTile, listWaypoints, type WorkspaceWaypoint } fro
 import type { OccupancySnapshot } from "./MapCanvas";
 
 interface MapResult {
+  availability?: "loading" | "missing_reference" | "disconnected" | "raster_unavailable" | "display_only" | "waypoints_unavailable" | "ready";
   map?: OccupancySnapshot;
   gridId?: string;
   displayOnly?: boolean;
   waypointWrites?: boolean;
   navigationReady?: boolean;
   waypoints?: WorkspaceWaypoint[];
+  //Compatible: independent callers retain the existing local description.
   message?: string;
 }
 
@@ -45,8 +47,8 @@ export function useWorkspaceMap(link: RobotLink, snapshot: RobotSnapshot, { enab
   const { robot_id: robotId, map_ref: ref, map_generation: generation, map_grid_id: dataGeneration, stale, connected } = snapshot;
   const mapId = ref?.map_id;
   const revision = ref?.reference_revision;
-  const scope = JSON.stringify([robotId, mapId, revision, generation, dataGeneration]);
-  const [result, setResult] = useState<{ scope: string; link: RobotLink; value: MapResult } | null>(null);
+  const scope = useMemo(() => ({}), [robotId, mapId, revision, generation, dataGeneration, snapshot.display_order?.client, snapshot.display_order?.generation, snapshot.display_order?.epoch, stale, connected]);
+  const [result, setResult] = useState<{ scope: object; link: RobotLink; value: MapResult } | null>(null);
 
   useEffect(() => {
     if (stale || !connected) {
@@ -62,7 +64,8 @@ export function useWorkspaceMap(link: RobotLink, snapshot: RobotSnapshot, { enab
 
     async function load(): Promise<void> {
       let map: OccupancySnapshot | undefined;
-      publish({ message: "正在读取当前地图…" });
+      publish({ availability: "loading", message: "正在读取当前地图…" });
+      let loaded: MapResult = {};
       try {
         const manifest = await getMapManifest(link, robotId, mapRef);
         if (reads.signal.aborted) return;
@@ -88,26 +91,28 @@ export function useWorkspaceMap(link: RobotLink, snapshot: RobotSnapshot, { enab
 
         map = { map_ref: mapRef, resolution, origin, cells: [], grid: { width, height, values } };
         if (manifest.display_only === true) {
-          publish({ map, gridId, displayOnly: true, message: "地图导出副本 · 仅供查看" });
+          publish({ availability: "display_only", map, gridId, displayOnly: true, message: "地图导出副本 · 仅供查看" });
           return;
         }
         const waypointWrites = "waypoint_writes" in manifest && manifest.waypoint_writes === true;
         const navigationReady = "navigation_ready" in manifest && manifest.navigation_ready === true;
-        publish({ map, gridId, waypointWrites, navigationReady });
+        loaded = { availability: "ready", map, gridId, waypointWrites, navigationReady };
+        publish(loaded);
         if (!catalog) return;
 
         const waypoints = await listCurrentWaypoints(link, robotId, mapRef, gridId, reads.signal);
-        publish({ map, gridId, waypointWrites, navigationReady, waypoints });
+        publish({ ...loaded, waypoints });
       } catch {
-        if (map === undefined) publish({ message: "地图不可用 · 车端未提供当前引用的栅格" });
-        else publish({ map, message: "航点目录不可用 · 请重新打开任务场景" });
+        if (map === undefined) publish({ availability: "raster_unavailable", message: "地图不可用 · 车端未提供当前引用的栅格" });
+        // Keep the raster, without granting qualifications that the failed catalog did not provide.
+        else publish({ map, availability: "waypoints_unavailable", message: "航点目录不可用 · 请重新打开任务场景" });
       }
     }
     void load();
     return () => reads.abort();
   }, [link, robotId, mapId, revision, generation, dataGeneration, scope, stale, connected, enabled, catalog, refresh]);
 
-  if (stale || !connected) return { message: "地图不可用 · 车辆未实时连接" };
-  if (ref === null) return { message: "地图不可用 · 当前没有地图引用" };
-  return result?.scope === scope && result.link === link ? result.value : { message: "正在读取当前地图…" };
+  if (stale || !connected) return { availability: "disconnected", message: "地图不可用 · 车辆未实时连接" };
+  if (ref === null) return { availability: "missing_reference", message: "地图不可用 · 当前没有地图引用" };
+  return result?.scope === scope && result.link === link ? result.value : { availability: "loading", message: "正在读取当前地图…" };
 }

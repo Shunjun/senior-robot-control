@@ -1,3 +1,5 @@
+import { useControlFeedback, useControlStatusSource } from "../devices/ControlStatusRegion";
+import { MAP_CAUSE, type ControlFeedback, type ControlStatusItem } from "../devices/controlStatus";
 import { useCurrentScan } from "../map/useCurrentScan";
 import { newId } from "../../ids";
 import { isTaskName, normalizeTaskName } from "../../api/vehicleState";
@@ -181,6 +183,7 @@ interface TaskListProps {
   link: RobotLink;
   workspace?: TaskWorkspaceData | undefined;
   unavailable?: string | undefined;
+  mapIssue?: string | undefined;
   onPickStart?: (() => void) | undefined;
   map?: OccupancySnapshot | undefined;
   mapCanvasProps?: Partial<MapCanvasProps> | undefined;
@@ -198,6 +201,7 @@ export function TaskList({
   link,
   workspace,
   unavailable,
+  mapIssue,
   map,
   mapCanvasProps,
   renderWorkspace, onPickStart,
@@ -229,6 +233,7 @@ export function TaskList({
       link={link}
       workspace={live && matches ? workspace : undefined}
       unavailable={unavailable}
+      mapIssue={mapIssue}
       map={map}
       mapCanvasProps={mapCanvasProps}
       renderWorkspace={renderWorkspace}
@@ -245,6 +250,7 @@ function TaskEditor({
   link,
   workspace,
   unavailable,
+  mapIssue,
   map,
   mapCanvasProps,
   renderWorkspace, onPickStart,
@@ -309,7 +315,9 @@ function TaskEditor({
   const [selected, setSelected] = useState("");
   const [highlight, setHighlight] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
+  const [taskFeedback, setTaskFeedback] = useControlFeedback<ControlFeedback | null>(null, [link, snapshot.robot_id, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id, snapshot.connected, snapshot.stale]);
+  const message = taskFeedback?.title ?? null;
+  function setMessage(title: string | null, severity: ControlStatusItem["severity"] = "error"): void { setTaskFeedback(title === null ? null : { title, severity }); }
   const [conflict, setConflict] = useState(false);
   const [creatingWaypoint, setCreatingWaypoint] = useState(false);
   const [waypointDraft, setWaypointDraft] = useState<Pose | null>(null);
@@ -391,7 +399,7 @@ function TaskEditor({
     const operation = new AbortController();
     saveWaypointOperation.current = operation;
     setPending(true);
-    setMessage("等待车端确认保存航点…");
+    setMessage("等待车端确认保存航点…", "progress");
     let confirmed = false;
     try {
       const body = {
@@ -429,7 +437,7 @@ function TaskEditor({
       if (current.some((waypoint) => waypoint.waypoint_id === id)) {
         setSelected(id);
         setHighlight(id);
-        setMessage("航点已保存，可加入路线。");
+        setMessage("航点已保存，可加入路线。", "info");
       } else {
         setMessage("车端已保存航点，但当前目录暂不可选用该航点。");
       }
@@ -492,7 +500,7 @@ function TaskEditor({
     )
       return;
     setPending(true);
-    setMessage("正在读取车端任务…");
+    setMessage("正在读取车端任务…", "progress");
     setRouteBlocked(true);
     setPreview(null);
     clearWaypointDraft();
@@ -589,7 +597,7 @@ function TaskEditor({
     )
       return;
     setPending(true);
-    setMessage("等待车端确认保存…");
+    setMessage("等待车端确认保存…", "progress");
     const body = {
       ...snapshot.map_ref,
       grid_id: workspace.grid_id,
@@ -674,7 +682,7 @@ function TaskEditor({
       if (response.ok) {
         // Require a fresh revision before another update. An old summary is never promoted.
         newTask();
-        setMessage("车端已确认保存任务。");
+        setMessage("车端已确认保存任务。", "info");
       } else {
         setMessage(
           confirmedCount.current > 0
@@ -700,7 +708,7 @@ function TaskEditor({
         confirmedCount.current > 0
           ? `已确认 ${confirmedCount.current} 个航点，任务尚未保存。草稿已保留，`
           : "保存未确认，草稿已保留。";
-      setMessage(progressMessage + recoveryMessage);
+      setMessage(progressMessage + recoveryMessage, waypointRecovery === "failed" ? "error" : "warning");
     } finally {
       setPending(false);
     }
@@ -712,7 +720,7 @@ function TaskEditor({
   ): Promise<void> {
     if (!live || pending) return;
     setPending(true);
-    setMessage("等待车端确认变更…");
+    setMessage("等待车端确认变更…", "progress");
     try {
       const response = await link.request<ResponsePayload>(
         action === "delete" ? "task.delete" : "task.enable",
@@ -725,7 +733,7 @@ function TaskEditor({
               : { task_id: task.task_id, enabled: action === "enable" },
         },
       );
-      setMessage(response.ok ? "车端已确认任务变更。" : "车端未确认任务变更。");
+      setMessage(response.ok ? "车端已确认任务变更。" : "车端未确认任务变更。", response.ok ? "info" : "error");
     } catch (error) {
       setMessage(
         `任务变更未确认：${error instanceof CommandError ? describeCommandError(error.code) : "无法发送"}`,
@@ -747,10 +755,14 @@ function TaskEditor({
     snapshot.map_ref.map_id === displayedMap.map_ref.map_id &&
     snapshot.map_ref.reference_revision ===
       displayedMap.map_ref.reference_revision;
+  const statusItems: ControlStatusItem[] = taskFeedback ? [{ id: "task-feedback", source: "task", causeKey: "task:operation", ...taskFeedback }] : [];
+  if (!workspace) statusItems.push({ id: "task-map", source: "task", causeKey: "task:map", derivedFrom: mapIssue === "waypoints_unavailable" ? "map:waypoints" : MAP_CAUSE, severity: mapIssue === "loading" ? "progress" : "warning", title: unavailable ?? "当前地图与版本不匹配或缺少航点目录，路线查看与编辑已锁定。" });
+  if (!namesSupported) statusItems.push({ id: "task-names", source: "task", causeKey: "task:names", severity: "warning", title: "车端需升级以支持独立任务名称；当前仅显示编号，可编辑已有任务的其他设置。" });
+  const aggregated = useControlStatusSource("task", statusItems);
   const mapView = (
     <div className={ui.map}>
       {displayedMap === undefined ? (
-        <p className={ui.warning}>{unavailable ?? "地图不可用"}</p>
+        !aggregated ? <p className={ui.warning}>{unavailable ?? "地图不可用"}</p> : null
       ) : (
         <>
           <MapCanvas
@@ -796,7 +808,8 @@ function TaskEditor({
               : { onAddWaypoint: addWaypoint })}
             {...mapCanvasProps}
           />
-          {(mapCanvasProps?.robot !== undefined
+          {/* //Compatible: an independent task canvas retains its local position description. */}
+          {!aggregated && (mapCanvasProps?.robot !== undefined
             ? mapCanvasProps.robot === null
             : !liveMapTelemetry || snapshot.robot_pose == null) && (
             <p className={ui.note}>车辆位置暂不可用</p>
@@ -894,7 +907,7 @@ function TaskEditor({
                 <Plus size={14} />
                 新建任务
               </Button>
-              <Button onClick={() => setMessage("暂未实现：FIFO 等待队列")}>
+              <Button onClick={() => setMessage("暂未实现：FIFO 等待队列", "info")}>
                 等待队列
               </Button>
             </div>
@@ -935,7 +948,7 @@ function TaskEditor({
                   <div className={ui.taskButtons}>
                     <Button
                       variant="primary"
-                      onClick={() => setMessage("暂未实现：立即执行已保存任务")}
+                      onClick={() => setMessage("暂未实现：立即执行已保存任务", "info")}
                     >
                       立即执行
                     </Button>
@@ -991,12 +1004,12 @@ function TaskEditor({
             </div>
           </>
         )}
-        {!namesSupported && (
+        {!aggregated && !namesSupported && (
           <p className={ui.warning}>
             车端需升级以支持独立任务名称；当前仅显示编号，可编辑已有任务的其他设置。
           </p>
         )}
-        {workspace === undefined && (
+        {!aggregated && workspace === undefined && (
           <p className={ui.warning}>
             {!live
               ? "快照已过期或车辆断开，路线编辑已锁定。"
@@ -1218,7 +1231,8 @@ function TaskEditor({
         </fieldset>
       </div>
       <footer className={ui.footer}>
-        {message !== null && <p role="status">{message}</p>}
+        {/* //Compatible: independent task editors retain their local operation result. */}
+        {!aggregated && message !== null && <p role="status">{message}</p>}
         {conflict && editing !== null && (
           <Button
             disabled={pending}

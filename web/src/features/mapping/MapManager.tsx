@@ -1,9 +1,8 @@
 import { newId } from "../../ids";
-import { useEffect, useRef, useState, type ReactElement } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactElement } from "react";
 
 import {
   CommandError,
-  describeCommandError,
   type RobotLink,
 } from "../../api/client";
 import { createPortal } from "react-dom";
@@ -13,6 +12,8 @@ import type {
   ResponseStatus,
   RobotSnapshot,
 } from "../../api/protocol";
+import { ControlStatusRegion, useControlFeedback, useControlStatusSource, useControlStatusOwner } from "../devices/ControlStatusRegion";
+import { operationFeedback, type ControlStatusItem } from "../devices/controlStatus";
 import { MapCatalogController } from "./MapCatalogController";
 import { ImportDialog } from "./ImportDialog";
 
@@ -68,6 +69,7 @@ const FINISHED = new Set<ResponseStatus>([
   "needs_review",
 ]);
 
+interface PackageOperation { id: string; status: ResponseStatus | null; kind: "map.export" | "map.import" | "map.clear"; errorCode?: string }
 interface MapManagerProps {
   robotId: string;
   snapshot: RobotSnapshot;
@@ -87,24 +89,34 @@ export function MapManager({
   >(null);
   const [name, setName] = useState("");
   const [confirmation, setConfirmation] = useState("");
-  const [operation, setOperation] = useState<{
-    id: string;
-    status: ResponseStatus | null;
-  } | null>(null);
+  const statusOwner = useControlStatusOwner();
+  const [operation, updateOperation] = useState<PackageOperation | null>(null);
+  const [feedbackOperations, publishOperations] = useControlFeedback<Record<string, PackageOperation> | null>(null, [robotId, link, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id]);
+  function setOperation(value: PackageOperation | null): void {
+    updateOperation(value);
+    publishOperations(previous => value === null ? null : { ...previous, [value.kind]: value });
+  }
+  const requestOwner = useRef(0);
+  useLayoutEffect(() => { requestOwner.current++; return () => { requestOwner.current++; }; }, [statusOwner]);
   const operationRef = useRef(operation);
-  operationRef.current = operation;
+  if (operation) operationRef.current = operation;
+  useLayoutEffect(() => { requestOwner.current++; operationRef.current = null; setOperation(null); }, [robotId, link, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id]);
   const live = snapshot.connected && !snapshot.stale;
   const validName = NAME.test(name);
 
   async function query(id: string): Promise<void> {
+    const owner = requestOwner.current;
+    const current = operationRef.current;
+    if (!current || current.id !== id) return;
     try {
       const response = await link.request<ResponsePayload>("operation.query", {
         operation_id: id,
         body: {},
       });
-      setOperation({ id, status: response.status ?? null });
+      if (owner !== requestOwner.current) return;
+      setOperation({ ...current, status: response.operation_id !== id ? "needs_review" : !response.ok ? "needs_review" : response.status ?? null });
     } catch {
-      setOperation({ id, status: "needs_review" });
+      if (owner === requestOwner.current) setOperation({ ...current, status: "needs_review" });
     }
   }
 
@@ -121,12 +133,17 @@ export function MapManager({
           void query(current.id);
         }
       }),
-    [link, robotId],
+    [link, robotId, statusOwner],
   );
 
   useEffect(() => {
+    const current = operationRef.current;
+    if (live && statusOwner?.active !== false && feedbackOperations === null && current && (current.status === null || !FINISHED.has(current.status))) void query(current.id);
+  }, [statusOwner, live]);
+
+  useEffect(() => {
     if (
-      operation === null ||
+      operation === null || statusOwner?.active === false ||
       operation.status === null ||
       FINISHED.has(operation.status) ||
       !live
@@ -134,7 +151,7 @@ export function MapManager({
       return;
     const timer = setTimeout(() => void query(operation.id), 1_000);
     return () => clearTimeout(timer);
-  }, [operation, live]);
+  }, [operation, live, statusOwner]);
 
   async function mutate(
     type: "map.export" | "map.import" | "map.clear",
@@ -147,26 +164,27 @@ export function MapManager({
         : type === "map.export"
           ? { ...snapshot.map_ref!, name }
           : { ...snapshot.map_ref! };
-    setOperation({ id: operationId, status: "accepted" });
+    const owner = requestOwner.current;
+    setOperation({ id: operationId, kind: type, status: "accepted" });
     try {
       const response = await link.request<ResponsePayload>(type, {
         operation_id: operationId,
         body,
       });
       const id = response.operation_id ?? operationId;
-      setOperation({ id, status: response.status ?? null });
+      if (owner !== requestOwner.current) return;
+      setOperation({ id, kind: type, status: response.ok ? response.status ?? null : "failed", ...(response.error ? { errorCode: response.error } : {}) });
     } catch (error) {
-      const message =
-        error instanceof CommandError
-          ? describeCommandError(error.code)
-          : "操作未确认";
-      setOperation({
-        id: `${operationId} · ${message}`,
-        status: "needs_review",
-      });
+      if (owner !== requestOwner.current) return;
+      const code = error instanceof CommandError ? error.code : undefined;
+      setOperation({ id: operationId, kind: type, status: code && code !== "timeout" && code !== "operation_unknown" ? "failed" : "needs_review", ...(code ? { errorCode: code } : {}) });
     }
   }
 
+  const labels = { "map.export": "导出地图包", "map.import": "导入地图包", "map.clear": "清除地图" };
+  const items: ControlStatusItem[] = Object.values(feedbackOperations ?? {}).map(item => ({ id: item.id, source: "mapping", causeKey: `${item.kind}:${item.id}`, ...operationFeedback(item.kind, labels[item.kind], item.id, item.status, item.errorCode) }));
+  if (snapshot.home?.status === "pending_confirmation") items.push({ id: "home-confirmation", source: "mapping", causeKey: "home:confirmation", severity: "warning", title: "跨车 Home 正在等待确认，当前不会采用，也不会发送替换指令。" });
+  const aggregated = useControlStatusSource("mapping", items, live);
   return (
     <>
       {(snapshot.mapping_protocol_version ?? 0) < 1 && (
@@ -236,27 +254,13 @@ export function MapManager({
             清除地图
           </button>
         </details>
-        {!live && (
+        {!aggregated && !live && (
           <p className={ui.warning}>
             快照已过期或车辆断开，地图变更已锁定。
           </p>
         )}
-        {snapshot.home?.status === "pending_confirmation" && (
-          <p className={ui.warning}>
-            跨车 Home 正在等待确认，当前不会采用，也不会发送替换指令。
-          </p>
-        )}
-        {operation !== null && (
-          <div role="status">
-            {operation.status === "succeeded"
-              ? "地图包操作已完成。"
-              : "地图包操作等待确认，请在详情中核查。"}
-            <details>
-              <summary>操作详情</summary>
-              {operation.id} · {operation.status ?? "等待车端确认"}
-            </details>
-          </div>
-        )}
+        {/* //Compatible: independent map-package callers keep a local outlet. */}
+        {!aggregated && <ControlStatusRegion items={items} announce />}
       </section>
       {packageAction !== null &&
         createPortal(
@@ -269,6 +273,7 @@ export function MapManager({
             <section
               className={ui.dialog}
               role="dialog"
+              data-control-operation={packageAction === "export" ? "map.export" : "map.import"}
               aria-modal="true"
               aria-label={
                 packageAction === "export" ? "导出地图包" : "导入地图包"
