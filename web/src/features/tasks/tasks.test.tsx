@@ -24,6 +24,24 @@ import {
 } from "./ScheduleEditor";
 import { getTaskDetails } from "../../api/workspace";
 import { TaskList, type TaskWorkspaceData } from "./TaskList";
+import { ControlStatusOutlet, ControlStatusProvider } from "../devices/ControlStatusRegion";
+import { createRef } from "react";
+
+it("publishes task results once and clears mode feedback without discarding the current draft", async () => {
+  const robotLink = link();
+  const root = createRef<HTMLDivElement>();
+  const view = (mode: string) => <ControlStatusProvider scope={{ mode, active: true }} items={[]}><div ref={root}><ControlStatusOutlet workspaceRef={root} /><TaskList snapshot={snapshot} link={robotLink} workspace={workspace} /></div></ControlStatusProvider>;
+  const { rerender } = render(view("tasks"));
+  fireEvent.change(screen.getByLabelText("任务名称"), { target: { value: "测试任务" } });
+  fireEvent.keyDown(screen.getByRole("button", { name: "添加地图航点 gate" }), { key: "Enter" });
+  fireEvent.click(screen.getByRole("button", { name: "保存任务" }));
+  await waitFor(() => expect(screen.getByRole("region", { name: "控制页状态" }).textContent).toContain("车端已确认保存任务"));
+  expect(document.querySelector(".tasks-footer [role=status]")).toBeNull();
+  fireEvent.change(screen.getByLabelText("任务名称"), { target: { value: "保留草稿" } });
+  rerender(view("manual"));
+  expect(screen.queryByRole("region", { name: "控制页状态" })).toBeNull();
+  expect((screen.getByLabelText("任务名称") as HTMLInputElement).value).toBe("保留草稿");
+});
 
 beforeEach(() =>
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null),

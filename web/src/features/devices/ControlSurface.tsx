@@ -35,6 +35,8 @@ import {
 import { MapManager } from "../mapping/MapManager";
 import { TaskList } from "../tasks/TaskList";
 import { VideoPanel } from "../video/VideoPanel";
+import { ControlStatusProvider, ControlStatusOutlet, useControlFeedback } from "./ControlStatusRegion";
+import { MAP_CAUSE, LOCALIZATION_CAUSE, operationFeedback, type ControlStatusItem, type ControlFeedback } from "./controlStatus";
 
 // Complete utility strings keep the finite presentation states visible to Tailwind.
 const ui = {
@@ -44,10 +46,13 @@ const ui = {
     "[&[data-primary=video]_.workspace-map-viewport]:h-[155px] [&[data-primary=video]_.workspace-map-viewport]:border [&[data-primary=video]_.workspace-map-viewport]:border-solid [&[data-primary=video]_.workspace-map-viewport]:border-workspace-video-viewport-border-color [&[data-primary=video]_.workspace-map-viewport]:rounded-preview [&[data-primary=video]_.workspace-map-viewport]:overflow-hidden [&[data-primary=video]_.workspace-map-viewport]:z-[3] [&[data-primary=video]_.workspace-map-viewport]:bg-none",
     "[&[data-primary=video]_.workspace-map-viewport]:bg-graphite-900 [&[data-primary=video]_.workspace-map-viewport]:shadow-workspace-video-viewport [&[data-primary=video]_.workspace-video-viewport]:inset-0 [&[data-primary=video]_.workspace-video-viewport]:w-auto [&[data-primary=video]_.workspace-video-viewport]:h-auto [&[data-primary=video]_.workspace-video-viewport]:border-0 [&[data-primary=video]_.workspace-video-viewport]:border-none [&[data-primary=video]_.workspace-video-viewport]:border-current",
     "[&[data-primary=video]_.workspace-video-viewport]:[border-radius:0] [&[data-primary=video]_.workspace-video-viewport]:z-[0] [&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:w-[315px] [&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:p-[19px] [&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:z-[11] [&[data-task-picking=true]_.workspace-operations]:hidden [&[data-nav-picking=true]_.workspace-operations]:hidden min-[1500px]:[&[data-primary=video]_.workspace-map-viewport]:w-[300px] min-[1500px]:[&[data-primary=video]_.workspace-map-viewport]:h-[180px]",
-    "max-[760.001px]:[--edge:12px] max-[760.001px]:[--bottom:80px] max-[760.001px]:[&[data-primary=video]_.workspace-map-viewport]:w-[180px] max-[760.001px]:[&[data-primary=video]_.workspace-map-viewport]:h-[125px] max-[460.001px]:[&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:left-[var(--edge)] max-[460.001px]:[&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:w-auto max-[460.001px]:[&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:max-h-[calc(100%_-_var(--bottom)_-_72px)] max-[460.001px]:[&[data-primary=video]_.workspace-map-viewport]:w-[127px]",
+    "max-[760.001px]:[--edge:12px] max-[760.001px]:[--bottom:80px] max-[760.001px]:[&[data-primary=video]_.workspace-map-viewport]:w-[180px] max-[760.001px]:[&[data-primary=video]_.workspace-map-viewport]:h-[125px] max-[460.001px]:[&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:left-[var(--edge)] max-[460.001px]:[&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:w-auto max-[460.001px]:[&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:max-h-[calc(100%_-_var(--bottom)_-_var(--control-status-bottom,72px))] max-[460.001px]:[&[data-primary=video]_.workspace-map-viewport]:w-[127px]",
     "max-[460.001px]:[&[data-primary=video]_.workspace-map-viewport]:h-[90px] max-[460.001px]:[&[data-primary=video]_.workspace-map-viewport]:top-[65px] max-[460.001px]:[&[data-primary=video]_.workspace-map-viewport]:bottom-auto max-[460.001px]:[&[data-mode=manual]_.workspace-video-viewport]:top-auto max-[460.001px]:[&[data-mode=manual]_.workspace-video-viewport]:bottom-[calc(var(--bottom)_+_var(--drive-card-height,_250px)_+_12px)] max-[460.001px]:[&[data-mode=manual][data-primary=video]_.workspace-map-viewport]:top-auto max-[460.001px]:[&[data-mode=manual][data-primary=video]_.workspace-map-viewport]:bottom-[calc(var(--bottom)_+_var(--drive-card-height,_250px)_+_12px)] max-[460.001px]:[&[data-primary=video]_.workspace-video-viewport]:inset-0",
     "max-[460.001px]:[&[data-primary=video]_.workspace-video-viewport]:w-auto max-[460.001px]:[&[data-primary=video]_.workspace-video-viewport]:h-auto",
-    "max-[460.001px]:[--bottom:7rem] max-[460.001px]:[&[data-mode=manual]_.workspace-toast]:top-24 max-[460.001px]:[&[data-mode=manual]_.workspace-toast]:bottom-auto"
+    "max-[460.001px]:[--bottom:7rem]",
+    "[&_:is(.map-pose-banner,.tasks-picking,.workspace-status)]:top-[var(--control-status-bottom,65px)] max-[760.001px]:[&_:is(.map-pose-banner,.tasks-picking,.workspace-status)]:top-[var(--control-status-bottom,60px)]",
+    "max-[460.001px]:[&:not([data-mode=manual])_.workspace-operations]:max-h-[min(58%,calc(100%_-_var(--bottom)_-_var(--control-status-bottom,72px)))]",
+    "max-[460.001px]:[&:not([data-mode=manual])_.workspace-video-viewport]:top-[var(--control-status-bottom,65px)] max-[460.001px]:[&:not([data-mode=manual])[data-primary=video]_.workspace-map-viewport]:top-[var(--control-status-bottom,65px)]"
   ].join(" "),
   previewHead: [
     "workspace-preview-head absolute top-[var(--edge)] left-[var(--edge)] right-[var(--edge)] flex items-center gap-3",
@@ -66,10 +71,6 @@ const ui = {
   grow: [
     "workspace-grow flex-1"
   ].join(" "),
-  mapMessage: [
-    "workspace-map-message absolute top-11.5 left-0 max-w-full pt-2 pr-3 pb-2",
-    "pl-3 bg-none bg-workspace-map-message-background-color rounded-md text-xs pointer-events-none"
-  ].join(" "),
   mapViewport: [
     "workspace-map-viewport absolute inset-0 [&>div]:h-full [&>div>section]:h-full"
   ].join(" "),
@@ -84,7 +85,7 @@ const ui = {
     "min-[1500px]:w-[300px] min-[1500px]:h-[180px] max-[760.001px]:w-[180px] max-[760.001px]:h-[125px] max-[460.001px]:w-[127px] max-[460.001px]:h-[90px] max-[460.001px]:top-[65px] max-[460.001px]:bottom-auto"
   ].join(" "),
   status: [
-    "workspace-status absolute left-[var(--edge)] top-[65px] w-[310px] max-h-[calc(100%_-_150px)] overflow-auto z-[13]",
+    "workspace-status absolute left-[var(--edge)] top-[65px] w-[310px] max-h-[calc(100%_-_var(--bottom)_-_var(--control-status-bottom,65px))] overflow-auto z-[13]",
     "max-[760.001px]:w-[280px] max-[760.001px]:top-15 max-[460.001px]:w-[260px]"
   ].join(" "),
   operations: [
@@ -127,11 +128,6 @@ const ui = {
     "max-[460.001px]:justify-start max-[460.001px]:text-xs max-[460.001px]:pt-[5px] max-[460.001px]:pr-[5px] max-[460.001px]:pb-[5px] max-[460.001px]:pl-[5px] max-[460.001px]:gap-[3px] max-[460.001px]:[&>button]:[align-self:flex-end]",
     "max-[460.001px]:[&>button]:h-[8px] max-[460.001px]:[&>button]:text-xs"
   ].join(" "),
-  toast: [
-    "workspace-toast absolute left-[50%] bottom-[91px] [transform:translateX(-50%)] z-[27] pt-[11px] pr-[17px]",
-    "pb-[11px] pl-[17px] bg-none bg-workspace-toast-background-color border border-solid border-workspace-toast-border-color rounded-lg",
-    "text-workspace-toast-color text-xs max-w-[70%] pointer-events-none shadow-workspace-toast max-[760.001px]:bottom-19.5 max-[760.001px]:max-w-[90%]"
-  ].join(" "),
 } as const;
 
 export interface ControlSurfaceProps {
@@ -144,6 +140,8 @@ export interface ControlSurfaceProps {
   cameraOn?: boolean;
   onCameraChange?: (enabled: boolean) => void;
 }
+
+interface WorkspaceFeedback extends Partial<ControlFeedback> { refKey: string; note: string }
 
 export type WorkspaceMode = "manual" | "navigation" | "tasks" | "mapping";
 export type PrimaryView = "video" | "map";
@@ -181,8 +179,8 @@ function navigationUnavailableMessage(
   const sensorPrefix = "safety status unavailable (";
   const explanation =
     reason.startsWith(sensorPrefix) && reason.endsWith(")")
-      ? `传感器安全检查尚未通过：${reason.slice(sensorPrefix.length, -1)}。`
-      : (explanations[reason] ?? `车端导航尚未就绪：${reason}。`);
+      ? reason === "safety status unavailable (scan stale)" ? "传感器安全检查尚未通过：scan stale。" : "传感器安全检查尚未通过。"
+      : (explanations[reason] ?? "车端导航尚未就绪。");
   return `无法导航：${explanation}`;
 }
 
@@ -233,6 +231,7 @@ export function ControlSurface({
     gridId,
     waypoints,
     message,
+    availability,
     displayOnly,
     waypointWrites,
     navigationReady,
@@ -250,10 +249,11 @@ export function ControlSurface({
     pose: Pose | null;
     headingReady: boolean;
   }>({ refKey, pose: null, headingReady: false });
-  const [feedback, setFeedback] = useState<{
-    refKey: string;
-    note: string;
-  } | null>(null);
+  const statusScope = useMemo(() => ({ mode, active }), [robotId, link, snapshot.connected, snapshot.stale, snapshot.display_order?.client, snapshot.display_order?.epoch, snapshot.display_order?.generation, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id, active, mode]);
+  const [feedbacks, publishFeedbacks] = useControlFeedback<Record<string, WorkspaceFeedback> | null>(null, [statusScope]);
+  function setFeedback(value: WorkspaceFeedback | null): void {
+    publishFeedbacks(previous => value === null ? null : { ...previous, [value.details?.operationKind ?? "workspace"]: value });
+  }
   useLayoutEffect(() => {
     setSelection({ refKey, pose: null, headingReady: false });
     setNavPick(null);
@@ -262,7 +262,6 @@ export function ControlSurface({
     setNavPick(null);
   }, [mode, active]);
   const draft = selection.refKey === refKey ? selection.pose : null;
-  const note = feedback?.refKey === refKey ? feedback.note : null;
   const workspace =
     occupancy !== undefined && gridId !== undefined && waypoints !== undefined
       ? {
@@ -342,20 +341,24 @@ export function ControlSurface({
       return;
     const scope = navigationScope.current;
     const label = action === "goal" ? "目标" : "返航";
+    const details = { operationKind: `navigation.${action}`, operationId: newId() };
     setNavigationBusy(true);
-    setFeedback({ refKey, note: `等待车端确认${label}…` });
+    setFeedback({ refKey, note: `等待车端确认${label}…`, severity: "progress", details });
     try {
       const response = await link.request<ResponsePayload>(
         `navigation.${action}`,
         {
-          operation_id: newId(),
+          operation_id: details.operationId,
           body: { ...snapshot.map_ref, grid_id: gridId, ...pose },
         },
       );
       if (scope === navigationScope.current) {
+        //Compatible: a legacy navigation reply acknowledges receipt without lifecycle status.
         setFeedback({
           refKey,
-          note: response.ok ? `车端已受理${label}。` : `车端未确认${label}。`,
+          note: !response.ok || response.status === "failed" ? `${label}失败，车端未完成指令。` : response.status === "needs_review" ? `${label}结果未确认，需要核查。` : response.status === "succeeded" ? `${label}已完成。` : `车端已受理${label}。`,
+          severity: !response.ok || response.status === "failed" ? "error" : response.status === "needs_review" ? "warning" : response.status === "succeeded" ? "info" : "progress",
+          details,
         });
         if (response.ok) setNavPick(null);
       }
@@ -365,7 +368,7 @@ export function ControlSurface({
           error instanceof CommandError
             ? describeCommandError(error.code)
             : "无法发送";
-        setFeedback({ refKey, note: `${label}未确认：${reason}。` });
+        setFeedback({ refKey, note: `${label}未确认：${reason}。`, severity: "warning", details });
       }
     } finally {
       if (scope === navigationScope.current) setNavigationBusy(false);
@@ -402,7 +405,7 @@ export function ControlSurface({
     const id = newId();
     const label = kind === "map.home" ? "Home 坐标更新" : "车辆局部匹配";
     setNavigationBusy(true);
-    setFeedback({ refKey, note: `正在进行${label}…` });
+    setFeedback({ refKey, note: `正在进行${label}…`, severity: "progress", details: { operationKind: kind, operationId: id } });
     try {
       const catalog = await readMappingCatalog(link, robotId);
       if (owner !== navigationScope.current) return;
@@ -446,22 +449,17 @@ export function ControlSurface({
         status = reply.status;
       }
       if (owner === navigationScope.current) {
-        setFeedback({
-          refKey,
-          note:
-            status === "succeeded"
-              ? `${label}已完成。`
-              : `${label}未完成，请检查车辆状态后重试。`,
-        });
+        const result = operationFeedback(kind, label, id, status ?? null);
+        setFeedback({ refKey, ...result, note: result.title });
         if (status === "succeeded") setNavPick(null);
         setMapLoad((value) => value + 1);
       }
     } catch (reason) {
-      if (owner === navigationScope.current)
-        setFeedback({
-          refKey,
-          note: `${label}未完成：${reason instanceof CommandError ? describeCommandError(reason.code) : "连接未确认"}。`,
-        });
+      if (owner === navigationScope.current) {
+        const code = reason instanceof CommandError ? reason.code : undefined;
+        const result = operationFeedback(kind, label, id, code && code !== "timeout" && code !== "operation_unknown" ? "failed" : "needs_review", code);
+        setFeedback({ refKey, ...result, note: result.title });
+      }
     } finally {
       if (owner === navigationScope.current) setNavigationBusy(false);
     }
@@ -492,7 +490,20 @@ export function ControlSurface({
     tasks: ListOrdered,
     mapping: MapIcon,
   };
+  const statusItems: ControlStatusItem[] = [];
+  if (availability !== "ready" && message) statusItems.push({ id: "map", source: "map", causeKey: availability === "waypoints_unavailable" ? "map:waypoints" : MAP_CAUSE, severity: availability === "loading" ? "progress" : availability === "raster_unavailable" || availability === "waypoints_unavailable" ? "error" : "warning", title: message, ...(availability === "missing_reference" ? { suggestion: "到地图管理新建或切换地图。" } : {}) });
+  if (occupancy && !displayOnly && (!snapshot.localized || snapshot.robot_pose == null)) statusItems.push({ id: "localization", source: "navigation", causeKey: LOCALIZATION_CAUSE, severity: "warning", title: "等待车辆定位，可校准车辆位置" });
+  if (mode === "navigation" && !directNavigation) {
+    const reason = snapshot.navigation_block_reason;
+    const fromMap = reason === "map or localization unavailable" || reason === "map or localization generation changed";
+    const mapQualification = fromMap || (!activeMap && reason == null && snapshot.navigation_ready !== false);
+    statusItems.push({ id: "navigation-ready", source: "navigation", causeKey: fromMap ? LOCALIZATION_CAUSE : "navigation:ready", ...(mapQualification && !activeMap ? { derivedFrom: MAP_CAUSE } : {}), severity: "warning", title: navigationUnavailableMessage(reason) });
+  }
+  for (const [kind, item] of Object.entries(feedbacks ?? {})) {
+    if (item.refKey === refKey) statusItems.push({ id: kind, source: "navigation", causeKey: `${kind}:${item.details?.operationId ?? "feedback"}`, severity: item.severity ?? "info", title: item.note, ...(item.details ? { details: item.details } : {}), ...(item.suggestion ? { suggestion: item.suggestion } : {}) });
+  }
   return (
+    <ControlStatusProvider scope={statusScope} items={statusItems}>
     <TaskList
       snapshot={snapshot}
       link={link}
@@ -500,6 +511,7 @@ export function ControlSurface({
       workspace={workspace}
       map={map}
       unavailable={message}
+      mapIssue={availability}
       mapCanvasProps={
         mode === "tasks"
           ? {
@@ -545,11 +557,6 @@ export function ControlSurface({
               </span>
             )}
             <div className={ui.grow} />
-            {occupancy === undefined && message && (
-              <p className={ui.mapMessage} role="status">
-                {message}
-              </p>
-            )}
             <Switch
               label="摄像头"
               checked={cameraOn}
@@ -559,6 +566,7 @@ export function ControlSurface({
               }}
             />
           </div>
+          <ControlStatusOutlet workspaceRef={workspaceElement} />
           <div className={ui.mapViewport}>
             {mapView}
             {cameraOn && view === "video" && (
@@ -699,7 +707,6 @@ export function ControlSurface({
                         ),
                       })}
                 />
-                {note && <p role="status">{note}</p>}
               </>
             )}
             {mode === "mapping" && (
@@ -765,13 +772,9 @@ export function ControlSurface({
               </div>
             </div>
           </section>
-          {note?.startsWith("暂未实现") && (
-            <p className={ui.toast} role="status">
-              {note}
-            </p>
-          )}
         </div>
       )}
     />
+    </ControlStatusProvider>
   );
 }

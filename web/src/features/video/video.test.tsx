@@ -3,6 +3,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DetectionOverlay, type Detection } from "./DetectionOverlay";
 import { VideoPanel } from "./VideoPanel";
+import { createRef } from "react";
+import { ControlStatusOutlet, ControlStatusProvider } from "../devices/ControlStatusRegion";
+
+it("publishes video failure in one outlet and withdraws it when camera is off", async () => {
+  const root = createRef<HTMLDivElement>();
+  const scope = { mode: "manual", active: true };
+  const view = (camera: boolean) => <ControlStatusProvider scope={scope} items={[]}><div ref={root}><ControlStatusOutlet workspaceRef={root} />{camera && <VideoPanel compact />}</div></ControlStatusProvider>;
+  const { container, rerender } = render(view(true));
+  await screen.findByRole("alert");
+  expect(container.querySelector(".video-unavailable")).toBeNull();
+  expect(screen.getAllByRole("region", { name: "控制页状态" })).toHaveLength(1);
+  rerender(view(false));
+  expect(screen.queryByRole("region", { name: "控制页状态" })).toBeNull();
+  expect(document.body.textContent).not.toContain("视频不可用");
+});
 
 afterEach(cleanup);
 

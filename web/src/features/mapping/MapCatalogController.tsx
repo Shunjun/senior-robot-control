@@ -3,6 +3,8 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactElement } from 
 import { CommandError, describeCommandError, type RobotLink } from "../../api/client";
 import { readMappingCatalog, sendMapCommand, type MappingCatalog, type MapCommand } from "../../api/mapping";
 import type { ResponsePayload, ResponseStatus } from "../../api/protocol";
+import { ControlStatusRegion, useControlFeedback, useControlStatusSource, useControlStatusOwner } from "../devices/ControlStatusRegion";
+import { MAP_CAUSE, LOCALIZATION_CAUSE, operationFeedback, type ControlStatusItem } from "../devices/controlStatus";
 import { MapCatalog } from "./MapCatalog";
 
 // Complete utility strings keep the finite presentation states visible to Tailwind.
@@ -33,16 +35,23 @@ const ui = {
 
 interface MapCatalogControllerProps { robotId: string; link: RobotLink; live: boolean; onExport?: (() => void) | undefined; onImport?: (() => void) | undefined; overlayTarget?: Element | null | undefined; }
 interface CatalogResult { robotId: string; link: RobotLink; data: MappingCatalog; revision: number; }
-interface PendingOperation { id: string; status: ResponseStatus; }
+interface PendingOperation { id: string; status: ResponseStatus; kind: MapCommand; errorCode?: string; }
 const FINISHED = new Set<ResponseStatus>(["succeeded", "failed", "needs_review"]);
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
 const explain = (error: unknown) => error instanceof CommandError ? describeCommandError(error.code) : "操作结果未确认";
 
 export function MapCatalogController({ robotId, link, live, onExport, onImport, overlayTarget }: MapCatalogControllerProps): ReactElement {
   const [result, setResult] = useState<CatalogResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [readError, setReadError] = useState<string | null>(null);
-  const [operation, setOperation] = useState<PendingOperation | null>(null);
+  const statusOwner = useControlStatusOwner();
+  const [readFailure, updateReadFailure] = useState<string | null>(null);
+  const [readError, publishReadError] = useControlFeedback<string | null>(null, [robotId, link, live]);
+  function setReadError(value: string | null): void { updateReadFailure(value); publishReadError(value); }
+  const [operation, updateOperation] = useState<PendingOperation | null>(null);
+  const [feedbackOperations, publishOperations] = useControlFeedback<Record<string, PendingOperation> | null>(null, [robotId, link, live]);
+  function setOperation(value: PendingOperation | null): void {
+    updateOperation(value);
+    publishOperations(previous => value === null ? null : { ...previous, [value.kind]: value });
+  }
   const [refresh, setRefresh] = useState(0);
   const scope = useRef(0);
   const readRevision = useRef(0);
@@ -51,7 +60,7 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
     scope.current += 1;
     readRevision.current += 1;
     inFlight.current = null;
-    setOperation(null); setError(null); setReadError(null); setResult(null);
+    setOperation(null); setReadError(null); setResult(null);
     return () => { scope.current += 1; };
   }, [robotId, link, live]);
   useEffect(() => {
@@ -71,9 +80,9 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
     }
     void load();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [link, robotId, live, refresh]);
+  }, [link, robotId, live, refresh, statusOwner]);
   const data = live && result?.robotId === robotId && result.link === link ? result.data : null;
-  const fresh = result?.revision === readRevision.current && readError === null;
+  const fresh = result?.revision === readRevision.current && readFailure === null;
   function reload(): void { readRevision.current += 1; setRefresh(value => value + 1); }
   const pending = operation !== null && !FINISHED.has(operation.status);
   const busy = !live || !fresh || data === null || !data.runtime_available || pending || (data.phase === "matching" || data.phase === "loading");
@@ -82,18 +91,19 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
     if (busy || data === null || inFlight.current !== null) return false;
     const token = Symbol(), owner = scope.current, id = newId();
     inFlight.current = token;
-    setOperation({ id, status: "accepted" }); setError(null);
+    setOperation({ id, kind, status: "accepted" });
     let status: ResponseStatus = "running";
+    let rejected = false;
     try {
       try {
         const reply = await sendMapCommand(link, kind, id, { ...fields, expected_generation: data.selection.generation });
         status = reply.status!;
       } catch (reason) {
-        if (reason instanceof CommandError && reason.code !== "timeout" && reason.code !== "operation_unknown") throw reason;
+        if (reason instanceof CommandError && reason.code !== "timeout" && reason.code !== "operation_unknown") { rejected = true; throw reason; }
         // An unconfirmed acknowledgement never triggers a second mutation.
       }
       while (owner === scope.current && !FINISHED.has(status)) {
-        setOperation({ id, status });
+        setOperation({ id, kind, status });
         await new Promise(resolve => setTimeout(resolve, 1000));
         if (owner !== scope.current) return false;
         const reply = await link.request<ResponsePayload>("operation.query", { operation_id: id, body: {} });
@@ -101,12 +111,16 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
         status = reply.status;
       }
       if (owner !== scope.current) return false;
-      setOperation({ id, status });
-      if (status !== "succeeded") { setError(status === "needs_review" ? "操作结果需要核查" : "车端未完成地图操作"); return false; }
+      setOperation({ id, kind, status });
+      if (status !== "succeeded") return false;
       reload();
       return true;
     } catch (reason) {
-      if (owner === scope.current) { setOperation({ id, status: "needs_review" }); setError(explain(reason)); }
+      if (owner === scope.current) {
+        const code = reason instanceof CommandError ? reason.code : undefined;
+        const status = rejected ? "failed" : "needs_review";
+        setOperation({ id, kind, status, ...(code ? { errorCode: code } : {}) });
+      }
       return false;
     } finally {
       if (inFlight.current === token) inFlight.current = null;
@@ -116,10 +130,19 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
     const entry = data?.entries.find(row => row.map_ref.map_id === id);
     if (entry !== undefined) void mutate(kind, { ...entry.map_ref });
   }
+  const labels: Record<MapCommand, string> = { "map.create": "新建地图", "map.activate": "切换地图", "map.delete": "删除地图", "map.calibrate": "车辆局部匹配", "map.home": "Home 坐标更新" };
+  const phaseTitles: Record<string, string> = { idle: "尚无活动地图", loading: "正在切换地图，请等待…", matching: "正在匹配车辆位置", pending_calibration: "等待校准车辆位置", saving: "正在保存最新地图", failed: "建图状态异常", unavailable: "车端建图运行时未就绪" };
+  const items: ControlStatusItem[] = [];
+  if (!data && !readError) items.push({ id: "catalog-loading", source: "mapping", causeKey: live ? "mapping:catalog-loading" : MAP_CAUSE, severity: live ? "progress" : "warning", title: live ? "正在读取地图目录…" : "车辆未实时连接" });
+  if (readError) items.push({ id: "catalog-read", source: "mapping", causeKey: "mapping:catalog-read", severity: "error", title: `目录更新失败：${readError}` });
+  else if (data && data.phase !== "mapping") items.push({ id: "catalog-phase", source: "mapping", causeKey: data.phase === "idle" ? MAP_CAUSE : data.phase === "matching" || data.phase === "pending_calibration" ? LOCALIZATION_CAUSE : "mapping:phase", severity: data.phase === "failed" || data.phase === "unavailable" ? "error" : data.phase === "idle" || data.phase === "pending_calibration" ? "warning" : "progress", title: phaseTitles[data.phase]! });
+  for (const item of Object.values(feedbackOperations ?? {})) items.push({ id: item.id, source: "mapping", causeKey: `${item.kind}:${item.id}`, ...operationFeedback(item.kind, labels[item.kind], item.id, item.status, item.errorCode) });
+  const aggregated = useControlStatusSource("mapping", items, live);
   return (
     <>
       {data !== null ? (
         <MapCatalog
+          statusManaged
           entries={data.entries.map((row) => ({
             map_id: row.map_ref.map_id,
             name: row.name,
@@ -141,7 +164,6 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
       ) : (
         <section className={ui.panel} aria-label="活动地图管理">
           <h3>地图管理</h3>
-          <p>{live ? "地图目录暂不可用" : "车辆未实时连接"}</p>
         </section>
       )}
       <details className={ui.details}>
@@ -151,31 +173,10 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
             刷新地图目录
           </button>
         </div>
-        {operation !== null && (
-          <p>
-            操作 {operation.id}：{operation.status}
-          </p>
-        )}
+        {Object.values(feedbackOperations ?? {}).map(item => <p key={item.id}>操作 {item.id}：{item.status}</p>)}
       </details>
-      {readError !== null && (
-        <p className={ui.warning} role="alert">
-          目录更新失败：{readError}
-        </p>
-      )}
-      {error !== null && (
-        <p className={ui.warning} role="alert">
-          {error}
-        </p>
-      )}
-      {operation !== null && (
-        <p role="status">
-          {operation.status === "succeeded"
-            ? "地图操作已完成。"
-            : operation.status === "needs_review"
-              ? "地图操作结果需核查。"
-              : "正在处理地图操作…"}
-        </p>
-      )}
+      {/* //Compatible: standalone map management retains one local feedback outlet. */}
+      {!aggregated && <ControlStatusRegion items={items} announce />}
     </>
   );
 }

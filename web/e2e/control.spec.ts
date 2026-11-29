@@ -40,6 +40,22 @@ for (const viewport of [
         expect(result.hit, JSON.stringify(result)).toBe(true);
         return result;
       }
+      async function statusMessage(text: string) {
+        const region = page.getByRole("region", { name: "控制页状态", exact: true });
+        await expect(region).toBeVisible();
+        const details = region.locator(":scope > details");
+        if (await details.getAttribute("open") === null) await details.locator(":scope > summary").click();
+        await expect(region.locator("article").getByText(text, { exact: true })).toBeVisible();
+      }
+      async function clearOfStatus(locator: ReturnType<typeof page.locator>) {
+        const region = page.getByRole("region", { name: "控制页状态", exact: true });
+        await expect(region).toBeVisible();
+        const clear = await locator.evaluate(element => {
+          const a = element.getBoundingClientRect(), b = document.querySelector("[aria-label=\"控制页状态\"]")!.getBoundingClientRect();
+          return !(a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom);
+        });
+        expect(clear).toBe(true);
+      }
       async function typography(name: string) {
         const metrics = await page.evaluate(() => {
           const probe = document.createElement("span");
@@ -173,7 +189,7 @@ for (const viewport of [
       await page.keyboard.press("Tab");
       await expect(page.getByRole("button", { name: "关闭配对", exact: true })).toBeFocused();
       await copyCode.click();
-      await expect(page.getByRole("status")).toHaveText(/已复制|无法自动复制/);
+      await expect(page.getByRole("dialog").getByRole("status")).toHaveText(/已复制|无法自动复制/);
       await page.getByRole("button", { name: "关闭配对", exact: true }).click();
       const map = page.getByRole("application", { name: "地图" });
       await expect(map).toBeVisible();
@@ -185,6 +201,7 @@ for (const viewport of [
       await expect(navigation.getByRole("textbox")).toHaveCount(0);
       await page.getByRole("button", { name: "在地图上设置目标", exact: true }).click();
       await expect(page.getByRole("region", { name: "地图位姿选取" })).toBeVisible();
+      await clearOfStatus(page.getByRole("region", { name: "地图位姿选取" }));
       await expect(navigation).toBeHidden();
       await expect(map).toHaveAttribute("data-picking", "true");
       const navMap = await map.boundingBox();
@@ -432,8 +449,10 @@ for (const viewport of [
       await expect(page.getByRole("region", { name: "实时视频" })).toHaveCount(
         0,
       );
+      await page.getByRole("button", { name: "更多图层", exact: true }).click();
       await page.getByRole("button", { name: "状态", exact: true }).click();
       await expect(page.getByText("Roll 横滚")).toBeVisible();
+      await clearOfStatus(page.locator(".workspace-status"));
       await expect(page.getByText("Pitch 俯仰")).toBeVisible();
       await page.getByRole("button", { name: "切换速度单位" }).click();
       await expect(
@@ -491,7 +510,7 @@ for (const viewport of [
         (window as unknown as { __wheelFixture: { calls: unknown[] } }).__wheelFixture.calls,
       );
       await moreLayers.click();
-      await expect(page.getByText("暂未实现：独立候选层 / 空闲证据层 / 线段拟合", { exact: true })).toBeVisible();
+      await statusMessage("暂未实现：独立候选层 / 空闲证据层 / 线段拟合");
       const layerCallsAfter = await page.evaluate(() =>
         (window as unknown as { __wheelFixture: { calls: unknown[] } }).__wheelFixture.calls,
       );
@@ -509,14 +528,17 @@ for (const viewport of [
         await page.screenshot({ path: testInfo.outputPath("followup-layers-feedback-viewport.png") });
       }
       await page.evaluate(() => window.scrollTo(0, 0));
-      const readingToastOverlap = await page.getByLabel("车辆测量读数", { exact: true }).evaluate(element => {
-        const toast = document.querySelector(".workspace-toast");
-        if (!toast) return false;
-        const a = element.getBoundingClientRect(), b = toast.getBoundingClientRect();
-        return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      const statusRegion = page.getByRole("region", { name: "控制页状态", exact: true });
+      await expect(statusRegion).toBeVisible();
+      const statusGeometry = await statusRegion.evaluate(region => {
+        const toolbar = document.querySelector(".workspace-preview-head")!;
+        const reading = document.querySelector("[aria-label=\"车辆测量读数\"]")!;
+        const r = region.getBoundingClientRect(), t = toolbar.getBoundingClientRect(), d = reading.getBoundingClientRect();
+        return { belowToolbar: r.top >= t.bottom, readingOverlap: r.left < d.right && d.left < r.right && r.top < d.bottom && d.top < r.bottom };
       });
-      expect(readingToastOverlap).toBe(false);
-      followup.readingToastOverlap = readingToastOverlap;
+      expect(statusGeometry.belowToolbar).toBe(true);
+      expect(statusGeometry.readingOverlap).toBe(false);
+      followup.statusGeometry = statusGeometry;
       await expandedTypography("drive");
       await page.screenshot({
         path: testInfo.outputPath("drive.png"),
@@ -590,9 +612,11 @@ for (const viewport of [
       expect(listOrder.slice(0,2)).toEqual(["新建任务", "等待队列"]);
       expect(listOrder.indexOf("立即执行")).toBeLessThan(listOrder.indexOf("编辑 fixture-route"));
       expect(listOrder.indexOf("编辑 fixture-route")).toBeLessThan(listOrder.indexOf("查看路线 fixture-route"));
+      await page.getByRole("button", { name: "更多图层", exact: true }).click();
       await page
         .getByRole("button", { name: "编辑 fixture-route", exact: true })
         .click();
+      await clearOfStatus(page.locator(".tasks-picking"));
       await page.getByRole("button", {name:"下一步",exact:true}).click();
       await expect(page.getByLabel("任务名称")).toHaveValue("定时巡检");
       const editorGeometry = await page.locator("[data-mode=tasks]").evaluate((workspace) => {
@@ -629,7 +653,7 @@ for (const viewport of [
       followup.editorTargetOverlaps = overlappingTargets;
       await capture("followup-task-editor-save");
       await submitTask.click();
-      await expect(page.getByText("车端已确认保存任务。")).toBeVisible();
+      await statusMessage("车端已确认保存任务。");
       if (viewport.width === 1440) {
         await page
           .getByRole("button", { name: "新建任务", exact: true })
@@ -656,7 +680,7 @@ for (const viewport of [
         await page
           .getByRole("button", { name: "保存任务", exact: true })
           .click();
-        await expect(page.getByText("车端已确认保存任务。")).toBeVisible();
+        await statusMessage("车端已确认保存任务。");
         await page
           .getByRole("button", { name: `编辑 ${taskId}`, exact: true })
           .click();
@@ -673,7 +697,7 @@ for (const viewport of [
         await page
           .getByRole("button", { name: "保存任务", exact: true })
           .click();
-        await expect(page.getByText("车端已确认保存任务。")).toBeVisible();
+        await statusMessage("车端已确认保存任务。");
         await expect(page.getByText("夜班巡检", { exact: true })).toBeVisible();
         await page
           .getByRole("button", { name: `查看路线 ${taskId}`, exact: true })
@@ -741,9 +765,7 @@ for (const viewport of [
         .getByRole("button", { name: "立即执行", exact: true })
         .first()
         .click();
-      await expect(
-        page.getByText("暂未实现：立即执行已保存任务"),
-      ).toBeVisible();
+      await statusMessage("暂未实现：立即执行已保存任务");
       expect(
         await page.evaluate(
           (start) =>

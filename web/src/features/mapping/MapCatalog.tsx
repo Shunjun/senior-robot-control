@@ -79,6 +79,7 @@ interface MapCatalogProps {
   onDelete: (id: string) => void;
   onExport?: (() => void) | undefined;
   onImport?: (() => void) | undefined;
+  statusManaged?: boolean;
   overlayTarget?: Element | null | undefined;
 }
 
@@ -93,6 +94,7 @@ export function MapCatalog({
   onExport,
   onImport,
   overlayTarget,
+  statusManaged = false,
 }: MapCatalogProps): ReactElement {
   const [name, setName] = useState("");
   const [creating, setCreating] = useState(false);
@@ -116,12 +118,13 @@ export function MapCatalog({
         <span className={ui.english}>MAPS</span>
       </header>
       <p className={ui.description}>地图自动保存，无手动保存步骤。</p>
-      {status !== "mapping" && (
+      {/* //Compatible: direct catalog callers retain phase feedback without a controller. */}
+      {!statusManaged && status !== "mapping" && (
         <p className={ui.warning} role="status">
           {labels[status]}
         </p>
       )}
-      {status === "pending_calibration" && (
+      {!statusManaged && status === "pending_calibration" && (
         <p className={ui.warning}>
           车辆尚未匹配目标地图。Home 仅作为待校准参考，建图与导航尚未恢复。
         </p>
@@ -218,6 +221,7 @@ export function MapCatalog({
             <section
               className={ui.dialog}
               role={deleting ? "alertdialog" : "dialog"}
+              data-control-operation={deleting ? "map.delete" : "map.create"}
               aria-modal="true"
               aria-label={deleting ? "删除地图确认" : "新建地图"}
             >

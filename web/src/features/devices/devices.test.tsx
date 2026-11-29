@@ -1934,7 +1934,7 @@ it.each([false, true])(
       await screen.findByText("地图导出副本 · 仅供查看");
       expect(screen.queryByLabelText("当前扫描预览")).toBeNull();
       expect(container.querySelector('[data-marker="robot"]')).toBeNull();
-      expect(screen.queryByText("车辆位置暂不可用")).not.toBeNull();
+      expect(screen.queryByText("车辆位置暂不可用")).toBeNull();
       return;
     }
     await waitFor(() =>
@@ -1987,12 +1987,32 @@ it("validates optional navigation block diagnostics", () => {
     expect(parse(value)).toBeNull();
 });
 
-it("explains the vehicle's concrete navigation blocker", async () => {
+it("shows one map cause without a derived position warning when there is no map", async () => {
   const link = new FakeLink();
   mount("/robots/robot-alpha", new FakeApi(), link);
   await waitFor(() => expect(link.connects).toEqual(["robot-alpha"]));
-  link.emit(snapshot("robot-alpha", { navigation_ready: false }));
+  link.emit(snapshot("robot-alpha", { map_ref: null, localized: false }));
+  const region = await screen.findByRole("region", { name: "控制页状态" });
+  expect(region.textContent).toMatch(/当前没有/);
+  expect(screen.queryByText("车辆位置暂不可用")).toBeNull();
+  fireEvent.click(screen.getByRole("switch", { name: "摄像头" }));
   fireEvent.click(screen.getByRole("button", { name: "导航与定位" }));
+  expect(region.querySelectorAll("article")).toHaveLength(1);
+  link.emit(snapshot("robot-alpha", { map_ref: null, localized: false, navigation_ready: false, navigation_block_reason: "map or localization unavailable" }));
+  expect(region.textContent).not.toContain("无法导航：当前地图或定位尚未就绪");
+  link.emit(snapshot("robot-alpha", { map_ref: null, localized: false, navigation_ready: false, navigation_block_reason: "planner state unavailable" }));
+  expect(region.textContent).toContain("路径规划器或运动控制器尚未就绪");
+});
+
+it("explains the vehicle's concrete navigation blocker", async () => {
+  const link = new FakeLink();
+  const identity = { robot_id: "robot-alpha", map_ref: { map_id: "map-1", reference_revision: 2 }, grid_id: "blocker-grid" };
+  link.requestImpl = async (type) => type === "map.manifest" ? { data: { ...identity, width: 1, height: 1, resolution: 1, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32 } } : type === "map.tile" ? { data: { ...identity, tile_x: 0, tile_y: 0, width: 1, height: 1, cells: [0] } } : { ok: true };
+  mount("/robots/robot-alpha", new FakeApi(), link);
+  await waitFor(() => expect(link.connects).toEqual(["robot-alpha"]));
+  link.emit(snapshot("robot-alpha", { navigation_ready: false, map_generation: "blocker-grid", robot_pose: { x: 0, y: 0, yaw: 0 } }));
+  fireEvent.click(screen.getByRole("button", { name: "导航与定位" }));
+  await waitFor(() => expect(document.querySelector('[data-marker="robot"]')).not.toBeNull());
   expect(
     screen.queryByText("车端未报告已验证的导航能力，无法开始、继续或返航。"),
   ).not.toBeNull();
@@ -2017,6 +2037,7 @@ it("explains the vehicle's concrete navigation blocker", async () => {
       snapshot("robot-alpha", {
         navigation_ready: false,
         navigation_block_reason: reason,
+        map_generation: "blocker-grid", robot_pose: { x: 0, y: 0, yaw: 0 },
       }),
     );
     expect(screen.queryByText(`无法导航：${explanation}`)).not.toBeNull();

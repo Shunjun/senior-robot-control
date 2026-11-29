@@ -13,6 +13,8 @@ import type {
 } from "../../api/protocol";
 import { useVehicleView } from "../devices/useVehicleView";
 import type { TaskAction } from "../../api/vehicleState";
+import { useControlFeedback, useControlStatusSource } from "../devices/ControlStatusRegion";
+import { MAP_CAUSE, type ControlStatusItem } from "../devices/controlStatus";
 import { Button } from "../../components/ui/Button";
 
 // Complete utility strings keep the finite presentation states visible to Tailwind.
@@ -74,7 +76,7 @@ export interface HomeControlsProps {
   };
 }
 
-type Outcome = { kind: "ok"; text: string } | { kind: "error"; text: string };
+type Outcome = { kind: "ok" | "error"; text: string; severity?: ControlStatusItem["severity"] };
 
 type ActionName = "resume" | "cancel" | "home";
 
@@ -133,8 +135,9 @@ export function HomeControls({
   onRefresh,
   goalAvailable = false,
 }: HomeControlsProps): ReactElement {
+  const identity = [link, snapshot?.robot_id, snapshot?.map_ref?.map_id, snapshot?.map_ref?.reference_revision, snapshot?.map_generation, snapshot?.map_grid_id, snapshot?.connected, snapshot?.stale, snapshot?.display_order?.epoch];
   const [pending, setPending] = useState<ActionName | null>(null);
-  const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [outcome, setOutcome] = useControlFeedback<Outcome | null>(null, identity);
   const [confirmReplace, setConfirmReplace] = useState(false);
 
   const live = isLive(snapshot);
@@ -160,7 +163,7 @@ export function HomeControls({
     } catch (error) {
       setOutcome({
         kind: "error",
-        text: `${ACTION_LABEL[action]}未完成：${String(error)}`,
+        text: `${ACTION_LABEL[action]}未完成：${error instanceof CommandError ? describeCommandError(error.code) : "操作结果未确认"}`,
       });
     } finally {
       setPending(null);
@@ -190,8 +193,9 @@ export function HomeControls({
       const detail =
         status === null ? "" : `（${STATUS_TEXT[status] ?? status}）`;
       setOutcome({
-        kind: "ok",
-        text: `车端已应答：${ACTION_LABEL[action]}${detail}`,
+        kind: response.ok === false || status === "failed" ? "error" : "ok",
+        severity: response.ok === false || status === "failed" ? "error" : status === "accepted" || status === "running" ? "progress" : status === "needs_review" || status === null ? "warning" : "info",
+        text: response.ok === false || status === "failed" ? `${ACTION_LABEL[action]}未完成${detail}。` : status === "needs_review" ? `${ACTION_LABEL[action]}结果未确认${detail}。` : `车端已应答：${ACTION_LABEL[action]}${detail}`,
       });
     } catch (error) {
       const reason =
@@ -229,6 +233,12 @@ export function HomeControls({
         ? "已定位"
         : "重新定位未完成：车辆还没有匹配到地图";
 
+  const items: ControlStatusItem[] = [];
+  if (homeWaiting) items.push({ id: "home-confirmation", source: "navigation", causeKey: "home:confirmation", severity: "warning", title: "跨车 Home 尚未确认，不能开始导航。" });
+  else if (home === null) items.push({ id: "home-missing", source: "navigation", causeKey: "home:missing", ...(snapshot?.map_ref == null ? { derivedFrom: MAP_CAUSE } : {}), severity: "warning", title: "Home 未设置，不能开始导航。" });
+  else if (snapshot?.map_ref && !sameRef(home.map_ref, snapshot.map_ref)) items.push({ id: "home-map", source: "navigation", causeKey: "home:reference", severity: "warning", title: "Home 不属于当前地图，不能开始导航。" });
+  if (outcome) items.push({ id: "home-operation", source: "navigation", causeKey: "home:operation", severity: outcome.severity ?? (outcome.kind === "error" ? "error" : "info"), title: outcome.text });
+  const aggregated = useControlStatusSource("navigation", items);
   return (
     <section className={ui.home} aria-label="Home 与导航">
       <header className={ui.navigationHead}>
@@ -236,14 +246,14 @@ export function HomeControls({
         <span className={ui.english}>NAVIGATE</span>
       </header>
       <div className={ui.instruction}>
-        <span
+        {!aggregated && <span
           role="status"
           aria-label="定位状态"
           data-localized={snapshot?.localized === true}
         >
           {snapshot?.localized ? "● 定位正常" : localization}
-        </span>
-        <br />
+        </span>}
+        {!aggregated && <br />}
         {directNavigation?.pending
           ? "导航操作进行中，请等待车辆确认。"
           : "在地图上选位置，再点击设置朝向。"}
@@ -306,12 +316,12 @@ export function HomeControls({
           Home：
           {home === null ? "未设置" : `${home.waypoint_id} · ${home.status}`}
         </p>
-        {blocks.map((reason) => (
+        {!aggregated && blocks.map((reason) => (
           <p className={ui.quiet} key={reason}>
             {reason}
           </p>
         ))}
-        {homeWaiting && (
+        {!aggregated && homeWaiting && (
           <p className={ui.quiet}>
             该 Home 正在等待确认，控制台不会发送替换指令。
           </p>
@@ -349,15 +359,9 @@ export function HomeControls({
           {onRefresh && <Button onClick={onRefresh}>刷新地图</Button>}
         </div>
       </details>
-      {outcome && (
-        <p
-          className={
-            outcome.kind === "error" ? ui.failure : ui.confirmed
-          }
-          role={outcome.kind === "error" ? "alert" : "status"}
-        >
-          {outcome.text}
-        </p>
+      {/* //Compatible: independent HomeControls retain their original local result. */}
+      {!aggregated && outcome && (
+        <p className={outcome.kind === "error" ? ui.failure : ui.confirmed} role={outcome.kind === "error" ? "alert" : "status"}>{outcome.text}</p>
       )}
     </section>
   );

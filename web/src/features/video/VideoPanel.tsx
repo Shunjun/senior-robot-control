@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactElement } from "react";
 import type { RobotLink } from "../../api/client";
 import { DetectionOverlay, type Detection } from "./DetectionOverlay";
+import { useControlStatusSource } from "../devices/ControlStatusRegion";
 
 // Complete utility strings keep the finite presentation states visible to Tailwind.
 const ui = {
@@ -49,6 +50,7 @@ export function VideoPanel({
 }: VideoPanelProps): ReactElement {
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(suppliedStream);
   const stream = suppliedStream ?? remoteStream;
+  const [phase, setPhase] = useState<"connecting" | "unavailable">("connecting");
   const [page, setPage] = useState(() => ({ visible: document.visibilityState === "visible", generation: 0 }));
 
   useEffect(() => {
@@ -74,6 +76,7 @@ export function VideoPanel({
       typeof RTCPeerConnection === "undefined"
     ) return;
     const peer = new RTCPeerConnection();
+    setPhase("connecting");
     let active = true;
     let offered = false;
     const pendingCandidates: string[] = [];
@@ -82,6 +85,7 @@ export function VideoPanel({
       if (!active) return;
       active = false;
       peer.close();
+      setPhase("unavailable");
       setRemoteStream(null);
       if (offered) {
         try {
@@ -154,12 +158,16 @@ export function VideoPanel({
     };
   }, [link, live, page]);
 
+  const connecting = phase === "connecting" && link?.sendVideoSignal !== undefined && typeof RTCPeerConnection !== "undefined";
+  const aggregated = useControlStatusSource("video", stream === null ? [{ id: "video-stream", source: "video", causeKey: "video:stream", severity: connecting ? "progress" : "error", title: connecting ? "正在连接视频…" : "视频不可用", suggestion: connecting ? "等待可用视频帧。" : "当前没有可用视频帧。" }] : [], live && page.visible);
+
   return (
     <section className={ui.panel} data-compact={compact} aria-label="实时视频">
       <header><p className={ui.kicker}>VIDEO / WEBRTC</p><h3>实时视频</h3></header>
       <div className={ui.viewport}>
         {stream === null ? (
-          <p className={ui.unavailable}>视频不可用</p>
+          /* //Compatible: standalone VideoPanel retains its local unavailable description. */
+          !aggregated ? <p className={ui.unavailable}>视频不可用</p> : null
         ) : (
           <video
             autoPlay

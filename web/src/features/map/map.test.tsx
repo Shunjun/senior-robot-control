@@ -44,6 +44,17 @@ beforeEach(() => {
 
 afterEach(cleanup);
 
+it("does not show a previous vehicle's late Home result", async () => {
+  const link = new FakeLink();
+  let finish!: (value: ResponsePayload) => void;
+  link.request = (() => new Promise<ResponsePayload>(resolve => { finish = resolve; })) as RobotLink["request"];
+  const { rerender } = render(<HomeControls snapshot={snapshot({ home: null })} link={link} />);
+  fireEvent.click(screen.getByRole("button", { name: "设为 Home" }));
+  rerender(<HomeControls snapshot={snapshot({ robot_id: "robot-beta", home: null })} link={link} />);
+  await act(async () => finish({ request_type: "home.set", ok: true, status: "succeeded", error: null }));
+  expect(screen.queryByText(/车端已应答/)).toBeNull();
+});
+
 // ---------------------------------------------------------------- fixtures
 
 const MAP_REF = { map_id: "map-1", reference_revision: 2 };
