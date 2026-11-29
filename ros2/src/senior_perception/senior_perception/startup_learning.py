@@ -39,6 +39,7 @@ class LearningSession(Protocol):
 class StartupLearning:
     active_states = {"initializing", "sampling", "moving", "braking"}
     duration_s = 3.0
+    start_wait_s = 30.0
 
     def __init__(
         self,
@@ -49,6 +50,7 @@ class StartupLearning:
         self.reason = "no_program_start_context" if session is None else "learning_record_pending"
         self.validation_after_steady: float | None = None
         self.started: float | None = None
+        self._wait_started: float | None = None
         self.deadline: float | None = None
         self.motion_withdrawn = False
         self.segment_id = uuid4().hex
@@ -250,6 +252,12 @@ class StartupLearning:
         self._last_now = now
         self._stationary = stationary and wheel is not None and math.isfinite(wheel)
         self._restore()
+        # Bound preparation without starting or shortening the submitted action window.
+        if self.active and self.started is None:
+            if self._wait_started is None:
+                self._wait_started = now
+            if now >= self._wait_started + self.start_wait_s:
+                self.interrupt("learning_start_timeout")
         if self.state in {"braking", "validating"} and not self.motion_started:
             self.interrupt("learning_output_withdrawn")
         if not self.active:

@@ -6,13 +6,19 @@ from learning_test_support import begin_action, learning_runs, startup_for  # no
 def test_initialization_wait_does_not_consume_learning_budget(tmp_path):
     owner = startup_for(tmp_path / "wait")
     owner.advance(None, now=0, stationary=False)
-    owner.advance(None, now=100, stationary=False)
+    owner.advance(None, now=29, stationary=False)
     assert owner.state == "initializing" and owner.started is None
-    owner.advance(0.0, now=100.1, stationary=True)
+    owner.advance(0.0, now=29.8, stationary=True)
     assert owner.state == "moving" and owner.started is None
     assert not owner.session.record.action.consumed
-    begin_action(owner, 100.5)
-    assert owner.started == 100.5 and owner.deadline == 103.5
+    begin_action(owner, 29.9)
+    assert owner.started == 29.9 and owner.deadline == 32.9
+    owner.advance(0.0, now=30.0, stationary=False)
+    assert owner.velocity == 0.05
+    owner.advance(0.0, now=32.899, stationary=False)
+    assert owner.velocity == 0.05
+    owner.advance(0.0, now=32.9, stationary=False)
+    assert owner.velocity == 0 and owner.state == "braking"
 
 
 def test_unstarted_action_cannot_validate_or_reopen_after_hold(tmp_path):

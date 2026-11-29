@@ -19,14 +19,23 @@ def test_fixed_three_seconds_never_waits_for_exact_displacement(tmp_path):
     assert owner.session.record.action.consumed
 
 
-def test_latched_wait_does_not_consume_action_without_final_nonzero_selection(tmp_path):
+def test_unstarted_wait_times_out_without_consuming_or_reopening_action(tmp_path):
     owner = startup_for(tmp_path / "waiting")
     owner.state = "moving"
-    for t in (10.0, 50.0, 1000.0):
+    for t in (0.0, 10.0, 29.999):
         owner.advance(0.0, now=t, stationary=True)
+        owner.hold_motion("learning_front_occluded")
+        assert owner.active
     assert owner.started is None and not owner.session.record.action.consumed
-    assert owner.prepare_action()
-    assert owner.session.record.action.consumed
+    owner.advance(0.0, now=30.0, stationary=True)
+    assert owner.state == "interrupted" and owner.reason == "learning_start_timeout"
+    assert owner.velocity == 0 and not owner.prepare_action()
+    for t in (30.1, 1000.0):
+        owner.advance(0.0, now=t, stationary=True)
+        assert owner.velocity == 0 and not owner.prepare_action()
+    assert owner.started is None and owner.deadline is None
+    assert not owner.session.record.action.consumed
+    assert owner.session.record.phase == "failed"
 
 
 def test_brief_reverse_feedback_does_not_repeat_or_extend_collection(tmp_path):
