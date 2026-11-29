@@ -407,7 +407,9 @@ class RosMappingBackend:
             return
         self._qualified_gid = info.get("publisher_gid")  # Diagnostic only.
         if message.status != message.QUALIFIED:
-            self._navigation.invalidate_current(message.reason or "native_invalid")
+            self._navigation.invalidate_current(
+                message.reason or "native_invalid", retired=message.reason == "ingress_failed"
+            )
             return
         if message.scan.capture.frame_id != self._frames["lidar_frame"]:
             self._navigation.invalidate_current("scan_frame_changed")

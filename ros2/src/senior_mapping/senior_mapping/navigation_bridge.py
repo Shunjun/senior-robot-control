@@ -421,7 +421,7 @@ class NativeNavigationBridge:
             self._geometry = geometry
         if previous is not None and previous.source != w.source:
             self._reference_floor_steady_ns = time.monotonic_ns()
-            self.invalidate_current("source_changed")
+            self.invalidate_current("source_changed", retired=True)
         self._fixed_watermark = w
         self._owner_coverage_reason = None
         self._offer_authorization()

@@ -109,6 +109,8 @@ def arguments(executable, capture_directory, *, use_sim_time=False, production=F
             "-p",
             f"bounded_scan_topic:={BOUNDED_TOPIC}",
             "-p",
+            f"lidar_frame:={LASER}",
+            "-p",
             f"use_sim_time:={str(use_sim_time).lower()}",
         ]
     )
@@ -285,6 +287,19 @@ def probe(executable, root, combined, geometry_drift=False):
                 # A capture is a historical graph cut, not a renewal of scan freshness.
                 spin_for(node, 0.6)
                 assert time.monotonic_ns() - valid.capture.sample_steady_ns > 500_000_000
+                # A newer raw scan may arrive before its odometry TF. It cannot
+                # revoke an already committed historical graph/receipt.
+                missing_tf_stamp = next_stamp()
+                publisher.publish(
+                    bounded_scan(
+                        scan_in_room(missing_tf_stamp, 0.0, 0.37),
+                        missing_tf_stamp,
+                        bridge_gid,
+                        raw_gid,
+                        17,
+                    )
+                )
+                spin_for(node, 0.1)
                 cut = request(node, capture, CaptureGraph.Request())
                 prefix = check_capture(cut, staging, committed.boot_id)
                 assert cut.last_committed_scan_valid and cut.last_committed_scan == valid.capture
@@ -301,11 +316,11 @@ def probe(executable, root, combined, geometry_drift=False):
                 stamp = next_stamp()
                 odom_tf.sendTransform(transform(stamp, ODOM, BASE, 0.0, 0.37))
                 publisher.publish(
-                    bounded_scan(scan_in_room(stamp, 0.0, 0.37), stamp, bridge_gid, raw_gid, 17)
+                    bounded_scan(scan_in_room(stamp, 0.0, 0.37), stamp, bridge_gid, raw_gid, 18)
                 )
                 spin_for(node, 0.12)
                 assert any(
-                    row.status == row.QUALIFIED and row.scan.capture.sequence == 17
+                    row.status == row.QUALIFIED and row.scan.capture.sequence == 18
                     for row in qualified
                 ), "A real changed installation transform must use the new geometry"
 

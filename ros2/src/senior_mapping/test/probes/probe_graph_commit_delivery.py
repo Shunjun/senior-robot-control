@@ -1,4 +1,4 @@
-"""Humble probe for exact native per-commit lookup, eviction, and owner revocation."""
+"""Humble probe for exact native per-commit lookup, eviction, and transient input loss."""
 
 import math
 import os
@@ -15,7 +15,8 @@ from probe_bounded_scan_ingress import (
     spin_for,
     wait_for_graph,
 )
-from probe_candidate_load import candidate, request
+from probe_candidate_load import candidate, request, wait_for_disappearance
+from probe_native_capture import OWNED_NODE
 from probe_read_graph import (
     BASE,
     LASER,
@@ -84,7 +85,10 @@ def probe(executable):
                 spin_for(node, 0.03)
             assert publisher.get_subscription_count() == 1 and not raw.get_subscription_count()
 
-            boot = read_snapshot(node, graph).boot_id
+            initial = request(node, graph, ReadGraph.Request())
+            assert initial.status == ReadGraph.Response.UNAVAILABLE
+            assert not initial.keyframes and not initial.last_committed_scan_valid
+            boot = initial.boot_id
             raw_sequence = 0
             offered = {}
 
@@ -95,11 +99,17 @@ def probe(executable):
                     ReadGraphCommit.Request(boot_id=owner, graph_commit_sequence=sequence),
                 )
 
-            def publish_scan(x, yaw, mount_x=MOUNT_X):
+            def publish_scan(x, yaw, *, mount_tilt=0.0):
                 nonlocal raw_sequence
                 raw_sequence += 1
                 stamp = node.get_clock().now().to_msg()
-                mount = transform(stamp, BASE, LASER, mount_x, MOUNT_YAW)
+                mount = transform(stamp, BASE, LASER, MOUNT_X, MOUNT_YAW)
+                # A pitched mount is valid TF but cannot be represented by planar Karto.
+                rotation = mount.transform.rotation
+                rotation.x = -math.sin(MOUNT_YAW / 2) * math.sin(mount_tilt / 2)
+                rotation.y = math.cos(MOUNT_YAW / 2) * math.sin(mount_tilt / 2)
+                rotation.z = math.sin(MOUNT_YAW / 2) * math.cos(mount_tilt / 2)
+                rotation.w = math.cos(MOUNT_YAW / 2) * math.cos(mount_tilt / 2)
                 mount.transform.translation.y = MOUNT_Y
                 mount.transform.translation.z = 0.16
                 tf.sendTransform([transform(stamp, ODOM, BASE, x, yaw), mount])
@@ -124,10 +134,7 @@ def probe(executable):
                         assert len(cut.keyframes) == sequence
                         check_sensor_pose(cut)
                         return cut
-                    # The source can be undiscovered only before the first admitted scan.
-                    assert cut.status == ReadGraphCommit.Response.PENDING or (
-                        sequence == 1 and cut.status == ReadGraphCommit.Response.UNAVAILABLE
-                    )
+                    assert cut.status == ReadGraphCommit.Response.PENDING
                 raise AssertionError(f"Graph commit {sequence} did not arrive")
 
             first = commit_next(1, 0.0, 0.37)
@@ -159,17 +166,47 @@ def probe(executable):
             check_unavailable_data(gap)
             assert lookup(2).status == ReadGraphCommit.Response.OK
 
-            # The DDS owner is unchanged, but the exact-time mount moved.
-            publish_scan(3.15, 0.57, mount_x=MOUNT_X + 0.12)
+            # A newer scan without exact-time TF only withdraws current input.
+            raw_sequence += 1
+            missing_stamp = node.get_clock().now().to_msg()
+            missing = bounded_scan(
+                scan_in_room(missing_stamp, 3.15, 0.57),
+                missing_stamp,
+                bridge_gid,
+                raw_gid,
+                raw_sequence,
+            )
+            publisher.publish(missing)
+            spin_for(node, 0.1)
             wait_for_graph(node, graph, lambda value: not value.last_committed_scan_valid)
             assert endpoint_gid(node, BOUNDED_TOPIC) == bridge_gid
-            assert read_snapshot(node, graph).graph_commit_sequence == ninth.graph_commit_sequence
-            publish_scan(3.2, 0.59)
-            spin_for(node, 0.1)
-            refused = lookup(ninth.graph_commit_sequence)
-            assert refused.status == ReadGraphCommit.Response.UNAVAILABLE
-            check_unavailable_data(refused)
+            historical = lookup(ninth.graph_commit_sequence)
+            assert historical.status == ReadGraphCommit.Response.OK
+            assert historical.scan == ninth.scan and historical.sample_stamp == ninth.sample_stamp
+            assert historical.keyframes == ninth.keyframes
+            pending = lookup(10)
+            assert pending.status == ReadGraphCommit.Response.PENDING
+            check_unavailable_data(pending)
+            tenth = commit_next(10, 3.2, 0.59)
+            assert tenth.scan.capture.stamp != missing_stamp
+            assert tenth.scan.capture.sequence > missing.capture.sequence
+
+            # Reject nonplanar input before native sensor/graph mutation, then recover.
+            publish_scan(3.55, 0.61, mount_tilt=0.1)
+            rejected_sequence = raw_sequence
+            spin_for(node, 0.15)
+            assert process.poll() is None
+            assert read_snapshot(node, graph).graph_commit_sequence == 10
+            unchanged = lookup(10)
+            assert unchanged.status == ReadGraphCommit.Response.OK
+            assert unchanged.scan == tenth.scan and unchanged.keyframes == tenth.keyframes
+            pending = lookup(11)
+            assert pending.status == ReadGraphCommit.Response.PENDING
+            check_unavailable_data(pending)
+            recovered = commit_next(11, 3.55, 0.61)
+            assert recovered.scan.capture.sequence > rejected_sequence
         assert process.returncode == 0
+        wait_for_disappearance(node, OWNED_NODE, graph, commits)
     finally:
         bridge.destroy_node()
         node.destroy_node()

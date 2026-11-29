@@ -100,6 +100,9 @@ class NativeFixture:
                 ok=True,
                 boot_id=self.boot,
                 loaded=self.transfer(self.cut()),
+                map_frame="map",
+                odom_frame="odom",
+                lidar_frame="laser",
                 qualified_scan_schema=1,
                 qualified_scan_path=str(self.navigation.slot.path),
                 qualified_scan_nonce="fixture",
@@ -466,14 +469,19 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
             assert manifest.get("display_only", False) is False
             assert manifest["waypoint_writes"] is True
             state = await managed.state_requests(client).request("state.get")
-            assert state["navigation_ready"] is True, {
+            manifest_after = await managed.request("map.manifest", **first["map_ref"])
+            diagnostic = {
+                "manifest_before": manifest,
+                "manifest_after": manifest_after,
                 "state": state,
+                "watermark": repr(session.active.fixed_snapshot(session.source).watermark),
                 "mapping_phase": managed._runtime.phase,
                 "mapping_error": repr(managed._runtime.last_error),
             }
-            assert state["localized"] is True
-            assert state["map_generation"] == state["localization_generation"]
-            assert state["map_grid_id"] == manifest["grid_id"]
+            assert state["navigation_ready"] is True, diagnostic
+            assert state["localized"] is True, diagnostic
+            assert state["map_generation"] == state["localization_generation"], diagnostic
+            assert state["map_grid_id"] == manifest["grid_id"], diagnostic
             if scenario == "matched":
                 from dataclasses import replace
 
@@ -876,6 +884,9 @@ def shared_owner(tmp_path, monkeypatch, *, profile=True):
     owner.graph.boot = native.boot
     owner._configure_scan_channel(
         dict(
+            map_frame="map",
+            odom_frame="odom",
+            lidar_frame="laser",
             qualified_scan_schema=1,
             qualified_scan_path=str(tmp_path / "slot"),
             qualified_scan_nonce="nonce",
@@ -988,7 +999,9 @@ async def test_initial_unbound_slot_cannot_retire_the_new_fixed_reference(tmp_pa
         slot.invalidate("current_reference_input_invalid")
         slot.flush()
         await owner.ingest(None)
-        assert owner._fixed_retired  # Current-reference failure remains authoritative.
+        assert not owner._fixed_retired
+        assert owner._last_scan_capture is None
+        assert owner._installed_watermark == owner.active.fixed_snapshot(owner.source).watermark
     finally:
         slot.close()
 
@@ -1014,21 +1027,122 @@ async def test_retired_unbound_slot_still_revokes_the_new_reference(tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_shared_owner_invalid_envelope_fences_old_file(tmp_path, monkeypatch):
-    owner, native, clock = shared_owner(tmp_path, monkeypatch, profile=False)
+@pytest.mark.parametrize("reason", ["scan_decode_invalid", "expired"])
+async def test_shared_owner_invalid_envelope_fences_old_file_and_recovers(
+    tmp_path, monkeypatch, reason
+):
+    owner, native, clock = shared_owner(tmp_path, monkeypatch)
     native.pending_graph = True
-    cut = await offer_owner_scan(owner, clock, 2)
-    assert not cut.supports  # no invented physical profile
-    assert 0 not in cut.grid.cells and owner._installed_watermark == cut.watermark
+    for sequence in range(2, 5):
+        cut = await offer_owner_scan(owner, clock, sequence)
+    assert cut.supports and owner._evidence.free.cells
+    previous_capture = owner._last_scan_capture
     previous = owner._scan_path.read_bytes()
     row = json.loads(previous)
-    row.update(revision=3, status="invalid", scan=None, key=None, valid_until_steady_ns=0)
-    owner._scan_path.write_text(json.dumps(row))
+    row.update(
+        revision=row["revision"] + 1,
+        status="invalid",
+        reason=reason,
+        scan=None,
+        key=None,
+        valid_until_steady_ns=0,
+    )
+    invalid = json.dumps(row)
+    owner._scan_path.write_text(invalid)
     await owner.ingest(None)
+    assert not owner._fixed_retired and owner.localized
+    assert owner._evidence.tracker._previous is None and not owner._evidence.free.cells
+    assert owner.active.fixed_snapshot(owner.source) == cut
+    assert owner._last_scan_capture == previous_capture
+    assert owner._scan_revision == row["revision"]
     owner._scan_path.write_bytes(previous)
     await owner.ingest(None)
-    assert owner._fixed_retired
-    assert owner.active.fixed_snapshot(owner.source).watermark == cut.watermark
+    assert owner._scan_revision == row["revision"]
+    assert owner._evidence.tracker._previous is None
+    assert owner.active.fixed_snapshot(owner.source) == cut
+    owner._scan_path.write_text(invalid)
+    await offer_owner_scan(owner, clock, 5)
+    assert not owner._fixed_retired
+    assert owner._last_scan_capture.stamp_ns > previous_capture.stamp_ns
+    assert owner._evidence.tracker._previous.key.sequence == 5
+    assert owner.active.fixed_snapshot(owner.source).supports == cut.supports
+
+
+async def test_invalid_envelope_with_foreign_reference_still_retires(tmp_path, monkeypatch):
+    owner, native, clock = shared_owner(tmp_path, monkeypatch)
+    native.pending_graph = True
+    cut = await offer_owner_scan(owner, clock, 2)
+    previous = owner._scan_path.read_bytes()
+    row = json.loads(previous)
+    row.update(
+        revision=row["revision"] + 1,
+        status="invalid",
+        reason="reference_changed",
+        scan=None,
+        key=None,
+        valid_until_steady_ns=0,
+    )
+    row["basis"]["map_id"] = "foreign-map"
+    owner._scan_path.write_text(json.dumps(row))
+    await owner.ingest(None)
+    assert owner._fixed_retired and not owner.localized
+    owner._scan_path.write_bytes(previous)
+    await owner.ingest(None)
+    assert owner._fixed_retired and owner.active.fixed_snapshot(owner.source) == cut
+
+
+async def test_new_scan_from_foreign_source_still_retires(tmp_path, monkeypatch):
+    from test_scan_geometry import episode_frame
+
+    from vehicle_core.errors import DomainError
+
+    owner, native, clock = shared_owner(tmp_path, monkeypatch)
+    native.pending_graph = True
+    cut = await offer_owner_scan(owner, clock, 2)
+    previous = owner._scan_path.read_bytes()
+    monkeypatch.setattr(
+        "test_scan_geometry.episode_frame",
+        lambda sequence, **fields: episode_frame(sequence, bridge_boot="foreign-bridge", **fields),
+    )
+    with pytest.raises(DomainError, match="live verified cut"):
+        await offer_owner_scan(owner, clock, 3)
+    assert owner._fixed_retired and not owner.localized
+    owner._scan_path.write_bytes(previous)
+    await owner.ingest(None)
+    assert owner._fixed_retired and owner.active.fixed_snapshot(owner.source) == cut
+
+
+async def test_authenticated_native_ingress_failure_retires_slot_and_owner(tmp_path, monkeypatch):
+    from senior_mapping.ros_runtime import RosMappingBackend
+    from senior_mapping.shared_scan import LatestScanSlot
+
+    owner, native, clock = shared_owner(tmp_path, monkeypatch)
+    native.pending_graph = True
+    cut = owner.active.fixed_snapshot(owner.source)
+    monkeypatch.setattr(native, "emit_scan", lambda: None)
+    slot = LatestScanSlot(
+        owner._scan_path, nonce="nonce", backend_boot="backend", host_boot_id="host"
+    )
+    native.navigation.slot = slot
+    backend = object.__new__(RosMappingBackend)
+    backend._scan_accepting = True
+    backend._boot = "backend"
+    backend._navigation = native.navigation
+    message = SimpleNamespace(
+        backend_boot="backend", status=0, QUALIFIED=1, reason="ingress_failed"
+    )
+    try:
+        # A notice without the receiving-entry authentication cannot revoke this owner.
+        backend._on_qualified_scan(message, {})
+        assert not native.navigation._retired
+        backend._on_qualified_scan(message, {"native_receipt_authenticated": True})
+        slot.flush()
+        assert json.loads(owner._scan_path.read_text())["status"] == "retired"
+        await owner.ingest(None)
+        assert native.navigation._retired and owner._fixed_retired
+        assert owner.active.fixed_snapshot(owner.source) == cut
+    finally:
+        slot.close()
 
 
 async def test_shared_owner_occlusion_then_other_anchor_free_removes_only_wall_fragment(
