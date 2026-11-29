@@ -33,6 +33,22 @@ class RosMappingBackend:
     ) -> None:
         self.node, self._stopped = node, stopped
         self._prepare_live = prepare_live
+        # //Compatible: simulator startup contracts retain their original frame identities.
+        self._frames = dict(
+            (contract or {}).get(
+                "mapping_frames",
+                {
+                    "odom_frame": "odom",
+                    "base_frame": "base_link",
+                    "lidar_frame": "laser_link",
+                },
+            )
+        )
+        if set(self._frames) != {"odom_frame", "base_frame", "lidar_frame"} or any(
+            not isinstance(value, str) or not value or value != value.strip()
+            for value in self._frames.values()
+        ):
+            raise ValueError("mapping startup requires explicit frame identities")
         self._services: dict[str, tuple[Any, Any]] = {}
         self._child: asyncio.subprocess.Process | None = None
         self._resources = ResourceProcesses("mapping")
@@ -226,7 +242,11 @@ class RosMappingBackend:
                 graph = await asyncio.wait_for(self._call("graph"), remaining)
             except asyncio.TimeoutError:
                 break
-            if graph.boot_id != self._boot:
+            if (
+                graph.boot_id != self._boot
+                or graph.odom_frame != self._frames["odom_frame"]
+                or graph.map_frame != "map"
+            ):
                 raise DomainError(ErrorCode.CONFLICT, "SLAM boot changed")
             if loop.time() >= deadline:
                 break
@@ -247,6 +267,8 @@ class RosMappingBackend:
             raise DomainError(ErrorCode.CONFLICT, "old SLAM must exit before starting another")
         if not self._stopped():
             raise DomainError(ErrorCode.CONFLICT, "vehicle must stop before changing maps")
+        if any(key in fields and fields[key] != value for key, value in self._frames.items()):
+            raise DomainError(ErrorCode.CONFLICT, "mapping startup frame identity changed")
         root = Path(fields["capture_root"])
         if not root.is_absolute() or root.is_symlink() or root.resolve() != root:
             raise DomainError(ErrorCode.VALIDATION, "capture root must be canonical")
@@ -266,9 +288,8 @@ class RosMappingBackend:
             "use_map_saver": False,
             "enable_interactive_mode": False,
             "transform_publish_period": 0.0,
-            "odom_frame": fields.get("odom_frame", "odom"),
+            **self._frames,
             "use_sim_time": bool(self.node.get_parameter("use_sim_time").value),
-            "lidar_frame": fields.get("lidar_frame", "laser_link"),
         }
         if fields.get("prefix"):
             parameters.update(
@@ -308,6 +329,8 @@ class RosMappingBackend:
             if (
                 graph.boot_id != expected_boot
                 or graph.boot_id == self._boot
+                or graph.odom_frame != self._frames["odom_frame"]
+                or graph.map_frame != "map"
                 or not graph.graph_commit_watermark_valid
             ):
                 raise DomainError(ErrorCode.CONFLICT, "SLAM did not start a fresh owned graph")
@@ -318,6 +341,7 @@ class RosMappingBackend:
                 "ok": True,
                 "boot_id": self._boot,
                 "odom_frame": graph.odom_frame,
+                "lidar_frame": self._frames["lidar_frame"],
                 "map_frame": graph.map_frame,
                 "loaded": await self._transfer_cut(self._graph(graph)),
                 "qualified_scan_path": str(self._scan_slot.path),
@@ -385,6 +409,9 @@ class RosMappingBackend:
         if message.status != message.QUALIFIED:
             self._navigation.invalidate_current(message.reason or "native_invalid")
             return
+        if message.scan.capture.frame_id != self._frames["lidar_frame"]:
+            self._navigation.invalidate_current("scan_frame_changed")
+            return
         try:
             view = None if self._learning_client is None else self._learning_client.view
             scan = decode_qualified_scan(
@@ -450,6 +477,13 @@ class RosMappingBackend:
 
     async def _publish_cut(self, response: Any) -> dict[str, Any]:
         scan = response.scan
+        if (
+            response.boot_id != self._boot
+            or response.odom_frame != self._frames["odom_frame"]
+            or response.map_frame != "map"
+            or scan.capture.frame_id != self._frames["lidar_frame"]
+        ):
+            raise DomainError(ErrorCode.CONFLICT, "SLAM observation frame identity changed")
         if response.raw_ray_angle_sign not in (-1, 1):
             raise DomainError(ErrorCode.UNAVAILABLE, "SLAM scan geometry is unavailable")
         cut = self._graph(response)
