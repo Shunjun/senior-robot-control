@@ -830,3 +830,103 @@ async def test_launch_endpoint_reclaims_only_same_owner_refused_stale_socket(
         async with _launch_endpoint(path):
             pytest.fail("foreign stale endpoint must not be yielded")
     assert path.stat().st_ino == identity
+
+
+def test_vendor_deleted_serial_observation_requires_exact_device_and_readable_fd(
+    tmp_path, monkeypatch
+):
+    from senior_robot import vendor_launch
+
+    descriptors = tmp_path / "91" / "fd"
+    descriptors.mkdir(parents=True)
+    (descriptors / "3").symlink_to("/tmp/ttyCH343USB1 (deleted)")
+    (descriptors / "4").symlink_to("/dev/ttyCH343USB2")
+    assert vendor_launch._deleted_serial(91, proc_root=tmp_path) is None
+    (descriptors / "5").symlink_to("/dev/ttyCH343USB1 (deleted)")
+    assert "ttyCH343USB1" in vendor_launch._deleted_serial(91, proc_root=tmp_path)
+
+    def denied(_path):
+        raise PermissionError("fixture: no fd access")
+
+    monkeypatch.setattr(vendor_launch.os, "readlink", denied)
+    assert vendor_launch._deleted_serial(91, proc_root=tmp_path) is None
+    assert vendor_launch._deleted_serial(92, proc_root=tmp_path) is None
+
+
+@pytest.mark.parametrize("stopping_during_cleanup", [False, True])
+def test_deleted_serial_owner_cleans_before_retry_even_after_exit_zero(
+    tmp_path, monkeypatch, stopping_during_cleanup
+):
+    from senior_robot import vendor_launch
+
+    from vehicle_core import launch_recovery as recovery
+
+    descriptors = tmp_path / "91" / "fd"
+    descriptors.mkdir(parents=True)
+    (descriptors / "3").symlink_to("/dev/ttyCH343USB1 (deleted)")
+    handlers, processes, cleaned = {}, [], []
+
+    def install(number, handler):
+        previous = handlers.get(number, signal.SIG_DFL)
+        handlers[number] = handler
+        return previous
+
+    class Process:
+        def __init__(self, command, *, env, start_new_session):
+            assert start_new_session and command == ["lslidar_driver_node"]
+            if processes:
+                assert cleaned == [91], "replacement spawned before the old group settled"
+                assert env["SENIOR_LAUNCH_RECOVERED"] == "1"
+            self.pid = 91 + len(processes)
+            self.code = None if not processes else 0
+            processes.append(self)
+
+        def poll(self):
+            return self.code
+
+    def check(pid):
+        reason = vendor_launch._deleted_serial(pid, proc_root=tmp_path)
+        processes[0].code = 0  # Driver can report success during forced recovery.
+        return reason
+
+    def clean(process, number):
+        cleaned.append(process.pid)
+        process.code = 0
+        if stopping_during_cleanup:
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+    monkeypatch.setattr(recovery.signal, "signal", install)
+    monkeypatch.setattr(recovery, "child_lifetime", lambda parent: None)
+    monkeypatch.setattr(recovery.subprocess, "Popen", Process)
+    monkeypatch.setattr(recovery, "_clean_group", clean)
+    monkeypatch.setattr(recovery, "_RETRY_DELAY", 0)
+    assert recovery.run_node(["lslidar_driver_node"], health_check=check) == 0
+    assert cleaned == ([91] if stopping_during_cleanup else [91, 92])
+    assert len(processes) == (1 if stopping_during_cleanup else 2)
+
+
+def test_vendor_observer_is_lidar_only_and_camera_skip_remains(monkeypatch):
+    from senior_robot import vendor_launch
+
+    calls = []
+    monkeypatch.setattr(vendor_launch.sys, "platform", "linux")
+    monkeypatch.setattr(vendor_launch, "run_node", lambda cmd, **kw: calls.append((cmd, kw)) or 0)
+    for executable in ("lslidar_driver_node", "wheeltec_robot_node"):
+        monkeypatch.setattr(vendor_launch.sys, "argv", ["prefix", "--", "/vendor/" + executable])
+        assert vendor_launch.main() == 0
+    assert calls[0][1] == {"health_check": vendor_launch._deleted_serial}
+    assert calls[1][1] == {}
+    monkeypatch.setattr(
+        vendor_launch.sys,
+        "argv",
+        [
+            "prefix",
+            "--",
+            "/vendor/static_transform_publisher",
+            "--ros-args",
+            "-r",
+            "__node:=base_to_camera",
+        ],
+    )
+    assert vendor_launch.main() == 0
+    assert len(calls) == 2

@@ -1,6 +1,7 @@
 """Private WHEELTEC node prefix; the URDF owns this vehicle's camera_link TF."""
 
 import logging
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -41,6 +42,26 @@ def _duplicate_camera_transform(command: list[str]) -> bool:
     return bool(names) and all(name == "base_to_camera" for name in names)
 
 
+def _deleted_serial(pid: int, *, proc_root: Path = Path("/proc")) -> str | None:
+    """Observe only the exact owned child; inaccessible/missing proc data is inconclusive."""
+    try:
+        for descriptor in (proc_root / str(pid) / "fd").iterdir():
+            try:
+                target = os.readlink(descriptor)
+            except OSError:
+                continue
+            device = target.removesuffix(" (deleted)")
+            if (
+                device != target
+                and Path(device).parent == Path("/dev")
+                and Path(device).name.startswith("tty")
+            ):
+                return f"deleted serial descriptor {descriptor.name}: {target}"
+    except OSError:
+        pass
+    return None
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="[launch_recovery] %(message)s")
     if len(sys.argv) < 3 or sys.argv[1] != "--":
@@ -53,6 +74,8 @@ def main() -> int:
         _LOG.info("skipped vendor base_to_camera: camera_link is owned by the URDF")
         return 0
     try:
+        if sys.platform == "linux" and Path(command[0]).name == "lslidar_driver_node":
+            return run_node(command, health_check=_deleted_serial)
         return run_node(command)
     except (OSError, ValueError, RuntimeError) as exc:
         _LOG.error("recovery stopped: %s", exc)
