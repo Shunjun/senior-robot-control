@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { RobotClient, type SocketLike } from './client';
 import { runtime } from './vehicleState.testUtils';
-import { parseInbound, type ResponsePayload } from './protocol';
+import { parseControlConnection, parseInbound, parseVideoInbound, type ResponsePayload } from './protocol';
 import { ManualController } from '../features/drive/ManualController';
 class Socket implements SocketLike {
   readyState = 0;
@@ -65,6 +65,65 @@ function respond(socket: Socket, sent: Record<string, unknown>, data: unknown) {
   socket.receive({ ...sent, type: 'response', payload: { request_type: sent.type, ok: true, data } });
 }
 afterEach(() => vi.useRealTimers());
+it('delivers the real module_faults snapshot through RobotClient to subscribers', async () => {
+  const robotId = '77091672e46d45de96bcf18c579828b1';
+  const socket = new Socket();
+  const client = new RobotClient({ socketFactory: () => socket });
+  const received = vi.fn();
+  client.subscribe(received);
+  try {
+    const opening = client.connect(robotId);
+    socket.readyState = 1;
+    socket.onopen?.();
+    await opening;
+    expect(received).not.toHaveBeenCalled();
+    socket.receive({ v: 1, type: 'control.connection', robot_id: robotId, connection_epoch: 131, extra: true });
+    const vehicle = {
+      schema: 1,
+      observation: { status: 'current', last_sampled_steady: 5625.18451975, age_seconds: .07389749600042705 },
+      sequence: 131000001658, mode: 'idle', reason: 'standby',
+      estop_revision: 131000000000, fault_revision: 131000000000, confirmed_estop_status: 'clear',
+      body_reference: { kind: 'independent_body', average: { vx: 0, vy: 0, wz: -.00180190392210433 },
+        source: 'fused_reference', age_seconds: .25142754999978933, stale: false },
+      wheel_linear_mps: 0, task: null, allowed_actions: ['acquire'],
+      capabilities: ['runtime.v1', 'task.execution.v1', 'motion.intent.v1', 'task.names.v1', 'settings.v1', 'logs.v1', 'learning.v1'],
+      manual_authority: null,
+      module_faults: { camera: { module: 'camera', phase: 'starting', detail: '', lost: 0, component: 'capture' } },
+    };
+    const envelope = {
+      v: 1, robot_id: robotId, session_id: 'cloud-cache', connection_epoch: 131,
+      request_id: 'cloud-cache', seq: 109, expires_at: 1795932526.5323696, type: 'snapshot',
+      payload: { connected: true, localized: false, map_ref: null, home: null, task_revision: 0,
+        runnable_task_ids: [], execution_status: 'idle', collected_at: 1795932466.4942,
+        stale: false, last_synced_at: 1795932466.5322464, tasks: [], home_revision: 0,
+        navigation_ready: false, navigation_block_reason: 'navigation unavailable', vehicle_ui: vehicle },
+    };
+    socket.receive(envelope);
+    const { module_faults: _faults, ...knownVehicle } = vehicle;
+    expect(received).toHaveBeenCalledTimes(1);
+    expect(received.mock.calls[0]?.[0]).toMatchObject({ robot_id: robotId, vehicle_ui: knownVehicle });
+    expect(received.mock.calls[0]?.[0].vehicle_ui).toEqual(knownVehicle);
+    expect(client.vehicle.getSnapshot()).toMatchObject({ available: true, manual_connected: true, frame: knownVehicle });
+    // Invalid known data must still leave the last delivered snapshot intact.
+    socket.receive({ ...envelope, seq: 110, payload: { ...envelope.payload, vehicle_ui: { ...vehicle, mode: 'made-up' } } });
+    socket.receive({ ...envelope, seq: 108 });
+    socket.receive({ ...envelope, connection_epoch: 130, seq: 111 });
+    expect(received).toHaveBeenCalledTimes(1);
+  } finally {
+    client.disconnect();
+  }
+});
+
+it('ignores signaling extensions while preserving transport identity validation', () => {
+  const connection = { v: 1, type: 'control.connection', robot_id: 'robot', connection_epoch: 3 };
+  expect(parseControlConnection(JSON.stringify({ ...connection, extra: true })))
+    .toEqual({ robot_id: 'robot', connection_epoch: 3 });
+  const { connection_epoch: _epoch, ...missingEpoch } = connection;
+  expect(parseControlConnection(JSON.stringify({ ...missingEpoch, extra: true }))).toBeNull();
+  expect(parseVideoInbound(JSON.stringify({ ...snapshot(), type: 'video.close', payload: { extra: true } })))
+    .toMatchObject({ type: 'video.close', payload: {} });
+});
+
 it('uses the existing authenticated envelope, keeps RTT diagnostic, and never sends timing challenges', async () => {
   vi.useFakeTimers();
   const { client, socket } = await connected();
@@ -241,7 +300,7 @@ it.each(['navigation.goal', 'navigation.return_home', 'operation.query'])(
       void pending.catch(() => {});
       const sent = socket.sent.at(-1)!;
       const raw = JSON.stringify({ ...sent, type: 'response', payload: {
-        request_type: type, ok: true, status: 'accepted', data: taskState
+        request_type: type, ok: true, status: 'accepted', data: { ...taskState, extra: true }
       } });
       expect(parseInbound(raw)?.payload).toMatchObject({ data: taskState });
       socket.onmessage?.({ data: raw });
@@ -268,7 +327,7 @@ it('preserves legacy non-task operation query replies without data', async () =>
 it('strictly restricts lifecycle data shape and request types', () => {
   const envelope = { ...snapshot(), type: 'response' };
   const invalid = [
-    { ...taskState, extra: true }, { ...taskState, execution_id: '' },
+    { ...taskState, execution_id: '' }, { ...taskState, execution_id: undefined },
     { ...taskState, phase: 'accepted' }, { ...taskState, phase: ['running'] },
     { ...taskState, epoch: 1.5 },
     { ...taskState, epoch: Number.MAX_SAFE_INTEGER + 1 },

@@ -77,9 +77,7 @@ class ScanAdapter(Node):
         array = DiagnosticArray()
         array.header.stamp = stamp
         status = DiagnosticStatus()
-        status.name = publisher("scan_adapter").name, namespace = publisher(
-            "scan_adapter"
-        ).namespace
+        status.name = publisher("scan_adapter").name
         status.hardware_id = "laser"
         status.level = DiagnosticStatus.OK if usable else DiagnosticStatus.ERROR
         status.message = message

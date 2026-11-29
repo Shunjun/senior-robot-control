@@ -269,7 +269,8 @@ export class VehicleDecodeError extends Error {
 export function record(value: unknown, keys?: readonly string[]): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new VehicleDecodeError();
   const r = value as Record<string, unknown>;
-  if (keys && (Object.keys(r).length !== keys.length || keys.some(k => !(k in r)))) throw new VehicleDecodeError();
+  //Compatible: producers may add fields; required fields and decoded values remain validated.
+  if (keys && keys.some(k => !(k in r))) throw new VehicleDecodeError();
   return r;
 }
 export function text(value: unknown, bytes = 128): string {
@@ -356,7 +357,7 @@ function task(value: unknown): TaskExecution {
 export function decodeVehicleFrame(value: unknown): VehicleFrame {
   const keys = ['manual_authority', 'schema', 'sequence', 'mode', 'reason', 'estop_revision', 'fault_revision', 'confirmed_estop_status', 'body_reference', 'wheel_linear_mps', 'task', 'allowed_actions', 'capabilities'];
   const raw = record(value);
-  //Compatible: accept the prior exact frame shape during agent rollout.
+  //Compatible: observation remains optional during agent rollout.
   const r = record(raw, 'observation' in raw ? [...keys, 'observation'] : keys);
   if (r.schema !== 1) throw new VehicleDecodeError();
   const authority = nullable(r.manual_authority, value => {
@@ -506,6 +507,10 @@ export function validateSettingsRequest(request: SettingsRequest): void {
   count(request.expected_version);
   boolean(request.restore_defaults);
   oneOf(request.group, ['driving', 'logging']);
+  // Keep outbound settings values exact even though inbound decoders accept extensions.
+  const keys = request.group === 'driving' ? DRIVING : ['level', 'retention_seconds', 'debug_enabled', 'debug_restore_seconds'];
+  const values = record(request.values, keys);
+  if (Object.keys(values).length !== keys.length) throw new VehicleDecodeError();
   if (request.group === 'driving') decodeDriving(request.values);
   else logging(request.values);
 }
