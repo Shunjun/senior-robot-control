@@ -654,7 +654,7 @@ void CurrentScanLayer::onInitialize()
   enabled_ = requested_enabled_;
   current_ = false;
   contract_ = std::make_unique<Contract>();
-  std::string mode;
+  std::string mode, master_frame;
   const auto get = [this, &node](const std::string & key, std::string & value,
       const std::string & fallback = "") {
       declareParameter(key, rclcpp::ParameterValue(fallback));
@@ -666,14 +666,16 @@ void CurrentScanLayer::onInitialize()
   get("host_boot_id", contract_->host_boot);
   get("role", contract_->role);
   get("role_instance_permit", contract_->permit);
+  //Compatible: old simulator overlays retain their original local odom frame.
+  get("master_frame", master_frame, contract_->role == "global" ? "map" : "odom");
   require(mode == "live" && !contract_->directory.empty() && !contract_->run_nonce.empty() &&
     !contract_->host_boot.empty() && !contract_->permit.empty() &&
     contract_->run_nonce.size() <= 128 && contract_->permit.size() <= 128 &&
     (contract_->role == "global" || contract_->role == "local"), "missing live current-layer contract");
-  require((contract_->role == "global" && !layered_costmap_->isRolling() &&
-    layered_costmap_->getGlobalFrameID() == "map") || (contract_->role == "local" &&
-    layered_costmap_->isRolling() && (layered_costmap_->getGlobalFrameID() == "map" ||
-    layered_costmap_->getGlobalFrameID() == "odom")), "current-layer role/frame mismatch");
+  require(!master_frame.empty() && layered_costmap_->getGlobalFrameID() == master_frame &&
+    ((contract_->role == "global" && !layered_costmap_->isRolling() && master_frame == "map") ||
+    (contract_->role == "local" && layered_costmap_->isRolling())),
+    "current-layer role/frame mismatch");
   requireSafeFootprintDependency();
   contract_->plugin_instance = instanceNonce();
   contract_->receipt_name = contract_->role + "-coverage.json";
@@ -720,7 +722,8 @@ rcl_interfaces::msg::SetParametersResult CurrentScanLayer::parameters(
     const auto & name = value.get_name();
     if (name == name_ + ".mode" || name == name_ + ".contract_directory" ||
       name == name_ + ".run_nonce" || name == name_ + ".host_boot_id" ||
-      name == name_ + ".role" || name == name_ + ".role_instance_permit")
+      name == name_ + ".role" || name == name_ + ".role_instance_permit" ||
+      name == name_ + ".master_frame")
     {
       result.successful = false;
       result.reason = "current-layer run/role contract requires a new lifecycle instance";

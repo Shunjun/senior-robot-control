@@ -171,6 +171,8 @@ async def supervise(
         )
     from senior_navigation.parameters import prepare_navigation_parameters
 
+    from senior_robot.real_runtime import REAL_MAPPING_FRAMES, REAL_NAVIGATION_ODOMETRY_TOPIC
+
     # The service parent has not sourced ROS; resolve resources from its install layout.
     if profile.ros_setup is not None:
         package_share = profile.ros_setup.parent / "senior_navigation/share/senior_navigation"
@@ -196,6 +198,8 @@ async def supervise(
             global_instance=secrets.token_hex(16),
             local_instance=secrets.token_hex(16),
             package_share=package_share,
+            navigation_frames=REAL_MAPPING_FRAMES if profile.kind == "real" else None,
+            odometry_topic=REAL_NAVIGATION_ODOMETRY_TOPIC if profile.kind == "real" else None,
         )
         selected = profile.model_copy(update={"navigation_parameters": overlay})
         return await _canonical.supervise(

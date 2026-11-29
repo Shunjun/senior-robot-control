@@ -9,6 +9,15 @@ from senior_motion_control.hardware_profile import HardwareMotionProfile, load_h
 
 from vehicle_core.ros_wiring import TOPICS
 
+# Current vehicle wiring, verified from /scan, /odom and the installed TF tree.
+# Simulation owns its separate odom/base_link/laser_link startup binding.
+REAL_MAPPING_FRAMES = {
+    "odom_frame": "odom_combined",
+    "base_frame": "base_link",
+    "lidar_frame": "laser",
+}
+REAL_NAVIGATION_ODOMETRY_TOPIC = "/odom"
+
 # Required parameters have no hardware defaults. Sensor and response calibration
 # belongs in this file, not in a simulation YAML or product driving preferences.
 # Strip these old draft names before validation. They are not live consumers.

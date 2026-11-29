@@ -53,6 +53,8 @@ def prepare_navigation_parameters(
     global_instance: str,
     local_instance: str,
     package_share: Path | None = None,
+    navigation_frames: dict[str, str] | None = None,
+    odometry_topic: str | None = None,
 ) -> Path:
     if mode not in ("static", "live") or not contract_directory.is_absolute():
         raise ValueError("navigation mode/private contract directory required")
@@ -66,6 +68,24 @@ def prepare_navigation_parameters(
         global_instance_permit=global_instance,
         local_instance_permit=local_instance,
     )
+    if navigation_frames is not None:
+        if set(navigation_frames) != {"odom_frame", "base_frame", "lidar_frame"} or any(
+            not isinstance(value, str) or not value or value != value.strip()
+            for value in navigation_frames.values()
+        ):
+            raise ValueError("navigation startup requires explicit frame identities")
+        contract["mapping_frames"] = dict(navigation_frames)
+        for role in ("global", "local"):
+            params = data[role + "_costmap"][role + "_costmap"]["ros__parameters"]
+            params["robot_base_frame"] = navigation_frames["base_frame"]
+            if role == "local":
+                params["global_frame"] = navigation_frames["odom_frame"]
+        data["bt_navigator"]["ros__parameters"]["robot_base_frame"] = navigation_frames[
+            "base_frame"
+        ]
+    if odometry_topic is not None:
+        for node in ("bt_navigator", "controller_server"):
+            data[node]["ros__parameters"]["odom_topic"] = odometry_topic
     data.setdefault("/**", {}).setdefault("ros__parameters", {})["navigation_contract"] = contract
     for role in ("global", "local"):
         params = data[role + "_costmap"][role + "_costmap"]["ros__parameters"]
@@ -86,6 +106,7 @@ def prepare_navigation_parameters(
                 run_nonce=run_nonce,
                 host_boot_id=host_boot_id,
                 role=role,
+                master_frame=params["global_frame"],
                 role_instance_permit=global_instance if role == "global" else local_instance,
             )
             params["update_frequency"] = max(5.0, params.get("update_frequency", 0.0))

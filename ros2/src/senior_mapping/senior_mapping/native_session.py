@@ -287,6 +287,7 @@ class NativeSession:
         self._last_scan_capture = None
         self._scan_path = None
         self._scan_nonce = self._host_boot_id = ""
+        self._odom_frame = self._lidar_frame = ""
         self._graph_cut = None
         self._fixed_bound = False
         self._installed_watermark = None
@@ -415,6 +416,16 @@ class NativeSession:
             raise DomainError(
                 ErrorCode.UNAVAILABLE, "qualified scan owner requires a coordinated rebuild"
             )
+        odom_frame, lidar_frame = reply.get("odom_frame"), reply.get("lidar_frame")
+        if (
+            not isinstance(odom_frame, str)
+            or not odom_frame
+            or not isinstance(lidar_frame, str)
+            or not lidar_frame
+            or reply.get("map_frame") != "map"
+        ):
+            raise DomainError(ErrorCode.CONFLICT, "SLAM startup frame identity unavailable")
+        self._odom_frame, self._lidar_frame = odom_frame, lidar_frame
         self._scan_path = Path(reply["qualified_scan_path"])
         self._scan_nonce, self._host_boot_id = reply["qualified_scan_nonce"], reply["host_boot_id"]
 
@@ -705,7 +716,8 @@ class NativeSession:
         if (
             cut["boot_id"] != self.graph.boot
             or cut["sequence"] != self.graph.sequence + 1
-            or cut["odom_frame"] != "odom"
+            or not self._odom_frame
+            or cut["odom_frame"] != self._odom_frame
             or cut["map_frame"] != "map"
         ):
             raise DomainError(ErrorCode.CONFLICT, "SLAM observation identity changed")
@@ -715,6 +727,8 @@ class NativeSession:
         sensor = Pose2D(*cut["sensor"])
         raw_capture = cut["capture"]
         capture = RawCaptureHeader(**{**raw_capture, "time": SampleTime(**raw_capture["time"])})
+        if capture.frame_id != self._lidar_frame:
+            raise DomainError(ErrorCode.CONFLICT, "SLAM capture frame identity changed")
         identity = SourceIdentity.from_key(ScanKey.of(self.graph.boot, capture))
         if (
             self._fixed_bound
@@ -724,11 +738,13 @@ class NativeSession:
             raise DomainError(ErrorCode.CONFLICT, "graph source changed within fixed session")
         if self.active is None:
             if self._restore_snapshot is None:
-                self.active = ActiveMap(self.entry.map_ref, "odom", 0.05)
+                self.active = ActiveMap(self.entry.map_ref, self._odom_frame, 0.05)
                 self.active.bind_verified_source(
                     self.source, backend_boot=self.graph.boot, source_epoch=identity.source_epoch
                 )
             else:
+                if self._restore_snapshot.odom_owner != self._odom_frame:
+                    raise DomainError(ErrorCode.CONFLICT, "saved map odometry frame changed")
                 # Check saved geometry before creating a restored writer.
                 if not self._matches(cut, sensor):
                     raise DomainError(
@@ -757,7 +773,7 @@ class NativeSession:
             height = max(end_y, round(prior.origin.y / 0.05) + prior.height) - y0
         anchors = AnchorSnapshot(
             self.entry.map_ref,
-            "odom",
+            self._odom_frame,
             tuple(AnchorPose(k, v, True) for k, v in frames.items()),
             GridExtent(width, height, x0 * 0.05, y0 * 0.05),
         )

@@ -203,7 +203,7 @@ class NativeNavigationBridge:
         self._authorized = self._fixed_watermark = None
         self._owner_coverage_reason = None
         if self.reference is not None:
-            self.reference.begin(boot)
+            self.reference.begin(boot, odom_frame)
         self._offer_authorization()
 
     def withdraw(self) -> None:

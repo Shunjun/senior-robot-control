@@ -49,6 +49,7 @@ class LiveMappingReference:
         self.display_reason: str | None = "current_scan_unavailable"
         self.enabled = False
         self.boot = ""
+        self.odom_frame = "odom"
         self.safety_reason = "motion runtime qualification required"
         self.safety_ages = ""
         self._grid: WorkspaceGrid | None = None
@@ -71,7 +72,9 @@ class LiveMappingReference:
         self.coverage_reason = "current_scan_unavailable"
         self._map_owner: Callable[[], bool] | None = None
 
-    def begin(self, boot: str) -> None:
+    # //Compatible: simulator callers retain their original odom frame.
+    def begin(self, boot: str, odom_frame: str = "odom") -> None:
+        self.odom_frame = odom_frame
         self._pose_order = SourceOrder()
         self.enabled, self.boot = True, boot
         self.withdraw()
@@ -256,7 +259,8 @@ class LiveMappingReference:
                 <= row.cycle_completed_steady_ns
                 <= now
                 or not now < min(row.valid_until_steady_ns, auth.lease_until_steady_ns)
-                or row.master_frame not in (("map",) if role == "global" else ("map", "odom"))
+                or row.master_frame
+                not in (("map",) if role == "global" else ("map", self.odom_frame))
                 or not row.transform_valid
                 or not row.cleanup_complete
                 or not getattr(
