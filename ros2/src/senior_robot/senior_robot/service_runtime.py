@@ -171,6 +171,17 @@ async def supervise(
         )
     from senior_navigation.parameters import prepare_navigation_parameters
 
+    # The service parent has not sourced ROS; resolve resources from its install layout.
+    if profile.ros_setup is not None:
+        package_share = profile.ros_setup.parent / "senior_navigation/share/senior_navigation"
+    elif profile.project_dir is not None:
+        package_share = (
+            profile.project_dir / "ros2/install/senior_navigation/share/senior_navigation"
+        )
+    else:
+        # //Compatible: explicit legacy profiles may select a package config tree directly.
+        package_share = profile.navigation_parameters.absolute().parent.parent
+
     # Canonical supervise settles its children before returning; only then release our run.
     with tempfile.TemporaryDirectory(prefix="senior-navigation-") as temporary:
         directory = Path(temporary)
@@ -184,6 +195,7 @@ async def supervise(
             host_boot_id=_host_boot_id(),
             global_instance=secrets.token_hex(16),
             local_instance=secrets.token_hex(16),
+            package_share=package_share,
         )
         selected = profile.model_copy(update={"navigation_parameters": overlay})
         return await _canonical.supervise(
