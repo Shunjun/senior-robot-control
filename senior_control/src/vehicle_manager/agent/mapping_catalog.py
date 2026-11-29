@@ -6,6 +6,7 @@ No directory-only edit is acknowledged as starting a SLAM session.
 """
 
 import asyncio
+import json
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -158,6 +159,49 @@ class ProductionMappingRequests:
 
         from vehicle_core.errors import DomainError
 
+        # The application formatter drops exception messages and unknown fields.
+        # This local JSON sink keeps only the explicit mapping failure diagnostic.
+        failure_logger = logging.Logger(__name__ + ".mapping_failure", level=logging.ERROR)
+        failure_logger.addHandler(logging.StreamHandler())
+        last_failure: tuple[str, str] | None = None
+
+        def log_failure(stage: str, error: Exception, previous_phase: str) -> None:
+            nonlocal last_failure
+            reasons = []
+            cause: BaseException | None = error
+            for _ in range(4):
+                if cause is None:
+                    break
+                reasons.append(
+                    {
+                        "error_type": type(cause).__name__,
+                        "error_code": getattr(getattr(cause, "code", None), "value", None),
+                        "detail": str(cause),
+                    }
+                )
+                next_cause = cause.__cause__
+                if next_cause is None and not cause.__suppress_context__:
+                    next_cause = cause.__context__
+                cause = next_cause
+            signature = stage, json.dumps(reasons, ensure_ascii=False)
+            if signature == last_failure:
+                return
+            last_failure = signature
+            failure_logger.error(
+                json.dumps(
+                    {
+                        "level": "ERROR",
+                        "event": "mapping_runtime_failed",
+                        "stage": stage,
+                        "phase": self._runtime.phase,
+                        "previous_phase": previous_phase,
+                        **reasons[0],
+                        "causes": reasons[1:],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+
         # Do not advertise the new lifecycle before the actual ROS adapter is available.
         self._runtime.phase = "unavailable"
         while True:
@@ -173,8 +217,10 @@ class ProductionMappingRequests:
         try:
             await self._runtime.restore()
         except (IpcError, OSError, DomainError) as exc:
+            previous_phase = self._runtime.phase
             self._runtime.last_error = exc
             self._runtime.phase = "failed"
+            log_failure("restore", exc, previous_phase)
         checked_at = 0.0
         while True:
             # Some supported asyncio wait_for versions can finish an IPC reply
@@ -183,15 +229,20 @@ class ProductionMappingRequests:
             task = asyncio.current_task()
             if task is not None and getattr(task, "cancelling", lambda: 0)():
                 raise asyncio.CancelledError
+            stage = "backend_status"
             try:
                 now = asyncio.get_running_loop().time()
                 if now - checked_at >= 1:
                     await self._runtime.backend.stopped()
                     checked_at = now
+                stage = "ingest"
                 await self._runtime.ingest(None)
+                last_failure = None
             except (IpcError, OSError, DomainError) as exc:
+                previous_phase = self._runtime.phase
                 self._runtime.last_error = exc
                 self._runtime.phase = "failed"
+                log_failure(stage, exc, previous_phase)
             await asyncio.sleep(0.05)
 
     async def close(self) -> None:

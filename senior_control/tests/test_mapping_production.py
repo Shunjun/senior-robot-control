@@ -900,7 +900,7 @@ def shared_owner(tmp_path, monkeypatch, *, profile=True):
     return owner, native, clock
 
 
-async def offer_owner_scan(owner, clock, seq, *, offset=0.0, wall=True, beams=None):
+async def offer_owner_scan(owner, clock, seq, *, offset=0.0, wall=True, beams=None, ingest=None):
     from dataclasses import asdict
 
     from senior_mapping.shared_scan import ReferenceBasis, ScanEnvelope
@@ -943,7 +943,7 @@ async def offer_owner_scan(owner, clock, seq, *, offset=0.0, wall=True, beams=No
     )
     owner._scan_path.write_text(json.dumps(asdict(row)))
     owner._scan_path.chmod(0o600)
-    await owner.ingest(None)
+    await (owner.ingest if ingest is None else ingest)(None)
     return owner.active.fixed_snapshot(owner.source)
 
 
@@ -1066,6 +1066,59 @@ async def test_shared_owner_invalid_envelope_fences_old_file_and_recovers(
     assert owner._last_scan_capture.stamp_ns > previous_capture.stamp_ns
     assert owner._evidence.tracker._previous.key.sequence == 5
     assert owner.active.fixed_snapshot(owner.source).supports == cut.supports
+
+
+async def test_scan_expiring_before_c3_publish_keeps_mapping_and_recovers(tmp_path, monkeypatch):
+    from senior_mapping.runtime import MappingRuntime
+    from test_scan_geometry import episode_frame
+
+    owner, native, clock = shared_owner(tmp_path, monkeypatch)
+    native.pending_graph = True
+    runtime = MappingRuntime(None, owner.backend)
+    runtime._session, runtime.phase = owner, "mapping"
+    for sequence in (2, 3):
+        before = await offer_owner_scan(owner, clock, sequence, ingest=runtime.ingest)
+    grid = runtime.grid()
+    store = owner.active._store
+    prepare = store._prepare_fixed_delta
+    staged_ids = []
+
+    def expire_after_preparation(cut, delta, bounds):
+        result = prepare(cut, delta, bounds)
+        assert delta.key.sequence == 4
+        staged_ids.extend(item.support_id for item in delta.upsert_supports)
+        assert staged_ids and set(staged_ids) <= store._fixed_issued
+        # accept_scan and C3's entry check saw the original fresh sample. Only
+        # preparation crosses its unchanged deadline, before the final publish check.
+        clock["now"] = episode_frame(4).valid_until_steady_ns
+        return result
+
+    monkeypatch.setattr(store, "_prepare_fixed_delta", expire_after_preparation)
+    rejected = await offer_owner_scan(owner, clock, 4, ingest=runtime.ingest)
+    expired_row = json.loads(owner._scan_path.read_text())
+    assert rejected == before and runtime.grid() == grid
+    assert runtime.phase == "mapping" and runtime.last_error is None
+    assert owner.localized and not owner._fixed_retired
+    assert owner._last_scan_capture == episode_frame(4).capture.time
+    assert owner._scan_revision == expired_row["revision"]
+    assert not store._fixed_issued
+    assert owner._evidence.tracker._previous is None and not owner._evidence.free.cells
+
+    monkeypatch.setattr(store, "_prepare_fixed_delta", prepare)
+    # Advance the original capture, rather than rewinding the clock or renewing frame 4.
+    updated = await offer_owner_scan(owner, clock, 10, ingest=runtime.ingest)
+    fresh_capture = owner._last_scan_capture
+    assert fresh_capture == episode_frame(10).capture.time
+    assert updated.watermark.evidence_revision > before.watermark.evidence_revision
+    assert updated.watermark.evidence_key.sequence == 10
+    assert runtime.phase == "mapping" and not owner._fixed_retired and runtime.grid() is not None
+    # Even a new mailbox revision cannot turn the expired acquisition into new evidence.
+    expired_row["revision"] = owner._scan_revision + 1
+    owner._scan_path.write_text(json.dumps(expired_row))
+    await runtime.ingest(None)
+    assert owner.active.fixed_snapshot(owner.source) == updated
+    assert owner._last_scan_capture == fresh_capture
+    assert not store._fixed_issued
 
 
 async def test_invalid_envelope_with_foreign_reference_still_retires(tmp_path, monkeypatch):
