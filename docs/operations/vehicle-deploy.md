@@ -96,7 +96,24 @@ Docker 模式可在 config.json 添加 `"container": "ros2"`，参照
 文件路径或数值格式错误会明确报错。当前配套 JSON 包含用户要求的假设参数，核对由操作人员负责，
 说明文字不会作为“是否实测”的认证条件；配置加载成功不表示运动运行验收通过。
 更多字段见[逐项参数说明](hardware-motion-parameters.md)。
-可选导航须同时提供 navigation_reference 和 navigation_parameters；未配置时导航 unavailable。
+网页地图目录的新建、加载均使用 live 持续建图。为此在已有 `config.json` 中合并以下片段，
+保留其余现场配置；不设置 `navigation_reference`，也不新增 `mode`：
+
+```json
+{
+  "navigation_parameters": "/home/wheeltec/ros2_shared_dir/senior-robot-control/ros2/install/senior_navigation/share/senior_navigation/config/nav2.yaml"
+}
+```
+
+这是 **ros2 容器内的安装态路径**，须在容器实际构建后存在。监督入口为 planner/global 与
+adapter/local controller 生成同一份私有 live 参数及启动身份，默认行为树与 lattice 从
+`senior_navigation` 的安装态 package share 解析，不依赖启动目录。用户自定义绝对资源路径保留，
+自定义相对资源路径按原参数文件所在目录解析。启动契约不等于定位或导航已就绪；加载旧图仍需真实匹配，
+不匹配时继续等待定位校准。没有 `navigation_parameters` 时仍可手动启动，导航不可用。
+
+//Compatible 显式设置 `navigation_reference` 的旧外部静态定位 owner 保留 static 模式；
+没有 owner 提供的交接控制句柄时，不能接管为 live。不要为网页选图填入该字段。
+建图启动失败后出现的目录空条目不等于已保存地图，不能手工补写 checkpoint 或就绪状态。
 
 实车运动启动会先加载 `vendor_ros_setup`（默认 `/home/wheeltec/wheeltec_ros2/install/setup.bash`），再加载本项目 `ros_setup`。厂家底盘、雷达和相机分别复用 `turn_on_wheeltec_robot.launch.py`、`wheeltec_lidar.launch.py` 与 `wheeltec_camera.launch.py`，从厂家的 `wheeltec_param.yaml` 读取车型、IMU 和雷达型号，相机型号同样读取厂家配置；不启动键盘控制或独立厂家导航。相机在 Agent/IPC 就绪后启动，崩溃会报告视频不可用，不会关闭激光运动链；厂家相机驱动的段错误仍需独立排查。所有本次启动的驱动随服务联合停止；不要同时手动启动相同驱动。当前厂家底盘发布 `/odom`（帧 `odom_combined`）、`/imu/data_raw`，雷达发布 `/scan`。旧配套 YAML 的 `wheel_frame: odom` 自动迁移为 `odom_combined`，话题 `/odom` 不改名。
 
@@ -175,6 +192,34 @@ manager独立逻辑不得导入旧业务模块，完整旧SDK由vehicle组装配
 容器应预先具备对应 ROS 发行版、Python venv、uv、pip、rosdep、colcon 和本机构建工具。`--system-site-packages` 用于访问 ROS 安装提供的 `rclpy` 等模块；不能只在宿主机安装一次 Python 依赖就认为容器也已安装。ROS 包重新构建后，其他运行 ROS 节点的会话仍需加载安装工作空间。
 
 启动服务前执行 [ROS 类型支持加载检查](ros-interface-rebuild.md#启动前检查不创建-ros-节点)。升级包含消息删除或重命名时，先按该页定向备份并重建接口包；普通增量构建成功不足以排除旧生成物和安装残留，无需重复创建 venv 或 pip 安装。
+
+部署 live 启动修复时，先在宿主机停止原项目服务：
+
+```sh
+senior-robot docker stop --control-dir /home/wheeltec/ros2_shared_dir/senior-control
+```
+
+再进入容器加载原 underlay，复用已有 `.venv`，
+重跑上述 `colcon build --packages-up-to senior_robot` 和 `source install/setup.bash`。
+在容器内确认安装资源存在：
+
+```sh
+test -f /home/wheeltec/ros2_shared_dir/senior-robot-control/ros2/install/senior_navigation/share/senior_navigation/config/nav2.yaml
+test -f /home/wheeltec/ros2_shared_dir/senior-robot-control/ros2/install/senior_navigation/share/senior_navigation/config/lattice_diff.json
+test -f /home/wheeltec/ros2_shared_dir/senior-robot-control/ros2/install/senior_navigation/share/senior_navigation/behavior_trees/navigate.xml
+test -f /home/wheeltec/ros2_shared_dir/senior-robot-control/ros2/install/senior_navigation/share/senior_navigation/behavior_trees/navigate_through_poses.xml
+```
+
+合并配置后回到宿主机执行：
+
+```sh
+senior-robot docker restart --control-dir /home/wheeltec/ros2_shared_dir/senior-control
+```
+
+修改配置不会热替换已运行的启动契约。
+文件存在及便携单测不能证明安装态插件、DDS、SLAM 首次提交或实车持续建图成功；重启后仍需现场核验
+新建地图提交/保存、旧图匹配/校准、后续更新及显示。`geometry_profile` 未注入的问题另行核验，
+不能临时填造参数来放行固定层证据。
 
 ### 非容器模式
 
