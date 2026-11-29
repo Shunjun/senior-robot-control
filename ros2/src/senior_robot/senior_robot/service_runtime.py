@@ -154,6 +154,10 @@ async def _wait_for_adapter(
     )
 
 
+def _host_boot_id() -> str:
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
 async def supervise(
     root: Path,
     command: list[str],
@@ -173,10 +177,11 @@ async def supervise(
         overlay = prepare_navigation_parameters(
             profile.navigation_parameters,
             output=directory / "nav2.yaml",
-            mode="static",
+            # //Compatible: an explicit external localization owner still needs handoff.
+            mode="static" if profile.navigation_reference is not None else "live",
             contract_directory=directory,
             run_nonce=secrets.token_hex(16),
-            host_boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            host_boot_id=_host_boot_id(),
             global_instance=secrets.token_hex(16),
             local_instance=secrets.token_hex(16),
         )

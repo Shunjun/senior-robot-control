@@ -8,6 +8,40 @@ from pathlib import Path
 import yaml
 
 
+def _package_share() -> Path:
+    from ament_index_python.packages import get_package_share_directory
+
+    return Path(get_package_share_directory("senior_navigation"))
+
+
+def _resolve_resources(data: dict, base: Path, package_share: Path | None) -> None:
+    """Resolve file parameters before either launch or DedicatedController consumes them."""
+    defaults = {
+        "lattice_filepath": ("lattice_diff.json", "config"),
+        "default_nav_to_pose_bt_xml": ("navigate.xml", "behavior_trees"),
+        "default_nav_through_poses_bt_xml": ("navigate_through_poses.xml", "behavior_trees"),
+    }
+
+    def visit(node: dict) -> None:
+        nonlocal package_share
+        for key, value in node.items():
+            if isinstance(value, dict):
+                visit(value)
+            elif key in defaults and isinstance(value, str) and value:
+                path = Path(value)
+                if path.is_absolute():
+                    continue
+                filename, directory = defaults[key]
+                if value == filename:
+                    if package_share is None:
+                        package_share = _package_share()
+                    node[key] = str((package_share / directory / filename).resolve(strict=True))
+                else:
+                    node[key] = str((base.parent / path).resolve())
+
+    visit(data)
+
+
 def prepare_navigation_parameters(
     base: Path,
     *,
@@ -18,10 +52,12 @@ def prepare_navigation_parameters(
     host_boot_id: str,
     global_instance: str,
     local_instance: str,
+    package_share: Path | None = None,
 ) -> Path:
     if mode not in ("static", "live") or not contract_directory.is_absolute():
         raise ValueError("navigation mode/private contract directory required")
     data = yaml.safe_load(base.read_text())
+    _resolve_resources(data, base.resolve(), package_share)
     contract = dict(
         mode=mode,
         contract_directory=str(contract_directory),

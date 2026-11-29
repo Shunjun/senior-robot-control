@@ -3,7 +3,19 @@
 import json
 from pathlib import Path
 
+import pytest
+import yaml
 from senior_motion_control.hardware_profile import HardwareMotionProfile
+
+
+@pytest.fixture(autouse=True)
+def navigation_share(monkeypatch):
+    """Portable filesystem boundary; this does not exercise the ROS package index."""
+    from senior_navigation import parameters
+
+    share = Path("ros2/src/senior_navigation").resolve()
+    monkeypatch.setattr(parameters, "_package_share", lambda: share)
+    return share
 
 
 def test_hardware_uses_requested_linear_rates():
@@ -87,6 +99,7 @@ async def test_hardware_supervision_holds_one_overlay_until_children_settle(tmp_
         navigation_parameters=Path("ros2/src/senior_navigation/config/nav2.yaml"),
     )
     observed = []
+    monkeypatch.setattr(service_runtime, "_host_boot_id", lambda: "test-linux-boot")
     monkeypatch.setattr(
         service_runtime._platform, "_adapter_command", lambda p, _: [str(p.navigation_parameters)]
     )
@@ -99,6 +112,21 @@ async def test_hardware_supervision_holds_one_overlay_until_children_settle(tmp_
         assert adapter == planner
         overlay = Path(adapter[0])
         assert overlay.is_file() and overlay.parent.stat().st_mode & 0o777 == 0o700
+        data = yaml.safe_load(overlay.read_text())
+        contract = data["/**"]["ros__parameters"]["navigation_contract"]
+        assert contract["mode"] == "live"
+        assert contract["host_boot_id"] == "test-linux-boot"
+        assert contract["contract_directory"] == str(overlay.parent)
+        assert len(contract["run_nonce"]) == 32
+        assert contract["global_instance_permit"] != contract["local_instance_permit"]
+        for role in ("global", "local"):
+            params = data[role + "_costmap"][role + "_costmap"]["ros__parameters"]
+            assert params["plugins"] == ["static_layer", "current_scan_layer", "inflation_layer"]
+            layer = params["current_scan_layer"]
+            for key in ("mode", "host_boot_id", "contract_directory", "run_nonce"):
+                assert layer[key] == contract[key]
+            assert layer["role"] == role
+            assert layer["role_instance_permit"] == contract[role + "_instance_permit"]
         observed.append(overlay)
         return 7
 
@@ -106,6 +134,97 @@ async def test_hardware_supervision_holds_one_overlay_until_children_settle(tmp_
     assert await service_runtime.supervise(tmp_path, [], {}, profile=profile) == 7
     assert not observed[0].exists()
     assert profile.navigation_parameters == Path("ros2/src/senior_navigation/config/nav2.yaml")
+
+
+def test_navigation_resources_resolve_from_install_share_outside_cwd(
+    tmp_path, monkeypatch, navigation_share
+):
+    import shutil
+
+    from senior_navigation.parameters import prepare_navigation_parameters, read_navigation_contract
+
+    share = tmp_path / "install" / "senior_navigation" / "share" / "senior_navigation"
+    for directory in ("config", "behavior_trees"):
+        shutil.copytree(navigation_share / directory, share / directory)
+    monkeypatch.setattr("senior_navigation.parameters._package_share", lambda: share)
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    monkeypatch.chdir(unrelated)
+    output = prepare_navigation_parameters(
+        share / "config" / "nav2.yaml",
+        output=tmp_path / "nav.yaml",
+        mode="live",
+        contract_directory=tmp_path,
+        run_nonce="run",
+        host_boot_id="host",
+        global_instance="global",
+        local_instance="local",
+    )
+    data = yaml.safe_load(output.read_text())
+    planner = data["planner_server"]["ros__parameters"]["GridBased"]
+    bt = data["bt_navigator"]["ros__parameters"]
+    assert planner["lattice_filepath"] == str(share / "config" / "lattice_diff.json")
+    assert bt["default_nav_to_pose_bt_xml"] == str(share / "behavior_trees" / "navigate.xml")
+    assert bt["navigate_to_pose"]["default_nav_to_pose_bt_xml"] == bt["default_nav_to_pose_bt_xml"]
+    assert bt["default_nav_through_poses_bt_xml"] == str(
+        share / "behavior_trees" / "navigate_through_poses.xml"
+    )
+    for path in (
+        planner["lattice_filepath"],
+        bt["default_nav_to_pose_bt_xml"],
+        bt["default_nav_through_poses_bt_xml"],
+    ):
+        assert Path(path).is_absolute() and Path(path).is_file()
+    contract = read_navigation_contract(output)
+    assert contract == dict(
+        mode="live",
+        contract_directory=str(tmp_path),
+        run_nonce="run",
+        host_boot_id="host",
+        global_instance_permit="global",
+        local_instance_permit="local",
+    )
+
+
+@pytest.mark.parametrize("absolute_lattice", [True, False])
+def test_navigation_resources_preserve_custom_absolute_and_resolve_relative(
+    tmp_path, monkeypatch, absolute_lattice
+):
+    from senior_navigation.parameters import prepare_navigation_parameters
+
+    data = yaml.safe_load(Path("ros2/src/senior_navigation/config/nav2.yaml").read_text())
+    absolute = tmp_path / "operator.xml"
+    absolute.write_text("<root/>")
+    relative = tmp_path / "operator-lattice.json"
+    relative.write_text("{}")
+    bt = data["bt_navigator"]["ros__parameters"]
+    bt["default_nav_to_pose_bt_xml"] = str(absolute)
+    bt["default_nav_through_poses_bt_xml"] = str(absolute)
+    bt["navigate_to_pose"]["default_nav_to_pose_bt_xml"] = str(absolute)
+    data["planner_server"]["ros__parameters"]["GridBased"]["lattice_filepath"] = (
+        str(relative) if absolute_lattice else relative.name
+    )
+    base = tmp_path / "operator.yaml"
+    base.write_text(yaml.safe_dump(data))
+    monkeypatch.chdir(tmp_path.parent)
+    output = prepare_navigation_parameters(
+        base,
+        output=tmp_path / "nav.yaml",
+        mode="live",
+        contract_directory=tmp_path,
+        run_nonce="run",
+        host_boot_id="host",
+        global_instance="g",
+        local_instance="l",
+    )
+    result = yaml.safe_load(output.read_text())
+    bt = result["bt_navigator"]["ros__parameters"]
+    assert bt["default_nav_to_pose_bt_xml"] == str(absolute)
+    assert bt["default_nav_through_poses_bt_xml"] == str(absolute)
+    assert bt["navigate_to_pose"]["default_nav_to_pose_bt_xml"] == str(absolute)
+    assert result["planner_server"]["ros__parameters"]["GridBased"]["lattice_filepath"] == str(
+        relative
+    )
 
 
 def test_live_overlay_overrides_node_maximum_and_preserves_static_settings(tmp_path):

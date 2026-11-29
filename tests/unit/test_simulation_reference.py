@@ -79,6 +79,8 @@ def test_scan_projection_accounts_for_robot_and_sensor_mount_and_limits_payload(
 
 async def _startup_owner():
     """Exercise the real launch owner's handshake with only launch events substituted."""
+    if not Path("/proc/sys/kernel/random/boot_id").is_file():
+        pytest.skip("simulator launch owner requires Linux /proc boot identity")
     import ast
     import asyncio
     import json
@@ -87,6 +89,7 @@ async def _startup_owner():
     import shutil
     import signal
     import tempfile
+    from functools import partial
     from types import SimpleNamespace as NS
 
     from senior_navigation.parameters import prepare_navigation_parameters
@@ -111,7 +114,10 @@ async def _startup_owner():
         signal=signal,
         tempfile=tempfile,
         Path=Path,
-        prepare_navigation_parameters=prepare_navigation_parameters,
+        prepare_navigation_parameters=partial(
+            prepare_navigation_parameters,
+            package_share=Path("ros2/src/senior_navigation").resolve(),
+        ),
         resource_handlers=lambda *_: [],
         RegisterEventHandler=lambda x: x,
         OnProcessStart=Event,
