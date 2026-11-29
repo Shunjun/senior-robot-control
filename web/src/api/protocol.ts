@@ -405,12 +405,10 @@ function parseScanLayer(value: unknown, pointCount: number): ScanLayer | null | 
   //Compatible: older producers omit the qualified display observation.
   if (value === undefined || value === null) return undefined;
   if (!isRecord(value)) return null;
-  const keys = ["map_ref", "map_generation", "backend_boot", "source_id", "sequence",
-    "sampled_at", "expires_at", "remaining_s", "hit_count", "preview_count", "display_mode", "valid"];
   const ref = parseMapRef(value["map_ref"]);
   const sample = value["sampled_at"], expiry = value["expires_at"], remaining = value["remaining_s"];
   const sequence = value["sequence"], hits = value["hit_count"], preview = value["preview_count"];
-  if (Object.keys(value).some(key => !keys.includes(key)) || ref == null ||
+  if (ref == null ||
       !Number.isSafeInteger(ref.reference_revision) ||
       !isText(value["map_generation"], 128) || !isText(value["backend_boot"], 128) ||
       typeof value["source_id"] !== "string" || !/^[0-9a-f]{64}$/.test(value["source_id"]) ||
@@ -421,7 +419,13 @@ function parseScanLayer(value: unknown, pointCount: number): ScanLayer | null | 
       !isCount(hits) || !Number.isSafeInteger(hits) || !isCount(preview) || preview > 96 ||
       preview > hits || preview !== pointCount || value["display_mode"] !== "preview" ||
       typeof value["valid"] !== "boolean" || (!value["valid"] && preview !== 0)) return null;
-  return value as unknown as ScanLayer;
+  //Compatible: ignore extensions and retain only validated scan metadata.
+  return {
+    map_ref: ref, map_generation: value["map_generation"], backend_boot: value["backend_boot"],
+    source_id: value["source_id"], sequence, sampled_at: sample, expires_at: expiry,
+    remaining_s: remaining, hit_count: hits, preview_count: preview,
+    display_mode: "preview", valid: value["valid"],
+  };
 }
 
 function parseSnapshotPayload(value: unknown): SnapshotPayload | null {
@@ -517,18 +521,20 @@ function parseTasks(value: unknown): TaskSummary[] | null {
 }
 
 /** Matches the car's TaskNavigationState, including unique action identities. */
-function isTaskNavigationState(value: unknown): boolean {
-  if (!isRecord(value)) return false;
+function parseTaskNavigationState(value: unknown): Json | null {
+  if (!isRecord(value)) return null;
   const keys = ["execution_id", "phase", "epoch", "completed", "remaining"];
-  if (Object.keys(value).length !== keys.length || keys.some(key => !(key in value))) return false;
-  if (!isText(value["execution_id"], 128)) return false;
+  if (keys.some(key => !(key in value))) return null;
+  if (!isText(value["execution_id"], 128)) return null;
   const phase = value["phase"];
-  if (typeof phase !== "string" || !["starting", "running", "revoking", "paused", "succeeded", "canceled", "failed"].includes(phase)) return false;
-  if (!isCount(value["epoch"]) || !Number.isSafeInteger(value["epoch"])) return false;
+  if (typeof phase !== "string" || !["starting", "running", "revoking", "paused", "succeeded", "canceled", "failed"].includes(phase)) return null;
+  if (!isCount(value["epoch"]) || !Number.isSafeInteger(value["epoch"])) return null;
   const completed = value["completed"], remaining = value["remaining"];
-  if (!Array.isArray(completed) || !Array.isArray(remaining)) return false;
+  if (!Array.isArray(completed) || !Array.isArray(remaining)) return null;
   const actions: unknown[] = [...completed, ...remaining];
-  return actions.every(id => isText(id, 256)) && new Set(actions).size === actions.length;
+  if (!actions.every(id => isText(id, 256)) || new Set(actions).size !== actions.length) return null;
+  //Compatible: lifecycle extensions do not become part of the defined response state.
+  return { execution_id: value["execution_id"], phase, epoch: value["epoch"], completed, remaining };
 }
 
 function parseResponsePayload(value: unknown): ResponsePayload | null {
@@ -543,7 +549,7 @@ function parseResponsePayload(value: unknown): ResponsePayload | null {
   if (status !== null && !(RESPONSE_STATUSES as readonly unknown[]).includes(status)) return null;
   const operationId = value["operation_id"] ?? null;
   if (operationId !== null && typeof operationId !== "string") return null;
-  const data = value["data"];
+  let data = value["data"];
   if (typeof requestType !== "string") return null;
   if (value["ok"] && requestType.startsWith("learning.")) {
     try {
@@ -556,7 +562,11 @@ function parseResponsePayload(value: unknown): ResponsePayload | null {
   //Compatible: older navigation and non-task operation.query replies omit lifecycle data.
   const optionalTask = requestType === "navigation.goal" || requestType === "navigation.return_home" || requestType === "operation.query";
   if (optionalTask) {
-    if (data !== undefined && data !== null && (!value["ok"] || !isTaskNavigationState(data))) return null;
+    if (data !== undefined && data !== null) {
+      if (!value["ok"]) return null;
+      data = parseTaskNavigationState(data);
+      if (data === null) return null;
+    }
   } else if (expectsData ? (!isRecord(data) && !(requestType === "settings.result" && data === null)) : data !== undefined && data !== null && (!typed || !isRecord(data))) return null;
   return {
     ...(isRecord(data) ? { data } : {}),
@@ -647,7 +657,8 @@ export function parseVideoInbound(raw: unknown): VideoSignalEnvelope | null {
   ) {
     return { ...base, type: data["type"], payload: { candidate: payload["candidate"] } };
   }
-  if (data["type"] === "video.close" && Object.keys(payload).length === 0) {
+  //Compatible: close has no defined payload fields; ignore producer extensions.
+  if (data["type"] === "video.close") {
     return { ...base, type: data["type"], payload: {} };
   }
   return null;
@@ -662,7 +673,8 @@ export function parseControlConnection(raw: unknown): { robot_id: string; connec
   if (typeof raw !== 'string' || new TextEncoder().encode(raw).length > MAX_MESSAGE_BYTES) return null;
   try {
     const value: unknown = JSON.parse(raw);
-    if (!isRecord(value) || Object.keys(value).length !== 4
+    //Compatible: transport announcements may include additional relay metadata.
+    if (!isRecord(value)
       || value.v !== PROTOCOL_VERSION || value.type !== 'control.connection'
       || !isText(value.robot_id, 128) || !Number.isSafeInteger(value.connection_epoch)
       || (value.connection_epoch as number) < 0) return null;

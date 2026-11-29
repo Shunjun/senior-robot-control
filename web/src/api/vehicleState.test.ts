@@ -4,7 +4,8 @@ import { RobotClient, type SocketLike } from "./client";
 import type { RobotSnapshot } from "./protocol";
 import { parseInbound } from "./protocol";
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { decodeVehicleFrame, isTaskName, normalizeTaskName, VehicleTransport } from './vehicleState';
+import { settingsFixture } from './vehicleState.testUtils';
+import { decodeVehicleFrame, isTaskName, normalizeTaskName, validateSettingsRequest, VehicleTransport } from './vehicleState';
 
 export const frame = {
   manual_authority: null,
@@ -28,6 +29,23 @@ describe('vehicle transport boundary', () => {
     expect(() => decodeVehicleFrame({ ...frame, mode: 'made-up' })).toThrow();
     expect(() => decodeVehicleFrame({ ...frame, sequence: NaN })).toThrow();
     expect(() => decodeVehicleFrame({ ...frame, allowed_actions: ['replan_task'] })).toThrow();
+  });
+  it('ignores nested extensions but still requires known fields', () => {
+    const body = { kind: 'independent_body', average: { vx: 0, vy: 0, wz: 0 }, source: 'fused_reference', age_seconds: .2, stale: false };
+    const observation = { status: 'current', last_sampled_steady: 10, age_seconds: .1 };
+    const task = { task_id: 'execution', version: 1, phase: 'running', completed: 0, total: 1, stopped_for: null, allowed_actions: ['pause'] };
+    const authority = { authority_id: 'a', state: 'active' };
+    const known = { ...frame, observation, body_reference: body, task, manual_authority: authority };
+    const extended = { ...known, extra: true, observation: { ...observation, extra: true },
+      body_reference: { ...body, extra: true, average: { ...body.average, extra: true } },
+      task: { ...task, extra: true }, manual_authority: { ...authority, extra: true } };
+    expect(decodeVehicleFrame(extended)).toEqual(known);
+    const { reason: _reason, ...missing } = extended;
+    expect(() => decodeVehicleFrame(missing)).toThrow();
+  });
+  it('keeps outbound settings field checks strict', () => {
+    expect(() => validateSettingsRequest({ request_id: 'settings', expected_version: 2, group: 'driving',
+      restore_defaults: false, values: { ...settingsFixture.snapshot.driving, extra: true } as typeof settingsFixture.snapshot.driving })).toThrow();
   });
   it('acquires through the independent control connection without a report', async () => {
     const sent: string[] = [];
@@ -155,9 +173,11 @@ it('decodes the approved scan identity and rejects unsafe or inconsistent displa
     },
   }));
   expect(parse(layer)).toMatchObject({ payload: { scan_layer: layer } });
+  const extended = parse({ ...layer, frame: 'map', map_ref: { ...layer.map_ref, extra: true } });
+  expect(extended?.payload).toHaveProperty('scan_layer', layer);
   for (const patch of [
     { sequence: 2 ** 53 }, { hit_count: 2 ** 53 }, { remaining_s: .51 }, { expires_at: 11 },
-    { source_id: 'guess' }, { preview_count: 2 }, { valid: false }, { frame: 'map' },
+    { source_id: 'guess' }, { preview_count: 2 }, { valid: false }, { sequence: undefined },
   ]) expect(parse({ ...layer, ...patch })).toBeNull();
 });
 
