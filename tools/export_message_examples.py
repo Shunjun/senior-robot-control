@@ -16,6 +16,7 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "contracts/src"))
@@ -66,6 +67,7 @@ from vehicle_manager.storage.domain_bindings import TaskStore, WaypointStore
 from vehicle_manager.vehicle_logs.models import LogInput
 from vehicle_manager.vehicle_logs.store import VehicleLogStore
 
+from vehicle_core.map_messages import ActiveMapRequest, CatalogRequest, ManifestRequest, TileRequest
 from vehicle_core.values import MapRef, Pose2D
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,9 +107,7 @@ class MemoryWebSocket:
 def snapshot_example() -> object:
     ref = MapRef("fixture-map", 2)
     wire_ref = MapRefPayload(map_id=ref.map_id, reference_revision=ref.reference_revision)
-    # This is the real runtime display projection, followed by the existing
-    # diagnostic extension input. The old producer still returns a dictionary;
-    # task 2 migrates its signature, independently of this runtime evidence.
+    # Use the real typed runtime display projection and its diagnostic DTO field.
     ui = vehicle_frame(
         None,
         sequence=12,
@@ -120,10 +120,10 @@ def snapshot_example() -> object:
         safety_revisions=(4, 5),
         now=10.0,
     )
-    ui["module_faults"] = {
+    ui.module_faults = {
         "camera": ModuleFault(
             module="camera", phase="starting", detail="", lost=0, component="capture"
-        ).model_dump(mode="json")
+        )
     }
     domain = RobotSnapshot(
         robot_id="fixture-robot",
@@ -199,7 +199,16 @@ def snapshot_example() -> object:
 
 
 class UnavailableMaps:
-    async def request(self, kind: str, **fields: object) -> object:
+    async def active(self, request: ActiveMapRequest) -> NoReturn:
+        raise OSError("fixture has no live mapping IPC; use the actual owned export path")
+
+    async def manifest(self, request: ManifestRequest) -> NoReturn:
+        raise OSError("fixture has no live mapping IPC; use the actual owned export path")
+
+    async def tile(self, request: TileRequest) -> NoReturn:
+        raise OSError("fixture has no live mapping IPC; use the actual owned export path")
+
+    async def catalog(self, request: CatalogRequest) -> NoReturn:
         raise OSError("fixture has no live mapping IPC; use the actual owned export path")
 
 
@@ -247,7 +256,12 @@ async def workspace_examples(directory: Path) -> dict[str, object]:
             type="map.tile",
             payload=MapTilePayload(map_ref=reference, grid_id="grid", tile_x=0, tile_y=0),
         )
-        return {"manifest": await reader.read(manifest), "tile": await reader.read(tile)}
+        manifest_data = await reader.read(manifest)
+        tile_data = await reader.read(tile)
+        return {
+            "manifest": manifest_data.model_dump(mode="json"),
+            "tile": tile_data.model_dump(mode="json"),
+        }
 
 
 async def log_examples(directory: Path) -> dict[str, object]:
