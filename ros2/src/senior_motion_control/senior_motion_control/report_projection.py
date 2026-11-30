@@ -90,7 +90,7 @@ def runtime_report(
     ):
         actions.append("acquire")
     return MotionRuntimeState(
-        schema=1,
+        schema_version=1,
         robot_id=robot_id,
         boot_id=boot_id,
         sequence=sequence,

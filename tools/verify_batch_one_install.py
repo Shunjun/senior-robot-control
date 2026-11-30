@@ -2262,10 +2262,18 @@ def verify_manager_waypoints() -> None:
 
 
 def verify_manager_core_distribution() -> None:
+    import senior_contracts
+    import senior_contracts.wire
+
     import vehicle_core
 
     manager = importlib.metadata.distribution("vehicle-manager")
     core = importlib.metadata.distribution("senior-control")
+    contracts = importlib.metadata.distribution("senior-contracts")
+    assert "site-packages" in str(Path(senior_contracts.__file__).resolve())
+    assert "site-packages" in str(Path(senior_contracts.wire.__file__).resolve())
+    assert Path("senior_contracts/py.typed") in (contracts.files or [])
+    assert contracts.locate_file("senior_contracts/py.typed").is_file()
     assert "senior-control==0.1.0" in (manager.requires or [])
     assert "site-packages" in str(Path(vehicle_core.__file__).resolve())
     assert Path("vehicle_core/__init__.py") in (core.files or [])

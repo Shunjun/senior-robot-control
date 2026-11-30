@@ -2,6 +2,10 @@
 
 状态：用户已于2026-11-30确认，按实施计划执行；车端暂不部署。
 
+2026-12-01：共享/网页/Python consumer及ROS producer阶段已正常合入固定功能分支，Task6补CI。当前182个manager/core/cloud/contracts源文件及29portable目标通过，完整42owner本轮初次实际执行359诊断/13文件而失败（后续局部bug修复未重跑全量）；真实Linux/Humble SDK首次CI尚未执行，完整功能保持Draft。负责人明确保留strict失败，不采用受控baseline、不修改required或分支保护，不把便携检查称为ROS通过。
+
+Task6真实manual全链路首次发现旧夹具IpcClient缺.state，负责人单独批准tests/integration/test_manual_wire.py迁移、总预算192；socket/typed_handler/LocalClient接线及具名StateReply对齐后，同helper的heartbeat/reconnect单项通过。manual路径进一步暴露MotionRuntimeState嵌套实例重校验的schema别名产品问题，负责人批准该模型局部配置和原已预算report_projection.py唯一构造点同步字段名，实际嵌套/线上schema序列化定向回归通过；未关闭重校验、未改全局StrictModel或线上键。相关22项其余定向回归证据保留；失败与环境限制分别记录，不以便携通过替代完整验收。
+
 ## 目标与范围
 
 固定结构的消息、请求参数、响应数据和跨模块返回必须有明确类型。漏必填字段、错字段名、错字段类型、错误 request_type 与 payload/data 配对，应在 mypy/tsc 阶段失败。长度、数值范围、跨消息身份、时效和业务资格仍由运行时检查负责，不能声称静态类型证明了这些条件。
@@ -55,6 +59,6 @@ TS 静态反例检查：map.home 漏必填字段、调用结果当成错误响�
 
 ## 文件预算与实施控制
 
-两侧只读清单去重后，当前完整预估约 174–175 文件：产品约 122、测试及数据约 37、配置构建 3–4、工具文档约 12（包含本设计和实施计划）；不删除文件。大部分是接口与测试夹具迁移，业务行为不纳入重写。精确布局在实施计划中按功能分组固定；实际触及范围扩大，先汇报新增位置与数量。
+当前批准完整预算192条去重路径，替代初版174–175估算；不删除文件。Task6在原14路径上获准接管原预算内2产品/2测试、额外1测试和runtime_state局部产品修复，并接管原已预算report_projection唯一构造点，最多21路径（web/package.json已有脚本足够则不改）；新增workflow、边界scanner和两份边界文档均原计划已列，不另造fixture或baseline文件。大部分是接口与测试夹具迁移，业务行为不纳入重写。精确布局在实施计划与交接manifest核对；实际触及范围扩大，先汇报新增位置与数量。
 
 优先保留已有文件职责，不能仅为凑“类型化”拆成空壳文件。新 DTO 文件按协议和职责组织；不建立万能 registry 或自造运行时验证框架。阶段完整以真实生产/消费链路闭合为准，未完成部分在 Draft PR 明示，不用阶段 A 通过代替全量完成。
