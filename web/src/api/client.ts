@@ -339,6 +339,7 @@ export class RobotClient implements RobotLink {
   readonly recovery: ModuleRecoveryPort;
   private recoveryView: RecoveryView = { scope: "", connected: false, snapshot: null, unavailableReason: "管理通道未连接" };
   private readonly recoveryListeners = new Set<() => void>();
+  private readonly managedRecoveryRobots = new Set<string>();
   private readonly recoveryFlights = new Map<string, { body: ModuleRestartBody; scope: string }>();
   private readonly browserLogs: BrowserVehicleLogs;
   private readonly socketFactory: (url: string) => SocketLike;
@@ -443,6 +444,7 @@ export class RobotClient implements RobotLink {
         return old && (old.owner_epoch > row.owner_epoch || old.state_revision > row.state_revision) ? old : row;
       }) };
     }
+    if (snapshot && this.robotId !== null) this.managedRecoveryRobots.add(this.robotId);
     this.recoveryView = { scope, connected, snapshot,
       unavailableReason: !connected ? "车辆离线或管理权限已撤销" : snapshot === null ? "车端不支持模块恢复" : null };
     this.recoveryListeners.forEach(listener => listener());
@@ -589,6 +591,19 @@ export class RobotClient implements RobotLink {
     if (socket === null || robotId === null || socket.readyState !== SOCKET_OPEN || this.epoch < 1) {
       throw new CommandError("offline", "control socket is not open for video signaling");
     }
+    let signalPayload = payload;
+    if (type === "video.offer") {
+      if (!("sdp" in payload) || typeof payload.sdp !== "string") throw new CommandError("validation", "video offer requires SDP");
+      const recovery = this.recoveryView;
+      const snapshot = recovery.snapshot;
+      const run = snapshot && recovery.connected && recovery.scope === `${robotId}:${this.generation}:${this.epoch}:${snapshot.service_run_id}`
+        ? snapshot.service_run_id : null;
+      // Known managed vehicles cannot fall back to an unbound offer while their new scope is unconfirmed.
+      if (run === null && this.managedRecoveryRobots.has(robotId)) throw new CommandError("unavailable", "等待当前服务的视频标识");
+      //Compatible: vehicles without recovery capability retain the legacy SDP-only offer.
+      const offer = run === null ? { sdp: payload.sdp } : { sdp: payload.sdp, service_run_id: run };
+      signalPayload = offer;
+    }
     const envelope: EnvelopeBase & {
       type: VideoSignalType;
       payload: typeof payload;
@@ -601,7 +616,7 @@ export class RobotClient implements RobotLink {
       seq: ++this.seq,
       expires_at: Date.now() / 1000 + COMMAND_TTL_SECONDS,
       type,
-      payload,
+      payload: signalPayload,
     };
     const text = JSON.stringify(envelope);
     if (text.length > MAX_MESSAGE_BYTES) {
