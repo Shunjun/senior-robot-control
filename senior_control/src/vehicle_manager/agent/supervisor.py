@@ -8,8 +8,8 @@ import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping
 from types import TracebackType
-from typing import Any
 
+from senior_contracts.json_types import JsonValue
 from senior_contracts.wire import HEARTBEAT_INTERVAL_MS
 
 logger = logging.getLogger("vehicle_manager.agent.supervisor")
@@ -24,7 +24,7 @@ class Supervisor:
         self,
         *,
         send_heartbeat: Callable[[], Awaitable[None]],
-        call_ros: Callable[[str], Awaitable[Any]],
+        call_ros: Callable[[str], Awaitable[JsonValue]],
         connect: Callable[[], Awaitable[bool | None]] | None = None,
         background: Mapping[str, Callable[[], Awaitable[None]]] | None = None,
         heartbeat_ms: float = HEARTBEAT_INTERVAL_MS,
@@ -97,7 +97,7 @@ class Supervisor:
     def _spawn(self, coroutine: Awaitable[None]) -> None:
         self._tasks.append(asyncio.ensure_future(coroutine))
 
-    async def request_ros(self, name: str) -> Any:
+    async def request_ros(self, name: str) -> JsonValue:
         """Run the injected ROS call in the caller's task; the heartbeat has its own task."""
         return await self._call_ros(name)
 

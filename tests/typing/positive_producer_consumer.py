@@ -1,4 +1,4 @@
-"""Task 1 checks shared symbols; actual Agent/ROS producers are later tasks."""
+"""Shared constructors and the actual runtime report producer's typed slot."""
 
 from senior_contracts.mapping import (
     MapCalibratePayload,
@@ -20,6 +20,18 @@ from senior_contracts.settings import (
 )
 from senior_contracts.snapshot import SnapshotEnvelope, SnapshotPayload, VehicleUI
 from senior_contracts.wire import serialize_envelope, validate_frame
+from senior_motion_control.runtime_reports import RuntimeReports
+
+from vehicle_core.process_resources import LatestSnapshot
+from vehicle_core.runtime_state import MotionRuntimeState
+
+
+def report_owner(
+    reports: RuntimeReports, runtime: MotionRuntimeState
+) -> LatestSnapshot[MotionRuntimeState]:
+    reports.publish(runtime)
+    return reports.slot
+
 
 selection = MapSelectionPayload(map_ref=None, generation=0, state="none")
 catalog: MapCatalogData = MapCatalogReply(
@@ -50,8 +62,7 @@ request = MapCalibrateRequest(
     expires_at=1.0,
     payload=MapCalibratePayload(operation_id="op", body=calibration),
 )
-# This stage uses the actual shared serializer/decoder. Frame still returns legacy
-# OperationEnvelope until task 2, so this is not evidence about business producers.
+# Exercise the shared serializer/decoder alongside the actual report owner above.
 decoded = validate_frame(request.model_dump_json().encode(), "r")
 round_trip = validate_frame(serialize_envelope(decoded), "r")
 driving = DrivingValues(

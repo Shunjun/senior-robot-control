@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-30-message-contracts-design.md`（用户于2026-11-30确认）。
 
+**2026-12-01实施状态：** 功能分支正常合入 Task1 c11d202、Task3 3fb0315、Python consumer e71d3c5、本地IPC检查点 a3c9527 和 ROS/service producer be46120；Task6分叉基线6b8ef0f，已正常fast-forward到网页最终8f97b5d合入后的父分支f8cf982。下方原阶段checkbox保留阶段验收要求，不表示每项已全量闭环。Task6本机182 manager/core/cloud/contracts与29portable通过，完整42本轮初次实际执行359诊断/13文件而失败（后续局部修复未重跑全量）；真实Humble首次CI未执行，PR保持Draft。原网页任务负责最终样本整合，本任务不读取其未提交代码；不提交/推送/部署。
+
 ## Global Constraints
 
 - 固定功能主分支 `feat/message-contracts`，由 main@678c6ef 正常分叉，设计提交2aeb4d3；PR50/7510539通过正常merge合入，不cherry-pick。子任务正常merge回本分支。
@@ -97,19 +99,21 @@
 
 ## 任务6：CI、整体验证与交付
 
-**Files:** .github/workflows/backend.yml、ros-message-types.yml（新）、pyproject.toml、web/package.json；tools/check_message_boundaries.py、check_message_types.py（新）、verify_batch_one_install.py；contracts/README.md、docs/protocol/{v1,http-ws,message-contracts}.md、docs/architecture/message-contract-boundaries.md；本计划与已批准设计。
+**Files:** .github/workflows/backend.yml、ros-message-types.yml（新）、pyproject.toml、web/package.json（现有脚本足够则不改）；tools/check_message_boundaries.py（新）、check_message_types.py（Task1已有）、verify_batch_one_install.py；contracts/README.md、docs/protocol/{v1,http-ws,message-contracts}.md、docs/architecture/message-contract-boundaries.md；本计划与已批准设计。负责人另批准接管原已预算cloud/src/cloud/relay.py、senior_control/src/vehicle_manager/agent/supervisor.py和tests/typing/{positive_producer_consumer,negative_wrong_return}.py；最多21路径；负责人另批准唯一tests/integration/test_manual_wire.py夹具迁移，累计192；另批准vehicle_core/runtime_state.py局部别名修复及原已预算ros2/src/senior_motion_control/senior_motion_control/report_projection.py一行producer同步，不新增fixture文件。
 
-- [ ] 将共享源码、真实portable producer/consumer和TS生成漂移检查加入现有CI；新增真实ROS类型job，列明SDK/生成消息来源。保留原测试、安装闭包与构建步骤。
-- [ ] 边界扫描仅辅助发现固定API逃逸，不以AST关键字扫描代替mypy。动态白名单逐位置注明用途，不放宽整包。
+- [x] 将共享源码、真实portable producer/consumer和TS生成漂移检查加入现有CI；新增真实ROS类型job，列明SDK/生成消息来源。保留原测试、安装闭包与构建步骤；此项仅表示配置已实现，真实Humble job尚未运行。
+- [x] 边界扫描仅辅助发现固定API逃逸，不以AST关键字扫描代替mypy。逐位置operation/qualified function/AST anchor/次数及用途记录，失效许可失败，不放宽整包；临时副本恢复原两处update及Supervisor Any能被准确拒绝。
 - [ ] 运行选定静态负例/正例、既有相关回归、TS类型与跨语言消费、包构建/安装闭包；代码变化后只补必要检查。不得在缺环境/失败时称全绿。
 - [ ] 负责人核对全部diff、消息族覆盖与动态白名单；记录哪些真实路径验证、哪些仅静态或无服务，完整范围未达成则保持Draft并写明阻碍。
 - [ ] 所有任务合回同一功能主分支后推送并创建/更新唯一PR，不自动合并、不部署车端；子分支清理前核对成果已合入且会话不再使用。
+
+本次决定：完整42目标严格执行并保留原始失败，不采用受控baseline、continue-on-error、计数豁免、删目标或项目包ignore，不改变required/分支保护。原5组精确静态负例及正例增加实际RuntimeReports.publish/slot与object错参，仍沿原runner核对行/code；不是SDK模拟。relay具体类型收窄后copy+具名controller_generation赋值，Supervisor沿实际IpcMotion.call使用JsonValue，不改epoch/session/manual权限或时序。相关22项既有回归通过。额外manual全链路首次旧IpcClient缺.state已保留，获准迁移唯一测试文件后，真实socket/typed_handler/LocalClient及具名StateReply接线对齐，同helper影响的heartbeat/reconnect单项补跑通过；manual又暴露MotionRuntimeState嵌套实例的schema别名重校验问题；负责人批准runtime_state模型局部配置与原预算report_projection唯一具名构造字段同步，真实嵌套及线上只输出schema的定向回归通过，严格重校验/全局模型/线上键不放宽。原194/61/全套及不变17/182/29不重跑。详细入口和限制见docs/protocol/message-contracts.md与docs/architecture/message-contract-boundaries.md。
 
 ## 任务所有权与数量
 
 共享contracts由任务1单一owner维护；任务2与3在接口冻结后可并行；任务4先定义本地DTO，任务5按同一版本接入，最后任务6收尾。生成工具归任务3，CI与公共文档归任务6，避免并行写同一文件。
 
-当前完整预算175文件（产品122、测试37、配置4、工具文档12）；这是逐文件清单预算，不要求凑数。只有确有可复用ROS CI才降为174。下面附录给出已有143文件Python清单、33文件网页清单，重叠README/CI各计一次，另加设计文档。后续布局可以合并职责，但范围扩大必须先预报。
+当前批准完整预算192条去重路径，替代早期174–175估算，不要求凑数。Task6最多21路径（产品4、测试3、配置4、工具3、文档7），web/package.json无需变更时实际20；新增workflow/scanner/两份边界文档均原计划已列，额外test_manual_wire.py已逐路径报批。下面附录是原清单，阶段已批准路径调整以实际交接manifest核对，不凭粗分组声称累计精确192；范围扩大必须先预报。原任务文字中的service/operator DTO实际归vehicle_core/{service_messages,operator_messages}.py，不再在manager目录造第二套。PR51硬件恢复、雷达图层/body尺寸不纳入。
 
 ## 附录：精确文件归属清单
 

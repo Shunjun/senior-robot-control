@@ -2,7 +2,13 @@
 
 from typing import Literal
 
-from pydantic import Field, SerializerFunctionWrapHandler, model_serializer, model_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 from senior_contracts.base import StrictModel
 from senior_contracts.json_types import serialized_object
 from senior_contracts.wire import _MAX_SAFE_WEB_INTEGER
@@ -36,6 +42,9 @@ class RuntimeObservation(StrictModel):
 
 class MotionRuntimeState(StrictModel):
     """Trusted local /motion/runtime JSON; never accepted from a control socket."""
+
+    # //Compatible: nested revalidation receives schema_version; wire JSON still uses schema.
+    model_config = ConfigDict(populate_by_name=True)
 
     schema_version: Literal[1] = Field(alias="schema")
     robot_id: str = Field(min_length=1, max_length=128)

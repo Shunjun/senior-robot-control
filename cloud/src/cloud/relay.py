@@ -751,11 +751,11 @@ class Hub:
                 self._reject(connection, envelope, ErrorCode.CONFLICT)
                 return
             connection.manual_session = envelope.session_id
-            envelope = envelope.model_copy(
-                update={
-                    "controller_generation": connection.controller_generation,
-                }
-            )
+            # native_manual above admits only these two concrete envelope shapes.
+            if not isinstance(envelope, (ManualIntentEnvelope, SimpleEnvelope)):
+                raise AssertionError("unexpected native manual envelope")
+            envelope = envelope.model_copy()
+            envelope.controller_generation = connection.controller_generation
             if isinstance(envelope, ManualIntentEnvelope):
                 # Latest-value stream: no request registration or synthetic settlement.
                 agent.outbox.put(serialize_envelope(envelope), envelope.type)
@@ -812,9 +812,8 @@ class Hub:
             if envelope.connection_epoch != agent.epoch or len(connection.settings_requests) >= 8:
                 self._reject(connection, envelope, ErrorCode.CONFLICT)
                 return
-            envelope = envelope.model_copy(
-                update={"controller_generation": connection.controller_generation}
-            )
+            envelope = envelope.model_copy()
+            envelope.controller_generation = connection.controller_generation
             raw = serialize_envelope(envelope)
         kind: str = envelope.type
         if isinstance(envelope, (VideoSdpEnvelope, VideoCandidateEnvelope, VideoCloseEnvelope)):

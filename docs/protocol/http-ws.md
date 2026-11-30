@@ -2,6 +2,10 @@
 
 范围：Task 13 的单管理员认证、设备配对和多车中转。云端是单进程、单 worker。
 
+共享结构归 `contracts/src/senior_contracts`：HTTP、额外 heartbeat/connection、日志通道分别命名，不强塞进普通 Frame 信封。HTTP 204 不增造 JSON body，日志保持既有无 type/v/action 形状；旧成功回复允许省略 data、settings.result=null、drive.intent 无 response 等现有形状保持。已知字段非法值与合法未知扩展依各模型原规则处理，不统一放宽。
+
+TS结构由57条registry确定性生成；真实Python产出由实际RobotClient/API消费，覆盖snapshot、manifest/tile、日志query/download与listRobots。Backend已接生成漂移、TS静态负例和该消费入口，具体见[消息契约](message-contracts.md)。完整42 ROS owner strict仍失败，真实Humble job尚待首次执行；不能将网页消费或便携类型检查称为ROS通过。
+
 ## 启动
 
 `create_app(settings, *, database, admin_password_hash, allowed_origins, limits=None)` 是同步工厂，调用时不打开数据库、不启动任何任务。ASGI lifespan 才会打开未打开的 `Database`，并运行迁移 1–3（机器人域表）加云端迁移 4（`cloud_session`、`cloud_pairing_code`、`cloud_robot`）。云端使用自己的数据库文件。

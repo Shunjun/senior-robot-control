@@ -1,6 +1,8 @@
-# message-contracts 任务 1：共享规范与构造基础
+# message-contracts 共享规范与构造边界
 
-当前功能基线为 `e40afd0`，仅完成批准计划的共享基础；旧 Frame 分发、Agent/Hub/ROS producer 和 TS 尚未全部接入。下半部分保留历史迁移记录及失败证据，不代表本阶段的验证。
+功能主分支 `feat/message-contracts` 已正常合入共享 DTO/registry（c11d202）、TS 接线（3fb0315）、Python consumer（e71d3c5）和 ROS producer（be46120）。Task6 补充 CI 与最终边界检查；完整 ROS strict 检查仍未通过，功能保持 Draft，真实 Linux/Humble SDK job 尚待首次执行。下半部分保留历史迁移记录及失败证据，不代表当前全部验证。
+
+registry 为57条记录/41种Frame；官方 pydantic.mypy 插件已开启具名构造检查。默认 `python tools/check_message_types.py` 精确核对原五组负例和真实 RuntimeReports 错参，共六条诊断，正例使用实际 publish/slot。29 portable 与完整42 owner 是独立命令，不能互称通过；具体入口见 [消息契约](../docs/protocol/message-contracts.md)，逐位置动态/SDK许可见 [边界说明](../docs/architecture/message-contract-boundaries.md)。安装检查验证真实 wheel 内 senior_contracts/py.typed，不改变云端独立闭包。
 
 独立 Python ≥3.10/Pydantic 2 包，不导入 manager、vehicle_core 或 ROS。固定字段由 DTO 唯一定义；长度、数值范围、身份、代次、时效和业务资格仍由运行时 owner 校验。
 
