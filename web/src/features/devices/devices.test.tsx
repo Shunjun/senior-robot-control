@@ -34,6 +34,7 @@ import {
   MAX_MESSAGE_BYTES,
   OPERATION_REQUEST_TYPES,
   REQUEST_TYPES,
+  RECOVERY_REQUEST_TYPES,
   RESPONSE_REQUEST_TYPES,
   SIMPLE_REQUEST_TYPES,
   WORKSPACE_REQUEST_TYPES,
@@ -215,6 +216,9 @@ describe("robot switching", () => {
     );
     expect(screen.getByText("车端运行状态尚未接通")).toBeTruthy();
     expect(screen.queryByText("patrolling-alpha")).toBeNull();
+    expect(screen.queryByRole("region", { name: "实时视频" })).toBeNull();
+    fireEvent.click(screen.getByRole("switch", { name: "摄像头" }));
+    expect(screen.getByRole("region", { name: "实时视频" })).toBeTruthy();
 
     await openDevices();
     fireEvent.click(screen.getByRole("link", { name: /Beta/ }));
@@ -233,6 +237,8 @@ describe("robot switching", () => {
     expect(screen.queryByText("patrolling-alpha")).toBeNull();
 
     link.emit(snapshot("robot-beta", { execution_status: "charging-beta" }));
+    expect(screen.queryByRole("region", { name: "实时视频" })).toBeNull();
+    expect(screen.getByRole("switch", { name: "摄像头" }).getAttribute("aria-checked")).toBe("false");
     expect(screen.queryByText("正在同步车辆状态")).toBeNull();
     expect(screen.getByText("车端运行状态尚未接通")).toBeTruthy();
   });
@@ -1099,8 +1105,12 @@ describe("protocol parity with src/senior_control/protocol.py", () => {
       /WorkspaceRequest = Literal\[[^\]]+\]/.exec(protocol)![0],
     );
     expect([...WORKSPACE_REQUEST_TYPES]).toEqual(workspace);
+    const recovery = ["ModuleStatusEnvelope", "ModuleRestartEnvelope", "ModuleRestartStatusEnvelope"]
+      .flatMap(name => literalOf(pythonClass(protocol, name)));
+    expect([...RECOVERY_REQUEST_TYPES]).toEqual(recovery);
     expect([...REQUEST_TYPES]).toEqual([
       ...simple,
+      ...recovery,
       ...operations,
       ...workspace,
     ]);
@@ -1536,6 +1546,10 @@ describe("operator workspace", () => {
 
   it("test_keeps_manual_controls_mounted_on_primary_view_switch", async () => {
     await openWorkspace();
+    expect(screen.getByRole("switch", { name: "摄像头" }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByRole("region", { name: "实时视频" })).toBeNull();
+    fireEvent.click(screen.getByRole("switch", { name: "摄像头" }));
+    expect(screen.getByRole("switch", { name: "摄像头" }).getAttribute("aria-checked")).toBe("true");
     expect(screen.getByRole("region", { name: "实时视频" })).toBeTruthy();
     const stick = screen.getByRole("group", { name: "驾驶摇杆" });
     const stop = screen.getByRole("button", { name: "获取控制权" });
@@ -1995,7 +2009,7 @@ it("shows one map cause without a derived position warning when there is no map"
   const region = await screen.findByRole("region", { name: "控制页状态" });
   expect(region.textContent).toMatch(/当前没有/);
   expect(screen.queryByText("车辆位置暂不可用")).toBeNull();
-  fireEvent.click(screen.getByRole("switch", { name: "摄像头" }));
+  expect(screen.getByRole("switch", { name: "摄像头" }).getAttribute("aria-checked")).toBe("false");
   fireEvent.click(screen.getByRole("button", { name: "导航与定位" }));
   expect(region.querySelectorAll("article")).toHaveLength(1);
   link.emit(snapshot("robot-alpha", { map_ref: null, localized: false, navigation_ready: false, navigation_block_reason: "map or localization unavailable" }));
