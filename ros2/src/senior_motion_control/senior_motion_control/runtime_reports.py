@@ -2,13 +2,27 @@
 
 import multiprocessing as mp
 import os
+from multiprocessing.synchronize import Event
+from typing import TYPE_CHECKING
+
+from senior_motion_control.report_projection import StatusReport
+from vehicle_core.runtime_state import MotionRuntimeState
+
+if TYPE_CHECKING:
+    from rclpy.node import Node
 
 from vehicle_core.process_resources import LatestSnapshot, child_lifetime, stop_process
 from vehicle_core.ros_wiring import TOPICS
 from vehicle_core.ros_wiring import publisher as configured_publisher
 
 
-def _publish(parameters, slot, status_slot, stop, parent_pid):
+def _publish(
+    parameters: list[tuple[str, bool]],
+    slot: LatestSnapshot[MotionRuntimeState],
+    status_slot: LatestSnapshot[StatusReport],
+    stop: Event,
+    parent_pid: int,
+) -> None:
     child_lifetime(parent_pid)
     import rclpy
     from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
@@ -32,21 +46,21 @@ def _publish(parameters, slot, status_slot, stop, parent_pid):
                 version, latest = row
             if latest is not None:
                 message = String()
-                message.data = latest
+                message.data = latest.model_dump_json()
                 publisher.publish(message)
             status_row = status_slot.take(status_version)
             if status_row is not None:
                 status_version, data = status_row
                 status = DiagnosticStatus()
-                status.name, status.hardware_id = "safety_gate", data["body"]
-                status.message = data["reason"]
+                status.name, status.hardware_id = "safety_gate", data.body
+                status.message = data.reason
                 status.level = (
                     DiagnosticStatus.OK
-                    if data["reason"] in {"hard_sweep_clear", "warning_overlap"}
+                    if data.reason in {"hard_sweep_clear", "warning_overlap"}
                     else DiagnosticStatus.WARN
                 )
                 status.values = [
-                    KeyValue(key=key, value=str(value)) for key, value in data["values"].items()
+                    KeyValue(key=key, value=str(value)) for key, value in data.values.items()
                 ]
                 message = DiagnosticArray()
                 message.header.stamp = node.get_clock().now().to_msg()
@@ -59,10 +73,10 @@ def _publish(parameters, slot, status_slot, stop, parent_pid):
 
 
 class RuntimeReports:
-    def __init__(self, node):
+    def __init__(self, node: "Node") -> None:
         context = mp.get_context("spawn")
-        self.slot = LatestSnapshot(context, 128 * 1024)
-        self.status_slot = LatestSnapshot(context, 32 * 1024)
+        self.slot: LatestSnapshot[MotionRuntimeState] = LatestSnapshot(context, 128 * 1024)
+        self.status_slot: LatestSnapshot[StatusReport] = LatestSnapshot(context, 32 * 1024)
         self.stop = context.Event()
         parameters = [("use_sim_time", bool(node.get_parameter("use_sim_time").value))]
         self.process = context.Process(
@@ -73,13 +87,13 @@ class RuntimeReports:
         self.process.start()
         self._closed = False
 
-    def publish(self, message):
-        self.slot.put(message.data)
+    def publish(self, runtime: MotionRuntimeState) -> None:
+        self.slot.put(runtime)
 
-    def status(self, value):
+    def status(self, value: StatusReport) -> None:
         self.status_slot.put(value)
 
-    def close(self):
+    def close(self) -> None:
         if self._closed:
             return
         self._closed = True

@@ -11,9 +11,12 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from pydantic import TypeAdapter
+
+from vehicle_core.operator_messages import DockerInspection, DockerMount
 from vehicle_manager.agent.pairing import read_credentials
 from vehicle_manager.platform_ports import DeploymentPorts
 
@@ -29,23 +32,27 @@ def private_directory(root: Path) -> None:
         raise ValueError("control directory must be private (chmod 700)")
 
 
-def container_directory(root: Path, mounts: list[dict[str, Any]]) -> Path:
+def container_directory(root: Path, mounts: object) -> Path:
+    decoded = TypeAdapter(list[DockerMount]).validate_python(mounts)
     candidates = []
-    for mount in mounts:
-        if mount.get("Type") != "bind":
+    for mount in decoded:
+        if mount.kind != "bind":
             continue
-        source = Path(mount["Source"])
+        if mount.source is None or mount.destination is None:
+            raise ValueError("invalid Docker bind mount")
+        source = Path(mount.source)
         if root.is_relative_to(source):
             candidates.append((len(source.parts), mount, root.relative_to(source)))
     if not candidates:
         raise ValueError("control directory needs an existing Docker bind mount")
     _, selected, suffix = max(candidates, key=lambda item: item[0])
-    if selected.get("RW") is not True:
+    if selected.writable is not True:
         raise ValueError("control directory bind mount must be writable")
-    return Path(selected["Destination"]) / suffix
+    assert selected.destination is not None
+    return Path(selected.destination) / suffix
 
 
-def inspect_container(name: str) -> dict[str, Any]:
+def inspect_container(name: str) -> DockerInspection:
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", name):
         raise ValueError("invalid container name")
     result = subprocess.run(
@@ -54,7 +61,7 @@ def inspect_container(name: str) -> dict[str, Any]:
     items = json.loads(result.stdout)
     if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
         raise ValueError("invalid Docker container inspection")
-    return items[0]
+    return DockerInspection.model_validate(items[0])
 
 
 def _path_text(path: Path) -> str:
@@ -205,8 +212,8 @@ def _runtime_root(profile: VehicleProfile) -> Path:
     assert profile.control_dir is not None
     if profile.container is None:
         return profile.control_dir
-    inspection = inspect_container(profile.container)
-    return container_directory(profile.control_dir, inspection["Mounts"])
+    inspection = DockerInspection.model_validate(inspect_container(profile.container))
+    return container_directory(profile.control_dir, inspection.mounts)
 
 
 def _validate_paths(profile: VehicleProfile, runtime_root: Path, *, max_path: int) -> None:

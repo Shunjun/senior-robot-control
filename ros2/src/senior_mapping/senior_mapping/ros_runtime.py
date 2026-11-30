@@ -7,34 +7,85 @@ IPC frame. Only the owner requests the next cut, so neither history nor tasks qu
 import asyncio
 import hashlib
 import json
-import math
 import os
 import signal
 import stat
 import tempfile
 import uuid
-from dataclasses import asdict
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Literal, overload
 
-from senior_perception.vision.raw_capture import capture_from_message
+from pydantic import TypeAdapter
+from senior_contracts.json_types import JsonObject, JsonValue
 
+from senior_mapping.backend_messages import (
+    BACKEND_REQUEST,
+    BackendCaptureRequest,
+    BackendGateFailure,
+    BackendGateReply,
+    BackendGateRequest,
+    BackendGridRequest,
+    BackendInstallRequest,
+    BackendNextRequest,
+    BackendPendingReply,
+    BackendReferenceRequest,
+    BackendReply,
+    BackendRequest,
+    BackendStartReply,
+    BackendStartRequest,
+    BackendStatusReply,
+    BackendStatusRequest,
+    BackendStopRequest,
+    BackendTransferReply,
+    TransferReceipt,
+)
+from senior_mapping.messages import (
+    GraphCapture,
+    GraphCut,
+    RasterCut,
+    graph_from_sdk,
+    observation_from_sdk,
+    sdk_bool,
+    sdk_field,
+    sdk_int,
+    sdk_method,
+    sdk_text,
+)
 from senior_mapping.navigation_bridge import NativeNavigationBridge
-from senior_mapping.references import decode_fixed_snapshot
+from senior_mapping.references import FixedSnapshot, decode_fixed_snapshot
 from senior_mapping.shared_scan import LatestScanSlot, decode_qualified_scan
 from vehicle_core.errors import DomainError, ErrorCode
+from vehicle_core.ipc_models import IpcFailure, IpcSuccess
 from vehicle_core.lifecycle_events import ResourceProcesses
 from vehicle_core.ros_wiring import TOPICS
+
+_SDK_BOOL = TypeAdapter(bool)
+_FRAMES = TypeAdapter(dict[str, str])
+
+if TYPE_CHECKING:
+    from rclpy.node import Node
+    from rclpy.timer import Timer
+    from senior_localization.live_mapping_reference import LiveMappingReference
+    from senior_perception.learning_client import LearningClient
+
+    from vehicle_core.config import DeviceProfile
 
 
 class RosMappingBackend:
     def __init__(
-        self, node: Any, *, stopped: Any, reference: Any = None, contract=None, prepare_live=None
+        self,
+        node: "Node",
+        *,
+        stopped: Callable[[], bool],
+        reference: "LiveMappingReference | None" = None,
+        contract: JsonObject | None = None,
+        prepare_live: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.node, self._stopped = node, stopped
         self._prepare_live = prepare_live
         # //Compatible: simulator startup contracts retain their original frame identities.
-        self._frames = dict(
+        self._frames = _FRAMES.validate_python(
             (contract or {}).get(
                 "mapping_frames",
                 {
@@ -49,7 +100,7 @@ class RosMappingBackend:
             for value in self._frames.values()
         ):
             raise ValueError("mapping startup requires explicit frame identities")
-        self._services: dict[str, tuple[Any, Any]] = {}
+        self._services: dict[str, object] = {}
         self._child: asyncio.subprocess.Process | None = None
         self._resources = ResourceProcesses("mapping")
         self._boot = ""
@@ -60,11 +111,13 @@ class RosMappingBackend:
         self._lock = asyncio.Lock()
         self._last_request_rejection: tuple[str, str, str, str] | None = None
         self._navigation = NativeNavigationBridge(node, reference, self._call)
-        self._scan_subscription = self._scan_timer = None
+        self._scan_subscription: object | None = None
+        self._scan_timer: Timer | None = None
         self._scan_accepting = False
-        self._qualified_gid = None
-        self._learning_client = None
-        self._scan_slot = None
+        self._qualified_gid: object = None
+        self._learning_client: LearningClient | None = None
+        self._scan_profile: DeviceProfile
+        self._scan_slot: LatestScanSlot | None = None
         self._host_boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         self._navigation.host_boot_id = self._host_boot_id
         if contract is not None:
@@ -90,55 +143,93 @@ class RosMappingBackend:
             ) from exc
 
         self._services = {
-            "grid": (
-                self.node.create_client(ReadMappingGrid, TOPICS.senior_slam_read_mapping_grid),
-                ReadMappingGrid,
-            ),
+            "grid": self.node.create_client(ReadMappingGrid, TOPICS.senior_slam_read_mapping_grid),
             # //Compatible: retained diagnostic service; no production freshness polling.
-            "pose": (
-                self.node.create_client(ReadMappingPose, TOPICS.senior_slam_read_mapping_pose),
-                ReadMappingPose,
-            ),
-            "graph": (self.node.create_client(ReadGraph, TOPICS.senior_slam_read_graph), ReadGraph),
-            "next": (
-                self.node.create_client(ReadGraphCommit, TOPICS.senior_slam_read_graph_commit),
-                ReadGraphCommit,
-            ),
-            "capture": (
-                self.node.create_client(CaptureGraph, TOPICS.senior_slam_capture_graph),
-                CaptureGraph,
-            ),
-            "gate": (
-                self.node.create_client(MappingGate, TOPICS.senior_slam_mapping_gate),
-                MappingGate,
-            ),
+            "pose": self.node.create_client(ReadMappingPose, TOPICS.senior_slam_read_mapping_pose),
+            "graph": self.node.create_client(ReadGraph, TOPICS.senior_slam_read_graph),
+            "next": self.node.create_client(ReadGraphCommit, TOPICS.senior_slam_read_graph_commit),
+            "capture": self.node.create_client(CaptureGraph, TOPICS.senior_slam_capture_graph),
+            "gate": self.node.create_client(MappingGate, TOPICS.senior_slam_mapping_gate),
         }
 
-    async def _call(self, method: str, **fields: Any) -> Any:
-        client, service = self._services[method]
+    @overload
+    async def _call(self, method: Literal["graph", "capture"]) -> object: ...
+    @overload
+    async def _call(self, method: Literal["pose"], *, boot_id: str) -> object: ...
+    @overload
+    async def _call(self, method: Literal["gate"], *, boot_id: str, accepting: bool) -> object: ...
+    @overload
+    async def _call(
+        self, method: Literal["grid", "next"], *, boot_id: str, graph_commit_sequence: int
+    ) -> object: ...
+
+    async def _call(
+        self,
+        method: Literal["graph", "capture", "pose", "gate", "grid", "next"],
+        *,
+        boot_id: str | None = None,
+        accepting: bool | None = None,
+        graph_commit_sequence: int | None = None,
+    ) -> object:
+        # Use the original generated IDL classes and explicit fields, never dynamic setattr.
+        from senior_interfaces.srv import (
+            CaptureGraph,
+            MappingGate,
+            ReadGraph,
+            ReadGraphCommit,
+            ReadMappingGrid,
+            ReadMappingPose,
+        )
+
+        request: object
+        if method == "gate":
+            assert boot_id is not None and accepting is not None
+            gate = MappingGate.Request()
+            gate.boot_id = boot_id
+            gate.accepting = accepting
+            request = gate
+        elif method == "grid":
+            assert boot_id is not None and graph_commit_sequence is not None
+            grid = ReadMappingGrid.Request()
+            grid.boot_id = boot_id
+            grid.graph_commit_sequence = graph_commit_sequence
+            request = grid
+        elif method == "next":
+            assert boot_id is not None and graph_commit_sequence is not None
+            next_cut = ReadGraphCommit.Request()
+            next_cut.boot_id = boot_id
+            next_cut.graph_commit_sequence = graph_commit_sequence
+            request = next_cut
+        elif method == "pose":
+            assert boot_id is not None
+            pose = ReadMappingPose.Request()
+            pose.boot_id = boot_id
+            request = pose
+        elif method == "capture":
+            request = CaptureGraph.Request()
+        else:
+            request = ReadGraph.Request()
+        client = self._services[method]
         deadline = asyncio.get_running_loop().time() + 10
-        while not client.service_is_ready():
+        while not _SDK_BOOL.validate_python(sdk_method(client, "service_is_ready"), strict=True):
             if self._child is None or self._child.returncode is not None:
                 raise DomainError(ErrorCode.UNAVAILABLE, "SLAM process is not running")
             if asyncio.get_running_loop().time() >= deadline:
                 raise DomainError(ErrorCode.TIMEOUT, "SLAM service did not start")
             await asyncio.sleep(0.02)
-        request = service.Request()
-        for name, value in fields.items():
-            setattr(request, name, value)
-        future = client.call_async(request)
+        future = sdk_method(client, "call_async", request)
         try:
-            while not future.done():
+            while not _SDK_BOOL.validate_python(sdk_method(future, "done"), strict=True):
                 if asyncio.get_running_loop().time() >= deadline:
                     raise DomainError(ErrorCode.TIMEOUT, "SLAM service timed out")
                 await asyncio.sleep(0.005)
-            response = future.result()
+            response = sdk_method(future, "result")
             if response is None:
                 raise DomainError(ErrorCode.UNAVAILABLE, "SLAM returned no response")
             return response
         finally:
-            if not future.done():
-                future.cancel()
+            if not _SDK_BOOL.validate_python(sdk_method(future, "done"), strict=True):
+                sdk_method(future, "cancel")
 
     def _log_request_rejection(self, method: str, error: Exception, code: ErrorCode) -> None:
         signature = method, type(error).__name__, code.value, str(error)
@@ -150,17 +241,17 @@ class RosMappingBackend:
             f"error_code={code.value} detail={signature[3]}"
         )
 
-    async def request(self, kind: str, **fields: Any) -> dict[str, Any]:
+    async def backend(self, request: BackendRequest) -> BackendReply:
         async with self._lock:
             method = "unknown"
             rejected = False
             try:
-                method = kind.removeprefix("map.backend.")
-                if method != "stop":
+                method = request.type.removeprefix("map.backend.")
+                if not isinstance(request, BackendStopRequest):
                     self._prepare_services()
-                if method == "status":
-                    return {"ok": True, "stopped": bool(self._stopped())}
-                if method == "start":
+                if isinstance(request, BackendStatusRequest):
+                    return BackendStatusReply(v=1, stopped=bool(self._stopped()))
+                if isinstance(request, BackendStartRequest):
                     if self._child is not None or not self._stopped():
                         raise DomainError(
                             ErrorCode.CONFLICT, "vehicle must stop before live handoff"
@@ -171,78 +262,108 @@ class RosMappingBackend:
                         except (RuntimeError, OSError) as exc:
                             self.node.get_logger().error(str(exc))
                             raise DomainError(ErrorCode.UNAVAILABLE, str(exc)) from exc
-                    return await self._start(fields)
-                if method == "stop":
+                    return await self._start(request)
+                if isinstance(request, BackendStopRequest):
                     await self._stop()
-                    return {"ok": True}
-                if fields.get("boot_id") != self._boot or not self._boot:
+                    return IpcSuccess(v=1)
+                if request.boot_id != self._boot or not self._boot:
                     raise DomainError(ErrorCode.CONFLICT, "SLAM boot changed")
-                if method == "gate":
+                if isinstance(request, BackendGateRequest):
                     response = await self._call(
-                        "gate", boot_id=self._boot, accepting=fields["accepting"]
+                        "gate", boot_id=self._boot, accepting=request.accepting
                     )
-                    if response.ok and fields["accepting"] and response.graph_commit_sequence == 0:
+                    if (
+                        sdk_bool(response, "ok")
+                        and request.accepting
+                        and sdk_int(response, "graph_commit_sequence") == 0
+                    ):
                         await self._wait_initial_commit()
-                    return {"ok": bool(response.ok), "sequence": response.graph_commit_sequence}
-                if method == "grid":
-                    if fields.get("purpose") not in ("diagnostic", "migrate_legacy"):
+                    return (
+                        BackendGateReply(v=1, sequence=sdk_int(response, "graph_commit_sequence"))
+                        if sdk_bool(response, "ok")
+                        else BackendGateFailure(
+                            v=1, sequence=sdk_int(response, "graph_commit_sequence")
+                        )
+                    )
+                if isinstance(request, BackendGridRequest):
+                    if request.purpose not in ("diagnostic", "migrate_legacy"):
                         raise DomainError(ErrorCode.CONFLICT, "raw raster is localization-only")
-                    if fields.get("purpose") == "migrate_legacy":
+                    if request.purpose == "migrate_legacy":
                         if getattr(self, "_legacy_raster_used", False):
                             raise DomainError(ErrorCode.CONFLICT, "legacy raster already consumed")
                         self._legacy_raster_used = True
-                    cut = await self._navigation.raster(fields["sequence"])
-                    return (
-                        {"ok": True, **cut} if cut.get("pending") else await self._transfer_cut(cut)
-                    )
-                if method == "reference":
-                    if fields.get("active") is False:
+                    cut = await self._navigation.raster(request.sequence)
+                    if isinstance(cut, BackendPendingReply):
+                        return cut
+                    return self._versioned_transfer(await self._transfer_cut(cut))
+                if isinstance(request, BackendReferenceRequest):
+                    if request.active is False:
                         self._navigation.withdraw()
                     else:
-                        self._navigation.authorize_reference(fields)
-                    return {"ok": True}
-                if method == "install_fixed":
-                    cut = await asyncio.to_thread(
-                        _read_fixed_transfer, fields["path"], fields["sha256"]
+                        self._navigation.authorize(request)
+                    return IpcSuccess(v=1)
+                if isinstance(request, BackendInstallRequest):
+                    fixed_cut = await asyncio.to_thread(
+                        _read_fixed_transfer, request.path, request.sha256
                     )
-                    if fields.get("acceptance_floor_steady_ns") != self._navigation._owner_floor_ns:
+                    if request.acceptance_floor_steady_ns != self._navigation._owner_floor_ns:
                         raise DomainError(ErrorCode.CONFLICT, "fixed reference floor changed")
-                    ack = self._navigation.install_fixed(cut, graph_cut=self._navigation._cut)
-                    if fields.get("coverage_reason") == "coverage_limit":
-                        self._navigation.authorize_reference(
-                            {**fields, "sequence": cut.watermark.graph_sequence}
+                    ack = self._navigation.install_fixed(fixed_cut, graph_cut=self._navigation._cut)
+                    if request.coverage_reason == "coverage_limit":
+                        self._navigation.authorize(
+                            BackendReferenceRequest(
+                                v=1,
+                                boot_id=request.boot_id,
+                                active=True,
+                                sequence=fixed_cut.watermark.graph_sequence,
+                                map_id=request.map_id,
+                                reference_revision=request.reference_revision,
+                                generation=request.generation,
+                                acceptance_floor_steady_ns=request.acceptance_floor_steady_ns,
+                                coverage_reason=request.coverage_reason,
+                            )
                         )
                     return ack
-                if method == "next":
+                if isinstance(request, BackendNextRequest):
                     response = await self._call(
-                        "next", boot_id=self._boot, graph_commit_sequence=fields["sequence"]
+                        "next", boot_id=self._boot, graph_commit_sequence=request.sequence
                     )
-                    if response.status == response.PENDING:
-                        return {"ok": True, "pending": True}
-                    if response.status != response.OK:
+                    if sdk_int(response, "status") == sdk_int(response, "PENDING"):
+                        return BackendPendingReply(v=1)
+                    if sdk_int(response, "status") != sdk_int(response, "OK"):
                         raise DomainError(ErrorCode.CONFLICT, "SLAM commit history is unavailable")
                     return await self._publish_cut(response)
-                if method == "capture":
+                if isinstance(request, BackendCaptureRequest):
                     response = await self._call("capture")
-                    if response.status != response.OK or response.boot_id != self._boot:
+                    if (
+                        sdk_int(response, "status") != sdk_int(response, "OK")
+                        or sdk_text(response, "boot_id") != self._boot
+                    ):
                         raise DomainError(
                             ErrorCode.OPERATION_UNKNOWN, "SLAM capture was not confirmed"
                         )
-                    cut = self._graph(response)
-                    cut.update(
-                        prefix=str(self._root / response.relative_prefix),
-                        pair_digest=response.pair_digest,
+                    graph = self._graph(response)
+                    if self._root is None:
+                        raise DomainError(ErrorCode.UNAVAILABLE, "capture root unavailable")
+                    capture_cut = GraphCapture(
+                        boot_id=graph.boot_id,
+                        sequence=graph.sequence,
+                        odom_frame=graph.odom_frame,
+                        map_frame=graph.map_frame,
+                        anchors=graph.anchors,
+                        prefix=str(self._root / sdk_text(response, "relative_prefix")),
+                        pair_digest=sdk_text(response, "pair_digest"),
                     )
-                    return await self._transfer_cut(cut)
+                    return self._versioned_transfer(await self._transfer_cut(capture_cut))
                 raise DomainError(ErrorCode.VALIDATION, "unknown mapping backend request")
             except DomainError as exc:
                 rejected = True
                 self._log_request_rejection(method, exc, exc.code)
-                return {"ok": False, "error": exc.code.value}
+                return IpcFailure(v=1, error=exc.code.value)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 rejected = True
                 self._log_request_rejection(method, exc, ErrorCode.VALIDATION)
-                return {"ok": False, "error": ErrorCode.VALIDATION.value}
+                return IpcFailure(v=1, error=ErrorCode.VALIDATION.value)
             finally:
                 if not rejected:
                     self._last_request_rejection = None
@@ -263,33 +384,40 @@ class RosMappingBackend:
             except asyncio.TimeoutError:
                 break
             if (
-                graph.boot_id != self._boot
-                or graph.odom_frame != self._frames["odom_frame"]
-                or graph.map_frame != "map"
+                sdk_text(graph, "boot_id") != self._boot
+                or sdk_text(graph, "odom_frame") != self._frames["odom_frame"]
+                or sdk_text(graph, "map_frame") != "map"
             ):
                 raise DomainError(ErrorCode.CONFLICT, "SLAM boot changed")
             if loop.time() >= deadline:
                 break
             if (
-                graph.status == graph.OK
-                and graph.graph_commit_watermark_valid
-                and graph.graph_commit_sequence > 0
-                and graph.last_committed_scan_valid
+                sdk_int(graph, "status") == sdk_int(graph, "OK")
+                and sdk_bool(graph, "graph_commit_watermark_valid")
+                and sdk_int(graph, "graph_commit_sequence") > 0
+                and sdk_bool(graph, "last_committed_scan_valid")
             ):
                 return
             await asyncio.sleep(min(0.02, max(0.0, deadline - loop.time())))
         raise DomainError(ErrorCode.UNAVAILABLE, "SLAM input did not become ready")
 
-    async def _start(self, fields: dict[str, Any]) -> dict[str, Any]:
+    async def _start(self, request: BackendStartRequest) -> BackendStartReply:
         from ament_index_python.packages import get_package_prefix, get_package_share_directory
 
         if self._child is not None:
             raise DomainError(ErrorCode.CONFLICT, "old SLAM must exit before starting another")
         if not self._stopped():
             raise DomainError(ErrorCode.CONFLICT, "vehicle must stop before changing maps")
-        if any(key in fields and fields[key] != value for key, value in self._frames.items()):
+        if any(
+            value is not None and value != self._frames[key]
+            for key, value in (
+                ("odom_frame", request.odom_frame),
+                ("base_frame", request.base_frame),
+                ("lidar_frame", request.lidar_frame),
+            )
+        ):
             raise DomainError(ErrorCode.CONFLICT, "mapping startup frame identity changed")
-        root = Path(fields["capture_root"])
+        root = Path(request.capture_root)
         if not root.is_absolute() or root.is_symlink() or root.resolve() != root:
             raise DomainError(ErrorCode.VALIDATION, "capture root must be canonical")
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -311,11 +439,11 @@ class RosMappingBackend:
             **self._frames,
             "use_sim_time": bool(self.node.get_parameter("use_sim_time").value),
         }
-        if fields.get("prefix"):
+        if request.prefix:
             parameters.update(
-                production_graph_prefix=fields["prefix"],
-                production_graph_digest=fields["pair_digest"],
-                production_seed=fields.get("seed", [0.0, 0.0, 0.0]),
+                production_graph_prefix=request.prefix,
+                production_graph_digest=request.pair_digest,
+                production_seed=request.seed,
             )
         args = [
             str(executable),
@@ -341,34 +469,35 @@ class RosMappingBackend:
             self._input_deadline = deadline
             while True:
                 graph = await self._call("graph")
-                if graph.graph_commit_watermark_valid:
+                if sdk_bool(graph, "graph_commit_watermark_valid"):
                     break
                 if asyncio.get_running_loop().time() >= deadline:
                     raise DomainError(ErrorCode.UNAVAILABLE, "SLAM input did not become ready")
                 await asyncio.sleep(0.02)
             if (
-                graph.boot_id != expected_boot
-                or graph.boot_id == self._boot
-                or graph.odom_frame != self._frames["odom_frame"]
-                or graph.map_frame != "map"
-                or not graph.graph_commit_watermark_valid
+                sdk_text(graph, "boot_id") != expected_boot
+                or sdk_text(graph, "boot_id") == self._boot
+                or sdk_text(graph, "odom_frame") != self._frames["odom_frame"]
+                or sdk_text(graph, "map_frame") != "map"
+                or not sdk_bool(graph, "graph_commit_watermark_valid")
             ):
                 raise DomainError(ErrorCode.CONFLICT, "SLAM did not start a fresh owned graph")
-            self._boot = graph.boot_id
-            self._navigation.begin(self._boot, graph.odom_frame)
+            self._boot = sdk_text(graph, "boot_id")
+            self._navigation.begin(self._boot, sdk_text(graph, "odom_frame"))
             self._start_scan_channel()
-            return {
-                "ok": True,
-                "boot_id": self._boot,
-                "odom_frame": graph.odom_frame,
-                "lidar_frame": self._frames["lidar_frame"],
-                "map_frame": graph.map_frame,
-                "loaded": await self._transfer_cut(self._graph(graph)),
-                "qualified_scan_path": str(self._scan_slot.path),
-                "qualified_scan_nonce": self._scan_slot.nonce,
-                "qualified_scan_schema": 1,
-                "host_boot_id": self._host_boot_id,
-            }
+            assert self._scan_slot is not None
+            return BackendStartReply(
+                v=1,
+                boot_id=self._boot,
+                odom_frame=sdk_text(graph, "odom_frame"),
+                lidar_frame=self._frames["lidar_frame"],
+                map_frame=sdk_text(graph, "map_frame"),
+                loaded=await self._transfer_cut(self._graph(graph)),
+                qualified_scan_path=str(self._scan_slot.path),
+                qualified_scan_nonce=self._scan_slot.nonce,
+                qualified_scan_schema=1,
+                host_boot_id=self._host_boot_id,
+            )
         except BaseException:
             await self._stop()
             raise
@@ -419,19 +548,24 @@ class RosMappingBackend:
         self._scan_accepting = True
         self._scan_timer = self.node.create_timer(0.05, self._poll_scan_channel)
 
-    def _on_qualified_scan(self, message: Any, info: Any) -> None:
-        if not self._scan_accepting or message.backend_boot != self._boot:
+    def _on_qualified_scan(self, message: object, info: object) -> None:
+        if not self._scan_accepting or sdk_text(message, "backend_boot") != self._boot:
             return
         # The native receiving entry already checked configured writer/type/namespace.
         if not isinstance(info, dict) or info.get("native_receipt_authenticated") is not True:
             return
-        self._qualified_gid = info.get("publisher_gid")  # Diagnostic only.
-        if message.status != message.QUALIFIED:
+        metadata: Mapping[str, object] = info
+        self._qualified_gid = metadata.get("publisher_gid")  # Diagnostic only.
+        if sdk_int(message, "status") != sdk_int(message, "QUALIFIED"):
             self._navigation.invalidate_current(
-                message.reason or "native_invalid", retired=message.reason == "ingress_failed"
+                sdk_text(message, "reason") or "native_invalid",
+                retired=sdk_text(message, "reason") == "ingress_failed",
             )
             return
-        if message.scan.capture.frame_id != self._frames["lidar_frame"]:
+        if (
+            sdk_text(sdk_field(sdk_field(message, "scan"), "capture"), "frame_id")
+            != self._frames["lidar_frame"]
+        ):
             self._navigation.invalidate_current("scan_frame_changed")
             return
         try:
@@ -439,7 +573,7 @@ class RosMappingBackend:
             scan = decode_qualified_scan(
                 message, self._scan_profile, learning_view=view, host_boot_id=self._host_boot_id
             )
-            self._navigation.observe_scan(scan, message.scan.capture)
+            self._navigation.observe_scan(scan, sdk_field(sdk_field(message, "scan"), "capture"))
         except ValueError:
             self._navigation.invalidate_current("scan_decode_invalid")
 
@@ -488,51 +622,33 @@ class RosMappingBackend:
         self._input_deadline = None
 
     @staticmethod
-    def _graph(response: Any) -> dict[str, Any]:
-        return {
-            "boot_id": response.boot_id,
-            "sequence": response.graph_commit_sequence,
-            "odom_frame": response.odom_frame,
-            "map_frame": response.map_frame,
-            "anchors": [{"id": f.id, "x": f.x, "y": f.y, "yaw": f.yaw} for f in response.keyframes],
-        }
+    def _graph(response: object) -> GraphCut:
+        return graph_from_sdk(response)
 
-    async def _publish_cut(self, response: Any) -> dict[str, Any]:
-        scan = response.scan
+    async def _publish_cut(self, response: object) -> BackendTransferReply:
+        # Retain the old unavailable error for an unverified scan geometry.
+        from senior_mapping.messages import sdk_int
+
+        if sdk_int(response, "raw_ray_angle_sign") not in (-1, 1):
+            raise DomainError(ErrorCode.UNAVAILABLE, "SLAM scan geometry is unavailable")
+        cut = observation_from_sdk(response)
         if (
-            response.boot_id != self._boot
-            or response.odom_frame != self._frames["odom_frame"]
-            or response.map_frame != "map"
-            or scan.capture.frame_id != self._frames["lidar_frame"]
+            cut.boot_id != self._boot
+            or cut.odom_frame != self._frames["odom_frame"]
+            or cut.map_frame != "map"
+            or cut.capture.frame_id != self._frames["lidar_frame"]
         ):
             raise DomainError(ErrorCode.CONFLICT, "SLAM observation frame identity changed")
-        if response.raw_ray_angle_sign not in (-1, 1):
-            raise DomainError(ErrorCode.UNAVAILABLE, "SLAM scan geometry is unavailable")
-        cut = self._graph(response)
-        cut.update(
-            keyframe_id=response.committed_keyframe_id,
-            capture=asdict(capture_from_message(scan.capture)),
-            stamp=response.sample_stamp.sec + response.sample_stamp.nanosec * 1e-9,
-            sensor=[
-                response.corrected_sensor_x,
-                response.corrected_sensor_y,
-                response.corrected_sensor_yaw,
-            ],
-            angle_min=scan.angle_min * response.raw_ray_angle_sign,
-            angle_increment=scan.angle_increment * response.raw_ray_angle_sign,
-            odom=[response.original_odom_x, response.original_odom_y, response.original_odom_yaw],
-            range_min=scan.range_min,
-            range_max=scan.range_max,
-            ranges=[float(v) if math.isfinite(v) else None for v in scan.ranges],
-        )
-        self._navigation.observe_cut(cut)
-        return await self._transfer_cut(cut)
+        self._navigation.observe(cut)
+        return self._versioned_transfer(await self._transfer_cut(cut))
 
-    async def _transfer_cut(self, cut: dict[str, Any]) -> dict[str, Any]:
+    async def _transfer_cut(self, cut: GraphCut | RasterCut) -> TransferReceipt:
         path = Path(self._transfer.name) / "cut.json"
 
         def write() -> str:
-            payload = json.dumps(cut, allow_nan=False, separators=(",", ":")).encode()
+            payload = json.dumps(
+                cut.model_dump(mode="json"), allow_nan=False, separators=(",", ":")
+            ).encode()
             if len(payload) > 8 * 1024 * 1024:
                 raise DomainError(ErrorCode.UNAVAILABLE, "mapping cut exceeds transfer budget")
             path.write_bytes(payload)
@@ -540,18 +656,27 @@ class RosMappingBackend:
             return hashlib.sha256(payload).hexdigest()
 
         digest = await asyncio.to_thread(write)
-        return {"ok": True, "path": str(path), "sha256": digest}
+        return TransferReceipt(path=str(path), sha256=digest)
+
+    @staticmethod
+    def _versioned_transfer(receipt: TransferReceipt) -> BackendTransferReply:
+        return BackendTransferReply(v=1, path=receipt.path, sha256=receipt.sha256)
+
+    async def request(self, kind: str, **fields: JsonValue) -> dict[str, object]:
+        # //Compatible: older test/external adapters enter through the same request decoder.
+        request = BACKEND_REQUEST.validate_python({"v": 1, "type": kind, **fields}, extra="ignore")
+        return (await self.backend(request)).model_dump(mode="json", exclude={"v"})
 
     async def close(self) -> None:
         await self._stop()
         self._transfer.cleanup()
         self._navigation.close()
-        for client, _ in self._services.values():
-            self.node.destroy_client(client)
+        for client in self._services.values():
+            sdk_method(self.node, "destroy_client", client)
 
 
-def _read_fixed_transfer(path: str, digest: str):
-    path = Path(path)
+def _read_fixed_transfer(path_text: str, digest: str) -> FixedSnapshot:
+    path = Path(path_text)
     if not path.is_absolute() or ".." in path.parts:
         raise DomainError(ErrorCode.VALIDATION, "fixed transfer path must be canonical")
     directory_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)

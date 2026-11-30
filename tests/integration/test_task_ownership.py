@@ -23,6 +23,89 @@ from vehicle_manager.tasks.runtime import TaskRuntime
 from vehicle_core.values import Pose2D
 
 
+async def test_task5_real_owner_plan_mismatch_preserves_navigation_failure():
+    from senior_navigation.navigation_adapter import NavigationAdapter, RouteService
+    from senior_robot.agent_adapter import AdapterCore
+    from vehicle_manager.agent.local_clients import LocalClient
+
+    from vehicle_core.navigation_messages import NavigationFailure, NavigationStartRequest
+    from vehicle_core.route_plan import RoutePlan
+
+    class Goals:
+        async def start(self, goal):
+            return "goal"
+
+        async def result(self, identity):
+            await asyncio.Future()
+
+        async def cancel(self, identity):
+            raise AssertionError("no downstream cancel is needed to reject a changed replay")
+
+    routes = RouteService(NavigationAdapter(Goals()), qualified=lambda *_: True)
+    core = AdapterCore(
+        robot_id="robot",
+        submit=lambda *_: None,
+        disconnect=lambda _: None,
+        request_exit=lambda: None,
+        routes=routes,
+    )
+
+    class Direct:
+        async def exchange(self, request):
+            return await core.handle(request.model_dump(mode="json"))
+
+        async def notify(self, request):
+            await core.handle(request.model_dump(mode="json"))
+
+        async def close(self):
+            pass
+
+    client = LocalClient(Direct())
+    original = RoutePlan(
+        execution_id="run",
+        map_id="map",
+        reference_revision=1,
+        task_epoch=3,
+        effect_id="effect",
+        action_ids=["a"],
+        map_generation="generation",
+        poses=[[0.0, 0.0, 0.0]],
+    )
+    changed = RoutePlan(
+        execution_id="run",
+        map_id="map",
+        reference_revision=1,
+        task_epoch=3,
+        effect_id="effect",
+        action_ids=["a"],
+        map_generation="generation",
+        poses=[[1.0, 0.0, 0.0]],
+    )
+    first = await client.navigation_start(
+        NavigationStartRequest(v=1, execution_id="run", plan=original, effect_sequence=1)
+    )
+    assert first.ok
+    reply = await client.navigation_start(
+        NavigationStartRequest(v=1, execution_id="run", plan=changed, effect_sequence=1)
+    )
+    assert isinstance(reply, NavigationFailure)
+    assert reply.model_dump(mode="json") == {
+        "v": 1,
+        "ok": False,
+        "execution_id": "run",
+        "task_epoch": 3,
+        "effect_id": "effect",
+        "lifecycle_version": 2,
+        "accepted": False,
+        "map_generation": "generation",
+    }
+    assert routes._current is not None and routes._current.plan == original
+    task = routes._current.task
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 class Navigation:
     def __init__(self) -> None:
         self.effects: list[Effect] = []

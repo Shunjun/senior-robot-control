@@ -12,10 +12,17 @@ from senior_contracts.wire import ManualIntentEnvelope, RecoveryEnvelope, Simple
 from senior_motion_control.arbiter import Arbiter, CommandResult, FinalCommandFence
 from senior_motion_control.contracts import ManualIntent
 from senior_motion_control.manual_authority import ManualAuthorityError, ManualAuthorityState
-from senior_motion_control.manual_control import ManualIngress
+from senior_motion_control.manual_control import LearningAdmission, ManualIngress
 from vehicle_manager.settings.models import DrivingSettings, simulation_settings_profile
 
+from vehicle_core.control_messages import (
+    LearningRequest,
+    ManualIntentRequest,
+    ManualReply,
+    ManualRequest,
+)
 from vehicle_core.errors import ErrorCode
+from vehicle_core.ipc_models import IpcFailure
 from vehicle_core.values import Velocity
 
 
@@ -29,6 +36,7 @@ def command_class():
         else Path(path).read_text()
     )
     methods = {
+        "manual",
         "manual_request",
         "submit",
         "_close_manual",
@@ -56,6 +64,12 @@ def command_class():
         "replace": replace,
         "FinalCommand": SimpleNamespace,
         "ManualIntent": ManualIntent,
+        "ManualRequest": ManualRequest,
+        "ManualIntentRequest": ManualIntentRequest,
+        "LearningRequest": LearningRequest,
+        "ManualReply": ManualReply,
+        "LearningAdmission": LearningAdmission,
+        "IpcFailure": IpcFailure,
         "ManualAuthorityError": ManualAuthorityError,
         "ManualAuthorityState": ManualAuthorityState,
         "ManualIntentEnvelope": ManualIntentEnvelope,

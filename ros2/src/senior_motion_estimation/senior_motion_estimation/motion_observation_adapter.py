@@ -8,7 +8,7 @@ import json
 import math
 import time
 from collections import deque
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
@@ -22,6 +22,12 @@ from senior_motion_estimation.observations import (
     Frame,
     Source,
     SourceStatus,
+)
+from senior_motion_estimation.reference_messages import (
+    ReferencePose,
+    ReferenceSnapshot,
+    ReferenceSource,
+    SourceEpoch,
 )
 from senior_motion_estimation.sample_types import (
     DeltaObservation,
@@ -120,9 +126,9 @@ class NativeObservations:
         self.boot_id = uuid4().hex
         self._sequences = {source: 0 for source in Source}
         self._sequence = 0
-        self._window: tuple[float, float] | None = None
-        self._window_axis = None
-        self.poses: deque[dict[str, Any]] = deque(maxlen=64)
+        self._window: tuple[int, int] | None = None
+        self._window_axis: int | None = None
+        self.poses: deque[ReferencePose] = deque(maxlen=64)
 
     def invalidate_source(self, source: Source) -> None:
         if self.source_invalidated is not None:
@@ -153,10 +159,10 @@ class NativeObservations:
         except ValueError:
             generation, source_boot = 1, producer_epoch
         return json.dumps(
-            {
-                "boot_id": json.dumps([self.boot_id, receiver_boot, source_boot]),
-                "generation": generation,
-            }
+            SourceEpoch(
+                boot_id=json.dumps([self.boot_id, receiver_boot, source_boot]),
+                generation=generation,
+            ).model_dump(mode="json")
         )
 
     def ingest(
@@ -234,18 +240,16 @@ class NativeObservations:
                 and abs(q.z * q.z + q.w * q.w - 1) < 1e-6
             ):
                 self.poses.append(
-                    {
-                        "time": asdict(timing),
-                        "sequence": sample.sequence,
-                        "received_ros": self.receipt_ros
-                        if self.receipt_ros is not None
-                        else now_ros,
-                        "received_steady": received,
-                        "epoch": epoch,
-                        "x": float(p.x),
-                        "y": float(p.y),
-                        "yaw": math.atan2(2 * q.w * q.z, 1 - 2 * q.z * q.z),
-                    }
+                    ReferencePose(
+                        time=timing,
+                        sequence=sample.sequence,
+                        received_ros=self.receipt_ros if self.receipt_ros is not None else now_ros,
+                        received_steady=received,
+                        epoch=epoch,
+                        x=float(p.x),
+                        y=float(p.y),
+                        yaw=math.atan2(2 * q.w * q.z, 1 - 2 * q.z * q.z),
+                    )
                 )
         return accepted
 
@@ -364,7 +368,7 @@ class NativeObservations:
             sample, now_ros, received if now_steady is None else now_steady, origins=origins
         )
 
-    def snapshot(self, now_ros: float, now_steady: float) -> dict[str, Any]:
+    def snapshot(self, now_ros: float, now_steady: float) -> ReferenceSnapshot:
         assert self.owner is not None and self.resolver is not None and self.fusion is not None
         snapshot = self.owner.snapshot(
             after_cursor=self.resolver.cursor, now_ros=now_ros, now_steady=now_steady
@@ -374,50 +378,40 @@ class NativeObservations:
         chosen = views.get(Source.LASER) or next(iter(views.values()), None)
         axis = physical_support(chosen.observation.original).end_ns if chosen else None
         b = axis if axis is not None else round(now_ros * 1e9)
-        compatible_window = (
+        if (
             self._window is not None
             and self._window_axis is not None
             and axis is not None
             and axis >= self._window_axis
-        )
-        a, b = self._window if compatible_window else (max(0, b - 100_000_000), b)
+        ):
+            a, b = self._window
+        else:
+            a = max(0, b - 100_000_000)
         result = self.fusion.update(self.resolver.resolve(a, b, snapshot), snapshot, self.resolver)
         self._sequence += 1
-        return {
-            "schema": 1,
-            "boot_id": self.boot_id,
-            "sequence": self._sequence,
-            "sampled_steady": now_steady,
-            "sampled_ros": now_ros,
-            "reference": asdict(result),
-            "poses": list(self.poses),
-            "sources": [
-                {
-                    "source": source.value,
-                    "ready": view.ready,
-                    "sample": asdict(view.observation.original),
-                    "valid_until_steady": view.observation.valid_until_steady,
-                }
+        return ReferenceSnapshot(
+            schema_version=1,
+            boot_id=self.boot_id,
+            sequence=self._sequence,
+            sampled_steady=now_steady,
+            sampled_ros=now_ros,
+            reference=result,
+            poses=list(self.poses),
+            sources=[
+                ReferenceSource(
+                    source=source.value,
+                    ready=view.ready,
+                    sample=view.observation.original,
+                    valid_until_steady=view.observation.valid_until_steady,
+                )
                 for source, view in snapshot.sources
             ],
-        }
+        )
 
 
-def strict_reference_json(value: dict[str, Any]) -> str:
-    """Undefined statistical values remain null; never turn them into zero."""
-
-    def clean(obj: Any) -> Any:
-        if is_dataclass(obj) and not isinstance(obj, type):
-            return clean(asdict(obj))
-        if isinstance(obj, float) and not math.isfinite(obj):
-            return None
-        if isinstance(obj, dict):
-            return {k: clean(v) for k, v in obj.items()}
-        if isinstance(obj, (tuple, list)):
-            return [clean(v) for v in obj]
-        return obj
-
-    return json.dumps(clean(value), allow_nan=False, separators=(",", ":"))
+def strict_reference_json(value: ReferenceSnapshot) -> str:
+    """Keep the original null encoding of undefined statistics."""
+    return value.model_dump_json(by_alias=True)
 
 
 class NativeObservationRosBridge:
@@ -826,7 +820,7 @@ class NativeObservationRosBridge:
         value = self.core.snapshot(self.node.get_clock().now().nanoseconds / 1e9, time.monotonic())
         # The same serial owner publishes a newly usable laser window without
         # waiting for the maintenance timer. Recovery/degradation stays periodic.
-        if laser_update and value["reference"]["mode"] not in {
+        if laser_update and value.reference.mode not in {
             SourceMode.LASER_REFERENCE,
             SourceMode.FUSED_REFERENCE,
         }:

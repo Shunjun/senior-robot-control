@@ -5,7 +5,11 @@ import json
 import math
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
-from typing import Any
+
+from pydantic import TypeAdapter, ValidationError
+from senior_contracts.json_types import JsonValue
+from senior_contracts.mapping import MapRefPayload
+from senior_contracts.workspace import MapOrigin
 
 from senior_mapping.evidence import (
     FIXED_PIXELS,
@@ -15,6 +19,15 @@ from senior_mapping.evidence import (
     fixed_uint,
 )
 from senior_mapping.references import GridExtent
+from vehicle_core.ipc_models import IpcFailure
+from vehicle_core.map_messages import (
+    ActiveMapRequest,
+    ManifestRequest,
+    TileRequest,
+    VersionedActiveMapReply,
+    VersionedManifestReply,
+    VersionedTileReply,
+)
 from vehicle_core.values import MapRef, Pose2D
 
 # //Compatible: all map consumers share the same original limit values.
@@ -103,42 +116,69 @@ class WorkspaceMap:
     def __init__(self, active_grid: Callable[[], WorkspaceGrid | None]) -> None:
         self._active_grid = active_grid
 
-    def read(self, kind: str, fields: Mapping[str, Any]) -> dict[str, Any]:
+    def active(self, request: ActiveMapRequest) -> VersionedActiveMapReply | IpcFailure:
+        return self._active()
+
+    def _active(self) -> VersionedActiveMapReply | IpcFailure:
         grid = self._active_grid()
         if grid is None:
-            return {"ok": False, "error": "unavailable"}
-        if kind == "map.active":
-            return {"ok": True, "map_ref": asdict(grid.map_ref), "grid_id": grid.grid_id}
+            return IpcFailure(v=1, error="unavailable")
+        return VersionedActiveMapReply(
+            v=1,
+            map_ref=MapRefPayload(
+                map_id=grid.map_ref.map_id, reference_revision=grid.map_ref.reference_revision
+            ),
+            grid_id=grid.grid_id,
+        )
+
+    def manifest(self, request: ManifestRequest) -> VersionedManifestReply | IpcFailure:
+        return self._manifest(request)
+
+    def _manifest(self, request: ManifestRequest) -> VersionedManifestReply | IpcFailure:
+        grid = self._active_grid()
+        if grid is None:
+            return IpcFailure(v=1, error="unavailable")
         if (
-            fields.get("map_id") != grid.map_ref.map_id
-            or type(fields.get("reference_revision")) is not int
-            or fields["reference_revision"] != grid.map_ref.reference_revision
+            request.map_id != grid.map_ref.map_id
+            or request.reference_revision != grid.map_ref.reference_revision
         ):
-            return {"ok": False, "error": "conflict"}
-        identity = {"ok": True, "map_ref": asdict(grid.map_ref), "grid_id": grid.grid_id}
-        if kind == "map.manifest":
-            return {
-                **identity,
-                "width": grid.width,
-                "height": grid.height,
-                "resolution": grid.resolution,
-                "origin": asdict(grid.origin),
-                "tile_size": TILE_SIZE,
-                **({"display_only": True} if grid.display_only else {}),
-                **({"waypoint_writes": True} if grid.waypoint_writes else {}),
-            }
-        if kind != "map.tile":
-            return {"ok": False, "error": "validation"}
-        if fields.get("grid_id") != grid.grid_id:
-            return {"ok": False, "error": "conflict"}
-        tx, ty = fields.get("tile_x"), fields.get("tile_y")
+            return IpcFailure(v=1, error="conflict")
+        return VersionedManifestReply(
+            v=1,
+            map_ref=MapRefPayload(
+                map_id=grid.map_ref.map_id, reference_revision=grid.map_ref.reference_revision
+            ),
+            grid_id=grid.grid_id,
+            width=grid.width,
+            height=grid.height,
+            resolution=grid.resolution,
+            origin=MapOrigin(x=grid.origin.x, y=grid.origin.y, yaw=grid.origin.yaw),
+            tile_size=32,
+            display_only=grid.display_only,
+            waypoint_writes=grid.waypoint_writes,
+        )
+
+    def tile(self, request: TileRequest) -> VersionedTileReply | IpcFailure:
+        return self._tile(request)
+
+    def _tile(self, request: TileRequest) -> VersionedTileReply | IpcFailure:
+        grid = self._active_grid()
+        if grid is None:
+            return IpcFailure(v=1, error="unavailable")
+        if (
+            request.map_id != grid.map_ref.map_id
+            or request.reference_revision != grid.map_ref.reference_revision
+            or request.grid_id != grid.grid_id
+        ):
+            return IpcFailure(v=1, error="conflict")
+        tx, ty = request.tile_x, request.tile_y
         if (
             type(tx) is not int
             or type(ty) is not int
             or not 0 <= tx < (grid.width + TILE_SIZE - 1) // TILE_SIZE
             or not 0 <= ty < (grid.height + TILE_SIZE - 1) // TILE_SIZE
         ):
-            return {"ok": False, "error": "validation"}
+            return IpcFailure(v=1, error="validation")
         x, y = tx * TILE_SIZE, ty * TILE_SIZE
         width, height = min(TILE_SIZE, grid.width - x), min(TILE_SIZE, grid.height - y)
         cells = [
@@ -146,14 +186,49 @@ class WorkspaceMap:
             for row in range(y, y + height)
             for cell in grid.cells[row * grid.width + x : row * grid.width + x + width]
         ]
-        return {
-            **identity,
-            "tile_x": tx,
-            "tile_y": ty,
-            "width": width,
-            "height": height,
-            "cells": cells,
-        }
+        return VersionedTileReply(
+            v=1,
+            map_ref=MapRefPayload(
+                map_id=grid.map_ref.map_id, reference_revision=grid.map_ref.reference_revision
+            ),
+            grid_id=grid.grid_id,
+            tile_x=tx,
+            tile_y=ty,
+            width=width,
+            height=height,
+            cells=cells,
+        )
+
+    def read(self, kind: str, fields: Mapping[str, JsonValue]) -> dict[str, object]:
+        # //Compatible: old direct JSON readers keep their unversioned business result.
+        # Production uses active/manifest/tile and always gets an explicit versioned DTO.
+        grid = self._active_grid()
+        if grid is None:
+            return IpcFailure(v=1, error="unavailable").model_dump(exclude={"v"})
+        if kind == "map.active":
+            return self._active().model_dump(mode="json", exclude={"v"})
+        if (
+            fields.get("map_id") != grid.map_ref.map_id
+            or type(fields.get("reference_revision")) is not int
+            or fields.get("reference_revision") != grid.map_ref.reference_revision
+        ):
+            return IpcFailure(v=1, error="conflict").model_dump(exclude={"v"})
+        if kind not in {"map.manifest", "map.tile"}:
+            return IpcFailure(v=1, error="validation").model_dump(exclude={"v"})
+        if kind == "map.tile" and fields.get("grid_id") != grid.grid_id:
+            return IpcFailure(v=1, error="conflict").model_dump(exclude={"v"})
+        model = ManifestRequest if kind == "map.manifest" else TileRequest
+        raw = {key: value for key, value in fields.items() if key in model.model_fields}
+        try:
+            request = TypeAdapter(ManifestRequest | TileRequest).validate_python(
+                {**raw, "v": 1, "type": kind}
+            )
+        except ValidationError:
+            return IpcFailure(v=1, error="validation").model_dump(exclude={"v"})
+        reply = (
+            self._manifest(request) if isinstance(request, ManifestRequest) else self._tile(request)
+        )
+        return reply.model_dump(mode="json", exclude={"v"})
 
 
 # C3 projection and incremental cache. The authoritative members remain in store.

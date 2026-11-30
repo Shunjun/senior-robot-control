@@ -8,30 +8,37 @@ import json
 import math
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
+from senior_contracts.snapshot import RobotPosePayload
+from senior_mapping.workspace import WorkspaceGrid
 from senior_sensor_ingress.native_receipt import with_dds_info
 
 from senior_localization.navigation_reference import load_navigation_reference
+from vehicle_core.ipc_models import IpcFailure
 from vehicle_core.sample_time import SampleTime
 from vehicle_core.sensor_policy import default_policy
 from vehicle_core.source_order import SourceOrder
-from vehicle_core.values import Pose2D
+from vehicle_core.state_messages import PoseReply, StateReply
+from vehicle_core.values import MapRef, Pose2D
+
+if TYPE_CHECKING:
+    from senior_motion_control.command_node import CommandNode
 
 
 class HardwareReference:
-    def __init__(self, node: Any, path: Path):
+    def __init__(self, node: "CommandNode", path: Path) -> None:
         from geometry_msgs.msg import PoseWithCovarianceStamped
         from nav_msgs.msg import OccupancyGrid
 
         self._node = node
         self.config = load_navigation_reference(path)
-        self._grid = self.config.grid()
+        self._grid: WorkspaceGrid = self.config.grid()
         self._map_gid = None
         self._pose_gid = None
-        self._pose = None
+        self._pose: Pose2D | None = None
         self._pose_at = float("-inf")
-        self._pose_time = None
+        self._pose_time: SampleTime | None = None
         self._pose_identity = None
         self._pose_stamp_ns = -1
         self._pose_sequence = 0
@@ -242,7 +249,7 @@ class HardwareReference:
             and math.isclose(math.atan2(2 * q.w * q.z, 1 - 2 * q.z * q.z), yaw, abs_tol=1e-6)
         )
 
-    def grid(self):
+    def grid(self) -> WorkspaceGrid | None:
         return (
             self._grid
             if (
@@ -330,7 +337,7 @@ class HardwareReference:
         self._pose_map_serial = self._map_serial
         self._diagnose("pose_callback", "accepted", msg=msg, info=info, sample=sample)
 
-    def pose(self):
+    def pose(self) -> Pose2D | None:
         reason = None
         if self.grid() is None:
             reason = "map"
@@ -359,50 +366,52 @@ class HardwareReference:
         )
         return self._pose
 
-    def qualified(self, ref, generation):
+    def qualified(self, ref: MapRef, generation: str) -> bool:
         return (
             ref == self._grid.map_ref
             and generation == self._grid.grid_id
             and self.pose() is not None
         )
 
-    def state(self, mode, execution_status="idle", *, navigation_ready=False):
+    def state(
+        self, mode: str, execution_status: str = "idle", *, navigation_ready: bool = False
+    ) -> StateReply:
         pose, grid = self.pose(), self.grid()
-        return {
-            "v": 1,
-            "ok": True,
-            "sampled_at": time.monotonic(),
-            "localized": pose is not None,
-            "safety_clear": self._node.task_motion_allowed(continuing=False),
-            "manual_driving": mode == "manual",
-            "execution_status": execution_status,
-            "map_id": grid.map_ref.map_id if grid else None,
-            "reference_revision": grid.map_ref.reference_revision if grid else None,
-            "map_generation": grid.grid_id if grid else None,
-            "localization_generation": grid.grid_id if grid and pose else None,
-            "navigation_ready": navigation_ready,
-            "robot_pose": {"x": pose.x, "y": pose.y, "yaw": pose.yaw} if pose else None,
-            "scan_points": [],
-        }
+        return StateReply(
+            v=1,
+            ok=True,
+            sampled_at=time.monotonic(),
+            localized=pose is not None,
+            safety_clear=self._node.task_motion_allowed(continuing=False),
+            manual_driving=mode == "manual",
+            execution_status=execution_status,
+            map_id=grid.map_ref.map_id if grid else None,
+            reference_revision=grid.map_ref.reference_revision if grid else None,
+            map_generation=grid.grid_id if grid else None,
+            localization_generation=grid.grid_id if grid and pose else None,
+            navigation_ready=navigation_ready,
+            robot_pose=RobotPosePayload(x=pose.x, y=pose.y, yaw=pose.yaw) if pose else None,
+            scan_points=[],
+        )
 
-    def pose_reply(self):
+    def pose_reply(self) -> PoseReply | IpcFailure:
         p = self.pose()
         if p is None:
-            return {"ok": False, "error": "unavailable"}
+            return IpcFailure(v=1, error="unavailable")
         a = self.config.anchor_pose
-        return {
-            "v": 1,
-            "ok": True,
-            "healthy": True,
-            "sampled_at": self._pose_at,
-            "map_id": self._grid.map_ref.map_id,
-            "reference_revision": self._grid.map_ref.reference_revision,
-            "map_generation": self._grid.grid_id,
-            "anchor_id": self.config.anchor_id,
-            "anchor_x": a.x,
-            "anchor_y": a.y,
-            "anchor_yaw": a.yaw,
-            "x": p.x,
-            "y": p.y,
-            "yaw": p.yaw,
-        }
+        return PoseReply(
+            v=1,
+            ok=True,
+            healthy=True,
+            sampled_at=self._pose_at,
+            map_id=self._grid.map_ref.map_id,
+            reference_revision=self._grid.map_ref.reference_revision,
+            map_generation=self._grid.grid_id,
+            anchor_id=self.config.anchor_id,
+            anchor_x=a.x,
+            anchor_y=a.y,
+            anchor_yaw=a.yaw,
+            x=p.x,
+            y=p.y,
+            yaw=p.yaw,
+        )

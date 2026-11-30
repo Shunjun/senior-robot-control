@@ -9,6 +9,14 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TextIO
 
+from vehicle_core.operator_messages import (
+    DOCKER_OPERATOR_REQUEST,
+    DeploymentArtifact,
+    DockerPairRequest,
+    DockerRollbackRequest,
+    DockerStatusRequest,
+    OperatorMetadata,
+)
 from vehicle_manager import cli
 from vehicle_manager.platform_ports import DockerOperatorPorts, OperatorPorts
 
@@ -75,19 +83,20 @@ def docker_action(
     from vehicle_manager.profile import load_profile
 
     try:
-        request = json.loads(source.readline())
-        action = request["action"]
-        root = Path(request["host_root"])
-        mapped = Path(request["runtime_root"])
-        inspection = request["inspection"]
-        container = request["container"]
-        docker = request["docker"]
+        request = DOCKER_OPERATOR_REQUEST.validate_json(source.readline())
+        action = request.action
+        root = Path(request.host_root)
+        mapped = Path(request.runtime_root)
+        inspection = request.inspection
+        container = request.container
+        docker = request.docker
         if (
             not isinstance(container, str)
             or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", container)
             or not Path(docker).is_absolute()
-            or inspection["State"]["Running"] is not True
-            or deployment.container_directory(root, inspection["Mounts"]) != mapped
+            or inspection.state is None
+            or not inspection.state.running
+            or deployment.container_directory(root, inspection.mounts) != mapped
         ):
             raise ValueError("invalid running-container binding")
         profile = load_profile(mapped / "config.json", control_dir=root)
@@ -108,7 +117,7 @@ def docker_action(
                 start_container=False,
             )
         if action == "metadata":
-            print(json.dumps({"unit": unit, "user": False}))
+            print(OperatorMetadata(unit=unit, user=False).model_dump_json())
         elif action == "unit":
             print(contents, end="")
         elif action == "preview":
@@ -136,11 +145,11 @@ def docker_action(
                 print(
                     json.dumps(
                         [
-                            {
-                                "name": file.name,
-                                "device": file.stat().st_dev,
-                                "inode": file.stat().st_ino,
-                            }
+                            DeploymentArtifact(
+                                name=file.name,
+                                device=file.stat().st_dev,
+                                inode=file.stat().st_ino,
+                            ).model_dump(mode="json")
                             for file in files
                         ]
                     )
@@ -149,23 +158,23 @@ def docker_action(
                 for file in reversed(files):
                     file.unlink()
                 raise
-        elif action == "rollback":
-            receipt = request["receipt"]
-            if len(receipt) != 2 or {entry["name"] for entry in receipt} != {"agent.env", unit}:
+        elif isinstance(request, DockerRollbackRequest):
+            receipt = request.receipt
+            if len(receipt) != 2 or {entry.name for entry in receipt} != {"agent.env", unit}:
                 raise ValueError("invalid deployment receipt")
             for entry in reversed(receipt):
-                file = mapped / entry["name"]
+                file = mapped / entry.name
                 info = file.lstat()
                 if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (
-                    entry["device"],
-                    entry["inode"],
+                    entry.device,
+                    entry.inode,
                 ):
                     raise ValueError("deployment artifact changed; refusing rollback")
                 file.unlink()
         elif action in {"pair", "pair-preflight", "doctor", "status"}:
             runtime = runtime_ports.runtime_profile(mapped)
-            if action in {"pair", "pair-preflight"}:
-                url, name = request["cloud_url"], request["name"]
+            if isinstance(request, DockerPairRequest):
+                url, name = request.cloud_url, request.name
                 if action == "pair-preflight":
                     cli.validate_pair(runtime, url, name, ports=ports)
                 else:
@@ -180,14 +189,14 @@ def docker_action(
                 runtime_ports.validate_runtime(runtime)
                 print("Agent Python and control directory verified; ROS IPC is checked at startup.")
                 print("Physical runtime is unverified.")
-            else:
+            elif isinstance(request, DockerStatusRequest):
                 return simulation.service_status(
                     unit,
                     runtime,
                     user=False,
                     probe=runtime_ports.probe,
-                    host_properties=request["properties"],
-                    host_event=request["event"],
+                    host_properties=request.properties,
+                    host_event=request.event,
                 )
         else:
             raise ValueError("unknown Docker operator action")

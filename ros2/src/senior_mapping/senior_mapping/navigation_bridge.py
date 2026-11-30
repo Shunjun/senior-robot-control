@@ -9,12 +9,33 @@ import hashlib
 import json
 import time
 import uuid
-from dataclasses import asdict, replace
+from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Literal, Protocol
 
-from senior_mapping.evidence import SourceIdentity, anchor_digest
-from senior_mapping.references import _watermark_payload, validate_fixed_snapshot
+from pydantic import TypeAdapter
+from senior_contracts.json_types import JsonObject
+
+from senior_mapping.backend_messages import (
+    BackendInstallReply,
+    BackendPendingReply,
+    BackendReferenceRequest,
+)
+from senior_mapping.evidence import FixedWatermark, SourceIdentity, anchor_digest
+from senior_mapping.messages import (
+    GraphObservation,
+    RasterCut,
+    ReferenceGraph,
+    sdk_bool,
+    sdk_field,
+    sdk_float,
+    sdk_int,
+    sdk_method,
+    sdk_text,
+    source_wire,
+)
+from senior_mapping.references import FixedSnapshot, validate_fixed_snapshot
 from senior_mapping.shared_scan import (
     ContractSlot,
     CostmapGeometry,
@@ -22,6 +43,7 @@ from senior_mapping.shared_scan import (
     QualifiedScan,
     ReferenceAuthorization,
     ReferenceBasis,
+    ScanKey,
     project_hits,
     read_contract_record,
 )
@@ -31,45 +53,69 @@ from vehicle_core.ros_wiring import TOPICS
 from vehicle_core.source_order import SourceOrder
 from vehicle_core.values import MapRef, Pose2D
 
+_CONTRACT_TEXT = TypeAdapter(str)
+_RASTER_CELL = TypeAdapter(int)
+_JSON_OBJECT = TypeAdapter(JsonObject)
+
+if TYPE_CHECKING:
+    from rclpy.node import Node
+    from senior_localization.live_mapping_reference import LiveMappingReference
+
+    from senior_mapping.shared_scan import LatestScanSlot
+
+
+class RasterCall(Protocol):
+    async def __call__(
+        self, method: Literal["grid"], *, boot_id: str, graph_commit_sequence: int
+    ) -> object: ...
+
+
+def _contract_text(contract: JsonObject, name: str, default: str) -> str:
+    return _CONTRACT_TEXT.validate_python(contract.get(name, default), strict=True)
+
 
 class NativeNavigationBridge:
-    def __init__(self, node: Any, reference: Any, call: Any) -> None:
+    def __init__(
+        self, node: "Node", reference: "LiveMappingReference | None", call: RasterCall | None
+    ) -> None:
         self.node, self.reference, self.call = node, reference, call
         self.boot = ""
         self.host_boot_id = ""
         self.odom_frame = "odom"
-        self._cut: dict[str, Any] | None = None
-        self._grid: tuple[int, WorkspaceGrid, Any] | None = None
-        self._publisher: Any = None
-        self._tf: Any = None
-        self._current_publisher: Any = None
-        self.slot: Any = None
+        self._cut: ReferenceGraph | None = None
+        self._grid: tuple[int, WorkspaceGrid, object] | None = None
+        self._publisher: object | None = None
+        self._tf: object | None = None
+        self._current_publisher: object | None = None
+        self.slot: LatestScanSlot | None = None
         self._scan: QualifiedScan | None = None
-        self._last_key: Any = None
+        self._last_key: ScanKey | None = None
         self._scan_order = SourceOrder()
-        self._reference_floor: Any = None
+        self._reference_floor: ScanKey | None = None
         self._reference_floor_steady_ns = 0
-        self._capture: Any = None
+        self._capture: object | None = None
         self._retired = False
-        self._authorized = None
-        self._fixed_watermark = None
-        self._owner_coverage_reason = None
-        self.contract = None
-        self.authorization_slot = None
+        self._authorized: tuple[str, int, str] | None = None
+        self._fixed_watermark: FixedWatermark | None = None
+        self._owner_coverage_reason: str | None = None
+        self.contract: JsonObject | None = None
+        self.authorization_slot: ContractSlot | None = None
         self._owner_instance = uuid.uuid4().hex
         self._authority_epoch = self._domain_epoch = self._authorization_revision = 0
-        self._selection = None
+        self._selection: tuple[str, int] | None = None
         self._navigation_floor_ns = 0
-        self._geometry = None
-        self._authority_identity = None
+        self._geometry: CostmapGeometry | None = None
+        self._authority_identity: tuple[object, ...] | None = None
 
-    def configure_contract(self, contract):
+    def configure_contract(self, contract: JsonObject) -> None:
         self.contract = contract
         self.authorization_slot = ContractSlot(
-            Path(contract["contract_directory"]) / "reference.json", ReferenceAuthorization
+            Path(_CONTRACT_TEXT.validate_python(contract["contract_directory"], strict=True))
+            / "reference.json",
+            ReferenceAuthorization,
         )
 
-    def export_authorization(self):
+    def export_authorization(self) -> ReferenceAuthorization:
         self._authorization_revision += 1
         w, scan = self._fixed_watermark, self._scan
         installed = w is not None and self._authorized == (
@@ -89,7 +135,7 @@ class NativeNavigationBridge:
             and w.source.coordinates == scan.key.source
         ):
             lease = scan.valid_until_steady_ns
-        contract = self.contract or {}
+        contract: JsonObject = self.contract or {}
         # //Compatible: the frozen consumer rejects identity changes within one epoch.
         # Derive epochs at the publication boundary, including intermediate revoked
         # offers between owner authorization and verified fixed installation.
@@ -100,14 +146,15 @@ class NativeNavigationBridge:
             self._reference_floor_steady_ns,
             self._navigation_floor_ns,
             self._selection,
-            contract.get("global_instance_permit", ""),
-            contract.get("local_instance_permit", ""),
+            _contract_text(contract, "global_instance_permit", ""),
+            _contract_text(contract, "local_instance_permit", ""),
         )
         if identity != self._authority_identity:
             self._authority_epoch += 1
             self._authority_identity = identity
+        grid = self.reference.grid() if self.reference is not None else None
         return ReferenceAuthorization(
-            run_nonce=contract.get("run_nonce", "unconfigured"),
+            run_nonce=_contract_text(contract, "run_nonce", "unconfigured"),
             host_boot_id=self.host_boot_id or "unknown",
             owner_instance=self._owner_instance,
             revision=self._authorization_revision,
@@ -122,7 +169,7 @@ class NativeNavigationBridge:
             reference_revision=0 if w is None else w.map_ref.reference_revision,
             reference_generation="" if w is None else w.reference_generation,
             backend_boot=self.boot,
-            source=None if w is None or w.source is None else asdict(w.source),
+            source=None if w is None or w.source is None else dict(source_wire(w.source)),
             selection_token="" if self._selection is None else self._selection[0],
             selection_generation=0 if self._selection is None else self._selection[1],
             acceptance_floor=self._reference_floor,
@@ -131,17 +178,15 @@ class NativeNavigationBridge:
             fixed_revision=0 if w is None else w.fixed_revision,
             graph_sequence=0 if w is None else w.graph_sequence,
             anchor_digest="" if w is None else w.anchor_digest,
-            expected_grid_id=""
-            if self.reference is None or self.reference.grid() is None
-            else self.reference.grid().grid_id,
+            expected_grid_id="" if grid is None else grid.grid_id,
             geometry=self._geometry,
             coverage_domain_epoch=self._domain_epoch,
-            global_instance_permit=contract.get("global_instance_permit", ""),
-            local_instance_permit=contract.get("local_instance_permit", ""),
+            global_instance_permit=_contract_text(contract, "global_instance_permit", ""),
+            local_instance_permit=_contract_text(contract, "local_instance_permit", ""),
             lease_until_steady_ns=lease,
         )
 
-    def _offer_authorization(self):
+    def _offer_authorization(self) -> None:
         row = self.export_authorization()
         if self.reference is not None:
             self.reference.set_navigation_authorization(row, accepted_key=self._last_key)
@@ -150,17 +195,16 @@ class NativeNavigationBridge:
             if self.authorization_slot.error is not None and self.reference is not None:
                 self.reference.set_current_coverage(False, "authorization_slot_unavailable")
 
-    def authorize_navigation(self, fields):
+    def authorize_navigation(self, request: BackendReferenceRequest) -> None:
         if (
             self._retired
-            or self._authorized
-            != (fields.get("map_id"), fields.get("reference_revision"), fields.get("generation"))
+            or self._authorized != (request.map_id, request.reference_revision, request.generation)
             or self._fixed_watermark is None
-            or not fields.get("selection_token")
-            or type(fields.get("selection_generation")) is not int
+            or not request.selection_token
+            or type(request.selection_generation) is not int
         ):
             raise DomainError(ErrorCode.CONFLICT, "navigation selection lacks installed reference")
-        selection = (fields["selection_token"], fields["selection_generation"])
+        selection = (request.selection_token, request.selection_generation)
         if self._selection != selection:
             if self._selection is not None:
                 raise DomainError(ErrorCode.CONFLICT, "navigation selection changed session")
@@ -168,13 +212,18 @@ class NativeNavigationBridge:
             self._navigation_floor_ns = time.monotonic_ns()
         self._offer_authorization()
 
-    def poll_contract(self):
+    def poll_contract(self) -> None:
         if self.contract is None or self.reference is None:
             return
         for role in ("global", "local"):
             try:
                 row = read_contract_record(
-                    Path(self.contract["contract_directory"]) / (role + "-coverage.json"),
+                    Path(
+                        _CONTRACT_TEXT.validate_python(
+                            self.contract["contract_directory"], strict=True
+                        )
+                    )
+                    / (role + "-coverage.json"),
                     CurrentLayerCoverage,
                 )
                 if row is None:
@@ -183,10 +232,10 @@ class NativeNavigationBridge:
                     self.reference.observe_costmap_coverage(role, row)
             except (ValueError, OSError, TypeError):
                 self.reference.invalidate_costmap_coverage(role)
-        if self.authorization_slot.error is not None:
+        if self.authorization_slot is not None and self.authorization_slot.error is not None:
             self.reference.set_current_coverage(False, "authorization_slot_unavailable")
 
-    def rotate_local_permit(self, permit):
+    def rotate_local_permit(self, permit: str) -> None:
         if self.contract is not None:
             self.contract["local_instance_permit"] = permit
             self._offer_authorization()
@@ -216,50 +265,67 @@ class NativeNavigationBridge:
             self.reference.withdraw()
         self._offer_authorization()
 
-    def observe_cut(self, cut: dict[str, Any]) -> None:
+    def observe(self, cut: GraphObservation) -> None:
         self._cut = cut
 
-    async def raster(self, sequence: int) -> dict[str, Any]:
+    def observe_cut(self, value: object) -> None:
+        # //Compatible: external/native test adapters feed raw transfer JSON here.
+        self._cut = ReferenceGraph.model_validate_json(json.dumps(value))
+
+    async def raster(self, sequence: int) -> RasterCut | BackendPendingReply:
+        assert self.call is not None
         result = await self.call("grid", boot_id=self.boot, graph_commit_sequence=sequence)
-        if not result.ok:
-            return {"pending": True}
-        if result.boot_id != self.boot or result.graph_commit_sequence != sequence:
-            raise DomainError(ErrorCode.CONFLICT, "native raster watermark changed")
-        message = result.grid
-        info, origin = message.info, message.info.origin
-        if message.header.frame_id != "map" or info.width * info.height > 1048576:
-            raise DomainError(ErrorCode.UNAVAILABLE, "native raster exceeds its budget")
+        if not sdk_bool(result, "ok"):
+            return BackendPendingReply(v=1)
         if (
-            origin.orientation.x,
-            origin.orientation.y,
-            origin.orientation.z,
-            origin.orientation.w,
-        ) != (0.0, 0.0, 0.0, 1.0):
+            sdk_text(result, "boot_id") != self.boot
+            or sdk_int(result, "graph_commit_sequence") != sequence
+        ):
+            raise DomainError(ErrorCode.CONFLICT, "native raster watermark changed")
+        message = sdk_field(result, "grid")
+        info = sdk_field(message, "info")
+        origin = sdk_field(info, "origin")
+        width, height = sdk_int(info, "width"), sdk_int(info, "height")
+        if sdk_text(sdk_field(message, "header"), "frame_id") != "map" or width * height > 1048576:
+            raise DomainError(ErrorCode.UNAVAILABLE, "native raster exceeds its budget")
+        orientation = sdk_field(origin, "orientation")
+        if tuple(sdk_float(orientation, axis) for axis in ("x", "y", "z", "w")) != (
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ):
             raise DomainError(ErrorCode.CONFLICT, "native raster axes changed")
-        cells = bytes(value % 256 for value in message.data)
-        geometry = [info.width, info.height, info.resolution, origin.position.x, origin.position.y]
+        raw_cells = sdk_field(message, "data")
+        if not isinstance(raw_cells, Iterable):
+            raise ValueError("invalid native raster cells")
+        cells = bytes(_RASTER_CELL.validate_python(value, strict=True) % 256 for value in raw_cells)
+        position = sdk_field(origin, "position")
+        x, y = sdk_float(position, "x"), sdk_float(position, "y")
+        resolution = sdk_float(info, "resolution")
+        geometry = [width, height, resolution, x, y]
         identity = hashlib.sha256(json.dumps(geometry).encode() + cells).hexdigest()
         grid = WorkspaceGrid(
             MapRef("unbound-native-cut", 0),
             identity,
-            info.width,
-            info.height,
-            float(info.resolution),
-            Pose2D(origin.position.x, origin.position.y, 0.0),
+            width,
+            height,
+            resolution,
+            Pose2D(x, y, 0.0),
             cells,
             waypoint_writes=True,
         )
         self._grid = (sequence, grid, message)
-        return {
-            "boot_id": self.boot,
-            "sequence": sequence,
-            "grid_id": grid.grid_id,
-            "width": grid.width,
-            "height": grid.height,
-            "resolution": grid.resolution,
-            "origin": [grid.origin.x, grid.origin.y, grid.origin.yaw],
-            "cells_b64": base64.b64encode(cells).decode(),
-        }
+        return RasterCut(
+            boot_id=self.boot,
+            sequence=sequence,
+            grid_id=grid.grid_id,
+            width=grid.width,
+            height=grid.height,
+            resolution=grid.resolution,
+            origin=[grid.origin.x, grid.origin.y, grid.origin.yaw],
+            cells_b64=base64.b64encode(cells).decode(),
+        )
 
     def _prepare_publishers(self) -> None:
         if self._publisher is not None:
@@ -288,68 +354,87 @@ class NativeNavigationBridge:
                 and endpoints[0].topic_type == "nav_msgs/msg/OccupancyGrid"
             )
 
+        assert self.reference is not None
         self.reference.set_map_owner(sole_map_owner)
 
-    def authorize_reference(self, fields):
+    def authorize(self, request: BackendReferenceRequest) -> None:
         """Authenticated owner RPC selection, independent of the transferred JSON."""
-        if fields.get("navigation_selected") is True:
-            self.authorize_navigation(fields)
+        if request.navigation_selected is True:
+            self.authorize_navigation(request)
             return
         cut = self._cut
         if (
             self._retired
             or cut is None
-            or fields.get("boot_id") != self.boot
-            or fields.get("sequence") != cut["sequence"]
+            or request.boot_id != self.boot
+            or request.sequence != cut.sequence
+            or request.map_id is None
+            or request.reference_revision is None
+            or request.generation is None
+            or request.acceptance_floor_steady_ns is None
         ):
             raise DomainError(ErrorCode.CONFLICT, "reference selection changed graph")
-        token = (fields["map_id"], fields["reference_revision"], fields["generation"])
+        token = (request.map_id, request.reference_revision, request.generation)
         if self._authorized != token:
             self._authorized = token
-            self._owner_floor_ns = fields["acceptance_floor_steady_ns"]
+            self._owner_floor_ns = request.acceptance_floor_steady_ns
             self._reference_floor = self._last_key
             self._reference_floor_steady_ns = max(time.monotonic_ns(), self._owner_floor_ns)
             self.invalidate_current("reference_changed")
-        if fields.get("coverage_reason") == "coverage_limit":
+        if request.coverage_reason == "coverage_limit":
             self._owner_coverage_reason = "coverage_limit"
             if self.reference is not None:
                 self.reference.set_current_coverage(False, "coverage_limit")
 
-    def install_fixed(self, fixed, *, graph_cut):
+    def authorize_reference(self, value: object) -> None:
+        # //Compatible: the old unversioned direct reference API enters at this JSON adapter.
+        raw = _JSON_OBJECT.validate_python(value)
+        fields = {
+            key: item for key, item in raw.items() if key in BackendReferenceRequest.model_fields
+        }
+        fields["v"], fields["type"] = 1, "map.backend.reference"
+        self.authorize(BackendReferenceRequest.model_validate(fields))
+
+    def install_fixed(
+        self, fixed: FixedSnapshot, *, graph_cut: ReferenceGraph | None
+    ) -> BackendInstallReply:
         validate_fixed_snapshot(fixed)
+        if graph_cut is None:
+            raise DomainError(ErrorCode.CONFLICT, "fixed install lacks current owner reference")
         w = fixed.watermark
         graph = self._cut
         digest = anchor_digest(
             [
                 dict(
-                    anchor_id=str(a["id"]),
+                    anchor_id=str(a.id),
                     available=True,
-                    pose={axis: a[axis] for axis in ("x", "y", "yaw")},
+                    pose=dict(x=a.x, y=a.y, yaw=a.yaw),
                 )
-                for a in graph_cut["anchors"]
+                for a in graph_cut.anchors
             ]
         )
         if (
             self._retired
+            or graph is None
             or graph is not graph_cut
             or w.backend_boot != self.boot
             or w.host_boot_id != self.host_boot_id
             or self._authorized
             != (w.map_ref.map_id, w.map_ref.reference_revision, w.reference_generation)
-            or w.graph_sequence != graph["sequence"]
+            or w.graph_sequence != graph.sequence
             or w.anchor_digest != digest
         ):
             raise DomainError(ErrorCode.CONFLICT, "fixed install lacks current owner reference")
-        capture = graph.get("capture")
+        capture = graph.capture
         if capture is not None:
             graph_source = SourceIdentity(
                 self.boot,
-                capture["bridge_boot_id"],
-                capture["source_epoch"],
-                capture["capture_generation"],
-                capture["time"]["clock_generation"],
-                capture["raw_gid"],
-                capture["bridge_gid"],
+                capture.bridge_boot_id,
+                capture.source_epoch,
+                capture.capture_generation,
+                capture.time.clock_generation,
+                capture.raw_gid,
+                capture.bridge_gid,
             )
             if w.source != graph_source:
                 raise DomainError(ErrorCode.CONFLICT, "fixed source differs from verified graph")
@@ -392,16 +477,16 @@ class NativeNavigationBridge:
             raise DomainError(ErrorCode.CONFLICT, "fixed source retired")
         if self.reference is None:
             raise DomainError(ErrorCode.UNAVAILABLE, "reference owner unavailable")
-        anchor = next(a for a in graph["anchors"] if a["id"] == graph["keyframe_id"])
+        anchor = next(a for a in graph.anchors if a.id == graph.keyframe_id)
         grid = replace(fixed.grid, display_only=False, waypoint_writes=True)
         self._publish_fixed_grid(grid)
         self.reference.install(
             self.boot,
             grid,
             w.reference_generation,
-            str(anchor["id"]),
-            Pose2D(anchor["x"], anchor["y"], anchor["yaw"]),
-            Pose2D(*graph["odom"]),
+            str(anchor.id),
+            Pose2D(anchor.x, anchor.y, anchor.yaw),
+            Pose2D(*graph.odom),
         )
         basis = ReferenceBasis(
             w.map_ref.map_id,
@@ -409,9 +494,9 @@ class NativeNavigationBridge:
             w.reference_generation,
             w.graph_sequence,
             w.anchor_digest,
-            str(anchor["id"]),
-            Pose2D(anchor["x"], anchor["y"], anchor["yaw"]),
-            Pose2D(*graph["odom"]),
+            str(anchor.id),
+            Pose2D(anchor.x, anchor.y, anchor.yaw),
+            Pose2D(*graph.odom),
         )
         if self.slot is not None:
             self.slot.install_reference(basis, floor_steady_ns=self._reference_floor_steady_ns)
@@ -426,9 +511,9 @@ class NativeNavigationBridge:
         self._owner_coverage_reason = None
         self._offer_authorization()
         # This receipt proves bridge publication/reference installation only.
-        return dict(ok=True, watermark=_watermark_payload(w), grid_id=grid.grid_id)
+        return BackendInstallReply(v=1, watermark=w, grid_id=grid.grid_id)
 
-    def _publish_fixed_grid(self, grid):
+    def _publish_fixed_grid(self, grid: WorkspaceGrid) -> None:
         from nav_msgs.msg import OccupancyGrid
 
         self._prepare_publishers()
@@ -443,9 +528,9 @@ class NativeNavigationBridge:
         )
         message.info.origin.orientation.w = 1.0
         message.data = [v if v != 255 else -1 for v in grid.cells]
-        self._publisher.publish(message)
+        sdk_method(self._publisher, "publish", message)
 
-    def observe_scan(self, scan: QualifiedScan, capture: Any) -> None:
+    def observe_scan(self, scan: QualifiedScan, capture: object) -> None:
         if (
             self._retired
             or scan.key.backend_boot != self.boot
@@ -478,15 +563,17 @@ class NativeNavigationBridge:
         import math
 
         beams = tuple(b for b in scan.beams if b.kind == "hit" and b.endpoint_odom is not None)
+        display_hits: list[tuple[int, float, tuple[float, float]]] = []
+        for beam, point in zip(beams, points, strict=True):
+            endpoint = beam.endpoint_odom
+            assert endpoint is not None
+            display_hits.append((beam.index, math.dist(beam.origin_odom, endpoint), point))
         self.reference.observe_display(
             scan.key,
             scan.capture.time.sample_steady_ns / 1e9,
             scan.valid_until_steady_ns / 1e9,
             len(scan.beams),
-            tuple(
-                (b.index, math.dist(b.origin_odom, b.endpoint_odom), p)
-                for b, p in zip(beams, points, strict=True)
-            ),
+            tuple(display_hits),
         )
         grid = self.reference.grid()
         covered = grid is not None and all(
@@ -501,7 +588,7 @@ class NativeNavigationBridge:
             covered, reason = False, "scan_slot_unavailable"
         self.reference.set_current_coverage(covered, reason or None)
         self._offer_authorization()
-        self._publish_transform(capture.stamp)
+        self._publish_transform(sdk_field(capture, "stamp"))
         self._publish_current(True, reason, points, scan.valid_until_steady_ns)
         if self.slot is not None:
             self.slot.write(scan)
@@ -524,7 +611,9 @@ class NativeNavigationBridge:
         if self._scan is not None and time.monotonic_ns() >= self._scan.valid_until_steady_ns:
             self.invalidate_current("expired")
 
-    def _publish_current(self, valid: bool, reason: str, points: tuple, deadline: int) -> None:
+    def _publish_current(
+        self, valid: bool, reason: str, points: tuple[tuple[float, float], ...], deadline: int
+    ) -> None:
         if not self.host_boot_id or not self.boot:
             return
         from geometry_msgs.msg import Point32
@@ -541,7 +630,7 @@ class NativeNavigationBridge:
         message.backend_boot = self.boot
         message.host_boot_id = self.host_boot_id
         grid = None if self.reference is None else self.reference.grid()
-        if grid is not None:
+        if grid is not None and self.reference is not None:
             message.map_id = grid.map_ref.map_id
             message.reference_revision = grid.map_ref.reference_revision
             message.map_generation = self.reference.map_generation or ""
@@ -551,11 +640,12 @@ class NativeNavigationBridge:
         message.valid_until_steady_ns = deadline
         message.frame_id = "map"
         message.points = [Point32(x=float(x), y=float(y), z=0.0) for x, y in points]
-        self._current_publisher.publish(message)
+        sdk_method(self._current_publisher, "publish", message)
 
-    def _publish_transform(self, stamp: Any) -> None:
+    def _publish_transform(self, stamp: object) -> None:
         if self._tf is None:
             return
+        assert self.reference is not None
         alignment = self.reference.map_to_odom()
         if alignment is None:
             return
@@ -569,7 +659,7 @@ class NativeNavigationBridge:
         message.transform.translation.x, message.transform.translation.y = alignment.x, alignment.y
         message.transform.rotation.z = math.sin(alignment.yaw / 2)
         message.transform.rotation.w = math.cos(alignment.yaw / 2)
-        self._tf.sendTransform(message)
+        sdk_method(self._tf, "sendTransform", message)
 
     def close(self) -> None:
         self.withdraw()

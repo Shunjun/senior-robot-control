@@ -1,10 +1,10 @@
 """Read-only preflight for the real CLI/ROS composition; never starts hardware."""
 
 from pathlib import Path
-from typing import Any
 
 import yaml
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
+from senior_contracts.json_types import JsonObject, JsonValue
 from senior_motion_control.hardware_profile import HardwareMotionProfile, load_hardware_profile
 
 from vehicle_core.ros_wiring import TOPICS
@@ -82,16 +82,25 @@ REQUIRED_PARAMETERS = {
 }
 
 
+RealParameters = dict[str, JsonObject]
+
+
+def _coordinate(value: JsonValue) -> float:
+    if not isinstance(value, (str, int, float)):
+        raise TypeError("coordinate must be numeric")
+    return float(value)
+
+
 def real_parameter_defaults(
     profile: HardwareMotionProfile | None = None,
-) -> dict[str, dict[str, Any]]:
+) -> RealParameters:
     """Software policies, separate from measured response/error bounds.
 
     Matcher acceptance/recovery settings reuse the existing software pipeline;
     they do not certify covariance, braking, installation, or sensor coverage.
     Nominal frames are from the WHEELTEC driver/URDF and require site verification.
     """
-    common = {"use_sim_time": False, "body_frame": "base_link"}
+    common: JsonObject = {"use_sim_time": False, "body_frame": "base_link"}
     return {
         "scan_receipt": {
             "use_sim_time": False,
@@ -150,13 +159,17 @@ def real_parameter_defaults(
 
 def load_real_parameters(
     path: Path, profile: HardwareMotionProfile | None = None
-) -> dict[str, dict[str, Any]]:
+) -> RealParameters:
     if not path.is_absolute():
         raise ValueError("safety_parameters must be an absolute ROS parameter YAML path")
-    value = yaml.safe_load(path.read_bytes())
-    if not isinstance(value, dict):
+    raw: object = yaml.safe_load(path.read_bytes())
+    if not isinstance(raw, dict):
         raise ValueError("safety_parameters must contain per-node ros__parameters")
-    result = {}
+    # Native ROS parameter extension values stay JSON-shaped at this YAML/SDK boundary.
+    value = TypeAdapter(JsonObject).validate_python(
+        {node: raw.get(node, {}) for node in (*REQUIRED_PARAMETERS, "motion_fusion")}
+    )
+    result: RealParameters = {}
     defaults = real_parameter_defaults(profile)
     errors = []
     for node, fields in REQUIRED_PARAMETERS.items():
@@ -262,10 +275,10 @@ def validate_real_runtime(
             try:
                 import math
 
-                if not all(math.isfinite(float(x)) for x in footprint):
+                if not all(math.isfinite(_coordinate(x)) for x in footprint):
                     raise ValueError("nonfinite geometry")
-                if any(abs(float(x)) > profile.length / 2 for x in footprint[::2]) or any(
-                    abs(float(y)) > profile.width / 2 for y in footprint[1::2]
+                if any(abs(_coordinate(x)) > profile.length / 2 for x in footprint[::2]) or any(
+                    abs(_coordinate(y)) > profile.width / 2 for y in footprint[1::2]
                 ):
                     errors.append(
                         "hardware length/width must enclose the full calibrated footprint"

@@ -10,15 +10,21 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Protocol
 
+from pydantic import TypeAdapter
+from senior_contracts.mapping import MapRefPayload
+from senior_contracts.snapshot import RobotPosePayload, ScanLayerPayload, ScanPointPayload
+from senior_mapping.messages import sdk_bool, sdk_field, sdk_int, sdk_text
 from senior_mapping.references import rebase_pose
 from senior_mapping.shared_scan import CurrentLayerCoverage, ReferenceAuthorization, ScanKey
 from senior_mapping.workspace import WorkspaceGrid
 
+from vehicle_core.ipc_models import IpcFailure
 from vehicle_core.sample_time import SampleTime
 from vehicle_core.sensor_policy import default_policy
 from vehicle_core.source_order import SourceOrder
+from vehicle_core.state_messages import PoseReply, StateReply
 from vehicle_core.values import MapRef, Pose2D
 
 
@@ -32,18 +38,32 @@ class DisplayObservation:
     # Original beam index, measured range, already projected map hit. No reprojection.
     hits: tuple[tuple[int, float, tuple[float, float]], ...]
 
-    def preview(self, budget: int) -> list[dict[str, float]]:
+    def preview(self, budget: int) -> list[ScanPointPayload]:
         buckets: dict[int, tuple[float, tuple[float, float]]] = {}
         if budget > 0:
             for index, distance, point in self.hits:
                 bucket = min(budget - 1, index * budget // self.beam_count)
                 if bucket not in buckets or distance < buckets[bucket][0]:
                     buckets[bucket] = (distance, point)
-        return [{"x": buckets[b][1][0], "y": buckets[b][1][1]} for b in sorted(buckets)]
+        return [ScanPointPayload(x=buckets[b][1][0], y=buckets[b][1][1]) for b in sorted(buckets)]
+
+
+if TYPE_CHECKING:
+    from senior_motion_control.command_node import CommandNode
+
+
+class ReferenceFallback(Protocol):
+    def grid(self) -> WorkspaceGrid | None: ...
+    def pose(self) -> Pose2D | None: ...
+    def qualified(self, ref: MapRef, generation: str) -> bool: ...
+    def state(
+        self, mode: str, execution_status: str = "idle", *, navigation_ready: bool = False
+    ) -> StateReply: ...
+    def pose_reply(self) -> PoseReply | IpcFailure: ...
 
 
 class LiveMappingReference:
-    def __init__(self, node: Any, fallback: Any = None) -> None:
+    def __init__(self, node: "CommandNode", fallback: ReferenceFallback | None = None) -> None:
         self.node, self.fallback = node, fallback
         self._display: DisplayObservation | None = None
         self.display_reason: str | None = "current_scan_unavailable"
@@ -57,19 +77,19 @@ class LiveMappingReference:
         self._anchor_id = ""
         self._map_basis: Pose2D | None = None
         self._odom_basis: Pose2D | None = None
-        self._source: tuple[Any, ...] | None = None
+        self._source: tuple[str, int, int] | None = None
         self._latest: tuple[SampleTime, Pose2D, int] | None = None
         self._pose_order = SourceOrder()
         self._available = False
         self._authorization: ReferenceAuthorization | None = None
         self._last_authorization: ReferenceAuthorization | None = None
         self._permits: dict[str, tuple[str, str, str]] = {}
-        self._accepted_key = None
+        self._accepted_key: ScanKey | None = None
         self._costmaps: dict[str, CurrentLayerCoverage] = {}
         self._instances: dict[str, str] = {}
         self._cycles: dict[str, int] = {}
         self._coverage = False
-        self.coverage_reason = "current_scan_unavailable"
+        self.coverage_reason: str | None = "current_scan_unavailable"
         self._map_owner: Callable[[], bool] | None = None
 
     # //Compatible: simulator callers retain their original odom frame.
@@ -121,20 +141,22 @@ class LiveMappingReference:
         self._display = DisplayObservation(key, source_id, sampled_at, expires_at, beam_count, hits)
         self.display_reason = None
 
-    def resize_preview(self, result: dict[str, Any], budget: int) -> None:
+    def resize_preview(self, result: StateReply, budget: int) -> None:
         """Final reply owner may reduce the UI budget, preserving original angular coverage."""
-        observation, layer = self._display, result.get("scan_layer")
-        if observation is None or layer is None or not layer["valid"]:
+        observation, layer = self._display, result.scan_layer
+        if observation is None or layer is None or not layer.valid:
             return
-        if (layer["source_id"], layer["sequence"]) != (
+        if (layer.source_id, layer.sequence) != (
             observation.source_id,
             observation.key.sequence,
         ):
-            result["scan_points"] = []
-            layer.update(valid=False, remaining_s=0.0, preview_count=0)
+            result.scan_points = []
+            layer.valid = False
+            layer.remaining_s = 0.0
+            layer.preview_count = 0
             return
-        result["scan_points"] = observation.preview(budget)
-        layer["preview_count"] = len(result["scan_points"])
+        result.scan_points = observation.preview(budget)
+        layer.preview_count = len(result.scan_points)
 
     def set_current_coverage(self, valid: bool, reason: str | None = None) -> None:
         self._coverage = valid
@@ -291,39 +313,47 @@ class LiveMappingReference:
         self._grid, self._generation = grid, generation
         self._anchor_id, self._map_basis, self._odom_basis = anchor_id, map_basis, odom_basis
 
-    def observe(self, boot: str, header: Any, odometry: Pose2D) -> None:
-        if boot != self.boot or not header.valid:
+    def observe(self, boot: str, header: object, odometry: Pose2D) -> None:
+        if boot != self.boot or not sdk_bool(header, "valid"):
             self.invalidate_pose()
             return
         source = (
-            header.bridge_boot_id,
-            header.capture_generation,
-            header.clock_generation,
+            sdk_text(header, "bridge_boot_id"),
+            sdk_int(header, "capture_generation"),
+            sdk_int(header, "clock_generation"),
         )
         if self._source is not None and source != self._source:
             self.invalidate_pose()
             return
         sample = SampleTime(
-            header.stamp.sec * 1_000_000_000 + header.stamp.nanosec,
-            header.received_ros.sec * 1_000_000_000 + header.received_ros.nanosec,
-            header.received_steady_ns,
-            header.sample_steady_ns,
-            header.clock_generation,
+            sdk_int(sdk_field(header, "stamp"), "sec") * 1_000_000_000
+            + sdk_int(sdk_field(header, "stamp"), "nanosec"),
+            sdk_int(sdk_field(header, "received_ros"), "sec") * 1_000_000_000
+            + sdk_int(sdk_field(header, "received_ros"), "nanosec"),
+            sdk_int(header, "received_steady_ns"),
+            sdk_int(header, "sample_steady_ns"),
+            sdk_int(header, "clock_generation"),
         )
         # This is the pose consumer's frontier; sequence/GID are not ordering facts.
         if not self._pose_order.accept(
-            header.bridge_boot_id, header.capture_generation, sample.stamp_ns
+            sdk_text(header, "bridge_boot_id"),
+            sdk_int(header, "capture_generation"),
+            sample.stamp_ns,
         ):
             return
-        self._latest = (sample, odometry, header.sequence)
+        self._latest = (sample, odometry, sdk_int(header, "sequence"))
         self._available = True
 
     @property
     def map_generation(self) -> str | None:
         if not self.enabled:
-            return getattr(self.fallback, "map_generation", None) or (
-                self.fallback.grid().grid_id if self.fallback and self.fallback.grid() else None
-            )
+            # //Compatible: older static references expose their raster ID rather than R.
+            field = "map_generation"
+            generation: object = getattr(self.fallback, field, None)
+            if generation:
+                return TypeAdapter(str).validate_python(generation, strict=True)
+            grid = self.fallback.grid() if self.fallback is not None else None
+            return grid.grid_id if grid is not None else None
         return self._generation
 
     def set_map_owner(self, check: Callable[[], bool]) -> None:
@@ -374,22 +404,21 @@ class LiveMappingReference:
 
     def state(
         self, mode: str, execution_status: str = "idle", *, navigation_ready: bool = False
-    ) -> dict[str, Any]:
+    ) -> StateReply:
         if not self.enabled and self.fallback is not None:
-            return dict(
-                self.fallback.state(mode, execution_status, navigation_ready=navigation_ready)
-            )
+            return self.fallback.state(mode, execution_status, navigation_ready=navigation_ready)
         pose, grid = self.pose(), self.grid()
         now = time.monotonic()
         observation = self._display
-        points: list[dict[str, float]] = []
+        points: list[ScanPointPayload] = []
         layer = None
         if observation is not None and grid is not None:
             remaining = max(0.0, min(0.5, observation.expires_at - now))
             valid = pose is not None and remaining > 0
             points = observation.preview(96) if valid else []
-            layer = dict(
-                map_ref=dict(
+            assert self._generation is not None
+            layer = ScanLayerPayload(
+                map_ref=MapRefPayload(
                     map_id=grid.map_ref.map_id, reference_revision=grid.map_ref.reference_revision
                 ),
                 map_generation=self._generation,
@@ -404,52 +433,50 @@ class LiveMappingReference:
                 display_mode="preview",
                 valid=valid,
             )
-        return {
-            "v": 1,
-            "ok": True,
-            "sampled_at": now,
-            "localized": pose is not None,
-            "safety_clear": self.node.task_motion_allowed(continuing=False),
-            "manual_driving": mode == "manual",
-            "execution_status": execution_status,
-            "map_id": grid.map_ref.map_id if grid else None,
-            "reference_revision": grid.map_ref.reference_revision if grid else None,
-            "map_generation": self._generation if grid else None,
-            "localization_generation": self._generation if pose else None,
-            "map_grid_id": grid.grid_id if grid else None,
-            "navigation_ready": navigation_ready
-            and pose is not None
-            and self._navigation_covered(),
-            "current_coverage_reason": self.coverage_reason,
-            "robot_pose": None if pose is None else {"x": pose.x, "y": pose.y, "yaw": pose.yaw},
-            "scan_points": points,
-            "scan_layer": layer,
-        }
+        return StateReply(
+            v=1,
+            ok=True,
+            sampled_at=now,
+            localized=pose is not None,
+            safety_clear=self.node.task_motion_allowed(continuing=False),
+            manual_driving=mode == "manual",
+            execution_status=execution_status,
+            map_id=grid.map_ref.map_id if grid else None,
+            reference_revision=grid.map_ref.reference_revision if grid else None,
+            map_generation=self._generation if grid else None,
+            localization_generation=self._generation if pose else None,
+            map_grid_id=grid.grid_id if grid else None,
+            navigation_ready=navigation_ready and pose is not None and self._navigation_covered(),
+            current_coverage_reason=self.coverage_reason,
+            robot_pose=None if pose is None else RobotPosePayload(x=pose.x, y=pose.y, yaw=pose.yaw),
+            scan_points=points,
+            scan_layer=layer,
+        )
 
-    def pose_reply(self) -> dict[str, Any]:
+    def pose_reply(self) -> PoseReply | IpcFailure:
         if not self.enabled:
             return (
-                dict(self.fallback.pose_reply())
+                self.fallback.pose_reply()
                 if self.fallback
-                else {"ok": False, "error": "unavailable"}
+                else IpcFailure(v=1, error="unavailable")
             )
         pose = self.pose()
         if pose is None or self._grid is None or self._latest is None or self._map_basis is None:
-            return {"ok": False, "error": "unavailable"}
+            return IpcFailure(v=1, error="unavailable")
         anchor = self._map_basis
-        return {
-            "v": 1,
-            "ok": True,
-            "healthy": True,
-            "sampled_at": self._latest[0].sample_steady_ns / 1e9,
-            "map_id": self._grid.map_ref.map_id,
-            "reference_revision": self._grid.map_ref.reference_revision,
-            "map_generation": self._generation,
-            "anchor_id": self._anchor_id,
-            "anchor_x": anchor.x,
-            "anchor_y": anchor.y,
-            "anchor_yaw": anchor.yaw,
-            "x": pose.x,
-            "y": pose.y,
-            "yaw": pose.yaw,
-        }
+        return PoseReply(
+            v=1,
+            ok=True,
+            healthy=True,
+            sampled_at=self._latest[0].sample_steady_ns / 1000000000.0,
+            map_id=self._grid.map_ref.map_id,
+            reference_revision=self._grid.map_ref.reference_revision,
+            map_generation=self._generation,
+            anchor_id=self._anchor_id,
+            anchor_x=anchor.x,
+            anchor_y=anchor.y,
+            anchor_yaw=anchor.yaw,
+            x=pose.x,
+            y=pose.y,
+            yaw=pose.yaw,
+        )
