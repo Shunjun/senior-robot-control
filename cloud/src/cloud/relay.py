@@ -7,11 +7,15 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Literal
 
 from fastapi import WebSocket
 from pydantic import ValidationError
 from senior_contracts.errors import ErrorCode
+from senior_contracts.responses import Failure
+from senior_contracts.responses import TypedResponseEnvelope as ResponseEnvelope
+from senior_contracts.settings import SettingsApplyRequest as SettingsApplyEnvelope
+from senior_contracts.transport import ControlConnection, HeartbeatReply
 from senior_contracts.wire import (
     DEVICE_REVOKED_CLOSE_CODE,
     HEARTBEAT_WINDOW_SECONDS,
@@ -23,9 +27,6 @@ from senior_contracts.wire import (
     LearningStatusEnvelope,
     ManualIntentEnvelope,
     MapCatalogEnvelope,
-    ResponseEnvelope,
-    ResponsePayload,
-    SettingsApplyEnvelope,
     SettingsGetEnvelope,
     SettingsResultEnvelope,
     SimpleEnvelope,
@@ -34,7 +35,7 @@ from senior_contracts.wire import (
     VideoCloseEnvelope,
     VideoEnvelope,
     VideoSdpEnvelope,
-    WorkspaceEnvelope,
+    WorkspaceReadRequest,
     serialize_envelope,
     validate_frame,
 )
@@ -236,7 +237,7 @@ class Connection:
 @dataclass
 class _WorkspaceRequest:
     controller: Connection
-    envelope: WorkspaceEnvelope | MapCatalogEnvelope
+    envelope: WorkspaceReadRequest | MapCatalogEnvelope
     deadline: float = field(default_factory=lambda: time.monotonic() + WORKSPACE_REPLY_SECONDS)
 
 
@@ -315,14 +316,16 @@ class Hub:
     def _push_connection(self, robot_id: str, only: Connection | None = None) -> None:
         """Transport identity is available even before the first vehicle report."""
         link = self._links[robot_id]
-        frame = json.dumps(
-            {
-                "v": 1,
-                "type": CONNECTION,
-                "robot_id": robot_id,
-                "connection_epoch": link.agent.epoch if link.agent is not None else 0,
-            }
-        ).encode()
+        frame = (
+            ControlConnection(
+                v=1,
+                type="control.connection",
+                robot_id=robot_id,
+                connection_epoch=link.agent.epoch if link.agent is not None else 0,
+            )
+            .model_dump_json()
+            .encode()
+        )
         for controller in list(link.controllers) if only is None else [only]:
             if not controller.outbox.put(frame, CONNECTION):
                 controller.outbox.close(CLOSE_OVERLOAD)
@@ -358,7 +361,7 @@ class Hub:
                     and cached.snapshot.manual_agent_epoch == agent.epoch
                 )
                 if not owner:
-                    public.payload.vehicle_ui["manual_authority"] = None
+                    public.payload.vehicle_ui.manual_authority = None
             public.payload.manual_controller_generation = None
             public.payload.manual_agent_epoch = None
             if not controller.outbox.put(serialize_envelope(public), SNAPSHOT):
@@ -521,11 +524,17 @@ class Hub:
                 ):
                     connection.outbox.close(CLOSE_POLICY)
                     return
-                reply = heartbeat.model_dump()
-                reply["type"] = "heartbeat.reply"
                 now = time.monotonic()
-                reply["server_time"] = time.time()
-                if not connection.outbox.put(json.dumps(reply).encode(), "heartbeat"):
+                reply = HeartbeatReply(
+                    v=1,
+                    type="heartbeat.reply",
+                    robot_id=heartbeat.robot_id,
+                    connection_epoch=heartbeat.connection_epoch,
+                    nonce=heartbeat.nonce,
+                    sent_at=heartbeat.sent_at,
+                    server_time=time.time(),
+                )
+                if not connection.outbox.put(reply.model_dump_json().encode(), "heartbeat"):
                     connection.outbox.close(CLOSE_OVERLOAD)
                     return
                 connection.heartbeat_at = now
@@ -601,7 +610,8 @@ class Hub:
                 == (envelope.session_id, envelope.seq, envelope.payload.request_type)
             ):
                 controller.settings_requests.pop(envelope.request_id)
-                public = envelope.model_copy(update={"controller_generation": None})
+                public = envelope.model_copy(deep=True)
+                public.controller_generation = None
                 if not controller.outbox.put(serialize_envelope(public), "response"):
                     controller.outbox.close(CLOSE_OVERLOAD)
                 return
@@ -615,7 +625,8 @@ class Hub:
                 envelope.payload.request_type,
             ):
                 controller.manual_requests.pop(envelope.request_id)
-                public = envelope.model_copy(update={"controller_generation": None})
+                public = envelope.model_copy(deep=True)
+                public.controller_generation = None
                 if not controller.outbox.put(serialize_envelope(public), "response"):
                     controller.outbox.close(CLOSE_OVERLOAD)
                 return True
@@ -639,11 +650,15 @@ class Hub:
             self._route_settings_reply(
                 link,
                 ResponseEnvelope(
-                    **request.model_dump(exclude={"type", "payload"}),
+                    v=1,
+                    robot_id=request.robot_id,
+                    session_id=request.session_id,
+                    connection_epoch=request.connection_epoch,
+                    request_id=request.request_id,
+                    seq=request.seq,
+                    expires_at=request.expires_at,
                     type="response",
-                    payload=ResponsePayload(
-                        request_type=request.type, ok=False, error=ErrorCode.CONFLICT
-                    ),
+                    payload=Failure(request_type=request.type, ok=False, error=ErrorCode.CONFLICT),
                 ),
             )
             return
@@ -761,7 +776,7 @@ class Hub:
                     envelope.type,
                 )
             return
-        if isinstance(envelope, (WorkspaceEnvelope, MapCatalogEnvelope)):
+        if isinstance(envelope, (WorkspaceReadRequest, MapCatalogEnvelope)):
             pending_read = link.workspace_request
             if (
                 envelope.connection_epoch != agent.epoch
@@ -777,10 +792,12 @@ class Hub:
                 other is not connection and other.manual_session == envelope.session_id
                 for other in link.controllers
             ):
-                envelope = envelope.model_copy(update={"session_id": connection.safety_session})
+                envelope = envelope.model_copy(deep=True)
+                envelope.session_id = connection.safety_session
             # A safety-only command can target the authenticated current socket without
             # relying on a browser snapshot; it can never grant motion authority.
-            envelope = envelope.model_copy(update={"connection_epoch": agent.epoch})
+            envelope = envelope.model_copy(deep=True)
+            envelope.connection_epoch = agent.epoch
             raw = serialize_envelope(envelope)
         if isinstance(
             envelope,
@@ -849,7 +866,9 @@ class Hub:
         if isinstance(envelope, ManualIntentEnvelope):
             logger.debug("manual stream sample discarded: %s", error.value)
             return
-        request_type: Any = (
+        if isinstance(envelope, SnapshotEnvelope):
+            return
+        request_type = (
             envelope.payload.request_type
             if isinstance(envelope, ResponseEnvelope)
             else envelope.type
@@ -863,9 +882,9 @@ class Hub:
             seq=envelope.seq,
             expires_at=envelope.expires_at,
             type="response",
-            payload=ResponsePayload(request_type=request_type, ok=False, error=error),
+            payload=Failure(request_type=request_type, ok=False, error=error),
         )
-        if isinstance(envelope, (WorkspaceEnvelope, MapCatalogEnvelope)):
+        if isinstance(envelope, (WorkspaceReadRequest, MapCatalogEnvelope)):
             connection.outbox.put(serialize_envelope(reply), WORKSPACE)
         elif not connection.outbox.put(serialize_envelope(reply), "response"):
             connection.outbox.close(CLOSE_OVERLOAD)
@@ -889,7 +908,7 @@ async def _pump_in(
     valid: Callable[[], Awaitable[bool]] | None = None,
 ) -> None:
     while True:
-        message = cast(dict[str, Any], await websocket.receive())
+        message = await websocket.receive()
         if message["type"] == "websocket.disconnect":
             return
         data = message.get("bytes")

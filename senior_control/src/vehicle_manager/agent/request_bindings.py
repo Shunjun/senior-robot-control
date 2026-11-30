@@ -1,17 +1,16 @@
 """Concrete request/domain bindings over the sole management dispatcher and target owners."""
 
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+# //Compatible: public forwarding imports retain their original names.
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 
-from senior_contracts.wire import OperationEnvelope
+from senior_contracts.navigation import WaypointCreateBody
+from senior_contracts.wire import OperationRequest
 
 from vehicle_core.diagnostics import PendingCounter
-from vehicle_core.errors import DomainError, ErrorCode
+from vehicle_core.errors import DomainError
 from vehicle_core.values import MapRef, OperationResult, OperationStatus, Pose2D
-
-# //Compatible: preserve the request facade's original typed public exports.
 from vehicle_manager.agent.dispatcher import Deadlines as Deadlines
 from vehicle_manager.agent.dispatcher import Dispatcher as _Dispatcher
 from vehicle_manager.agent.dispatcher import HomePort as HomePort
@@ -19,21 +18,33 @@ from vehicle_manager.agent.dispatcher import (
     LifecycleNavigationOperations as _LifecycleNavigationOperations,
 )
 from vehicle_manager.agent.dispatcher import NavigationAction as NavigationAction
+from vehicle_manager.agent.dispatcher import ReferenceBody
 from vehicle_manager.agent.dispatcher import StoreTaskPort as _StoreTaskPort
 from vehicle_manager.agent.dispatcher import TaskPort as TaskPort
 from vehicle_manager.agent.dispatcher import _map_ref as _canonical_map_ref
 from vehicle_manager.agent.dispatcher import _TaskRouteReceiver as _ManagerTaskRouteReceiver
 from vehicle_manager.agent.local_adapters import IpcState
-from vehicle_manager.agent.production_bindings import AgentJournal
-from vehicle_manager.agent.request_ports import RequestValues
+from vehicle_manager.agent.outcomes import OperationNotCommitted as OperationNotCommitted
+from vehicle_manager.agent.outcomes import TaskOperationResult as TaskOperationResult
+from vehicle_manager.agent.ports import Journal
+from vehicle_manager.agent.request_ports import Metrics, RequestValues
 from vehicle_manager.agent.workspace import WorkspaceReader
-from vehicle_manager.observability import Metrics
+from vehicle_manager.storage.domain_bindings import StoredWaypoint, Waypoint
 from vehicle_manager.tasks.execution_bindings import TaskExecutor
 from vehicle_manager.tasks.models import TaskDefinition
+from vehicle_manager.tasks.ports import MapReference
 from vehicle_manager.tasks.store import TaskStore
 from vehicle_manager.waypoints.direct_navigation import DirectNavigation as _DirectNavigation
-from vehicle_manager.waypoints.ports import HomeReader, WaypointValuePorts
+from vehicle_manager.waypoints.ports import (
+    HomeReader,
+    NavigationStatePort,
+    NavigationTargetPort,
+    WaypointValuePorts,
+    WorkspaceTargetPort,
+)
 from vehicle_manager.waypoints.store import WaypointStore
+
+# //Compatible: preserve the request facade's original typed public exports.
 
 
 class _Navigation(Protocol):
@@ -49,10 +60,10 @@ class DirectNavigation(_DirectNavigation[MapRef, Pose2D]):
 
     def __init__(
         self,
-        state: IpcState,
-        workspace: WorkspaceReader,
+        state: NavigationStatePort,
+        workspace: WorkspaceTargetPort[MapRef, Pose2D],
         waypoints: HomeReader[Pose2D],
-        navigation: _Navigation,
+        navigation: NavigationTargetPort[MapRef, Pose2D],
     ) -> None:
         super().__init__(
             state,
@@ -64,24 +75,14 @@ class DirectNavigation(_DirectNavigation[MapRef, Pose2D]):
 
 
 class MapPort(Protocol):
-    async def export(self, operation_id: str, map_ref: MapRef, destination: Path) -> None: ...
+    async def export(self, operation_id: str, map_ref: MapReference, destination: Path) -> None: ...
 
     async def import_(self, operation_id: str, path: Path) -> None: ...
 
-    async def clear(self, operation_id: str, expected: MapRef) -> None: ...
+    async def clear(self, operation_id: str, expected: MapReference) -> None: ...
 
 
-class OperationNotCommitted(DomainError):
-    """A retry found an operation that is not ``succeeded``. ``status`` is what is stored."""
-
-    def __init__(self, code: ErrorCode, message: str, status: OperationStatus) -> None:
-        super().__init__(code, message)
-        self.status = status
-
-
-@dataclass(frozen=True)
-class TaskOperationResult(OperationResult):
-    task_state: dict[str, Any]
+# //Compatible: original public result names forward to their business owner.
 
 
 def _values() -> RequestValues[OperationResult]:
@@ -105,16 +106,16 @@ class Dispatcher(_Dispatcher[OperationResult]):
         self,
         robot_id: str,
         *,
-        journal: AgentJournal,
+        journal: Journal,
         tasks: TaskPort,
         home: HomePort,
         maps: MapPort,
         deadlines: Deadlines,
         metrics: Metrics,
         map_root: Path,
-        admit: Callable[[OperationEnvelope], None],
+        admit: Callable[[OperationRequest], None],
         navigation: NavigationAction | None = None,
-        waypoint_create: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
+        waypoint_create: Callable[[WaypointCreateBody], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__(
             robot_id,
@@ -155,12 +156,12 @@ class LifecycleNavigationOperations(_LifecycleNavigationOperations[OperationResu
         executor: "TaskExecutor",
         state: IpcState,
         workspace: WorkspaceReader,
-        waypoints: WaypointStore[Any, Any, Pose2D],
+        waypoints: WaypointStore[Waypoint, StoredWaypoint, Pose2D, MapRef],
     ) -> None:
         super().__init__(executor, state, workspace, waypoints, values=_values())
 
 
-def _map_ref(body: Mapping[str, Any]) -> MapRef:
+def _map_ref(body: ReferenceBody) -> MapRef:
     # //Compatible: helper retains the actual local constructor.
     return _canonical_map_ref(body, MapRef)
 

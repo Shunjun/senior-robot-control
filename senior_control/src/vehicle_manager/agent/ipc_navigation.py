@@ -1,70 +1,98 @@
-"""Existing map/navigation request and acknowledgement rules, without execution authority."""
+"""Typed management map/navigation requests; no execution authority."""
 
-from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Protocol
 
-from pydantic import ValidationError
 from senior_contracts.errors import ErrorCode
 from senior_contracts.navigation import RouteProgress
 
+from vehicle_core.errors import DomainError
+from vehicle_core.ipc_models import IpcFailure
+from vehicle_core.map_messages import (
+    MapClearRequest,
+    MapExportRequest,
+    MapImportRequest,
+    MapWriteRequest,
+)
+from vehicle_core.navigation_messages import (
+    NavigationCurrentRequest,
+    NavigationEffectRequest,
+    NavigationReply,
+    NavigationStartRequest,
+)
+from vehicle_core.values import Pose2D
+from vehicle_manager.agent.local_clients import (
+    LocalClient,
+    MapLifecycleRequest,
+    MapWriter,
+    lifecycle_request,
+)
 from vehicle_manager.agent.local_ports import NavigationValues
-from vehicle_manager.agent.request_ports import Requester
 from vehicle_manager.tasks.lifecycle import Effect
 from vehicle_manager.tasks.models import TaskDefinition
 from vehicle_manager.tasks.ports import MapReference
 from vehicle_manager.tasks.store import TaskStore
-from vehicle_manager.waypoints.store import WaypointStore
+
+
+class RouteWaypoints(Protocol):
+    async def route_poses(
+        self, ref: MapReference, waypoint_ids: tuple[str, ...]
+    ) -> tuple[Pose2D, ...]: ...
 
 
 class IpcMapPort:
-    def __init__(self, client: Requester, *, error: type[Any], ipc_error: type[Exception]) -> None:
-        self._error = error
-        self._ipc_error = ipc_error
-        self._client = client
+    def __init__(
+        self, client: MapWriter, *, error: type[DomainError], ipc_error: type[Exception]
+    ) -> None:
+        self._error, self._ipc_error, self._client = error, ipc_error, client
 
-    async def _call(self, kind: str, **fields: Any) -> None:
+    async def _call(self, request: MapWriteRequest) -> None:
         try:
-            reply = await self._client.request(kind, **fields)
+            reply = await self._client.map_write(request)
         except (self._ipc_error, OSError) as exc:
             raise self._error(ErrorCode.UNAVAILABLE, "ROS map service unavailable") from exc
-        if reply.get("ok") is not True:
+        if isinstance(reply, IpcFailure):
             raise self._error(ErrorCode.UNAVAILABLE, "ROS map service unavailable")
 
     async def export(self, operation_id: str, map_ref: MapReference, destination: Path) -> None:
         await self._call(
-            "map.export",
-            operation_id=operation_id,
-            map_id=map_ref.map_id,
-            reference_revision=map_ref.reference_revision,
-            path=str(destination),
+            MapExportRequest(
+                v=1,
+                operation_id=operation_id,
+                map_id=map_ref.map_id,
+                reference_revision=map_ref.reference_revision,
+                path=str(destination),
+            )
         )
 
     async def import_(self, operation_id: str, path: Path) -> None:
-        await self._call("map.import", operation_id=operation_id, path=str(path))
+        await self._call(MapImportRequest(v=1, operation_id=operation_id, path=str(path)))
 
     async def clear(self, operation_id: str, expected: MapReference) -> None:
         await self._call(
-            "map.clear",
-            operation_id=operation_id,
-            map_id=expected.map_id,
-            reference_revision=expected.reference_revision,
+            MapClearRequest(
+                v=1,
+                operation_id=operation_id,
+                map_id=expected.map_id,
+                reference_revision=expected.reference_revision,
+            )
         )
 
-    async def manage(self, kind: str, operation_id: str, body: Mapping[str, Any]) -> None:
+    async def manage(self, request: MapLifecycleRequest) -> None:
+        local = lifecycle_request(request)
         try:
-            reply = await self._client.request(kind, operation_id=operation_id, **body)
+            reply = await self._client.map_write(local)
         except (self._ipc_error, OSError) as exc:
             raise self._error(
                 ErrorCode.OPERATION_UNKNOWN, "map operation acknowledgement lost"
             ) from exc
-        if reply.get("ok") is not True:
+        if isinstance(reply, IpcFailure):
             try:
-                code = ErrorCode(reply.get("error"))
+                code = ErrorCode(reply.error)
             except (ValueError, TypeError):
                 code = ErrorCode.UNAVAILABLE
             raise self._error(code, "map operation rejected")
-        if reply.get("operation_id") != operation_id:
+        if reply.operation_id != local.operation_id:
             raise self._error(ErrorCode.OPERATION_UNKNOWN, "map acknowledgement identity changed")
 
 
@@ -73,8 +101,8 @@ class IpcNavigation:
 
     def __init__(
         self,
-        client: Requester,
-        waypoints: WaypointStore[Any, Any, Any] | None = None,
+        client: LocalClient,
+        waypoints: RouteWaypoints | None = None,
         *,
         tasks: TaskStore | None = None,
         values: NavigationValues,
@@ -84,23 +112,29 @@ class IpcNavigation:
         self._waypoints = waypoints
         self._tasks = tasks
 
-    async def _call(self, kind: str, execution_id: str, **fields: Any) -> dict[str, Any]:
+    async def _call(
+        self, request: NavigationStartRequest | NavigationEffectRequest
+    ) -> NavigationReply:
         try:
-            reply = await self._client.request(kind, execution_id=execution_id, **fields)
+            reply = (
+                await self._client.navigation_start(request)
+                if isinstance(request, NavigationStartRequest)
+                else await self._client.navigation_effect(request)
+            )
         except (self._values.ipc_error, OSError) as exc:
             raise self._values.error(ErrorCode.UNAVAILABLE, "ROS navigation unavailable") from exc
         if (
-            kind == "navigation.task_start"
-            and reply.get("ok") is False
-            and reply.get("error") == "rejected"
-            and reply.get("execution_id") == execution_id
+            isinstance(request, NavigationStartRequest)
+            and isinstance(reply, IpcFailure)
+            and reply.error == "rejected"
+            and reply.execution_id == request.execution_id
         ):
             raise self._values.route_rejected()
-        if reply.get("ok") is not True or reply.get("execution_id") != execution_id:
+        if isinstance(reply, IpcFailure) or reply.execution_id != request.execution_id:
             raise self._values.error(ErrorCode.UNAVAILABLE, "ROS navigation unavailable")
         return reply
 
-    async def task_poses(self, task: TaskDefinition) -> tuple[Any, ...]:
+    async def task_poses(self, task: TaskDefinition) -> tuple[Pose2D, ...]:
         if self._waypoints is None:
             raise self._values.route_rejected()
         return await self._waypoints.route_poses(task.map_ref, task.waypoint_ids)
@@ -129,71 +163,80 @@ class IpcNavigation:
                 pose_ref=effect.pose_ref,
             )
             reply = await self._call(
-                "navigation.task_start",
-                effect.task_id,
-                plan=plan.model_dump(),
-                effect_sequence=effect.dispatch_sequence,
-                settled_through=effect.settled_through,
+                NavigationStartRequest(
+                    v=1,
+                    execution_id=effect.task_id,
+                    plan=plan,
+                    effect_sequence=effect.dispatch_sequence,
+                    settled_through=effect.settled_through,
+                )
             )
         elif effect.kind in {"terminal_release", "terminal_settled"}:
             reply = await self._call(
-                "navigation.task_settled"
-                if effect.kind == "terminal_settled"
-                else "navigation.task_terminal",
-                effect.task_id,
-                effect_id=effect.effect_id,
-                task_epoch=effect.epoch,
-                terminal_outcome=effect.terminal_outcome,
-                effect_sequence=effect.dispatch_sequence,
-                settled_through=effect.settled_through,
+                NavigationEffectRequest(
+                    v=1,
+                    type="navigation.task_settled"
+                    if effect.kind == "terminal_settled"
+                    else "navigation.task_terminal",
+                    execution_id=effect.task_id,
+                    effect_id=effect.effect_id,
+                    task_epoch=effect.epoch,
+                    terminal_outcome=effect.terminal_outcome,
+                    effect_sequence=effect.dispatch_sequence,
+                    settled_through=effect.settled_through,
+                )
             )
         else:
             reply = await self._call(
-                "navigation.task_cancel",
-                effect.task_id,
-                effect_sequence=effect.dispatch_sequence,
-                settled_through=effect.settled_through,
-                effect_id=effect.effect_id,
-                task_epoch=effect.epoch,
+                NavigationEffectRequest(
+                    v=1,
+                    type="navigation.task_cancel",
+                    execution_id=effect.task_id,
+                    effect_sequence=effect.dispatch_sequence,
+                    settled_through=effect.settled_through,
+                    effect_id=effect.effect_id,
+                    task_epoch=effect.epoch,
+                )
             )
         return self._effect_result(reply, effect)
 
     async def task_effect_status(self, effect: Effect) -> bool | None:
         reply = await self._call(
-            "navigation.task_settled"
-            if effect.kind == "terminal_settled"
-            else "navigation.task_status",
-            effect.task_id,
-            effect_sequence=effect.dispatch_sequence,
-            settled_through=effect.settled_through,
-            effect_id=effect.effect_id,
-            task_epoch=effect.epoch,
-            effect_kind=effect.kind,
-            terminal_outcome=effect.terminal_outcome,
+            NavigationEffectRequest(
+                v=1,
+                type="navigation.task_settled"
+                if effect.kind == "terminal_settled"
+                else "navigation.task_status",
+                execution_id=effect.task_id,
+                effect_sequence=effect.dispatch_sequence,
+                settled_through=effect.settled_through,
+                effect_id=effect.effect_id,
+                task_epoch=effect.epoch,
+                effect_kind=effect.kind,
+                terminal_outcome=effect.terminal_outcome,
+            )
         )
         return self._effect_result(reply, effect)
 
     @staticmethod
-    def _effect_result(reply: dict[str, Any], effect: Effect) -> bool | None:
+    def _effect_result(reply: NavigationReply, effect: Effect) -> bool | None:
         if (
-            reply.get("lifecycle_version") != 2
-            or reply.get("effect_id") != effect.effect_id
-            or reply.get("task_epoch") != effect.epoch
+            reply.lifecycle_version != 2
+            or reply.effect_id != effect.effect_id
+            or reply.task_epoch != effect.epoch
         ):
             return None
-        if reply.get("execution_id") != effect.task_id:
+        if reply.execution_id != effect.task_id:
             return None
         if effect.kind == "terminal_settled":
-            return (
-                True if reply.get("collected") is True and reply.get("accepted") is True else None
-            )
+            return True if reply.collected is True and reply.accepted is True else None
         if effect.kind == "terminal_release":
             return (
                 True
                 if (
-                    reply.get("terminal_outcome") == effect.terminal_outcome
-                    and reply.get("identity_released") is True
-                    and reply.get("accepted") is True
+                    reply.terminal_outcome == effect.terminal_outcome
+                    and reply.identity_released is True
+                    and reply.accepted is True
                 )
                 else None
             )
@@ -201,34 +244,28 @@ class IpcNavigation:
             return (
                 True
                 if (
-                    (reply.get("sources_fenced_through_epoch") or -1) >= effect.epoch
-                    and reply.get("controller_output_exited") is True
+                    (reply.sources_fenced_through_epoch or -1) >= effect.epoch
+                    and reply.controller_output_exited is True
                 )
                 else None
             )
-        result = reply.get("accepted")
+        result = reply.accepted
         return result if isinstance(result, bool) else None
 
     async def status(self, execution_id: str) -> RouteProgress | None:
-        reply = await self._call("navigation.task_status", execution_id)
+        reply = await self._call(
+            NavigationEffectRequest(v=1, type="navigation.task_status", execution_id=execution_id)
+        )
         return self._progress(reply)
 
     async def current(self) -> RouteProgress | None:
         try:
-            reply = await self._client.request("navigation.current")
+            reply = await self._client.navigation_current(NavigationCurrentRequest(v=1))
         except (self._values.ipc_error, OSError) as exc:
             raise self._values.error(ErrorCode.UNAVAILABLE, "ROS navigation unavailable") from exc
-        if reply.get("ok") is not True:
+        if isinstance(reply, IpcFailure):
             raise self._values.error(ErrorCode.UNAVAILABLE, "ROS navigation unavailable")
-        return self._progress(reply)
+        return reply.progress
 
-    def _progress(self, reply: dict[str, Any]) -> RouteProgress | None:
-        data = reply.get("progress")
-        if data is None:
-            return None
-        try:
-            return RouteProgress.model_validate(data)
-        except ValidationError as exc:
-            raise self._values.error(
-                ErrorCode.UNAVAILABLE, "invalid ROS navigation status"
-            ) from exc
+    def _progress(self, reply: NavigationReply) -> RouteProgress | None:
+        return reply.progress

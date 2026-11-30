@@ -58,13 +58,69 @@ class Rig:
 
 
 async def test_snapshot_frame_is_cached_with_last_synced_at() -> None:
+    from dataclasses import replace
+
+    from senior_contracts.snapshot import ModuleFault
+    from vehicle_manager.agent.snapshot_bindings import vehicle_frame
+
+    ui = vehicle_frame(
+        None,
+        sequence=1,
+        connected=True,
+        task=None,
+        manual=None,
+        manual_enabled=False,
+        tasks_enabled=False,
+        runtime_enabled=False,
+        safety_revisions=(0, 0),
+        now=1.0,
+    )
+    # The real lifecycle ingress permits diagnostic JSON extensions.
+    ui.module_faults = {
+        "mapping": ModuleFault.model_validate_json(
+            b'{"module":"mapping","phase":"failed","detail":"fixture","vendor_diagnostic":{"counter":3}}'
+        )
+    }
+    snapshot = replace(SNAPSHOT, vehicle_ui=ui)
     rig = Rig()
-    rig.hub.handle_agent_frame(rig.agent, rig.frame())
+    rig.hub.handle_agent_frame(rig.agent, rig.frame(snapshot))
     assert not rig.agent.outbox.closed
     cached = rig.hub.snapshots.get(ROBOT)
     assert cached is not None
-    assert cached.snapshot == validate_frame(rig.frame(), ROBOT).payload
+    assert cached.snapshot == validate_frame(rig.frame(snapshot), ROBOT).payload
     assert cached.last_synced_at == 5000.0 and cached.stale is False
+    controller = _controller(rig)
+    public = _pushed(controller)[-1]["payload"]["vehicle_ui"]
+    assert public["module_faults"]["mapping"]["vendor_diagnostic"] == {"counter": 3}
+    assert public["schema"] == 1
+
+
+def test_agent_snapshot_preserves_legacy_task_summary_without_name() -> None:
+    from dataclasses import replace
+
+    from vehicle_manager.agent.snapshots import TaskSummary
+
+    snapshot = replace(
+        SNAPSHOT,
+        tasks=(TaskSummary("legacy", 0, True), TaskSummary("named", 1, True, "Patrol")),
+    )
+    rig = Rig()
+    raw = rig.frame(snapshot)
+    expected = [
+        {"task_id": "legacy", "revision": 0, "enabled": True},
+        {"task_id": "named", "revision": 1, "enabled": True, "name": "Patrol"},
+    ]
+    assert json.loads(raw)["payload"]["tasks"] == expected
+    rig.hub.handle_agent_frame(rig.agent, raw)
+    assert not rig.agent.outbox.closed
+    cached = rig.hub.snapshots.get(ROBOT)
+    assert cached is not None
+    assert cached.snapshot.tasks[0].name is None
+    assert "name" not in cached.snapshot.tasks[0].model_fields_set
+    assert _pushed(_controller(rig))[-1]["payload"]["tasks"] == expected
+
+    with pytest.raises(ValueError):
+        rig.frame(replace(SNAPSHOT, tasks=(TaskSummary("invalid", 0, True, "   "),)))
 
 
 async def test_snapshot_goes_stale_when_the_robot_goes_offline() -> None:

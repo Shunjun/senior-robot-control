@@ -8,9 +8,16 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Generic, Literal
+from typing import Generic, Literal, Protocol, runtime_checkable
 
+from senior_contracts import responses
 from senior_contracts.errors import ErrorCode
+from senior_contracts.manual import PreparedAuthorityPayload
+from senior_contracts.responses import TypedResponseEnvelope as ResponseEnvelope
+from senior_contracts.settings import SettingsApplyRequest as SettingsApplyEnvelope
+from senior_contracts.settings import SettingsEnvelopeBase
+from senior_contracts.snapshot import ModuleFault
+from senior_contracts.tasks import TaskCommandReceiptPayload, TaskNavigationState
 from senior_contracts.wire import (
     HEARTBEAT_INTERVAL_MS,
     EmptyPayload,
@@ -19,22 +26,21 @@ from senior_contracts.wire import (
     LearningStatusEnvelope,
     ManualIntentEnvelope,
     MapCatalogEnvelope,
-    OperationEnvelope,
+    OperationRequest,
     PerformancePayload,
     RecoveryEnvelope,
-    ResponseEnvelope,
-    ResponsePayload,
-    SettingsApplyEnvelope,
-    SettingsEnvelope,
+    RecoveryPayload,
     SettingsGetEnvelope,
     SettingsResultEnvelope,
     SimpleEnvelope,
     SnapshotEnvelope,
     TaskExecutionEnvelope,
     VideoEnvelope,
-    WorkspaceEnvelope,
+    WorkspaceReadRequest,
 )
+from senior_contracts.wire import TypedSettingsEnvelope as SettingsEnvelope
 
+from vehicle_core.values import OperationStatus
 from vehicle_manager.agent.connection import HeartbeatFrame, Link, MotionPort
 from vehicle_manager.agent.dispatcher import (
     Deadlines,
@@ -43,14 +49,17 @@ from vehicle_manager.agent.dispatcher import (
     NavigationAction,
     TaskPort,
 )
-from vehicle_manager.agent.journal import AgentJournal
+from vehicle_manager.agent.outcomes import ManualOperationResult, TaskOperationResult
+from vehicle_manager.agent.ports import Journal
 from vehicle_manager.agent.request_ports import Metrics
 from vehicle_manager.agent.runtime_ports import AgentRuntimePorts, Clock, ResultT, Signaling
 from vehicle_manager.agent.settings_wire import settings_command
 from vehicle_manager.agent.snapshots import HomeSummary, RobotSnapshot, StatePort
 from vehicle_manager.agent.supervisor import AuthRejected, Supervisor
 from vehicle_manager.agent.workspace import WorkspaceReader
+from vehicle_manager.media.stream import VideoSession
 from vehicle_manager.settings.service import RuntimeGate, SettingsService
+from vehicle_manager.tasks.ports import MapReference
 
 logger = logging.getLogger("vehicle_manager.agent")
 HALT_TYPES = frozenset({"drive.stop", "safety.estop"})
@@ -58,7 +67,17 @@ MAX_INFLIGHT = 64
 MAX_SAFETY_PENDING = 64
 
 
-def _snapshot_change_key(snapshot: RobotSnapshot) -> tuple[Any, ...]:
+@runtime_checkable
+class ClockBindableMotion(Protocol):
+    def bind_clock(self, clock: Callable[[], float]) -> None: ...
+
+
+@runtime_checkable
+class RecoveryState(Protocol):
+    async def recovery_revision(self, kind: str, token: int) -> int: ...
+
+
+def _snapshot_change_key(snapshot: RobotSnapshot) -> tuple[object, ...]:
     """Retain values, so producer-owned mutable geometry cannot rewrite the sent baseline."""
     pose, route = snapshot.robot_pose, snapshot.route_progress
     return (
@@ -117,17 +136,17 @@ class Agent(Generic[ResultT]):
         *,
         ports: AgentRuntimePorts[ResultT],
         connector: Callable[[], Awaitable[Link]],
-        journal: AgentJournal[Any, Any],
+        journal: Journal,
         tasks: TaskPort,
         home: HomePort,
-        maps: MapPort[Any],
+        maps: MapPort[MapReference],
         state: StatePort,
         motion: MotionPort,
         settings: SettingsService | None = None,
         runtime_gate: RuntimeGate | None = None,
         workspace: WorkspaceReader | None = None,
         navigation: NavigationAction | None = None,
-        video_session: Callable[[], object | None] | None = None,
+        video_session: Callable[[], VideoSession | None] | None = None,
         deadlines: Deadlines | None = None,
         map_root: Path = Path("map-transfer"),
         background: Mapping[str, Callable[[], Awaitable[None]]] | None = None,
@@ -171,12 +190,12 @@ class Agent(Generic[ResultT]):
         self._cleanup = cleanup
         self._cleanup_timeout_ms = cleanup_timeout_ms
         self._background_fault_handler = background_fault
-        self.module_faults: dict[str, dict[str, Any]] = {}
+        self.module_faults: dict[str, ModuleFault] = {}
         self._failed_modules: set[str] = set()
         self._failed_manual_authority: str | None = None
         self._manual_epoch_failed: int | None = None
         self._safety_fault_task: asyncio.Task[None] | None = None
-        self._stragglers: set[asyncio.Task[Any]] = set()
+        self._stragglers: set[asyncio.Task[None]] = set()
         self._heartbeat_ms = heartbeat_ms
         self._retry_delay_ms = retry_delay_ms
         if command_ttl_ms <= 0:
@@ -185,9 +204,8 @@ class Agent(Generic[ResultT]):
         self._wall_clock = wall_clock
         self._clock = clock if clock is not None else ports.clock()
         # //Compatible: isolated/non-native MotionPort implementations have no admission clock.
-        bind_clock = getattr(motion, "bind_clock", None)
-        if bind_clock is not None:
-            bind_clock(self._clock.monotonic)
+        if isinstance(motion, ClockBindableMotion):
+            motion.bind_clock(self._clock.monotonic)
         self._home = home
         self._dispatcher = ports.dispatcher(
             robot_id,
@@ -276,26 +294,24 @@ class Agent(Generic[ResultT]):
         finally:
             await self._release()
 
-    def report_runtime_event(self, event: dict[str, Any]) -> None:
+    def report_runtime_event(self, event: ModuleFault) -> None:
         # Only reporting metadata. No event grants motion or changes the safety owner.
-        module = event["module"]
+        module = event.module
         if module not in self.module_faults and len(self.module_faults) >= 32:
             module = "observer"
-        if event["phase"] == "ready":
+        if event.phase == "ready":
             if module in self.failed_modules:
                 return  # Reporting cannot revive a stopped local module.
             self.module_faults.pop(module, None)
         else:
-            self.module_faults[module] = dict(event)
-        level = logging.INFO if event["phase"] in {"ready", "starting"} else logging.ERROR
-        logger.log(
-            level, "runtime module %s: %s %s", module, event["phase"], event.get("detail", "")
-        )
+            self.module_faults[module] = event
+        level = logging.INFO if event.phase in {"ready", "starting"} else logging.ERROR
+        logger.log(level, "runtime module %s: %s %s", module, event.phase, event.detail)
 
     async def _background_fault(self, name: str, reason: str) -> None:
         self._failed_modules.add(name)
         if name != "observer" or "observer" not in self.module_faults:
-            self.report_runtime_event({"module": name, "phase": "failed", "detail": reason})
+            self.report_runtime_event(ModuleFault(module=name, phase="failed", detail=reason))
         if name == "tasks" and self._background_fault_handler is not None:
             await self._quietly(
                 self._background_fault_handler(name), context="failed task revocation"
@@ -303,7 +319,7 @@ class Agent(Generic[ResultT]):
 
     def _supervisor_fault(self, reason: str) -> None:
         self.report_runtime_event(
-            {"module": "motion_delivery", "phase": "unconfirmed", "detail": reason}
+            ModuleFault(module="motion_delivery", phase="unconfirmed", detail=reason)
         )
         self._manual_epoch_failed = self._last_epoch
         self._discard_queued_intent()
@@ -385,21 +401,21 @@ class Agent(Generic[ResultT]):
             if self._stopping:
                 self.runtime_failed = True
             self.report_runtime_event(
-                {
-                    "module": "retired_work",
-                    "phase": "unconfirmed",
-                    "detail": "inflight work did not stop before shutdown deadline",
-                }
+                ModuleFault(
+                    module="retired_work",
+                    phase="unconfirmed",
+                    detail="inflight work did not stop before shutdown deadline",
+                )
             )
 
-    def _straggler_finished(self, task: asyncio.Task[Any]) -> None:
+    def _straggler_finished(self, task: asyncio.Task[None]) -> None:
         self._stragglers.discard(task)
         if not task.cancelled():
             task.exception()
 
     async def _quietly(
         self,
-        call: Awaitable[Any],
+        call: Awaitable[None],
         *,
         context: str = "shutdown step",
         timeout_ms: float | None = None,
@@ -510,7 +526,7 @@ class Agent(Generic[ResultT]):
         sending them or the cloud would show it stale.
         """
         loop = asyncio.get_running_loop()
-        last_key: tuple[Any, ...] | None = None
+        last_key: tuple[object, ...] | None = None
         last_sent = loop.time()
         if self._link is not link:
             return
@@ -628,7 +644,7 @@ class Agent(Generic[ResultT]):
                 raise ConnectionError("agent command capacity exceeded")
             self._spawn(self._answer_settings(link, envelope))
             return
-        if isinstance(envelope, (WorkspaceEnvelope, MapCatalogEnvelope)):
+        if isinstance(envelope, (WorkspaceReadRequest, MapCatalogEnvelope)):
             # The relay bounds reads to one in flight. Dropping excess here reserves
             # the ordinary and safety lanes even when the relay violates that limit.
             if self._workspace_request is None or self._workspace_request.done():
@@ -711,24 +727,30 @@ class Agent(Generic[ResultT]):
                 self._failed_manual_authority = envelope.payload.authority_id
                 self._discard_queued_intent()
                 self.report_runtime_event(
-                    {
-                        "module": "manual",
-                        "phase": "unconfirmed",
-                        "detail": "manual IPC failed",
-                    }
+                    ModuleFault(module="manual", phase="unconfirmed", detail="manual IPC failed")
                 )
                 # Retire exactly this authority through the existing native owner.
                 release = SimpleEnvelope(
-                    **envelope.model_dump(exclude={"type", "payload"}),
+                    v=1,
+                    robot_id=envelope.robot_id,
+                    session_id=envelope.session_id,
+                    connection_epoch=envelope.connection_epoch,
+                    request_id=envelope.request_id,
+                    seq=envelope.seq,
+                    expires_at=envelope.expires_at,
+                    controller_generation=envelope.controller_generation,
                     type="control.release",
                     payload=EmptyPayload(authority_id=envelope.payload.authority_id),
                 )
                 await self._quietly(
-                    self._motion.manual(release), context="manual authority release"
+                    self._release_authority(release), context="manual authority release"
                 )
                 return
             finally:
                 self._intent_queue.finish(id(envelope), time.monotonic())
+
+    async def _release_authority(self, envelope: SimpleEnvelope) -> None:
+        await self._motion.manual(envelope)
 
     def _safety_finished(self, task: asyncio.Task[None]) -> None:
         if task.cancelled():
@@ -838,7 +860,7 @@ class Agent(Generic[ResultT]):
             await self._reply(link, envelope, error=ErrorCode.CONFLICT, status=result.status)
             return
         await self._reply(link, envelope, result=result)
-        if isinstance(envelope, OperationEnvelope) and envelope.type != "operation.query":
+        if isinstance(envelope, OperationRequest) and envelope.type != "operation.query":
             try:
                 await self.publish_snapshot(self.robot_id)
             except Exception:
@@ -852,37 +874,67 @@ class Agent(Generic[ResultT]):
             received = envelope._received_steady
             assert received is not None
             deadline = received + max(0.0, envelope.expires_at - self._wall_clock())
-            data = await self._motion.learning(
-                envelope, received_steady=received, deadline_steady=deadline
-            )
+            if isinstance(envelope, LearningStartEnvelope):
+                data: responses.Success = responses.LearningStartSuccess(
+                    ok=True,
+                    request_type="learning.start",
+                    data=await self._motion.learning(
+                        envelope, received_steady=received, deadline_steady=deadline
+                    ),
+                )
+            else:
+                data = responses.LearningStatusSuccess(
+                    ok=True,
+                    request_type="learning.status",
+                    data=await self._motion.learning(
+                        envelope, received_steady=received, deadline_steady=deadline
+                    ),
+                )
         except self._ports.error as exc:
             await self._reply(link, envelope, error=exc.code)
         except (OSError, ValueError, RuntimeError):
             await self._reply(link, envelope, error=ErrorCode.UNAVAILABLE)
         else:
-            await self._reply(link, envelope, data=data)
+            await self._send_response_payload(link, envelope, data)
 
     async def _answer_settings(self, link: Link, envelope: SettingsEnvelope) -> None:
         try:
             self._admit(envelope)
             if self._settings is None:
                 raise self._ports.error(ErrorCode.UNAVAILABLE, "settings are not configured")
-            data = await settings_command(self._settings, envelope)
+            if isinstance(envelope, SettingsGetEnvelope):
+                data: responses.Success = responses.SettingsGetSuccess(
+                    ok=True,
+                    request_type="settings.get",
+                    data=await settings_command(self._settings, envelope),
+                )
+            elif isinstance(envelope, SettingsApplyEnvelope):
+                data = responses.SettingsApplySuccess(
+                    ok=True,
+                    request_type="settings.apply",
+                    data=await settings_command(self._settings, envelope),
+                )
+            else:
+                data = responses.SettingsResultSuccess(
+                    ok=True,
+                    request_type="settings.result",
+                    data=await settings_command(self._settings, envelope),
+                )
         except self._ports.error as exc:
             await self._reply(link, envelope, error=exc.code)
         except (ValueError, RuntimeError):
             await self._reply(link, envelope, error=ErrorCode.UNAVAILABLE)
         else:
-            await self._reply(link, envelope, data=data)
+            await self._send_response_payload(link, envelope, data)
 
     async def _answer_workspace(
-        self, link: Link, envelope: WorkspaceEnvelope | MapCatalogEnvelope
+        self, link: Link, envelope: WorkspaceReadRequest | MapCatalogEnvelope
     ) -> None:
         try:
             self._admit(envelope)
             if self._workspace is None:
                 raise self._ports.error(ErrorCode.UNAVAILABLE, "workspace reads unavailable")
-            data = await asyncio.wait_for(self._workspace.read(envelope), self._deadlines.edit)
+            data = await asyncio.wait_for(self._workspace_success(envelope), self._deadlines.edit)
             self._admit(envelope)
         except asyncio.TimeoutError:
             await self._reply(link, envelope, error=ErrorCode.TIMEOUT)
@@ -892,20 +944,222 @@ class Agent(Generic[ResultT]):
             logger.exception("workspace read failed")
             await self._reply(link, envelope, error=ErrorCode.UNAVAILABLE)
         else:
-            await self._reply(link, envelope, data=data)
+            await self._send_response_payload(link, envelope, data)
 
     async def _reject(self, link: Link, envelope: Envelope, error: ErrorCode) -> None:
         await self._reply(link, envelope, error=error)
+
+    async def _workspace_success(
+        self, envelope: WorkspaceReadRequest | MapCatalogEnvelope
+    ) -> responses.Success:
+        workspace = self._workspace
+        assert workspace is not None
+        if envelope.type == "task.get":
+            return responses.TaskGetSuccess(
+                ok=True, request_type="task.get", data=await workspace.read(envelope)
+            )
+        if envelope.type == "waypoint.list":
+            return responses.WaypointListSuccess(
+                ok=True, request_type="waypoint.list", data=await workspace.read(envelope)
+            )
+        if envelope.type == "map.manifest":
+            return responses.MapManifestSuccess(
+                ok=True, request_type="map.manifest", data=await workspace.read(envelope)
+            )
+        if envelope.type == "map.tile":
+            return responses.MapTileSuccess(
+                ok=True, request_type="map.tile", data=await workspace.read(envelope)
+            )
+        if envelope.type == "map.catalog":
+            return responses.MapCatalogSuccess(
+                ok=True, request_type="map.catalog", data=await workspace.read(envelope)
+            )
+        raise ValueError("unsupported workspace request")
 
     async def _reply(
         self,
         link: Link,
         envelope: Envelope,
         *,
-        result: Any | None = None,
+        result: ResultT | None = None,
         error: ErrorCode | None = None,
-        status: Any | None = None,
-        data: dict[str, Any] | None = None,
+        status: OperationStatus | None = None,
+    ) -> None:
+        if isinstance(envelope, (ManualIntentEnvelope, SnapshotEnvelope, ResponseEnvelope)):
+            return
+        operation_id = (
+            envelope.payload.operation_id if isinstance(envelope, OperationRequest) else None
+        )
+        shown = result.status if result is not None else status
+        shown_status: responses.OperationStatus | None = None if shown is None else shown.value
+        if error is not None:
+            payload: responses.Response = responses.Failure(
+                request_type=envelope.type,
+                error=error,
+                ok=False,
+                operation_id=operation_id,
+                status=shown_status,
+            )
+        elif envelope.type == "control.acquire":
+            authority = result.authority if isinstance(result, ManualOperationResult) else None
+            payload = responses.ControlAcquireSuccess(
+                ok=True,
+                request_type="control.acquire",
+                data=authority,
+                operation_id=operation_id,
+                status=shown_status,
+            )
+        elif envelope.type == "task.execution.command":
+            if not isinstance(result, TaskOperationResult) or not isinstance(
+                result.task_state, TaskCommandReceiptPayload
+            ):
+                raise ValueError("missing task command receipt")
+            payload = responses.TaskExecutionSuccess(
+                ok=True,
+                request_type="task.execution.command",
+                data=result.task_state,
+                operation_id=operation_id,
+                status=shown_status,
+            )
+        elif envelope.type == "navigation.goal":
+            navigation = (
+                result.task_state
+                if isinstance(result, TaskOperationResult)
+                and isinstance(result.task_state, TaskNavigationState)
+                else None
+            )
+            payload = responses.NavigationGoalSuccess(
+                ok=True,
+                request_type="navigation.goal",
+                data=navigation,
+                operation_id=operation_id,
+                status=shown_status,
+            )
+        elif envelope.type == "navigation.return_home":
+            navigation = (
+                result.task_state
+                if isinstance(result, TaskOperationResult)
+                and isinstance(result.task_state, TaskNavigationState)
+                else None
+            )
+            payload = responses.NavigationReturnHomeSuccess(
+                ok=True,
+                request_type="navigation.return_home",
+                data=navigation,
+                operation_id=operation_id,
+                status=shown_status,
+            )
+        elif envelope.type == "operation.query":
+            navigation = (
+                result.task_state
+                if isinstance(result, TaskOperationResult)
+                and isinstance(result.task_state, TaskNavigationState)
+                else None
+            )
+            payload = responses.OperationQuerySuccess(
+                ok=True,
+                request_type="operation.query",
+                data=navigation,
+                operation_id=operation_id,
+                status=shown_status,
+            )
+        elif envelope.type == "control.release":
+            payload = responses.ControlReleaseSuccess(
+                ok=True,
+                request_type="control.release",
+                operation_id=operation_id,
+                status=shown_status,
+            )
+        elif envelope.type == "drive.stop":
+            payload = responses.DriveStopSuccess(
+                ok=True, request_type="drive.stop", operation_id=operation_id, status=shown_status
+            )
+        elif envelope.type == "safety.estop":
+            payload = responses.SafetyEstopSuccess(
+                ok=True, request_type="safety.estop", operation_id=operation_id, status=shown_status
+            )
+        elif envelope.type == "safety.estop.reset":
+            payload = responses.EstopResetSuccess(
+                ok=True,
+                request_type="safety.estop.reset",
+                operation_id=operation_id,
+                status=shown_status,
+            )
+        elif envelope.type == "safety.fault.recover":
+            payload = responses.FaultRecoverSuccess(
+                ok=True,
+                request_type="safety.fault.recover",
+                operation_id=operation_id,
+                status=shown_status,
+            )
+        elif envelope.type == "task.create":
+            payload = responses.TaskCreateSuccess(
+                ok=True, request_type="task.create", operation_id=operation_id, status=shown_status
+            )
+        elif envelope.type == "task.update":
+            payload = responses.TaskUpdateSuccess(
+                ok=True, request_type="task.update", operation_id=operation_id, status=shown_status
+            )
+        elif envelope.type == "task.delete":
+            payload = responses.TaskDeleteSuccess(
+                ok=True, request_type="task.delete", operation_id=operation_id, status=shown_status
+            )
+        elif envelope.type == "task.enable":
+            payload = responses.TaskEnableSuccess(
+                ok=True, request_type="task.enable", operation_id=operation_id, status=shown_status
+            )
+        elif envelope.type == "home.set":
+            payload = responses.HomeSetSuccess(
+                ok=True, request_type="home.set", operation_id=operation_id, status=shown_status
+            )
+        elif envelope.type == "waypoint.create":
+            payload = responses.WaypointCreateSuccess(
+                ok=True,
+                request_type="waypoint.create",
+                operation_id=operation_id,
+                status=shown_status,
+            )
+        elif envelope.type == "map.export":
+            payload = responses.MapExportSuccess(
+                ok=True, request_type="map.export", operation_id=operation_id, status=shown_status
+            )
+        elif envelope.type == "map.import":
+            payload = responses.MapImportSuccess(
+                ok=True, request_type="map.import", operation_id=operation_id, status=shown_status
+            )
+        elif envelope.type == "map.clear":
+            payload = responses.MapClearSuccess(
+                ok=True, request_type="map.clear", operation_id=operation_id, status=shown_status
+            )
+        elif envelope.type == "map.create":
+            payload = responses.MapCreateSuccess(
+                ok=True, request_type="map.create", operation_id=operation_id, status=shown_status
+            )
+        elif envelope.type == "map.activate":
+            payload = responses.MapActivateSuccess(
+                ok=True, request_type="map.activate", operation_id=operation_id, status=shown_status
+            )
+        elif envelope.type == "map.delete":
+            payload = responses.MapDeleteSuccess(
+                ok=True, request_type="map.delete", operation_id=operation_id, status=shown_status
+            )
+        elif envelope.type == "map.calibrate":
+            payload = responses.MapCalibrateSuccess(
+                ok=True,
+                request_type="map.calibrate",
+                operation_id=operation_id,
+                status=shown_status,
+            )
+        elif envelope.type == "map.home":
+            payload = responses.MapHomeSuccess(
+                ok=True, request_type="map.home", operation_id=operation_id, status=shown_status
+            )
+        else:
+            raise ValueError("request requires a concrete response producer")
+        await self._send_response_payload(link, envelope, payload)
+
+    async def _send_response_payload(
+        self, link: Link, envelope: Envelope, payload: responses.Response
     ) -> None:
         if (
             link is not self._link
@@ -913,34 +1167,22 @@ class Agent(Generic[ResultT]):
             or asyncio.current_task() in self._stragglers
         ):
             return
-        request_type: Any = envelope.type
-        shown = result.status if result is not None else status
-        operation_id = (
-            envelope.payload.operation_id if isinstance(envelope, OperationEnvelope) else None
-        )
-        if isinstance(result, self._ports.task_result):
-            data = result.task_state
-        elif isinstance(result, self._ports.manual_result_type):
-            data = result.authority
         response = ResponseEnvelope(
             v=1,
             robot_id=envelope.robot_id,
             session_id=envelope.session_id,
-            # The relay drops replies that do not carry the epoch of the socket they leave on.
             connection_epoch=link.epoch,
             request_id=envelope.request_id,
             seq=envelope.seq,
             expires_at=envelope.expires_at,
             type="response",
-            controller_generation=getattr(envelope, "controller_generation", None),
-            payload=ResponsePayload(
-                request_type=request_type,
-                ok=error is None,
-                error=error,
-                operation_id=operation_id,
-                data=data,
-                status=shown.value if shown is not None else None,
-            ),
+            controller_generation=envelope.controller_generation
+            if isinstance(
+                envelope,
+                (SimpleEnvelope, ManualIntentEnvelope, SettingsEnvelopeBase, ResponseEnvelope),
+            )
+            else None,
+            payload=payload,
         )
         logger.info(
             "agent_command_result",
@@ -949,13 +1191,12 @@ class Agent(Generic[ResultT]):
                 "request_id": envelope.request_id,
                 "request_type": envelope.type,
                 "task_id": getattr(envelope.payload, "task_id", None),
-                "result": error.value if error else "response_ok",
+                "result": payload.error.value if payload.error else "response_ok",
             },
         )
         try:
             await link.send_response(response)
         except Exception:
-            # The result stays in the journal; the controller asks again after reconnecting.
             logger.warning("response could not be sent", exc_info=True)
 
     # ------------------------------------------------------------------ commands
@@ -975,14 +1216,14 @@ class Agent(Generic[ResultT]):
         if isinstance(
             envelope,
             (
-                ResponseEnvelope,
                 SnapshotEnvelope,
-                WorkspaceEnvelope,
+                WorkspaceReadRequest,
                 MapCatalogEnvelope,
                 SettingsGetEnvelope,
+                SettingsApplyEnvelope,
+                ResponseEnvelope,
                 LearningStartEnvelope,
                 LearningStatusEnvelope,
-                SettingsApplyEnvelope,
                 SettingsResultEnvelope,
             ),
         ):
@@ -1006,7 +1247,7 @@ class Agent(Generic[ResultT]):
             if not isinstance(self._navigation, self._ports.lifecycle_navigation):
                 raise self._ports.error(ErrorCode.UNAVAILABLE, "task lifecycle is not wired")
             return await self._navigation.execution_command(envelope)
-        if isinstance(envelope, OperationEnvelope):
+        if isinstance(envelope, OperationRequest):
             return await self._dispatcher.run(envelope)
         try:
             result = await self._control(envelope)
@@ -1036,17 +1277,23 @@ class Agent(Generic[ResultT]):
         }:
             raise self._ports.error(ErrorCode.SAFETY_REJECTED, "local safety recovery is pending")
         if isinstance(envelope, RecoveryEnvelope):
-            resolver = getattr(self._state, "recovery_revision", None)
-            if resolver is None:
+            state = self._state
+            if not isinstance(state, RecoveryState):
                 raise self._ports.error(
                     ErrorCode.UNAVAILABLE, "motion recovery projection is not wired"
                 )
             kind = "estop_reset" if envelope.type == "safety.estop.reset" else "fault_recover"
-            revision = await resolver(kind, envelope.payload.revision)
-            envelope = envelope.model_copy(
-                update={
-                    "payload": envelope.payload.model_copy(update={"revision": revision}),
-                }
+            revision = await state.recovery_revision(kind, envelope.payload.revision)
+            envelope = RecoveryEnvelope(
+                v=1,
+                type=envelope.type,
+                robot_id=envelope.robot_id,
+                session_id=envelope.session_id,
+                connection_epoch=envelope.connection_epoch,
+                request_id=envelope.request_id,
+                seq=envelope.seq,
+                expires_at=envelope.expires_at,
+                payload=RecoveryPayload(revision=revision),
             )
         try:
             reply = await asyncio.wait_for(
@@ -1060,14 +1307,16 @@ class Agent(Generic[ResultT]):
                 ErrorCode.OPERATION_UNKNOWN, "manual acknowledgement is unknown"
             ) from exc
         if envelope.type == "control.acquire":
-            if reply["authority_id"] == self._failed_manual_authority:
+            if reply.authority_id is None or reply.state is None:
+                raise self._ports.error(ErrorCode.UNAVAILABLE, "invalid manual authority reply")
+            if reply.authority_id == self._failed_manual_authority:
                 raise self._ports.error(
                     ErrorCode.UNAVAILABLE, "manual authority retirement is unconfirmed"
                 )
             return self._ports.manual_result(
                 envelope.request_id,
                 self._ports.status.SUCCEEDED,
-                {"authority_id": reply["authority_id"], "state": reply["state"]},
+                PreparedAuthorityPayload(authority_id=reply.authority_id, state=reply.state),
             )
         return self._ports.result(envelope.request_id, self._ports.status.SUCCEEDED)
 
@@ -1178,19 +1427,20 @@ class Agent(Generic[ResultT]):
         if deleted is None:
             deleted = await self._journal.deleted_task_ids()
         home = live.home
-        ui = dict(live.vehicle_ui or {})
-        if "runtime.v1" in ui.get("capabilities", []) and await self._motion.learning_available():
-            ui["capabilities"] = [*ui.get("capabilities", []), "learning.v1"]
-        if self.module_faults:
-            ui["module_faults"] = dict(self.module_faults)
-            capabilities = list(ui.get("capabilities", []))
-            if "tasks" in self.failed_modules:
-                capabilities = [c for c in capabilities if c != "task.execution.v1"]
-            if self._manual_epoch_failed == self._epoch:
-                capabilities = [c for c in capabilities if c != "motion.intent.v1"]
-            if "logs" in self.failed_modules:
-                capabilities = [c for c in capabilities if c != "logs.v1"]
-            ui["capabilities"] = capabilities
+        ui = live.vehicle_ui.model_copy(deep=True) if live.vehicle_ui is not None else None
+        if ui is not None:
+            if "runtime.v1" in ui.capabilities and await self._motion.learning_available():
+                ui.capabilities.append("learning.v1")
+            if self.module_faults:
+                ui.module_faults = dict(self.module_faults)
+                capabilities = ui.capabilities
+                if "tasks" in self.failed_modules:
+                    capabilities = [c for c in capabilities if c != "task.execution.v1"]
+                if self._manual_epoch_failed == self._epoch:
+                    capabilities = [c for c in capabilities if c != "motion.intent.v1"]
+                if "logs" in self.failed_modules:
+                    capabilities = [c for c in capabilities if c != "logs.v1"]
+                ui.capabilities = capabilities
         layer, points = live.scan_layer, live.scan_points
         if layer is not None:
             remaining = max(0.0, min(0.5, layer.expires_at - self._clock.monotonic()))
@@ -1204,11 +1454,10 @@ class Agent(Generic[ResultT]):
                 and layer.map_generation == live.map_generation
             )
             points = points if valid else ()
-            layer = layer.model_copy(
-                update=dict(
-                    remaining_s=remaining if valid else 0.0, valid=valid, preview_count=len(points)
-                )
-            )
+            layer = layer.model_copy(deep=True)
+            layer.remaining_s = remaining if valid else 0.0
+            layer.valid = valid
+            layer.preview_count = len(points)
         snapshot = RobotSnapshot(
             robot_id=self.robot_id,
             connected=self.connected,
@@ -1231,7 +1480,7 @@ class Agent(Generic[ResultT]):
             navigation_block_reason=live.navigation_block_reason,
             scan_points=points,
             scan_layer=layer,
-            vehicle_ui=ui if self.module_faults else live.vehicle_ui,
+            vehicle_ui=ui,
             manual_controller_generation=live.manual_controller_generation,
             manual_agent_epoch=live.manual_agent_epoch,
         )

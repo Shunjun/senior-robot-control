@@ -12,13 +12,27 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from senior_contracts.wire import validate_envelope
 from senior_robot.agent_adapter import AdapterCore
 from test_agent import rig as rig
+from vehicle_manager.agent.local_clients import LocalClient
 from vehicle_manager.agent.mapping_catalog import mapping_requests
 from vehicle_manager.storage.bindings import Database
 from vehicle_manager.storage.domain_bindings import WaypointStore
 
 from vehicle_core.ipc import IpcClient, IpcServer
+from vehicle_core.map_messages import (
+    ActiveMapRequest,
+    CatalogRequest,
+    ManifestRequest,
+    MapCalibrationRequest,
+    MapCreateRequest,
+    MapExportRequest,
+    MapHomeRequest,
+    MapTargetRequest,
+    TileRequest,
+)
+from vehicle_core.state_messages import PoseRequest, StateRequest
 from vehicle_core.values import Pose2D
 
 
@@ -372,7 +386,10 @@ async def native_pair(tmp_path):
     )
     with tempfile.TemporaryDirectory(prefix="mapping-", dir="/tmp") as directory:
         socket = Path(directory) / "m.sock"
-        server, client = IpcServer(socket, core.handle), IpcClient(socket, timeout_ms=5000)
+        server, client = (
+            IpcServer(socket, typed_handler=core.handle),
+            IpcClient(socket, timeout_ms=5000),
+        )
         await server.start()
         try:
             yield native, client
@@ -384,7 +401,6 @@ async def native_pair(tmp_path):
 async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, native_pair):
     from dataclasses import asdict
 
-    from senior_contracts.wire import WorkspaceEnvelope
     from vehicle_manager.agent.workspace_bindings import WorkspaceReader
     from vehicle_manager.storage.domain_bindings import TaskStore
 
@@ -396,8 +412,8 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
         await points.prepare()
         managed = await mapping_requests(
             database,
-            client,
-            client,
+            LocalClient(client),
+            LocalClient(client),
             robot_id="r1",
             root=tmp_path / "maps",
             waypoints=points,
@@ -407,12 +423,18 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
         running = asyncio.create_task(managed.run())
         try:
             for _ in range(100):
-                if (await managed.request("map.catalog"))["runtime_available"]:
+                if ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                    "runtime_available"
+                ]:
                     break
                 await asyncio.sleep(0.01)
-            created = await managed.request(
-                "map.create", operation_id="workspace-map", name="仓库", expected_generation=0
-            )
+            created = (
+                await managed.map_write(
+                    MapCreateRequest(
+                        v=1, operation_id="workspace-map", name="仓库", expected_generation=0
+                    )
+                )
+            ).model_dump(mode="json")
             assert created["ok"], created
             for _ in range(200):
                 grid = managed._runtime.grid()
@@ -428,28 +450,31 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
             assert managed._runtime.owns_reference
             grid = managed._runtime.grid()
             assert grid is not None
-            catalog = await managed.request("map.catalog")
+            catalog = (await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json")
             ref = catalog["selection"]["map_ref"]
             assert asdict(grid.map_ref) == ref
             reader = WorkspaceReader("r1", tasks, points, managed)
 
             def command(kind, **fields):
-                return WorkspaceEnvelope.model_validate(
-                    dict(
-                        v=1,
-                        type=kind,
-                        robot_id="r1",
-                        session_id="web",
-                        request_id=kind,
-                        seq=1,
-                        connection_epoch=2,
-                        expires_at=time.time() + 5,
-                        payload=dict(map_ref=ref, **fields),
-                    )
+                return validate_envelope(
+                    json.dumps(
+                        dict(
+                            v=1,
+                            type=kind,
+                            robot_id="r1",
+                            session_id="web",
+                            request_id=kind,
+                            seq=1,
+                            connection_epoch=2,
+                            expires_at=time.time() + 5,
+                            payload=dict(map_ref=ref, **fields),
+                        )
+                    ).encode(),
+                    "r1",
                 )
 
             assert await reader.active_map() == grid.map_ref
-            manifest = await reader.read(command("map.manifest"))
+            manifest = (await reader.read(command("map.manifest"))).model_dump(mode="json")
             assert manifest["robot_id"] == "r1"
             assert manifest["map_ref"] == ref
             assert manifest["grid_id"] == grid.grid_id
@@ -458,9 +483,11 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
             assert manifest["origin"] == asdict(grid.origin)
             assert manifest["tile_size"] == 32
 
-            tile = await reader.read(
-                command("map.tile", grid_id=manifest["grid_id"], tile_x=0, tile_y=0)
-            )
+            tile = (
+                await reader.read(
+                    command("map.tile", grid_id=manifest["grid_id"], tile_x=0, tile_y=0)
+                )
+            ).model_dump(mode="json")
             assert tile["robot_id"] == "r1"
             assert tile["map_ref"] == ref
             assert tile["grid_id"] == manifest["grid_id"]
@@ -472,6 +499,84 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
                 for row in range(height)
                 for cell in grid.cells[row * grid.width : row * grid.width + width]
             ]
+            # The same owned cut must carry its version before any server adapter sees it.
+            from senior_mapping.workspace import WorkspaceMap
+
+            from vehicle_core.map_messages import (
+                VersionedActiveMapReply,
+                VersionedManifestReply,
+                VersionedTileReply,
+            )
+
+            direct_manifest = await managed.manifest(
+                ManifestRequest(
+                    v=1,
+                    map_id=grid.map_ref.map_id,
+                    reference_revision=grid.map_ref.reference_revision,
+                )
+            )
+            assert isinstance(direct_manifest, VersionedManifestReply) and direct_manifest.v == 1
+            direct_tile = await managed.tile(
+                TileRequest(
+                    v=1,
+                    map_id=grid.map_ref.map_id,
+                    reference_revision=grid.map_ref.reference_revision,
+                    grid_id=grid.grid_id,
+                    tile_x=0,
+                    tile_y=0,
+                )
+            )
+            assert isinstance(direct_tile, VersionedTileReply) and direct_tile.v == 1
+            with tempfile.TemporaryDirectory(prefix="owned-wire-", dir="/tmp") as directory:
+                path = Path(directory) / "read.sock"
+                adapter = AdapterCore(
+                    robot_id="r1",
+                    submit=lambda **_: None,
+                    disconnect=lambda _: None,
+                    request_exit=lambda: None,
+                    workspace_map=WorkspaceMap(lambda: grid),
+                )
+                server = IpcServer(path, typed_handler=adapter.handle)
+                raw_client = IpcClient(path, robot_id="r1")
+                socket_client = LocalClient(raw_client)
+                await server.start()
+                try:
+                    active = await socket_client.active(ActiveMapRequest(v=1))
+                    assert isinstance(active, VersionedActiveMapReply) and active.v == 1
+                    assert (
+                        active.map_ref == direct_manifest.map_ref and active.grid_id == grid.grid_id
+                    )
+                    socket_manifest = await socket_client.manifest(
+                        ManifestRequest(
+                            v=1,
+                            map_id=grid.map_ref.map_id,
+                            reference_revision=grid.map_ref.reference_revision,
+                        )
+                    )
+                    socket_tile = await socket_client.tile(
+                        TileRequest(
+                            v=1,
+                            map_id=grid.map_ref.map_id,
+                            reference_revision=grid.map_ref.reference_revision,
+                            grid_id=grid.grid_id,
+                            tile_x=0,
+                            tile_y=0,
+                        )
+                    )
+                    assert socket_manifest == direct_manifest
+                    assert socket_tile == direct_tile
+                    socket_reader = WorkspaceReader("r1", tasks, points, socket_client)
+                    assert (await socket_reader.read(command("map.manifest"))).model_dump(
+                        mode="json"
+                    ) == manifest
+                    assert (
+                        await socket_reader.read(
+                            command("map.tile", grid_id=grid.grid_id, tile_x=0, tile_y=0)
+                        )
+                    ).model_dump(mode="json") == tile
+                finally:
+                    await socket_client.close()
+                    await server.close()
         finally:
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
@@ -491,8 +596,8 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
         await points.prepare()
         managed = await mapping_requests(
             database,
-            client,
-            client,
+            LocalClient(client),
+            LocalClient(client),
             robot_id="r1",
             root=tmp_path / "maps",
             waypoints=points,
@@ -502,20 +607,34 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
         managed._runtime.backend.geometry_profile = admitted_profile()
         running = asyncio.create_task(managed.run())
         for _ in range(100):
-            if (await managed.request("map.catalog"))["runtime_available"]:
+            if ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                "runtime_available"
+            ]:
                 break
             await asyncio.sleep(0.01)
         try:
-            reply = await managed.request(
-                "map.create", operation_id="first", name="仓库", expected_generation=0
-            )
+            reply = (
+                await managed.map_write(
+                    MapCreateRequest(v=1, operation_id="first", name="仓库", expected_generation=0)
+                )
+            ).model_dump(mode="json")
             assert reply["ok"]
             for _ in range(200):
-                catalog = await managed.request("map.catalog")
+                catalog = (await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json")
                 if catalog["entries"][0]["version"] >= 2 and native.sequence == 4:
                     ref = catalog["entries"][0]["map_ref"]
-                    view = await managed.request("map.manifest", **ref)
-                    live = await managed.state_requests(client).request("state.get")
+                    view = (
+                        await managed.manifest(
+                            ManifestRequest(
+                                v=1,
+                                map_id=ref["map_id"],
+                                reference_revision=ref["reference_revision"],
+                            )
+                        )
+                    ).model_dump(mode="json")
+                    live = (
+                        await managed.state_requests(LocalClient(client)).state(StateRequest(v=1))
+                    ).model_dump(mode="json")
                     # Receipt of cut 4 precedes publishing its qualified navigation view.
                     # During correction the production owner deliberately exposes read-only data.
                     published = (
@@ -547,12 +666,17 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
             first = catalog["entries"][0]
             if scenario == "matched":
                 destination = tmp_path / "map-transfer/authoritative.zip"
-                exported = await managed.request(
-                    "map.export",
-                    operation_id="runtime-export",
-                    **first["map_ref"],
-                    path=str(destination),
-                )
+                exported = (
+                    await managed.map_write(
+                        MapExportRequest(
+                            v=1,
+                            operation_id="runtime-export",
+                            map_id=first["map_ref"]["map_id"],
+                            reference_revision=first["map_ref"]["reference_revision"],
+                            path=str(destination),
+                        )
+                    )
+                ).model_dump(mode="json")
                 assert exported["ok"], exported
                 from senior_mapping.archive import MapArchive
                 from senior_mapping.references import load_snapshot
@@ -562,11 +686,29 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
                 assert manifest.format_version == 2
                 assert exported_cut.fixed is not None
                 assert exported_cut.fixed.watermark.backend_boot == native.boot
-            manifest = await managed.request("map.manifest", **first["map_ref"])
+            manifest = (
+                await managed.manifest(
+                    ManifestRequest(
+                        v=1,
+                        map_id=first["map_ref"]["map_id"],
+                        reference_revision=first["map_ref"]["reference_revision"],
+                    )
+                )
+            ).model_dump(mode="json")
             assert manifest.get("display_only", False) is False
             assert manifest["waypoint_writes"] is True
-            state = await managed.state_requests(client).request("state.get")
-            manifest_after = await managed.request("map.manifest", **first["map_ref"])
+            state = (
+                await managed.state_requests(LocalClient(client)).state(StateRequest(v=1))
+            ).model_dump(mode="json")
+            manifest_after = (
+                await managed.manifest(
+                    ManifestRequest(
+                        v=1,
+                        map_id=first["map_ref"]["map_id"],
+                        reference_revision=first["map_ref"]["reference_revision"],
+                    )
+                )
+            ).model_dump(mode="json")
             diagnostic = {
                 "manifest_before": manifest,
                 "manifest_after": manifest_after,
@@ -590,37 +732,52 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
                     "global", replace(previous_global, cycle=native.receipt_cycle, status="invalid")
                 )
                 native.emit_scan()
-                refused = await managed.state_requests(client).request("state.get")
+                refused = (
+                    await managed.state_requests(LocalClient(client)).state(StateRequest(v=1))
+                ).model_dump(mode="json")
                 assert refused["localized"] and not refused["navigation_ready"]
                 native.coverage_roles = {"global", "local"}
                 native.complete_costmaps()
-                restored = await managed.state_requests(client).request("state.get")
+                restored = (
+                    await managed.state_requests(LocalClient(client)).state(StateRequest(v=1))
+                ).model_dump(mode="json")
                 assert restored["navigation_ready"]
             assert (await points.home()).waypoint.map_ref.map_id == first["map_ref"]["map_id"]
             if scenario == "matched":
-                selected = (await managed.request("map.catalog"))["selection"]
+                selected = ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                    "selection"
+                ]
                 revision = await points.home_revision()
-                reply = await managed.request(
-                    "map.home",
-                    operation_id="home-coordinates",
-                    **first["map_ref"],
-                    expected_generation=selected["generation"],
-                    expected_home_revision=revision,
-                    x=0.12,
-                    y=0.08,
-                    yaw=0.4,
-                )
+                reply = (
+                    await managed.map_write(
+                        MapHomeRequest(
+                            v=1,
+                            operation_id="home-coordinates",
+                            map_id=first["map_ref"]["map_id"],
+                            reference_revision=first["map_ref"]["reference_revision"],
+                            expected_generation=selected["generation"],
+                            expected_home_revision=revision,
+                            x=0.12,
+                            y=0.08,
+                            yaw=0.4,
+                        )
+                    )
+                ).model_dump(mode="json")
                 assert reply["ok"], reply
                 assert (await points.home()).waypoint.pose == Pose2D(0.12, 0.08, 0.4)
                 assert native.anchors[-1]["x"] == 0.0
-                pose = await managed.state_requests(client).request("pose.get")
+                pose = (
+                    await managed.state_requests(LocalClient(client)).pose(PoseRequest(v=1))
+                ).model_dump(mode="json")
                 assert (pose["x"], pose["y"]) == (0.0, 0.0)
 
         finally:
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
             await managed.close()
-        latest = (await managed.request("map.catalog"))["entries"][0]
+        latest = ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))["entries"][
+            0
+        ]
     if native.corrected:
         directory = (
             tmp_path
@@ -652,8 +809,8 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
         await points.prepare()
         managed = await mapping_requests(
             database,
-            client,
-            client,
+            LocalClient(client),
+            LocalClient(client),
             robot_id="r1",
             root=tmp_path / "maps",
             waypoints=points,
@@ -664,7 +821,7 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
         running = asyncio.create_task(managed.run())
         try:
             for _ in range(200):
-                catalog = await managed.request("map.catalog")
+                catalog = (await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json")
                 if catalog["phase"] == ("mapping" if matched else "pending_calibration"):
                     break
                 await asyncio.sleep(0.01)
@@ -696,19 +853,26 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
             if not matched:
                 original_home = (await points.home()).waypoint.pose
                 native.misaligned = False
-                reply = await managed.request(
-                    "map.calibrate",
-                    operation_id="manual-match",
-                    **first["map_ref"],
-                    expected_generation=catalog["selection"]["generation"],
-                    x=0.08,
-                    y=-0.03,
-                    yaw=0.1,
-                )
+                reply = (
+                    await managed.map_write(
+                        MapCalibrationRequest(
+                            v=1,
+                            operation_id="manual-match",
+                            map_id=first["map_ref"]["map_id"],
+                            reference_revision=first["map_ref"]["reference_revision"],
+                            expected_generation=catalog["selection"]["generation"],
+                            x=0.08,
+                            y=-0.03,
+                            yaw=0.1,
+                        )
+                    )
+                ).model_dump(mode="json")
                 assert reply["ok"], reply
                 assert native.started == 3
                 assert native.seeds[-1] == [0.08, -0.03, 0.1]
-                assert (await managed.request("map.catalog"))["phase"] == "mapping"
+                assert ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                    "phase"
+                ] == "mapping"
                 assert (await points.home()).waypoint.pose == original_home
                 assert (await points.home()).waypoint.status == "confirmed"
 
@@ -749,22 +913,35 @@ async def test_deleted_map_reclaims_its_persisted_graph_files(tmp_path):
         points = WaypointStore(database, robot_id="r1")
         await points.prepare()
         managed = await mapping_requests(
-            database, native, native, robot_id="r1", root=tmp_path / "maps", waypoints=points
+            database,
+            LocalClient(native),
+            LocalClient(native),
+            robot_id="r1",
+            root=tmp_path / "maps",
+            waypoints=points,
         )
 
         managed._runtime.backend.geometry_profile = admitted_profile()
         running = asyncio.create_task(managed.run())
         try:
             for _ in range(100):
-                if (await managed.request("map.catalog"))["runtime_available"]:
+                if ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                    "runtime_available"
+                ]:
                     break
                 await asyncio.sleep(0.01)
             assert (
-                await managed.request(
-                    "map.create", operation_id="create", name="temporary", expected_generation=0
-                )
+                (
+                    await managed.map_write(
+                        MapCreateRequest(
+                            v=1, operation_id="create", name="temporary", expected_generation=0
+                        )
+                    )
+                ).model_dump(mode="json")
             )["ok"]
-            entry = (await managed.request("map.catalog"))["entries"][0]
+            entry = ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                "entries"
+            ][0]
             directory = (
                 tmp_path
                 / "maps/checkpoints"
@@ -772,11 +949,22 @@ async def test_deleted_map_reclaims_its_persisted_graph_files(tmp_path):
             )
             assert list(directory.rglob("graph.posegraph"))
             assert (
-                await managed.request(
-                    "map.delete", operation_id="delete", **entry["map_ref"], expected_generation=1
-                )
+                (
+                    await managed.map_write(
+                        MapTargetRequest(
+                            v=1,
+                            type="map.delete",
+                            operation_id="delete",
+                            map_id=entry["map_ref"]["map_id"],
+                            reference_revision=entry["map_ref"]["reference_revision"],
+                            expected_generation=1,
+                        )
+                    )
+                ).model_dump(mode="json")
             )["ok"]
-            assert (await managed.request("map.catalog"))["entries"] == []
+            assert ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                "entries"
+            ] == []
             assert not directory.exists()
         finally:
             running.cancel()
@@ -1357,8 +1545,8 @@ async def test_production_save_keeps_independent_q_and_observed_retirement_fence
         await points.prepare()
         managed = await mapping_requests(
             database,
-            client,
-            client,
+            LocalClient(client),
+            LocalClient(client),
             robot_id="r1",
             root=tmp_path / "maps",
             waypoints=points,
@@ -1370,16 +1558,22 @@ async def test_production_save_keeps_independent_q_and_observed_retirement_fence
         capture_failed = False
         try:
             for _ in range(100):
-                if (await managed.request("map.catalog"))["runtime_available"]:
+                if ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                    "runtime_available"
+                ]:
                     break
                 await asyncio.sleep(0.01)
             assert (
-                await managed.request(
-                    "map.create",
-                    operation_id="concurrent-save",
-                    name="capture",
-                    expected_generation=0,
-                )
+                (
+                    await managed.map_write(
+                        MapCreateRequest(
+                            v=1,
+                            operation_id="concurrent-save",
+                            name="capture",
+                            expected_generation=0,
+                        )
+                    )
+                ).model_dump(mode="json")
             )["ok"]
             session = managed._runtime._session
             for _ in range(100):

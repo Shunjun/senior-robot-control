@@ -1,37 +1,28 @@
 """Concrete management IPC bindings over the original injectable transport classes."""
 
-import time
-from collections.abc import Callable
-from typing import Any, Protocol, cast
+from typing import Protocol
 
 from pydantic import ValidationError
 
-from vehicle_core.errors import DomainError, ErrorCode
-from vehicle_core.ipc import IpcClient, IpcError
+from vehicle_core.errors import DomainError
+from vehicle_core.ipc import IpcError
 from vehicle_core.route_plan import RoutePlan, RouteRejected
+from vehicle_core.state_messages import PoseRequest
 from vehicle_core.values import MapRef, Pose2D
 from vehicle_manager.agent.ipc_motion import IpcMotion as _IpcMotion
 from vehicle_manager.agent.ipc_motion import TaskAwareMotion as _TaskAwareMotion
 from vehicle_manager.agent.ipc_navigation import IpcMapPort as _IpcMapPort
 from vehicle_manager.agent.ipc_navigation import IpcNavigation as _IpcNavigation
 from vehicle_manager.agent.ipc_state import IpcState as _IpcState
+from vehicle_manager.agent.local_clients import LocalClient, MapWriter
 from vehicle_manager.agent.local_ports import MotionErrors, NavigationValues
-from vehicle_manager.agent.local_state import RuntimeState, StateReply
-from vehicle_manager.agent.pose_reply import PoseReply
-from vehicle_manager.agent.request_ports import Requester
+
+# //Compatible: preserve the public exception identity.
+from vehicle_manager.agent.outcomes import MotionRejected as MotionRejected
 from vehicle_manager.tasks.ports import MapReference
 from vehicle_manager.tasks.store import TaskStore
 from vehicle_manager.waypoints.home_capture import HomeCapture as _HomeCapture
 from vehicle_manager.waypoints.ports import HomeWriter, WaypointValuePorts
-from vehicle_manager.waypoints.store import WaypointStore
-
-
-class MotionRejected(IpcError):
-    """The adapter explicitly rejected a command without executing it."""
-
-    def __init__(self, kind: str, code: ErrorCode | None) -> None:
-        super().__init__(f"ros side rejected {kind}")
-        self.code = code
 
 
 class IpcMotion(_IpcMotion):
@@ -39,11 +30,11 @@ class IpcMotion(_IpcMotion):
 
     def __init__(
         self,
-        client: IpcClient,
+        client: LocalClient,
         *,
-        intent_client: IpcClient,
-        disable_client: IpcClient | None = None,
-        safety_client: IpcClient | None = None,
+        intent_client: LocalClient,
+        disable_client: LocalClient | None = None,
+        safety_client: LocalClient | None = None,
     ) -> None:
         super().__init__(
             client,
@@ -57,36 +48,26 @@ class IpcMotion(_IpcMotion):
 class IpcMapPort(_IpcMapPort):
     """//Compatible: original request signature and concrete transport/domain errors."""
 
-    def __init__(self, client: Requester) -> None:
+    def __init__(self, client: MapWriter) -> None:
         super().__init__(client, error=DomainError, ipc_error=IpcError)
 
 
-class IpcState(_IpcState[RuntimeState]):
-    """//Compatible: original DTO factories and read return type; no copied state."""
-
-    def __init__(self, client: Requester, *, clock: Callable[[], float] = time.monotonic) -> None:
-        super().__init__(
-            client,
-            parse_state=StateReply.model_validate,
-            state_factory=RuntimeState,
-            map_reference=MapRef,
-            error=DomainError,
-            ipc_error=IpcError,
-            clock=clock,
-        )
+class IpcState(_IpcState):
+    """//Compatible: the canonical local state projection retains its public name."""
 
 
 class IpcHomePort(_HomeCapture[MapRef, Pose2D]):
     """//Compatible: original constructor, state/parser and concrete local values."""
 
-    def __init__(self, client: Requester, store: HomeWriter[Pose2D], *, robot_id: str) -> None:
+    def __init__(
+        self, client: LocalClient, store: HomeWriter[Pose2D, MapRef], *, robot_id: str
+    ) -> None:
         self._client = client
         super().__init__(
-            lambda: client.request("pose.get"),
+            lambda: client.pose(PoseRequest(v=1)),
             store,
             robot_id=robot_id,
             state=IpcState(client),
-            parse_pose=PoseReply.model_validate,
             values=WaypointValuePorts(map_reference=MapRef, pose=Pose2D, error=DomainError),
             transport_errors=(IpcError, OSError, ValueError, ValidationError),
         )
@@ -107,14 +88,14 @@ class IpcNavigation(_IpcNavigation):
 
     def __init__(
         self,
-        client: Requester,
+        client: LocalClient,
         waypoints: _RouteWaypoints | None = None,
         *,
         tasks: TaskStore | None = None,
     ) -> None:
         super().__init__(
             client,
-            cast(WaypointStore[Any, Any, Pose2D] | None, waypoints),
+            waypoints,
             tasks=tasks,
             values=NavigationValues(DomainError, IpcError, Pose2D, RoutePlan, RouteRejected),
         )

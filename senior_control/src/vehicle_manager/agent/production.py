@@ -2,11 +2,23 @@
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
+
+from vehicle_core.ipc_models import IpcFailure
+from vehicle_core.map_messages import (
+    ManifestRequest,
+    TileRequest,
+    VersionedManifestReply,
+    VersionedTileReply,
+)
+from vehicle_manager.agent.local_clients import LocalClient, MapReader
+
+if TYPE_CHECKING:
+    from senior_mapping.workspace import WorkspaceGrid
 
 from vehicle_core.diagnostics import configure_diagnostics
 from vehicle_core.errors import DomainError, ErrorCode
@@ -36,7 +48,6 @@ from vehicle_manager.agent.production_bindings import (
     WebSocketConnector,
 )
 from vehicle_manager.agent.request_bindings import LifecycleNavigationOperations, StoreTaskPort
-from vehicle_manager.agent.request_ports import Requester
 from vehicle_manager.agent.runtime_bindings import Agent
 
 # //Compatible: keep the historical module factory names patchable at assembly time.
@@ -54,9 +65,12 @@ from vehicle_manager.media.stream import (
 from vehicle_manager.storage.bindings import Database
 from vehicle_manager.storage.domain_bindings import TaskStore, WaypointStore
 from vehicle_manager.tasks.execution_bindings import NavigationEffects, TaskExecutor
+from vehicle_manager.tasks.executor import NavigationPort
+from vehicle_manager.tasks.lifecycle_service import LifecycleService
 from vehicle_manager.tasks.lifecycle_store import Admission
 from vehicle_manager.tasks.navigation_port import TaskNavigation
 from vehicle_manager.tasks.runtime import TaskRuntime
+from vehicle_manager.tasks.store import TaskStore as CoreTaskStore
 
 logger = logging.getLogger("vehicle_manager.agent")
 
@@ -65,6 +79,16 @@ logger = logging.getLogger("vehicle_manager.agent")
 class _ControlViewer:
     robot_id: str
     role: str = "control"
+
+
+def _executor(
+    database: Database,
+    store: CoreTaskStore,
+    navigation: NavigationPort | None,
+    *,
+    lifecycle: LifecycleService | None = None,
+) -> TaskExecutor:
+    return TaskExecutor(database, store, navigation, lifecycle=lifecycle)
 
 
 def build_task_runtime(
@@ -84,7 +108,7 @@ def build_task_runtime(
         boot_id=boot_id,
         connected=connected,
         admission=admission,
-        executor_factory=TaskExecutor,
+        executor_factory=_executor,
         navigation_effects=NavigationEffects,
     )
 
@@ -169,7 +193,7 @@ def _media_binding(config: AgentConfig) -> MediaBinding:
     return MediaBinding(video_session, close)
 
 
-def load_exported_grid(path: Path, digest: str, robot_id: str) -> Any:
+def load_exported_grid(path: Path, digest: str, robot_id: str) -> "WorkspaceGrid":
     """Load the configured display-only map through its optional public owner."""
     try:
         from senior_mapping.workspace_export import load_exported_grid as load
@@ -182,19 +206,46 @@ def load_exported_grid(path: Path, digest: str, robot_id: str) -> Any:
     return load(path, digest, robot_id)
 
 
-def _read_exported_map(grid: Any, kind: str, fields: Mapping[str, Any]) -> dict[str, Any]:
+def _exported_manifest(
+    grid: "WorkspaceGrid", request: ManifestRequest
+) -> VersionedManifestReply | IpcFailure:
     from senior_mapping.workspace import WorkspaceMap
 
-    return WorkspaceMap(lambda: grid).read(kind, fields)
+    return WorkspaceMap(lambda: grid).manifest(request)
+
+
+def _exported_tile(grid: "WorkspaceGrid", request: TileRequest) -> VersionedTileReply | IpcFailure:
+    from senior_mapping.workspace import WorkspaceMap
+
+    return WorkspaceMap(lambda: grid).tile(request)
+
+
+def _local_ipc(
+    path: Path,
+    *,
+    timeout_ms: float = 1000.0,
+    robot_id: str | None = None,
+    ros_domain: int | None = None,
+    owner_record: str | None = None,
+) -> LocalClient:
+    return LocalClient(
+        IpcClient(
+            path,
+            timeout_ms=timeout_ms,
+            robot_id=robot_id,
+            ros_domain=ros_domain,
+            owner_record=owner_record,
+        )
+    )
 
 
 def _workspace_reader(
     robot_id: str,
     tasks: TaskStore,
     waypoints: WaypointStore,
-    maps: Requester,
+    maps: MapReader,
     *,
-    exported_grid: Any = None,
+    exported_grid: "WorkspaceGrid | None" = None,
 ) -> WorkspaceReader:
     return WorkspaceReader(
         robot_id,
@@ -202,7 +253,8 @@ def _workspace_reader(
         waypoints,
         maps,
         exported_grid=exported_grid,
-        exported_read=_read_exported_map if exported_grid is not None else None,
+        exported_manifest=_exported_manifest if exported_grid is not None else None,
+        exported_tile=_exported_tile if exported_grid is not None else None,
     )
 
 
@@ -216,7 +268,7 @@ async def run_agent(config: AgentConfig) -> int:
             tasks=TaskStore,
             waypoints=WaypointStore,
             journal=AgentJournal,
-            ipc=IpcClient,
+            ipc=_local_ipc,
             motion=TaskAwareMotion,
             state=IpcState,
             workspace=_workspace_reader,

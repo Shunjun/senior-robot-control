@@ -2,40 +2,30 @@
 
 import time
 from collections.abc import Callable
-from typing import Any, Generic, TypeVar
 
 from pydantic import ValidationError
 from senior_contracts.errors import ErrorCode
 
-from vehicle_manager.agent.request_ports import Requester
+from vehicle_core.errors import DomainError
+from vehicle_core.ipc import IpcError
+from vehicle_core.ipc_models import IpcFailure
+from vehicle_core.state_messages import StateRequest
+from vehicle_core.values import MapRef
+from vehicle_manager.agent.local_clients import LocalClient
+from vehicle_manager.agent.local_state import RuntimeState
 
-StateT = TypeVar("StateT")
 
-
-class IpcState(Generic[StateT]):
-    def __init__(
-        self,
-        client: Requester,
-        *,
-        parse_state: Callable[[Any], Any],
-        state_factory: Callable[..., StateT],
-        map_reference: Callable[[str, int], Any],
-        error: type[Any],
-        ipc_error: type[Exception],
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self._parse_state = parse_state
-        self._state_factory = state_factory
-        self._map_reference = map_reference
-        self._error = error
-        self._ipc_error = ipc_error
+class IpcState:
+    def __init__(self, client: LocalClient, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._client = client
         self._clock = clock
 
-    async def read(self) -> StateT:
+    async def read(self) -> RuntimeState:
         try:
-            raw = await self._client.request("state.get")
-            state = self._parse_state(raw)
+            raw = await self._client.state(StateRequest(v=1))
+            if isinstance(raw, IpcFailure):
+                raise IpcError("state unavailable")
+            state = raw
             age = self._clock() - state.sampled_at
             if not 0 <= age <= 0.5:
                 raise ValueError("state is stale")
@@ -44,7 +34,7 @@ class IpcState(Generic[StateT]):
             map_ref = (
                 None
                 if state.map_id is None or state.reference_revision is None
-                else self._map_reference(state.map_id, state.reference_revision)
+                else MapRef(state.map_id, state.reference_revision)
             )
             geometry_live = (
                 state.localized
@@ -52,7 +42,7 @@ class IpcState(Generic[StateT]):
                 and state.map_generation is not None
                 and state.map_generation == state.localization_generation
             )
-            return self._state_factory(
+            return RuntimeState(
                 state.localized,
                 state.safety_clear,
                 state.manual_driving,
@@ -77,5 +67,5 @@ class IpcState(Generic[StateT]):
                 task_evidence_ready=state.task_evidence_ready,
                 valid_until=state.sampled_at + 0.5,
             )
-        except (self._ipc_error, OSError, ValueError, ValidationError) as exc:
-            raise self._error(ErrorCode.UNAVAILABLE, "ROS state unavailable") from exc
+        except (IpcError, OSError, ValueError, ValidationError) as exc:
+            raise DomainError(ErrorCode.UNAVAILABLE, "ROS state unavailable") from exc

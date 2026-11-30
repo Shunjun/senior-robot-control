@@ -1,17 +1,23 @@
 """Original legacy Home business and guard lifecycle; no production bootstrap."""
 
+from __future__ import annotations
+
 import asyncio
 import math
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Generic, cast
+from typing import TYPE_CHECKING, Generic, cast
+
+if TYPE_CHECKING:
+    from senior_mapping.evidence import CellEvidence
+    from senior_mapping.references import AnchorSnapshot
 
 from senior_contracts.errors import ErrorCode
 
 from vehicle_manager.storage.database import Database
-from vehicle_manager.tasks.ports import MapReference, PoseReading
+from vehicle_manager.tasks.ports import PoseReading
 from vehicle_manager.waypoints.home_ports import (
     GoalT,
     HomeCoordination,
@@ -30,19 +36,20 @@ from vehicle_manager.waypoints.home_ports import (
     StoredHomeReading,
     WaypointT,
 )
+from vehicle_manager.waypoints.ports import MapT
 
 
-class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT]):
+class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT, MapT]):
     def __init__(
         self,
         database: Database,
-        store: HomeStore[WaypointT, PoseT],
+        store: HomeStore[WaypointT, PoseT, MapT],
         *,
         robot_id: str,
         navigation: HomeNavigation[OperationT] | None,
         coordination: HomeCoordination[OperationT],
         target_lock: asyncio.Lock,
-        ports: HomeServicePorts[WaypointT, PoseT, ResultT, LinkT, GoalT],
+        ports: HomeServicePorts[WaypointT, PoseT, ResultT, LinkT, GoalT, MapT],
     ) -> None:
         self._database = database
         self._reference = ports.reference
@@ -50,7 +57,7 @@ class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT]):
         self._navigation = navigation
         self._store = store
         self._ports = ports
-        self._localized: LocalizedReading[PoseT] | None = None
+        self._localized: LocalizedReading[PoseT, MapT] | None = None
         self._home_execution = coordination
         self._execution_id: str | None = None
         self._accepted_id: str | None = None
@@ -99,13 +106,13 @@ class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT]):
         self._cancel_id = self._execution_id
 
     async def initialize(
-        self, start: StartupReading[PoseT], localized: LocalizedReading[PoseT]
+        self, start: StartupReading[PoseT], localized: LocalizedReading[PoseT, MapT]
     ) -> ResultT:
         async with self._home_target_lock:
             return await self._initialize(start, localized)
 
     async def _initialize(
-        self, start: StartupReading[PoseT], localized: LocalizedReading[PoseT]
+        self, start: StartupReading[PoseT], localized: LocalizedReading[PoseT, MapT]
     ) -> ResultT:
         existing = await self._store.home()
         if existing is not None:
@@ -145,13 +152,13 @@ class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT]):
         return self._ports.result(True, waypoint, "")
 
     async def set_current(
-        self, pose: LocalizedReading[PoseT], *, expected_revision: int | None = None
+        self, pose: LocalizedReading[PoseT, MapT], *, expected_revision: int | None = None
     ) -> WaypointT:
         async with self._home_target_lock:
             return await self._set_current(pose, expected_revision=expected_revision)
 
     async def _set_current(
-        self, pose: LocalizedReading[PoseT], *, expected_revision: int | None = None
+        self, pose: LocalizedReading[PoseT, MapT], *, expected_revision: int | None = None
     ) -> WaypointT:
         if not pose.healthy:
             raise self._ports.error(ErrorCode.LOCALIZATION_UNAVAILABLE, "localization is unhealthy")
@@ -209,7 +216,7 @@ class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT]):
                         ):
                             raise
 
-    async def return_home(self, expected: MapReference) -> str:
+    async def return_home(self, expected: MapT) -> str:
         request_generation = self._home_execution.disconnect_generation
         async with self._coordinated_execution():
             await self._refresh_guard()
@@ -226,7 +233,7 @@ class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT]):
                 await self._cancel_owed_goal()
             return execution_id
 
-    async def _send_home(self, expected: MapReference, request_generation: int) -> tuple[str, bool]:
+    async def _send_home(self, expected: MapT, request_generation: int) -> tuple[str, bool]:
         waypoint = await self._ready(expected)
         if self._home_execution.disconnect_generation != request_generation:
             raise self._ports.error(ErrorCode.OFFLINE, "connection changed during home request")
@@ -263,7 +270,7 @@ class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT]):
                     execution_id = await qualified.navigate_qualified(
                         self._ports.goal(
                             expected,
-                            waypoint.pose,
+                            waypoint,
                             map_generation,
                             intent_token,
                             lambda accepted_id: self._note_accepted(intent_token, accepted_id),
@@ -391,23 +398,21 @@ class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT]):
         waypoint = stored.waypoint
         return self._ports.link(
             self._robot_id,
-            waypoint.source_robot_id,
-            waypoint.map_ref,
-            waypoint.id,
+            waypoint,
             stored.link_status,
             stored.adopted,
         )
 
     async def observe_obstacle(
         self,
-        evidence: object,
+        evidence: CellEvidence,
         *,
         world: tuple[float, float],
         anchor_pose: PoseT,
     ) -> None:
         self._ports.place(evidence, world=world, anchor_pose=anchor_pose)
 
-    async def apply_anchor_update(self, update: object) -> WaypointT:
+    async def apply_anchor_update(self, update: AnchorSnapshot) -> WaypointT:
         self._ports.apply_anchor_update(update)
         async with self._home_target_lock:
             snapshot = self._ports.snapshot()
@@ -418,13 +423,13 @@ class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT]):
             return stored.waypoint
 
     async def import_home(
-        self, source: ImportedHomeReading[PoseT], *, anchor_pose: PoseT
+        self, source: ImportedHomeReading[PoseT, MapT], *, anchor_pose: PoseT
     ) -> WaypointT:
         async with self._home_target_lock:
             return await self._import_home(source, anchor_pose=anchor_pose)
 
     async def _import_home(
-        self, source: ImportedHomeReading[PoseT], *, anchor_pose: PoseT
+        self, source: ImportedHomeReading[PoseT, MapT], *, anchor_pose: PoseT
     ) -> WaypointT:
         if source.kind != "home":
             raise self._ports.error(ErrorCode.VALIDATION, "imported home kind is invalid")
@@ -448,11 +453,15 @@ class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT]):
         )
         return waypoint
 
-    async def save_waypoint(self, pose: LocalizedReading[PoseT], *, waypoint_id: str) -> WaypointT:
+    async def save_waypoint(
+        self, pose: LocalizedReading[PoseT, MapT], *, waypoint_id: str
+    ) -> WaypointT:
         async with self._home_target_lock:
             return await self._save_waypoint(pose, waypoint_id=waypoint_id)
 
-    async def _save_waypoint(self, pose: LocalizedReading[PoseT], *, waypoint_id: str) -> WaypointT:
+    async def _save_waypoint(
+        self, pose: LocalizedReading[PoseT, MapT], *, waypoint_id: str
+    ) -> WaypointT:
         if not self._pose_qualified(pose):
             raise self._ports.error(
                 ErrorCode.LOCALIZATION_UNAVAILABLE, "localization is unavailable"
@@ -481,7 +490,7 @@ class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT]):
             return None
         return stored.waypoint
 
-    async def note_localization(self, pose: LocalizedReading[PoseT]) -> None:
+    async def note_localization(self, pose: LocalizedReading[PoseT, MapT]) -> None:
         self._localized = pose
 
     async def note_connection(self, connected: bool) -> None:
@@ -555,7 +564,7 @@ class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT]):
             raise self._ports.error(ErrorCode.UNAVAILABLE, "navigation cancellation is unavailable")
         return await navigation.cancel(execution_id)
 
-    async def _ready(self, expected: MapReference) -> WaypointT:
+    async def _ready(self, expected: MapT) -> WaypointT:
         stored = await self._store.home()
         if stored is None:
             raise self._ports.error(ErrorCode.VALIDATION, "home is not set")
@@ -592,7 +601,7 @@ class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT]):
             raise self._ports.error(ErrorCode.OFFLINE, "navigation port is unavailable")
         return waypoint
 
-    def _pose_qualified(self, pose: LocalizedReading[PoseT]) -> bool:
+    def _pose_qualified(self, pose: LocalizedReading[PoseT, MapT]) -> bool:
         return (
             pose.healthy
             and not self._reference.review_required
@@ -619,7 +628,7 @@ class HomeService(Generic[WaypointT, PoseT, ResultT, LinkT, GoalT, OperationT]):
             or not self._generation_ready(self._send_map_generation)
         )
 
-    def _remember(self, localized: LocalizedReading[PoseT]) -> None:
+    def _remember(self, localized: LocalizedReading[PoseT, MapT]) -> None:
         if localized.healthy:
             self._localized = localized
 
