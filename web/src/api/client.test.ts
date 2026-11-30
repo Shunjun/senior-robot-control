@@ -619,3 +619,49 @@ it('keeps authenticated recovery live with no snapshot and after motion snapshot
     expect(socket.sent).toHaveLength(revokedCount);
   } finally {client.disconnect();}
 });
+
+it('binds explicit video offers to the current independent recovery run without trusting caller fields', async () => {
+  const {client,socket}=await connected();
+  const caller={sdp:'offer',service_run_id:'caller-stale-run'};
+  const answers=vi.fn();
+  client.subscribeVideo(answers);
+  try {
+    client.sendVideoSignal('video.offer',caller);
+    expect(socket.sent.at(-1)?.payload).toEqual({sdp:'offer'});
+    const setRun=async (run: string) => {
+      const status=client.recovery.status();
+      respond(socket,socket.sent.at(-1)!,{service_run_id:run,capability:'module.recovery.v1',modules:[]});
+      await status;
+    };
+    await setRun('run1');
+    client.sendVideoSignal('video.offer',caller);
+    const first=socket.sent.at(-1)!;
+    expect(first.payload).toEqual({sdp:'offer',service_run_id:'run1'});
+    const offersBeforeChange=socket.sent.filter(frame=>frame.type==='video.offer').length;
+    await setRun('run2');
+    expect(socket.sent.filter(frame=>frame.type==='video.offer')).toHaveLength(offersBeforeChange);
+    expect(first.payload).toEqual({sdp:'offer',service_run_id:'run1'});
+    client.sendVideoSignal('video.offer',caller);
+    expect(socket.sent.at(-1)?.payload).toEqual({sdp:'offer',service_run_id:'run2'});
+    client.sendVideoSignal('video.answer',{sdp:'answer'});
+    expect(socket.sent.at(-1)?.payload).toEqual({sdp:'answer'});
+    client.sendVideoSignal('video.candidate',{candidate:'candidate:1'});
+    expect(socket.sent.at(-1)?.payload).toEqual({candidate:'candidate:1'});
+    client.sendVideoSignal('video.close',{});
+    expect(socket.sent.at(-1)?.payload).toEqual({});
+    socket.receive({v:1,type:'control.connection',robot_id:'robot',connection_epoch:4});
+    const retiredCount=socket.sent.length;
+    expect(()=>client.sendVideoSignal('video.offer',caller)).toThrow();
+    expect(socket.sent).toHaveLength(retiredCount);
+    await setRun('run3');
+    expect(socket.sent.filter(frame=>frame.type==='video.offer')).toHaveLength(offersBeforeChange+1);
+    client.sendVideoSignal('video.offer',caller);
+    const current=socket.sent.at(-1)!;
+    expect(current.connection_epoch).toBe(4);
+    expect(current.payload).toEqual({sdp:'offer',service_run_id:'run3'});
+    socket.receive({...first,type:'video.answer',payload:{sdp:'late'}});
+    expect(answers).not.toHaveBeenCalled();
+    socket.receive({...current,type:'video.answer',payload:{sdp:'current'}});
+    expect(answers).toHaveBeenCalledOnce();
+  } finally {client.disconnect();}
+});
