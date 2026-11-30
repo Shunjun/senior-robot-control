@@ -68,7 +68,11 @@ class LearningRig:
 
         def emit(velocity, reason, deadline=0.0, *, computed_steady):
             # Model a successful private submission after calculation entry.
-            if velocity != Velocity(0, 0) and core.startup.started is None:
+            if (
+                core.target.source == "startup_learning"
+                and velocity != Velocity(0, 0)
+                and core.startup.started is None
+            ):
                 assert self.run.owner.record.action.consumed
                 self.now += 0.007
             node.emitted.append((self.now, velocity, reason, deadline, core.startup.started))
@@ -78,7 +82,7 @@ class LearningRig:
         self.cores.append(core)
         return core
 
-    def step(self, now, *, wheel=0.0, new_scan=True, rear_occluded=False):
+    def step(self, now, *, wheel=0.0, new_scan=True, rear_occluded=False, front_blocked=False):
         self.now = now
         self.sequence += 1
         core = self.core
@@ -90,6 +94,8 @@ class LearningRig:
         if new_scan:
             ranges = [2.0] * 72
             ranges[18] = 0.15  # Body-connected stable side return, outside front/rear sectors.
+            if front_blocked:
+                ranges[0] = 0.35  # Outside the body, inside the existing stopping boundary.
             if rear_occluded:
                 ranges[30:43] = [math.nan] * 13
             capture = SimpleNamespace(
@@ -297,6 +303,93 @@ def test_manual_prepared_before_first_output_is_terminal_on_same_run_reconstruct
         assert rig.step(rig.now + 0.05) == Velocity(0, 0)
     assert rig.core.startup.state == "interrupted"
     assert not rig.run.owner.record.action.consumed
+
+
+def test_zero_directional_limit_times_out_retires_task_and_allows_manual_reverse(rig):
+    assert rig.step(10.0, front_blocked=True) == Velocity(0, 0)
+    for now in (10.1, 20.0, 39.999):
+        assert rig.step(now, front_blocked=True) == Velocity(0, 0)
+        assert rig.core.node.emitted[-1][2] == "directional_limit"
+        assert rig.core.target.source == "startup_learning"
+        assert rig.core.machine.state.task_id == rig.core.boot
+    assert rig.core.startup.started is None and rig.core.startup.deadline is None
+    assert rig.step(40.0, front_blocked=True) == Velocity(0, 0)
+    assert rig.core.startup.reason == "learning_start_timeout"
+    assert rig.core.startup.state == "interrupted"
+    assert rig.core.target.source == "idle" and rig.core.machine.state.task_id is None
+    assert rig.core.machine.state.mode is MotionMode.IDLE
+    runtime = rig.core.node.runtime[-1]  # mapping_stopped consumes this published sensor evidence.
+    assert runtime["stationary"] is True and runtime["mode"] == "idle"
+    assert rig.run.owner.record.phase == "failed"
+    assert not rig.run.owner.record.action.consumed
+    assert rig.step(40.1) == Velocity(0, 0)  # Clearing the obstacle cannot restart learning.
+    assert rig.core.command(barrier("prepared"))
+    intent = barrier("intent")
+    intent.sequence = 1
+    intent.received_steady, intent.steady_deadline = rig.now, rig.now + 5
+    intent.vx = -0.05
+    intent.manual_linear = -1
+    intent.manual_linear_limit = intent.degraded_linear_limit = 0.05
+    assert rig.core.command(intent)
+    assert rig.step(40.2, front_blocked=True).vx < 0
+    assert rig.core.target.source == "manual"
+    assert not rig.run.owner.record.action.consumed
+    assert all(velocity.vx <= 0 for _, velocity, *_ in rig.core.node.emitted)
+
+
+@pytest.mark.parametrize("arrival", [30.0, 41.0], ids=["after-20s", "after-31s"])
+def test_late_initial_automatic_record_preserves_wait_and_terminal_result(
+    rig, monkeypatch, arrival
+):
+    client = rig.core._learning_client
+    client_type = type(client)
+    record_getter = client_type.record.fget
+    ready_getter = client_type.ready.fget
+    observed = client.observed
+    phase = client.phase
+    # Delay the existing client's first attach reply, retaining the real owner/attempt identity.
+    monkeypatch.setattr(
+        client_type,
+        "record",
+        property(
+            lambda self: None if self is client and rig.now < arrival else record_getter(self)
+        ),
+    )
+    monkeypatch.setattr(
+        client_type,
+        "ready",
+        property(
+            lambda self: False if self is client and rig.now < arrival else ready_getter(self)
+        ),
+    )
+    monkeypatch.setattr(
+        client,
+        "observed",
+        lambda **kwargs: observed(**kwargs) if rig.now >= arrival else None,
+    )
+    monkeypatch.setattr(
+        client,
+        "phase",
+        lambda *args: phase(*args) if rig.now >= arrival else None,
+    )
+    owner = rig.core.startup
+    assert rig.step(10.0, front_blocked=True) == Velocity(0, 0)
+    assert rig.step(39.999 if arrival > 40 else arrival, front_blocked=True) == Velocity(0, 0)
+    assert rig.step(40.0, front_blocked=True) == Velocity(0, 0)
+    assert rig.core.startup.state == "interrupted"
+    if arrival > 40:
+        assert rig.step(arrival, front_blocked=True) == Velocity(0, 0)
+    assert rig.core.startup is owner
+    assert rig.core.startup.reason == "learning_start_timeout"
+    assert rig.core.target.source == "idle" and rig.core.machine.state.task_id is None
+    assert rig.run.owner.record.phase == "failed"
+    assert rig.run.owner.record.reason == "learning_start_timeout"
+    assert not rig.run.owner.record.action.consumed
+    assert rig.step(rig.now + 0.1) == Velocity(0, 0)
+    rig.core = rig.new_core()
+    assert rig.step(rig.now + 0.1) == Velocity(0, 0)
+    assert rig.core.startup.state == "interrupted"
+    assert rig.core.machine.state.task_id is None
 
 
 def test_consumed_running_action_survives_component_reconstruction_without_replay(rig):

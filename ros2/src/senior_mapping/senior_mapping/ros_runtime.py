@@ -58,6 +58,7 @@ class RosMappingBackend:
         ram = "/dev/shm" if Path("/dev/shm").is_dir() else None
         self._transfer = tempfile.TemporaryDirectory(prefix="senior-map-", dir=ram)
         self._lock = asyncio.Lock()
+        self._last_request_rejection: tuple[str, str, str, str] | None = None
         self._navigation = NativeNavigationBridge(node, reference, self._call)
         self._scan_subscription = self._scan_timer = None
         self._scan_accepting = False
@@ -139,8 +140,20 @@ class RosMappingBackend:
             if not future.done():
                 future.cancel()
 
+    def _log_request_rejection(self, method: str, error: Exception, code: ErrorCode) -> None:
+        signature = method, type(error).__name__, code.value, str(error)
+        if signature == self._last_request_rejection:
+            return
+        self._last_request_rejection = signature
+        self.node.get_logger().error(
+            f"mapping_backend_request_rejected method={method} error_type={signature[1]} "
+            f"error_code={code.value} detail={signature[3]}"
+        )
+
     async def request(self, kind: str, **fields: Any) -> dict[str, Any]:
         async with self._lock:
+            method = "unknown"
+            rejected = False
             try:
                 method = kind.removeprefix("map.backend.")
                 if method != "stop":
@@ -223,9 +236,16 @@ class RosMappingBackend:
                     return await self._transfer_cut(cut)
                 raise DomainError(ErrorCode.VALIDATION, "unknown mapping backend request")
             except DomainError as exc:
+                rejected = True
+                self._log_request_rejection(method, exc, exc.code)
                 return {"ok": False, "error": exc.code.value}
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                rejected = True
+                self._log_request_rejection(method, exc, ErrorCode.VALIDATION)
                 return {"ok": False, "error": ErrorCode.VALIDATION.value}
+            finally:
+                if not rejected:
+                    self._last_request_rejection = None
 
     async def _wait_initial_commit(self) -> None:
         """Wait for a qualified first cut within the original start deadline.
@@ -407,7 +427,9 @@ class RosMappingBackend:
             return
         self._qualified_gid = info.get("publisher_gid")  # Diagnostic only.
         if message.status != message.QUALIFIED:
-            self._navigation.invalidate_current(message.reason or "native_invalid")
+            self._navigation.invalidate_current(
+                message.reason or "native_invalid", retired=message.reason == "ingress_failed"
+            )
             return
         if message.scan.capture.frame_id != self._frames["lidar_frame"]:
             self._navigation.invalidate_current("scan_frame_changed")

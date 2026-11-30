@@ -421,6 +421,15 @@ private:
   bool install_scan_geometry(sensor_msgs::msg::LaserScan::ConstSharedPtr input, LaserTransform mount)
   {
     const auto & scan = *input;
+    // Reject an unrepresentable input before getLaser can register a dataset sensor.
+    const double yaw = std::atan2(2*(mount.qw*mount.qz+mount.qx*mount.qy),
+                                 1-2*(mount.qy*mount.qy+mount.qz*mount.qz));
+    const bool inverted = 1-2*(mount.qx*mount.qx+mount.qy*mount.qy) < 0;
+    if (!matches_native_laser_geometry(mount, {mount.x, mount.y, yaw},
+        {scan.angle_min, scan.angle_increment, scan.ranges.size(), inverted})) {
+      report_geometry_error();
+      return false;
+    }
     const auto key = model_key(scan.header.frame_id, scan.angle_min, scan.angle_max,
       scan.angle_increment, scan.range_min, scan.range_max, scan.ranges.size(), mount);
     const auto found = laser_models_.find(key);
@@ -436,14 +445,6 @@ private:
         existing->GetMaximumRange() == scan.range_max) {
       laser_models_.emplace(key, lasers_.at(scan.header.frame_id));
       return true;
-    }
-    const double yaw = std::atan2(2*(mount.qw*mount.qz+mount.qx*mount.qy),
-                                 1-2*(mount.qy*mount.qy+mount.qz*mount.qz));
-    const bool inverted = 1-2*(mount.qx*mount.qx+mount.qy*mount.qy) < 0;
-    if (!matches_native_laser_geometry(mount, {mount.x, mount.y, yaw},
-        {scan.angle_min, scan.angle_increment, scan.ranges.size(), inverted})) {
-      report_geometry_error();
-      return false;
     }
     // Keep old models immutable: stored scans still refer to their original
     // sensor model after a legitimate mounting/layout change.
@@ -577,7 +578,7 @@ private:
 
   void log_graph_commit_unavailable(
     const ReadGraphCommit::Request & request, const char * reason,
-    const char * initial_active, const char * final_active) noexcept
+    const char * owner_running, const char * owner_still_running) noexcept
   {
     // This service and graph mutation share the default mutually exclusive group.
     if (graph_commit_unavailable_logged_) {return;}
@@ -585,11 +586,11 @@ private:
     try {
       RCLCPP_WARN(get_logger(),
         "ReadGraphCommit UNAVAILABLE: reason=%s request_boot=%.36s current_boot=%.36s "
-        "request_sequence=%llu graph_sequence=%llu initial_active=%s final_active=%s "
+        "request_sequence=%llu graph_sequence=%llu owner_running=%s owner_still_running=%s "
         "raw_receipt_last_reason=N/A",
         reason, request.boot_id.c_str(), boot_id_.c_str(),
         static_cast<unsigned long long>(request.graph_commit_sequence),
-        static_cast<unsigned long long>(graph_commit_.sequence), initial_active, final_active);
+        static_cast<unsigned long long>(graph_commit_.sequence), owner_running, owner_still_running);
     } catch (...) {}  // Diagnostics must not change service delivery, even if logging fails.
   }
 
@@ -604,12 +605,12 @@ private:
           log_graph_commit_unavailable(*request, "boot_mismatch", "N/A", "N/A");
           return;
         }
-        const bool initial_active = bounded_ingress_->active_snapshot();
-        if (!initial_active) {
-          log_graph_commit_unavailable(*request, "inactive", "false", "N/A");
+        const bool owner_running = !stopping_.load();
+        if (!owner_running) {
+          log_graph_commit_unavailable(*request, "owner_stopping", "false", "N/A");
           return;
         }
-        // Delivery and lookup stay on the graph owner; ingress eligibility is an atomic witness.
+        // Historical commits belong to this graph owner, independently of current scan TF.
         const auto [state, cut] = graph_commit_history_.lookup(request->graph_commit_sequence);
         switch (state) {
           case CommitLookup::invalid:
@@ -640,12 +641,12 @@ private:
         result.original_odom_yaw = cut->original_odom.yaw;
         result.scan = *cut->scan;
         fill_keyframes(cut->keyframes, result.keyframes);
-        const bool final_active = bounded_ingress_->active_snapshot();
-        if (final_active) {
+        const bool owner_still_running = !stopping_.load();
+        if (owner_still_running) {
           result.status = ReadGraphCommit::Response::OK;
           *response = std::move(result);
         } else {
-          log_graph_commit_unavailable(*request, "final_inactive", "true", "false");
+          log_graph_commit_unavailable(*request, "owner_stopping", "true", "false");
         }
       });
   }
@@ -661,9 +662,9 @@ private:
     std::optional<CommittedIngressReceipt> receipt;
     {
       const std::lock_guard<std::mutex> ingress(scan_ingress_mutex_);
-      if (bounded_ingress_ && last_committed_ingress_ && !bounded_ingress_->active_snapshot()) {
-        return;
-      }
+      // Historical capture retains the committed graph/receipt even while a newer
+      // scan lacks TF. Live input eligibility still gates current scan delivery.
+      if (stopping_.load()) {return;}
       boost::mutex::scoped_lock lock(smapper_mutex_);
       response.sample_stamp = now();
       watermark = graph_commit_;
@@ -698,7 +699,7 @@ private:
     decltype(response.keyframes) keyframes;
     fill_keyframes(frames, keyframes);
     const auto publication_allowed = [this]() {
-        return !bounded_ingress_ || bounded_ingress_->active_snapshot();
+        return !stopping_.load();
       };
     if (!publication_allowed()) {
       return;

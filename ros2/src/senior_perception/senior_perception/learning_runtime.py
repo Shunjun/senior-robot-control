@@ -147,6 +147,10 @@ class LearningRuntime:
             # adopt a consumed predecessor or reopen automatic startup.
             pass
         elif record is not None and getattr(self, "_learning_attempt", None) != record.attempt_id:
+            if record.trigger == "startup" and getattr(self, "_learning_attempt", None) is not None:
+                # Only the initial automatic attempt belongs to this launch.
+                self.startup.interrupt("learning_attempt_changed")
+                return None
             needs_admission = (
                 record.trigger == "manual"
                 and not record.action.consumed
@@ -182,7 +186,11 @@ class LearningRuntime:
                         return None
                     self._learning_attempt = record.attempt_id
                     return None
-            self.startup = StartupLearning(client)
+            if record.trigger == "manual":
+                self.startup = StartupLearning(client)
+            # The initial automatic record may arrive after waiting or takeover.
+            # Keep its original instance so advance replays terminal facts to the
+            # newly attached session instead of reopening or resetting its budget.
             self._learning_attempt = record.attempt_id
         self.ports.trace("adoption_end")
         self._learning_stage = "advance"

@@ -3,6 +3,7 @@
 #include "laser_geometry.hpp"
 #include <senior_sensor_ingress/source_order.hpp>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <string>
@@ -29,6 +30,11 @@ public:
   bool active_snapshot() const {return active_.load() && !closed_.load();}
 
 private:
+  struct PendingScan {
+    BoundedScan::ConstSharedPtr scan;
+    std::chrono::steady_clock::time_point offered_at;
+  };
+
   void offer(BoundedScan::ConstSharedPtr scan);
   void poll();
   rclcpp::Node & node_;
@@ -36,8 +42,9 @@ private:
   const std::string bounded_topic_, odom_frame_, base_frame_;
   const std::string expected_name_, expected_namespace_;
   const Submit submit_;
+  const std::chrono::duration<double> transform_timeout_;
   senior_sensor_ingress::SourceOrder order_;
-  std::deque<BoundedScan::ConstSharedPtr> pending_;
+  std::deque<PendingScan> pending_;
   std::atomic<bool> closed_{false}, active_{false};
   rclcpp::Subscription<BoundedScan>::SharedPtr subscription_;
   rclcpp::TimerBase::SharedPtr timer_;

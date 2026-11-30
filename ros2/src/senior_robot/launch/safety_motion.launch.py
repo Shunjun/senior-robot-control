@@ -5,10 +5,8 @@ its Unix peer identity. This launch owns the safety_gate decision owner and
 its private native /cmd_vel transport.
 """
 
-import tempfile
 from pathlib import Path
 
-import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
@@ -19,44 +17,17 @@ from launch.actions import (
     RegisterEventHandler,
     SetLaunchConfiguration,
 )
-from launch.event_handlers import OnProcessExit, OnShutdown
+from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 from senior_robot.real_runtime import load_real_parameters, validate_real_runtime
+from senior_robot.vendor_launch import restart_prefix as vendor_restart_prefix
 
 from vehicle_core.launch_recovery import restart_prefix
 from vehicle_core.lifecycle_events import report_ros_exit
 from vehicle_core.sensor_parameters import ros_sensor_parameters
-
-
-def _vendor_model(context):
-    """Keep the URDF camera parent; omit only this vehicle's duplicate vendor TF."""
-    temporary = tempfile.TemporaryDirectory(prefix="senior-robot-model-")
-    try:
-        source = (
-            Path(get_package_share_directory("turn_on_wheeltec_robot"))
-            / "config"
-            / "robot_model.yaml"
-        )
-        model = yaml.safe_load(source.read_text())
-        model["robot_model"]["senior_4wd_dl"].pop("base_to_camera", None)
-        output = Path(temporary.name) / "robot_model.yaml"
-        output.write_text(yaml.safe_dump(model, sort_keys=False))
-        output.chmod(0o600)
-
-        def cleanup(context):
-            temporary.cleanup()
-            return []
-
-        return [
-            RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(function=cleanup)])),
-            SetLaunchConfiguration("vendor_robot_model_yaml", str(output)),
-        ]
-    except BaseException:
-        temporary.cleanup()
-        raise
 
 
 def _nodes(context):
@@ -74,7 +45,7 @@ def _nodes(context):
         GroupAction(
             scoped=True,
             actions=[
-                SetLaunchConfiguration("launch-prefix", restart_prefix()),
+                SetLaunchConfiguration("launch-prefix", vendor_restart_prefix()),
                 # Exact executable basenames from the vendor includes. The
                 # scope excludes safety, navigation and all project nodes.
                 SetLaunchConfiguration(
@@ -93,14 +64,6 @@ def _nodes(context):
                                 / filename
                             )
                         ),
-                        launch_arguments=(
-                            {
-                                "robot_model_yaml": LaunchConfiguration("vendor_robot_model_yaml"),
-                                "start_state_publisher": "true",
-                            }
-                            if filename == "turn_on_wheeltec_robot.launch.py"
-                            else {}
-                        ).items(),
                     )
                     for filename in (
                         "turn_on_wheeltec_robot.launch.py",
@@ -169,7 +132,6 @@ def generate_launch_description():
             DeclareLaunchArgument("hardware_motion_profile"),
             DeclareLaunchArgument("robot_id"),
             DeclareLaunchArgument("navigation_parameters", default_value=""),
-            OpaqueFunction(function=_vendor_model),
             OpaqueFunction(function=_nodes),
         ]
     )

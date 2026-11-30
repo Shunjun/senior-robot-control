@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from vehicle_core.process_resources import child_lifetime
@@ -56,8 +57,8 @@ def _clean_group(process: subprocess.Popen[bytes], stop_signal: int) -> None:
     raise RuntimeError(f"old process group {process.pid} still exists; replacement refused")
 
 
-def run_node(command: list[str]) -> int:
-    """Run a long-lived launch command; only nonzero, uncancelled exits retry."""
+def run_node(command: list[str], *, health_check: Callable[[int], str | None] | None = None) -> int:
+    """One retry owner; explicit health failures also retry after complete group cleanup."""
     if not command:
         raise ValueError("launch recovery requires a node command")
     parent_pid = os.getppid()
@@ -89,8 +90,16 @@ def run_node(command: list[str]) -> int:
             _LOG.info("started pid=%s attempt=%s", process.pid, attempt)
             # A cancellation between the pre-spawn check and Popen must clean
             # the just-created group without handing it to another retry.
+            forced_restart = False
+            next_health_check = 0.0
             while process.poll() is None and not stopping.wait(0.05):
-                pass
+                if health_check is not None and time.monotonic() >= next_health_check:
+                    next_health_check = time.monotonic() + 1.0
+                    reason = health_check(process.pid)
+                    if reason:
+                        forced_restart = True
+                        _LOG.warning("recovering pid=%s: %s", process.pid, reason)
+                        break
             returncode = process.poll()
             if returncode is not None:
                 _LOG.info(
@@ -99,7 +108,7 @@ def run_node(command: list[str]) -> int:
             finished = process
             process = None
             _clean_group(finished, stop_signal)
-            if stopping.is_set() or returncode == 0:
+            if stopping.is_set() or (returncode == 0 and not forced_restart):
                 return 0
             if stopping.wait(_RETRY_DELAY):
                 return 0

@@ -109,6 +109,10 @@ def arguments(executable, capture_directory, *, use_sim_time=False, production=F
             "-p",
             f"bounded_scan_topic:={BOUNDED_TOPIC}",
             "-p",
+            f"lidar_frame:={LASER}",
+            "-p",
+            "transform_timeout:=0.2",
+            "-p",
             f"use_sim_time:={str(use_sim_time).lower()}",
         ]
     )
@@ -216,27 +220,30 @@ def probe(executable, root, combined, geometry_drift=False):
             assert empty.graph_commit_watermark_valid and not empty.graph_commit_sequence
             assert not empty.last_committed_scan_valid
 
-            stamp = next_stamp()
-            odom_tf.sendTransform(transform(stamp, ODOM, BASE, 0.0, 0.37))
-            scan = scan_in_room(stamp, 0.0, 0.37)
             if combined:
                 assert gate.wait_for_service(timeout_sec=4)
                 enable = MappingGate.Request()
                 enable.boot_id = "00000000-0000-0000-0000-000000000001"
                 enable.accepting = True
                 assert request(node, gate, enable).ok
-                stamp = next_stamp()
-                odom_tf.sendTransform(transform(stamp, ODOM, BASE, 0.0, 0.37))
-                scan = scan_in_room(stamp, 0.0, 0.37)
+            stamp = next_stamp()
+            scan = scan_in_room(stamp, 0.0, 0.37)
             valid = bounded_scan(scan, next_stamp(), bridge_gid, raw_gid, 13)
             publisher.publish(valid)
             # Same header, different receipt/body. It must never replace the exact queued scan.
             duplicate = bounded_scan(scan, next_stamp(), bridge_gid, raw_gid, 14)
             duplicate.ranges[90] += 0.25
             publisher.publish(duplicate)
+            # Normal asynchronous arrival: only this scan's exact-time odometry is late.
+            spin_for(node, 0.06)
+            assert not any(
+                row.status == row.QUALIFIED and row.scan.capture.sequence == 13 for row in qualified
+            )
+            odom_tf.sendTransform(transform(stamp, ODOM, BASE, 0.0, 0.37))
             committed = wait_for_graph(node, graph, lambda value: value.graph_commit_sequence == 1)
             assert committed.last_committed_scan_valid
             assert committed.last_committed_scan == valid.capture
+            assert committed.last_committed_scan.stamp == scan.header.stamp
             assert committed.last_committed_keyframe_id == committed.keyframes[0].id
 
             # The first scan bootstraps the cached native laser. Subsequent scans
@@ -285,6 +292,20 @@ def probe(executable, root, combined, geometry_drift=False):
                 # A capture is a historical graph cut, not a renewal of scan freshness.
                 spin_for(node, 0.6)
                 assert time.monotonic_ns() - valid.capture.sample_steady_ns > 500_000_000
+                # A newer raw scan may arrive before its odometry TF. It cannot
+                # revoke an already committed historical graph/receipt.
+                missing_tf_stamp = next_stamp()
+                publisher.publish(
+                    bounded_scan(
+                        scan_in_room(missing_tf_stamp, 0.0, 0.37),
+                        missing_tf_stamp,
+                        bridge_gid,
+                        raw_gid,
+                        17,
+                    )
+                )
+                # Exceed the configured 0.2s TF wait before checking historical capture.
+                spin_for(node, 0.3)
                 cut = request(node, capture, CaptureGraph.Request())
                 prefix = check_capture(cut, staging, committed.boot_id)
                 assert cut.last_committed_scan_valid and cut.last_committed_scan == valid.capture
@@ -301,11 +322,11 @@ def probe(executable, root, combined, geometry_drift=False):
                 stamp = next_stamp()
                 odom_tf.sendTransform(transform(stamp, ODOM, BASE, 0.0, 0.37))
                 publisher.publish(
-                    bounded_scan(scan_in_room(stamp, 0.0, 0.37), stamp, bridge_gid, raw_gid, 17)
+                    bounded_scan(scan_in_room(stamp, 0.0, 0.37), stamp, bridge_gid, raw_gid, 18)
                 )
                 spin_for(node, 0.12)
                 assert any(
-                    row.status == row.QUALIFIED and row.scan.capture.sequence == 17
+                    row.status == row.QUALIFIED and row.scan.capture.sequence == 18
                     for row in qualified
                 ), "A real changed installation transform must use the new geometry"
 

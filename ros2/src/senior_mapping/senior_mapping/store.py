@@ -47,6 +47,13 @@ _MAX_INGEST_RECORDS = 65_536
 _MAX_INGEST_SEQUENCE = (1 << 64) - 1
 
 
+class FixedScanExpired(DomainError):
+    """A verified scan lost its deadline; no persistent evidence may be published."""
+
+    def __init__(self) -> None:
+        super().__init__(ErrorCode.CONFLICT, "accepted capture expired")
+
+
 @dataclass(frozen=True)
 class OccupancyIngestBinding:
     map_ref: MapRef
@@ -1101,12 +1108,11 @@ class MapReferenceStore:
             )
             != (w.map_ref, w.reference_generation, w.graph_sequence, w.anchor_digest)
             or self._known_anchors.get(basis.anchor_id) != basis.map_basis
-            or not scan.capture.time.sample_steady_ns
-            <= self._fixed_clock()
-            < scan.valid_until_steady_ns
         ):
             raise DomainError(ErrorCode.CONFLICT, "scan does not belong to live verified cut")
-        self._fixed_accepted = (scan, basis, self._observed_bounds(scan, basis))
+        bounds = self._observed_bounds(scan, basis)
+        self._check_fixed_scan_time(scan)
+        self._fixed_accepted = (scan, basis, bounds)
         self._fixed_last_accepted = scan.key
         self._fixed_cut = replace(cut, basis=basis)
 
@@ -1130,7 +1136,14 @@ class MapReferenceStore:
             max(p[1] for p in points),
         )
 
-    def _check_fixed_fact(self, binding, expected):
+    def _check_fixed_scan_time(self, scan, *, check_deadline=True) -> None:
+        current = self._fixed_clock()
+        if type(current) is not int or current < scan.capture.time.sample_steady_ns:
+            raise DomainError(ErrorCode.CONFLICT, "accepted capture clock is invalid")
+        if check_deadline and current >= scan.valid_until_steady_ns:
+            raise FixedScanExpired()
+
+    def _check_fixed_fact(self, binding, expected, *, check_deadline=True):
         self._check_fixed_owner(binding)
         cut = self.fixed_snapshot(binding)
         accepted = self._fixed_accepted
@@ -1162,19 +1175,18 @@ class MapReferenceStore:
                     or scan.key.stamp_ns <= self._fixed_floor.stamp_ns
                 )
             )
-            or not scan.capture.time.sample_steady_ns
-            <= self._fixed_clock()
-            < scan.valid_until_steady_ns
         ):
-            raise DomainError(ErrorCode.CONFLICT, "accepted capture expired or changed cut")
+            raise DomainError(ErrorCode.CONFLICT, "accepted capture changed cut")
+        self._check_fixed_scan_time(scan, check_deadline=check_deadline)
         return cut, scan, basis, bounds
 
     def ensure_observed_extent(self, binding, *, expected, bounds) -> FixedSnapshot:
-        cut, scan, basis, actual = self._check_fixed_fact(binding, expected)
+        cut, scan, basis, actual = self._check_fixed_fact(binding, expected, check_deadline=False)
         if actual is None or bounds != actual:
             raise DomainError(ErrorCode.VALIDATION, "extent is not the accepted scan bounds")
         extent = self._fixed_extent(actual)
         if extent == self._fixed_raster.extent:
+            self._check_fixed_fact(binding, expected)
             return cut
         try:
             patch = self._fixed_raster.prepare({}, extent=extent)
@@ -1229,7 +1241,11 @@ class MapReferenceStore:
         delta: FixedDelta,
     ) -> FixedSnapshot:
         """One synchronous owning-loop transaction; no externally visible stage writes."""
-        cut, scan, basis, bounds = self._check_fixed_fact(binding, delta.expected)
+        # Validate owner/CAS, graph and delta topology before classifying a pure expiry.
+        # Preparation is private; the final full check still precedes every publication.
+        cut, scan, basis, bounds = self._check_fixed_fact(
+            binding, delta.expected, check_deadline=False
+        )
         w = cut.watermark
         if (
             type(expected_graph_sequence) is not int

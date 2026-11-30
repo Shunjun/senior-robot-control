@@ -41,6 +41,7 @@ from senior_mapping.references import (
     snapshot_from_fixed,
 )
 from senior_mapping.shared_scan import ScanKey, read_latest_scan
+from senior_mapping.store import FixedScanExpired
 from senior_mapping.workspace import WorkspaceGrid, render_stable_grid
 from vehicle_core.errors import DomainError, ErrorCode
 from vehicle_core.sample_time import SampleTime
@@ -483,27 +484,11 @@ class NativeSession:
             return
         row = result.envelope
         self._scan_revision = row.revision
-        if row.status != "valid":
-            # An unbound bootstrap status predates any reference/acceptance floor.
-            # It grants no scan authority and cannot revoke a newly bound reference.
-            if (
-                row.status == "invalid"
-                and row.basis is None
-                and row.acceptance_floor_steady_ns == 0
-                and self._last_scan_capture is None
-            ):
-                self._evidence.reset()
-                return
-            if row.reason in ("starting", "reference_changed") and row.status != "retired":
-                self._evidence.reset()
-                return
+        if row.status == "retired":
             self._retire_fixed()
             return
-        cut = self.active.fixed_snapshot(self.source)
         basis = row.basis
-        if basis is None:
-            return
-        if basis.token != (
+        if basis is not None and basis.token != (
             self.entry.map_ref.map_id,
             self.entry.map_ref.reference_revision,
             self.active.map_generation,
@@ -517,6 +502,14 @@ class NativeSession:
                 return
             self._retire_fixed()
             return
+        if row.status == "invalid":
+            # Current input loss interrupts continuous evidence, not committed history.
+            # Keep revision/capture watermarks: an older valid file cannot reopen input.
+            self._evidence.reset()
+            return
+        if basis is None:
+            return
+        cut = self.active.fixed_snapshot(self.source)
         verified = VerifiedBasis(
             basis.anchor_id,
             basis.map_basis,
@@ -557,10 +550,16 @@ class NativeSession:
         if previous is not None and current.stamp_ns <= previous.stamp_ns:
             # A repeated/older capture contributes nothing; it does not erase history.
             return
-        self.active.accept_scan(self.source, row.scan, verified)
-        self._last_scan_capture = current
         try:
+            self.active.accept_scan(self.source, row.scan, verified)
+            self._last_scan_capture = current
             self._evidence.consume(self.active, self.source, row.scan, verified)
+        except FixedScanExpired:
+            # The consumer has rolled back uncommitted support IDs. Keep both
+            # replay watermarks while discarding this frame's continuous evidence.
+            self._last_scan_capture = current
+            self._evidence.reset()
+            return
         except DomainError as exc:
             if exc.code is ErrorCode.VALIDATION and "fixed_capacity" in str(exc):
                 self._evidence.reason = "coverage_limit"
