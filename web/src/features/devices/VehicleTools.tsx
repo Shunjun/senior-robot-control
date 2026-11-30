@@ -1,3 +1,5 @@
+import type { ModuleRecoveryPort } from "../../api/client";
+import type { RecoveryTarget } from "./controlStatus";
 import type { ReactElement } from "react";
 import type { VehiclePort } from "../../api/vehicleState";
 import { VehicleSettings } from "../settings/VehicleSettings";
@@ -10,6 +12,10 @@ interface VehicleToolsProps {
   onLogout?: (() => void) | undefined;
   loggingOut?: boolean | undefined;
   port?: VehiclePort;
+  recovery?: ModuleRecoveryPort | undefined;
+  scopeKey?: string | undefined;
+  target?: RecoveryTarget | null | undefined;
+  managementConnected?: boolean;
   page?: WorkspacePage;
   onBack?: () => void;
   cameraOn?: boolean;
@@ -18,7 +24,7 @@ interface VehicleToolsProps {
 export function VehicleTools({
   onLogout,
   loggingOut,
-  port,
+  port, recovery, scopeKey, target, managementConnected = false,
   page = "control",
   onBack,
   cameraOn = false,
@@ -44,12 +50,14 @@ export function VehicleTools({
       </div>
       <div hidden={page !== "logs"}>
         <VehicleLogs
+          key={scopeKey}
           onBack={onBack}
+          recovery={recovery}
+          scopeKey={scopeKey}
+          target={target}
           port={port?.logs ?? null}
           enabled={
-            view.available &&
-            view.connected &&
-            view.frame?.capabilities.includes("logs.v1") === true
+            managementConnected || (view.connected && view.frame?.capabilities.includes("logs.v1") === true)
           }
         />
       </div>

@@ -1,4 +1,7 @@
-import { memo, useEffect, useRef, useState, type ReactElement } from "react";
+import { CommandError, newRecoveryId, type ModuleRecoveryPort } from "../../api/client";
+import type { ModuleRecoveryState, ModuleRestartBody, ModuleRestartResult, RecoveryModuleId } from "../../api/protocol";
+import { moduleLabel, phaseLabel, type RecoveryTarget } from "../devices/controlStatus";
+import { memo, useEffect, useRef, useState, useSyncExternalStore, type ReactElement } from "react";
 import {
   decodeLogDownload,
   decodeLogPage,
@@ -77,9 +80,109 @@ const ui = {
 
 export interface VehicleLogsProps {
   port: VehicleLogPort | null;
+  recovery?: ModuleRecoveryPort | undefined;
+  scopeKey?: string | undefined;
+  target?: RecoveryTarget | null | undefined;
   enabled: boolean;
   onBack?: (() => void) | undefined;
 }
+interface RecoveryCardsProps { port: ModuleRecoveryPort; target?: RecoveryTarget | null | undefined }
+interface RestartFlight { body: ModuleRestartBody; note: string; pending: boolean; state?: ModuleRecoveryState }
+const blockLabel = { not_failed: "模块没有故障", in_progress: "正在恢复，请等待", cleanup_unproven: "旧资源尚未确认清理", provider_unavailable: "模块管理器不可用", permanent_failure: "永久故障，需要检查配置", ledger_unavailable: "恢复账本不可用" };
+function RecoveryCards({ port, target }: RecoveryCardsProps): ReactElement {
+  const view = useSyncExternalStore(port.subscribe, port.getSnapshot);
+  const [flights, setFlights] = useState<Partial<Record<RecoveryModuleId, RestartFlight>>>({});
+  const [error, setError] = useState<string | null>(null);
+  const current = useRef(view);
+  current.current = view;
+  const lifetime = useRef(0);
+  const activeFlights = useRef(new Set<RecoveryModuleId>());
+  useEffect(() => {
+    const token = ++lifetime.current;
+    let timer: ReturnType<typeof setTimeout>;
+    async function read() {
+      if (current.current.connected) {
+        const scope = current.current.scope;
+        try {
+          await port.status();
+          if (token === lifetime.current && scope === current.current.scope) setError(null);
+        } catch {
+          if (token === lifetime.current && scope === current.current.scope) setError("模块状态查询失败，请检查管理连接");
+        }
+      }
+      if (token === lifetime.current) timer = setTimeout(() => void read(), 1000);
+    }
+    void read();
+    return () => { lifetime.current++; clearTimeout(timer); };
+  }, [port]);
+  useEffect(() => {
+    if (!target || target.scope !== view.scope || !view.snapshot?.modules.some(row => row.module_id === target.moduleId && row.failure_id === target.failureId)) return;
+    document.getElementById(`recovery-${target.moduleId}`)?.scrollIntoView?.({ block: "nearest" });
+  }, [target, view.scope, view.snapshot]);
+  async function restart(state: ModuleRecoveryState) {
+    if (!view.connected || !state.can_restart || activeFlights.current.has(state.module_id)) return;
+    const token = lifetime.current, scope = view.scope;
+    const body: ModuleRestartBody = { module_id: state.module_id, restart_id: newRecoveryId(), expected_service_run_id: view.snapshot!.service_run_id,
+      expected_owner_epoch: state.owner_epoch, expected_state_revision: state.state_revision };
+    const valid = () => token === lifetime.current && current.current.scope === scope && current.current.connected;
+    function update(flight: RestartFlight) {
+      if (valid()) setFlights(previous => ({ ...previous, [state.module_id]: flight }));
+    }
+    activeFlights.current.add(state.module_id);
+    update({ body, note: "正在请求重启…", pending: true });
+    try {
+      await port.restart(body);
+      if (!valid()) return;
+      update({ body, note: "已受理，等待真实恢复…", pending: true });
+    } catch (error) {
+      if (!valid()) return;
+      if (!(error instanceof CommandError) || error.code !== "timeout") {
+        activeFlights.current.delete(state.module_id);
+        update({ body, note: "重启未受理，请刷新模块状态", pending: false });
+        return;
+      }
+      update({ body, note: "受理结果未确认，正在查询原重启请求…", pending: true });
+    }
+    async function query() {
+      if (!valid()) return;
+      try {
+        const result = await port.result(body.restart_id);
+        if (!valid()) return;
+        const notes: Record<ModuleRestartResult["status"], string> = { pending: "已受理，等待真实恢复…", recovered: state.module_id.startsWith("camera_") && result.state.phase === "idle" ? "重启已完成 · 等待开启视频" : "模块已恢复", exhausted: "再次耗尽，请检查硬件后重试", cleanup_blocked: "清理阻塞，无法安全重启", canceled: "重启已取消" };
+        update({ body, note: notes[result.status], pending: result.status === "pending", state: result.state });
+        if (result.status !== "pending") { activeFlights.current.delete(state.module_id); return; }
+      } catch {
+        update({ body, note: "结果未确认，继续查询原重启请求…", pending: true });
+      }
+      if (valid()) setTimeout(() => void query(), 1000);
+    }
+    void query();
+  }
+  return <section className="mb-5 grid gap-3" aria-label="模块恢复状态">
+    <h2 className="m-0 text-base">硬件与模块状态</h2>
+    {view.unavailableReason && <p className="m-0 text-xs text-muted">{view.unavailableReason}</p>}
+    {error && <p role="status" className="m-0 text-xs text-amber">{error}</p>}
+    {view.snapshot?.modules.map(reported => {
+      const recorded = flights[reported.module_id];
+      const flight = recorded && (recorded.pending || !recorded.state || recorded.state.state_revision >= reported.state_revision) ? recorded : undefined;
+      const state = flight?.state && flight.state.state_revision >= reported.state_revision ? flight.state : reported;
+      const selected = target?.scope === view.scope && target.moduleId === state.module_id && target.failureId === state.failure_id;
+      const reason = !view.connected ? view.unavailableReason : flight?.pending ? "等待当前重启的真实结果" : !state.can_restart ? state.restart_block_reason ? blockLabel[state.restart_block_reason] : "当前不可重启" : null;
+      return <article key={state.module_id} id={`recovery-${state.module_id}`} data-target={selected || undefined} className="rounded-panel border border-line bg-log-surface p-4 data-[target=true]:border-amber">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0"><h3 className="m-0 text-sm">{moduleLabel[state.module_id]} · {phaseLabel[state.phase]}</h3>
+            <p className="mt-2 mb-0 break-words text-xs text-muted">{state.reason || (state.phase === "idle" && state.module_id.startsWith("camera_") ? "等待开启视频" : "暂无故障原因")}</p></div>
+          <Button disabled={!!reason} title={reason ?? "仅重启此模块"} onClick={() => void restart(state)}>重启{moduleLabel[state.module_id]}</Button>
+        </div>
+        <p className="mt-2 mb-0 text-xs text-muted">重试 {state.retries_used}/{state.retry_limit} · 最后错误 {state.last_error_at === null ? "无" : new Date(state.last_error_at * 1000).toLocaleString()}</p>
+        {reason && <p className="mt-2 mb-0 text-xs text-muted">{reason}</p>}
+        {flight && <p role="status" className="mt-2 mb-0 text-xs text-amber">{flight.note}</p>}
+        {state.module_id.startsWith("camera_") && state.phase === "waiting" && <p className="mt-2 mb-0 text-xs text-muted">等待开启视频；重启不会自动开启相机。</p>}
+      </article>;
+    })}
+  </section>;
+}
+
 interface Window {
   entries: readonly LogEntry[];
   gaps: readonly LogGap[];
@@ -133,7 +236,7 @@ function merge(previous: Window, page: LogPage): Window {
 export const VehicleLogs = memo(function VehicleLogs({
   port,
   enabled,
-  onBack,
+  onBack, recovery, scopeKey, target,
 }: VehicleLogsProps): ReactElement {
   const [window, setWindow] = useState(EMPTY),
     [error, setError] = useState<string | null>(null),
@@ -161,7 +264,7 @@ export const VehicleLogs = memo(function VehicleLogs({
     return () => {
       scope.current++;
     };
-  }, [port, filters]);
+  }, [port, filters, scopeKey]);
   useEffect(() => {
     const token = scope.current;
     if (available)
@@ -181,7 +284,7 @@ export const VehicleLogs = memo(function VehicleLogs({
             if (token === scope.current) setError(String(e));
           },
         );
-  }, [port, available, filters]);
+  }, [port, available, filters, scopeKey]);
   useEffect(() => {
     if (!available || !following) return;
     const token = scope.current;
@@ -203,7 +306,7 @@ export const VehicleLogs = memo(function VehicleLogs({
         }
       },
     );
-  }, [port, available, following, filters]);
+  }, [port, available, following, filters, scopeKey]);
   async function next(): Promise<void> {
     if (!port) return;
     const token = scope.current;
@@ -275,6 +378,7 @@ export const VehicleLogs = memo(function VehicleLogs({
         </div>
         {onBack && <Button onClick={onBack}>返回控制 ↗</Button>}
       </header>
+      {recovery ? <RecoveryCards key={scopeKey} port={recovery} target={target} /> : <p className="text-xs text-muted">车端不支持模块恢复</p>}
       <div className={ui.table}>
         <div className={ui.tools}>
           <input

@@ -111,3 +111,53 @@ it('reports bounded segmented download and keeps its continuation cursor', async
   expect(create).toHaveBeenCalled();
   click.mockRestore();
 });
+
+it('keeps management visible without motion/log connection and waits past accepted', async () => {
+  const state: import('../../api/protocol').ModuleRecoveryState = {module_id:'camera_capture', phase:'exhausted', retries_used:3, retry_limit:3, owner_epoch:2, state_revision:7, failure_id:'f1', root_cause_module:null, last_error_at:1000, reason:'camera missing', can_restart:true, restart_block_reason:null};
+  let view: import('../../api/client').RecoveryView = {scope:'robot:3:run1', connected:true, unavailableReason:null, snapshot:{service_run_id:'run1', capability:'module.recovery.v1', modules:[state]}};
+  const listeners = new Set<() => void>();
+  const receipt: import('../../api/protocol').ModuleRestartReceipt = {restart_id:'r1', module_id:'camera_capture', service_run_id:'run1', status:'accepted', state_revision:8};
+  let finish!: (value: import('../../api/protocol').ModuleRestartResult) => void;
+  const recovery: import('../../api/client').ModuleRecoveryPort = {getSnapshot:() => view, subscribe: fn => {listeners.add(fn); return () => {listeners.delete(fn);};}, status:async () => view.snapshot!, restart:vi.fn(async () => receipt), result:vi.fn(() => new Promise<import('../../api/protocol').ModuleRestartResult>(resolve => {finish=resolve;}))};
+  const {rerender} = render(<VehicleLogs port={null} enabled={false} recovery={recovery} scopeKey="robot:3:run1" />);
+  await screen.findByText('camera missing');
+  fireEvent.click(screen.getByRole('button', {name:'重启相机采集'}));
+  await screen.findByText(/已受理，等待真实恢复/);
+  expect(screen.getByRole<HTMLButtonElement>('button', {name:'重启相机采集'}).disabled).toBe(true);
+  await act(async () => finish({receipt, status:'recovered', state:{...state, phase:'idle', can_restart:false, state_revision:9}}));
+  await screen.findByText(/等待开启视频/);
+  expect(recovery.restart).toHaveBeenCalledOnce();
+  const body = vi.mocked(recovery.restart).mock.calls[0]![0];
+  expect(body.restart_id).toMatch(/^[a-zA-Z0-9_-]{1,32}$/);
+  view = {...view, snapshot:{...view.snapshot!,modules:[{...state,state_revision:10}]}};
+  await act(async () => listeners.forEach(fn=>fn()));
+  fireEvent.click(screen.getByRole('button', {name:'重启相机采集'}));
+  await waitFor(()=>expect(recovery.result).toHaveBeenCalledTimes(2));
+  await act(async()=>finish({receipt,status:'exhausted',state:{...state,state_revision:11}}));
+  await screen.findByText(/再次耗尽，请检查硬件后重试/);
+  fireEvent.click(screen.getByRole('button', {name:'重启相机采集'}));
+  await waitFor(()=>expect(recovery.result).toHaveBeenCalledTimes(3));
+  view = {...view, scope:'other:4:run2', snapshot:null, connected:false};
+  rerender(<VehicleLogs port={null} enabled={false} recovery={recovery} scopeKey="other:4:run2" />);
+  await act(async()=>finish({receipt,status:'recovered',state:{...state,phase:'healthy',state_revision:12}}));
+  expect(screen.queryByText('camera missing')).toBeNull();
+  expect(screen.queryByText('模块已恢复')).toBeNull();
+});
+
+it('clears a temporary management query error after the next successful status read', async () => {
+  vi.useFakeTimers();
+  const snapshot: import('../../api/protocol').ModuleRecoverySnapshot = {service_run_id:'run1',capability:'module.recovery.v1',modules:[]};
+  const view: import('../../api/client').RecoveryView = {scope:'robot:3:run1',connected:true,snapshot,unavailableReason:null};
+  const status=vi.fn<import('../../api/client').ModuleRecoveryPort['status']>()
+    .mockRejectedValueOnce(new Error('temporary'))
+    .mockResolvedValue(snapshot);
+  const recovery: import('../../api/client').ModuleRecoveryPort = {getSnapshot:()=>view,subscribe:()=>()=>{},status,restart:async()=>{throw new Error('unused');},result:async()=>{throw new Error('unused');}};
+  try {
+    render(<VehicleLogs port={null} enabled={false} recovery={recovery} scopeKey={view.scope}/>);
+    await act(async()=>{});
+    expect(screen.getByText('模块状态查询失败，请检查管理连接')).toBeTruthy();
+    await act(async()=>{await vi.advanceTimersByTimeAsync(1000);});
+    expect(status).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('模块状态查询失败，请检查管理连接')).toBeNull();
+  } finally {cleanup();vi.useRealTimers();}
+});

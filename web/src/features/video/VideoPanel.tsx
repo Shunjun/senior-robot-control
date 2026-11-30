@@ -35,6 +35,11 @@ const MAX_PENDING_CANDIDATES = 64;
 interface VideoPanelProps {
   link?: Pick<RobotLink, "sendVideoSignal" | "subscribeVideo">;
   live?: boolean;
+  enabled?: boolean;
+  scopeKey?: string;
+  blocked?: boolean;
+  recoveryCause?: string;
+  onLogs?: (() => void) | undefined;
   compact?: boolean;
   stream?: MediaStream | null;
   frameTimestamp?: number | null;
@@ -43,15 +48,19 @@ interface VideoPanelProps {
 
 export function VideoPanel({
   link,
-  compact = false, live = true,
+  compact = false, live = true, enabled = false, scopeKey = "standalone", blocked = false, recoveryCause, onLogs,
   stream: suppliedStream = null,
   frameTimestamp = null,
   detections = [],
 }: VideoPanelProps): ReactElement {
+  const [intent, setIntent] = useState(() => ({ scope: scopeKey, enabled }));
+  const requested = intent.scope === scopeKey && intent.enabled && !blocked;
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(suppliedStream);
-  const stream = suppliedStream ?? remoteStream;
+  const stream = suppliedStream ?? (requested ? remoteStream : null);
   const [phase, setPhase] = useState<"connecting" | "unavailable">("connecting");
   const [page, setPage] = useState(() => ({ visible: document.visibilityState === "visible", generation: 0 }));
+
+  useEffect(() => { if (!live) setIntent({ scope: scopeKey, enabled: false }); }, [live, scopeKey]);
 
   useEffect(() => {
     const update = (visible: boolean) => setPage((previous) => previous.visible === visible
@@ -70,7 +79,7 @@ export function VideoPanel({
 
   useEffect(() => {
     if (
-      !live || !page.visible ||
+      !requested || !live || !page.visible ||
       link?.sendVideoSignal === undefined ||
       link.subscribeVideo === undefined ||
       typeof RTCPeerConnection === "undefined"
@@ -156,10 +165,10 @@ export function VideoPanel({
       off();
       finish();
     };
-  }, [link, live, page]);
+  }, [link, live, page, requested, scopeKey]);
 
   const connecting = phase === "connecting" && link?.sendVideoSignal !== undefined && typeof RTCPeerConnection !== "undefined";
-  const aggregated = useControlStatusSource("video", stream === null ? [{ id: "video-stream", source: "video", causeKey: "video:stream", severity: connecting ? "progress" : "error", title: connecting ? "正在连接视频…" : "视频不可用", suggestion: connecting ? "等待可用视频帧。" : "当前没有可用视频帧。" }] : [], live && page.visible);
+  const aggregated = useControlStatusSource("video", stream === null ? [{ id: "video-stream", source: "video", causeKey: recoveryCause ?? "video:stream", ...(recoveryCause ? { derivedFrom: recoveryCause } : {}), severity: connecting ? "progress" : "error", title: connecting ? "正在连接视频…" : "视频不可用", suggestion: connecting ? "等待可用视频帧。" : "当前没有可用视频帧。" }] : [], requested && live && page.visible);
 
   return (
     <section className={ui.panel} data-compact={compact} aria-label="实时视频">
@@ -167,7 +176,11 @@ export function VideoPanel({
       <div className={ui.viewport}>
         {stream === null ? (
           /* //Compatible: standalone VideoPanel retains its local unavailable description. */
-          !aggregated ? <p className={ui.unavailable}>视频不可用</p> : null
+          <div className={!aggregated ? ui.unavailable : "text-ink-dim font-data"}>
+            {!aggregated && <p>{requested ? "视频不可用" : "视频已关闭"}</p>}
+            {!enabled && <button type="button" disabled={!live || blocked} onClick={() => setIntent({ scope: scopeKey, enabled: !requested })}>{requested ? "关闭视频" : "开启视频"}</button>}
+            {blocked && onLogs && <button type="button" onClick={onLogs}>相机故障 · 查看日志</button>}
+          </div>
         ) : (
           <video
             autoPlay
@@ -178,6 +191,7 @@ export function VideoPanel({
             }}
           />
         )}
+        {!enabled && stream !== null && <button type="button" className="absolute right-3 bottom-3 z-10 rounded-control bg-graphite-900 px-3 py-2 text-xs text-ink" onClick={() => setIntent({ scope: scopeKey, enabled: false })}>关闭视频</button>}
         <DetectionOverlay frameTimestamp={frameTimestamp} detections={detections} />
       </div>
       <dl className={ui.facts}>

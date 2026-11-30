@@ -68,3 +68,22 @@ it("projects only whitelisted details and clears the live text on scope deactiva
   expect(screen.queryByRole("region", { name: "控制页状态" })).toBeNull();
   expect(document.querySelector('[data-control-status-outlet] [role="status"]')?.textContent).toBe("");
 });
+
+it('uses only explicit recovery identities and control errors only open scoped logs', async () => {
+  const { recoveryStatusItems } = await import('./controlStatus');
+  const { ControlStatusRegion } = await import('./ControlStatusRegion');
+  const row: import('../../api/protocol').ModuleRecoveryState = {module_id:'lidar_driver',phase:'exhausted',retries_used:3,retry_limit:3,owner_epoch:1,state_revision:4,failure_id:'f1',root_cause_module:'lidar_driver',last_error_at:1,reason:'missing',can_restart:true,restart_block_reason:null};
+  const targets: import('./controlStatus').RecoveryTarget[] = [];
+  const items = recoveryStatusItems({service_run_id:'r1',capability:'module.recovery.v1',modules:[row,{...row,module_id:'mapping_runtime',root_cause_module:'lidar_driver'}]}, 'robot:3:r1', target=>targets.push(target));
+  const derived: ControlStatusItem = {id:'video',source:'video',severity:'error',title:'derived video',causeKey:'video:stream',derivedFrom:'recovery:lidar_driver:f1'};
+  const otherFailure = {...derived,id:'other-video',title:'different failure',causeKey:'video:other',derivedFrom:'recovery:lidar_driver:f2'};
+  const selected = selectControlStatus([...items, derived, otherFailure, {...missing,title:'missing'}]);
+  expect(selected).toHaveLength(3);
+  expect(selected.some(item=>item.id==='video')).toBe(false);
+  expect(selected.some(item=>item.id==='other-video')).toBe(true);
+  render(<ControlStatusRegion items={selected}/>);
+  fireEvent.click(screen.getByRole('button',{name:/雷达驱动.*查看日志/}));
+  expect(targets).toEqual([{scope:'robot:3:r1',moduleId:'lidar_driver',failureId:'f1'}]);
+  expect(screen.queryByRole('button',{name:/重启/})).toBeNull();
+  expect(screen.getAllByText('missing').length).toBeGreaterThan(0);
+});

@@ -1,7 +1,10 @@
+import type { ModuleRecoverySnapshot, RecoveryModuleId, RecoveryPhase } from "../../api/protocol";
+
 /** Display facts only; command eligibility and operation lifecycles stay with their owners. */
 export interface ControlStatusItem {
   id: string;
-  source: "map" | "navigation" | "task" | "video" | "mapping";
+  onActivate?: () => void;
+  source: "recovery" | "map" | "navigation" | "task" | "video" | "mapping";
   severity: "error" | "warning" | "progress" | "info";
   causeKey: string;
   derivedFrom?: string;
@@ -18,7 +21,7 @@ export interface ControlStatusItem {
 }
 
 const priority = { error: 0, warning: 1, progress: 2, info: 3 };
-const sourceOrder = { map: 0, navigation: 1, task: 2, video: 3, mapping: 4 };
+const sourceOrder = { recovery: -1, map: 0, navigation: 1, task: 2, video: 3, mapping: 4 };
 
 /** Merge only explicit cause identities, never matching error text or error codes. */
 export function selectControlStatus(items: readonly ControlStatusItem[]): ControlStatusItem[] {
@@ -50,4 +53,21 @@ export function operationFeedback(kind: string, label: string, id: string, statu
     ...(uncertain ? { suggestion: "请查询已有操作结果，控制台不会自动重新发送变更指令。" } : {}),
     details: { operationKind: kind, operationId: id, ...(status ? { status } : {}), ...(errorCode && Object.hasOwn(known, errorCode) || errorCode === "timeout" || errorCode === "operation_unknown" ? { errorCode } : {}) },
   };
+}
+
+export const moduleLabel: Record<RecoveryModuleId, string> = {
+  chassis_driver:'底盘驱动', lidar_driver:'雷达驱动', camera_capture:'相机采集', camera_jpeg:'相机JPEG', camera_depth_compressed:'相机深度压缩', motion_receiver:'运动接收桥', sensor_receiver:'传感接收桥', motion_stack:'运动服务', adapter:'适配器', mapping_runtime:'地图运行时',
+};
+export const phaseLabel: Record<RecoveryPhase, string> = {
+  idle:'待机', starting:'正在启动', healthy:'正常', waiting:'等待依赖', backoff:'退避重试', failed:'失败', exhausted:'重试已耗尽', cleanup_blocked:'清理阻塞',
+};
+export interface RecoveryTarget { scope: string; moduleId: RecoveryModuleId; failureId: string | null }
+export function recoveryStatusItems(snapshot: ModuleRecoverySnapshot | undefined, scope: string, navigate: ((target: RecoveryTarget) => void) | undefined): ControlStatusItem[] {
+  return (snapshot?.modules ?? []).filter(row => row.phase !== 'healthy' && row.phase !== 'idle').map(row => ({
+    id:`recovery-${row.module_id}`, source:'recovery', severity:row.phase === 'exhausted' || row.phase === 'failed' || row.phase === 'cleanup_blocked' ? 'error' : 'warning',
+    causeKey:`recovery:${row.root_cause_module ?? row.module_id}:${row.failure_id ?? row.module_id}`,
+    ...(row.root_cause_module && row.root_cause_module !== row.module_id && row.failure_id ? {derivedFrom:`recovery:${row.root_cause_module}:${row.failure_id}`} : {}),
+    title:`${moduleLabel[row.root_cause_module ?? row.module_id]}：${phaseLabel[row.phase]} · 查看日志`,
+    ...(navigate ? {onActivate:() => navigate({scope, moduleId:row.root_cause_module ?? row.module_id, failureId:row.failure_id})} : {}),
+  }));
 }

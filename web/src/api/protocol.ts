@@ -18,6 +18,102 @@ export const ERROR_CODES = [
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
+export const RECOVERY_MODULES = ["chassis_driver", "lidar_driver", "camera_capture", "camera_jpeg", "camera_depth_compressed", "motion_receiver", "sensor_receiver", "motion_stack", "adapter", "mapping_runtime"] as const;
+export type RecoveryModuleId = (typeof RECOVERY_MODULES)[number];
+export const RECOVERY_PHASES = ["idle", "starting", "healthy", "waiting", "backoff", "failed", "exhausted", "cleanup_blocked"] as const;
+export type RecoveryPhase = (typeof RECOVERY_PHASES)[number];
+export const RECOVERY_BLOCKS = ["not_failed", "in_progress", "cleanup_unproven", "provider_unavailable", "permanent_failure", "ledger_unavailable"] as const;
+export type RecoveryBlockReason = (typeof RECOVERY_BLOCKS)[number];
+export const RECOVERY_REQUEST_TYPES = ["module.status", "module.restart", "module.restart.status"] as const;
+export interface ModuleRecoveryState {
+  module_id: RecoveryModuleId;
+  phase: RecoveryPhase;
+  retries_used: number;
+  retry_limit: 3;
+  owner_epoch: number;
+  state_revision: number;
+  failure_id: string | null;
+  root_cause_module: RecoveryModuleId | null;
+  last_error_at: number | null;
+  reason: string;
+  can_restart: boolean;
+  restart_block_reason: RecoveryBlockReason | null;
+}
+export interface ModuleRecoverySnapshot {
+  service_run_id: string;
+  capability: "module.recovery.v1";
+  modules: ModuleRecoveryState[];
+}
+export interface ModuleRestartBody {
+  module_id: RecoveryModuleId;
+  restart_id: string;
+  expected_service_run_id: string;
+  expected_owner_epoch: number;
+  expected_state_revision: number;
+}
+export interface ModuleRestartReceipt {
+  restart_id: string;
+  module_id: RecoveryModuleId;
+  service_run_id: string;
+  status: "accepted";
+  state_revision: number;
+}
+export interface ModuleRestartResult {
+  receipt: ModuleRestartReceipt;
+  status: "pending" | "recovered" | "exhausted" | "cleanup_blocked" | "canceled";
+  state: ModuleRecoveryState;
+}
+function recoveryChoice<T extends string>(value: unknown, choices: readonly T[]): T {
+  const found = choices.find(choice => choice === value);
+  if (found === undefined) throw new Error("invalid recovery enum");
+  return found;
+}
+function recoveryRecord(value: unknown): Json {
+  if (!isRecord(value)) throw new Error("invalid recovery object");
+  return value;
+}
+function recoveryCount(value: unknown): number {
+  if (!isCount(value) || !Number.isSafeInteger(value)) throw new Error("invalid recovery counter");
+  return value;
+}
+export function recoveryId(value: unknown): string {
+  if (typeof value !== "string" || !/^[a-zA-Z0-9_-]{1,32}$/.test(value)) throw new Error("invalid recovery identity");
+  return value;
+}
+export function decodeModuleRecoveryState(value: unknown): ModuleRecoveryState {
+  const row = recoveryRecord(value);
+  const retries = recoveryCount(row.retries_used);
+  const errorAt = row.last_error_at;
+  if (retries > 3 || row.retry_limit !== 3 || typeof row.reason !== "string" || [...row.reason].length > 24 ||
+      typeof row.can_restart !== "boolean" || (errorAt !== null && !isFiniteNumber(errorAt))) throw new Error("invalid recovery state");
+  //Compatible: extensions are ignored; only canonical fields leave the decoder.
+  return { module_id: recoveryChoice(row.module_id, RECOVERY_MODULES), phase: recoveryChoice(row.phase, RECOVERY_PHASES),
+    retries_used: retries, retry_limit: 3, owner_epoch: recoveryCount(row.owner_epoch), state_revision: recoveryCount(row.state_revision),
+    failure_id: row.failure_id === null ? null : recoveryId(row.failure_id),
+    root_cause_module: row.root_cause_module === null ? null : recoveryChoice(row.root_cause_module, RECOVERY_MODULES),
+    last_error_at: errorAt, reason: row.reason, can_restart: row.can_restart,
+    restart_block_reason: row.restart_block_reason === null ? null : recoveryChoice(row.restart_block_reason, RECOVERY_BLOCKS) };
+}
+export function decodeModuleRecoverySnapshot(value: unknown): ModuleRecoverySnapshot {
+  const row = recoveryRecord(value);
+  if (row.capability !== "module.recovery.v1" || !Array.isArray(row.modules) || row.modules.length > 10) throw new Error("invalid recovery snapshot");
+  const modules = row.modules.map(decodeModuleRecoveryState);
+  if (new Set(modules.map(module => module.module_id)).size !== modules.length) throw new Error("duplicate recovery module");
+  return { service_run_id: recoveryId(row.service_run_id), capability: row.capability, modules };
+}
+export function decodeModuleRestartReceipt(value: unknown): ModuleRestartReceipt {
+  const row = recoveryRecord(value);
+  if (row.status !== "accepted") throw new Error("invalid recovery receipt");
+  return { restart_id: recoveryId(row.restart_id), module_id: recoveryChoice(row.module_id, RECOVERY_MODULES),
+    service_run_id: recoveryId(row.service_run_id), status: row.status, state_revision: recoveryCount(row.state_revision) };
+}
+export function decodeModuleRestartResult(value: unknown): ModuleRestartResult {
+  const row = recoveryRecord(value);
+  const receipt = decodeModuleRestartReceipt(row.receipt), state = decodeModuleRecoveryState(row.state);
+  if (receipt.module_id !== state.module_id || state.state_revision < receipt.state_revision) throw new Error("uncorrelated recovery result");
+  return { receipt, state, status: recoveryChoice(row.status, ["pending", "recovered", "exhausted", "cleanup_blocked", "canceled"] as const) };
+}
+
 export const SIMPLE_REQUEST_TYPES = [
   "control.acquire",
   "control.release",
@@ -61,6 +157,7 @@ export function isWorkspaceRequestType(type: string): type is WorkspaceRequestTy
 /** Frames a browser may originate for the agent, excluding video signaling. */
 export const REQUEST_TYPES = [
   ...SIMPLE_REQUEST_TYPES,
+  ...RECOVERY_REQUEST_TYPES,
   ...OPERATION_REQUEST_TYPES,
   ...WORKSPACE_REQUEST_TYPES,
 ] as const;
@@ -68,6 +165,7 @@ export type RequestType = (typeof REQUEST_TYPES)[number];
 
 export const RESPONSE_REQUEST_TYPES = [
   "task.execution.command",
+  ...RECOVERY_REQUEST_TYPES,
   ...OPERATION_REQUEST_TYPES,
   "control.acquire",
   "control.release",
@@ -92,6 +190,7 @@ export const ENVELOPE_FIELDS = [
 
 export const SNAPSHOT_FIELDS = [
   "performance",
+  "module_recovery",
   "mapping_protocol_version",
   "connected",
   "localized",
@@ -226,6 +325,8 @@ export interface PerformanceReading {
 }
 
 export interface SnapshotPayload {
+  //Compatible: missing recovery projection means unsupported, never healthy.
+  module_recovery?: ModuleRecoverySnapshot;
   //Compatible: older vehicles omit resource telemetry.
   performance?: PerformanceReading;
   //Compatible: absence means the manager cannot accept new catalog/lifecycle frames.
@@ -469,6 +570,10 @@ function parseSnapshotPayload(value: unknown): SnapshotPayload | null {
     parseRouteProgress(value["route_progress"]);
   if (route === null) return null;
   if (mapGeneration !== undefined && !isText(mapGeneration, 128)) return null;
+  let recovery: ModuleRecoverySnapshot | undefined;
+  if (value["module_recovery"] != null) {
+    try { recovery = decodeModuleRecoverySnapshot(value["module_recovery"]); } catch { return null; }
+  }
   const performance = parsePerformance(value["performance"]);
   let vehicle: VehicleFrame | undefined;
   if (value["vehicle_ui"] !== undefined) {
@@ -480,6 +585,7 @@ function parseSnapshotPayload(value: unknown): SnapshotPayload | null {
   }
   return {
     ...(performance === undefined ? {} : { performance }),
+    ...(recovery === undefined ? {} : { module_recovery: recovery }),
     ...((value["mapping_protocol_version"] === 1 || value["mapping_protocol_version"] === 2)
       ? { mapping_protocol_version: value["mapping_protocol_version"] as 1 | 2 } : {}),
     ...(vehicle === undefined ? {} : { vehicle_ui: vehicle }),
@@ -557,8 +663,19 @@ function parseResponsePayload(value: unknown): ResponsePayload | null {
       else decodeLearningStatus(value["data"]);
     } catch { return null; }
   }
-  const typed = VEHICLE_REQUEST_TYPES.includes(requestType) || requestType === "control.acquire" || requestType === "control.release";
-  const expectsData = (isWorkspaceRequestType(requestType) || (requestType.startsWith("settings.") || requestType.startsWith("learning.")) || requestType === "control.acquire") && value["ok"];
+  const recovery = RECOVERY_REQUEST_TYPES.some(type => type === requestType);
+  if (recovery) {
+    if (!value["ok"] && data !== undefined && data !== null) return null;
+    if (value["ok"]) {
+      try {
+        if (requestType === "module.status") decodeModuleRecoverySnapshot(data);
+        else if (requestType === "module.restart") decodeModuleRestartReceipt(data);
+        else decodeModuleRestartResult(data);
+      } catch { return null; }
+    }
+  }
+  const typed = recovery || VEHICLE_REQUEST_TYPES.includes(requestType) || requestType === "control.acquire" || requestType === "control.release";
+  const expectsData = (recovery || isWorkspaceRequestType(requestType) || (requestType.startsWith("settings.") || requestType.startsWith("learning.")) || requestType === "control.acquire") && value["ok"];
   //Compatible: older navigation and non-task operation.query replies omit lifecycle data.
   const optionalTask = requestType === "navigation.goal" || requestType === "navigation.return_home" || requestType === "operation.query";
   if (optionalTask) {

@@ -2,6 +2,8 @@ import { newId } from "../ids";
 import { BrowserVehicleLogs } from "./logs";
 import { IntentBackpressureError, VehicleTransport, VEHICLE_REQUEST_TYPES, type VehiclePort, type VehicleLogPort } from "./vehicleState";
 import {
+  RECOVERY_REQUEST_TYPES, decodeModuleRecoverySnapshot, decodeModuleRestartReceipt, decodeModuleRestartResult, recoveryId,
+  type ModuleRecoverySnapshot, type ModuleRestartBody, type ModuleRestartReceipt, type ModuleRestartResult,
   MAX_MESSAGE_BYTES,
   PROTOCOL_VERSION,
   isRequestType,
@@ -262,8 +264,24 @@ export class HttpControlApi implements ControlApi {
 
 // ---------------------------------------------------------------- control socket
 
+export interface RecoveryView {
+  scope: string;
+  connected: boolean;
+  snapshot: ModuleRecoverySnapshot | null;
+  unavailableReason: string | null;
+}
+export interface ModuleRecoveryPort {
+  status(): Promise<ModuleRecoverySnapshot>;
+  restart(body: ModuleRestartBody): Promise<ModuleRestartReceipt>;
+  result(restartId: string): Promise<ModuleRestartResult>;
+  getSnapshot(): RecoveryView;
+  subscribe(listener: () => void): () => void;
+}
+export function newRecoveryId(): string { return newId().replace(/-/g, "").slice(0, 32); }
+
 export interface RobotLink {
   readonly vehicle?: VehiclePort;
+  readonly recovery?: ModuleRecoveryPort;
   connect(robotId: string): Promise<void>;
   disconnect(): void;
   request<T = ResponsePayload>(type: string, payload: unknown): Promise<T>;
@@ -318,6 +336,10 @@ function openBrowserSocket(url: string): SocketLike {
 }
 export class RobotClient implements RobotLink {
   readonly vehicle: VehicleTransport;
+  readonly recovery: ModuleRecoveryPort;
+  private recoveryView: RecoveryView = { scope: "", connected: false, snapshot: null, unavailableReason: "管理通道未连接" };
+  private readonly recoveryListeners = new Set<() => void>();
+  private readonly recoveryFlights = new Map<string, { body: ModuleRestartBody; scope: string }>();
   private readonly browserLogs: BrowserVehicleLogs;
   private readonly socketFactory: (url: string) => SocketLike;
   private readonly staleAfterMs: number;
@@ -328,6 +350,7 @@ export class RobotClient implements RobotLink {
   private readonly pending = new Map<string, Pending>();
   private readonly displayClient = {};
   private snapshotSequence = 0;
+  private videoOfferId: string | null = null;
   private generation = 0;
   private socket: SocketLike | null = null;
   private robotId: string | null = null;
@@ -340,6 +363,58 @@ export class RobotClient implements RobotLink {
   private staleTimer: ReturnType<typeof setTimeout> | null = null;
   private abortConnect: (() => void) | null = null;
   constructor(options: RobotClientOptions = {}) {
+    this.recovery = {
+      getSnapshot: () => this.recoveryView,
+      subscribe: listener => { this.recoveryListeners.add(listener); return () => this.recoveryListeners.delete(listener); },
+      status: async () => {
+        const scope = this.recoveryView.scope;
+        const response = await this.request<ResponsePayload>("module.status", {});
+        const snapshot = decodeModuleRecoverySnapshot(response.data);
+        if (scope !== this.recoveryView.scope) throw new CommandError("offline", "恢复状态代次已变化");
+        this.publishRecovery(snapshot);
+        return this.recoveryView.snapshot ?? snapshot;
+      },
+      restart: async body => {
+        const current = this.recoveryView, row = current.snapshot?.modules.find(module => module.module_id === body.module_id);
+        recoveryId(body.restart_id);
+        if (!current.connected || !row?.can_restart || current.snapshot?.service_run_id !== body.expected_service_run_id ||
+            row.owner_epoch !== body.expected_owner_epoch || row.state_revision !== body.expected_state_revision || this.recoveryFlights.has(body.restart_id)) {
+          throw new CommandError("conflict", "模块状态或连接已变化，请刷新状态");
+        }
+        if ([...this.recoveryFlights.values()].some(flight => flight.body.module_id === body.module_id && flight.scope === current.scope)) throw new CommandError("conflict", "模块重启结果尚未确认");
+        this.recoveryFlights.set(body.restart_id, { body: { ...body }, scope: current.scope });
+        try {
+          const response = await this.request<ResponsePayload>("module.restart", body);
+          try {
+            const receipt = decodeModuleRestartReceipt(response.data);
+            this.checkRecoveryReceipt(receipt, body.restart_id);
+            return receipt;
+          } catch {
+            throw new CommandError("timeout", "重启回执未确认，只能查询原请求");
+          }
+        } catch (error) {
+          // A timeout retains the original flight: only result(original id) can resolve it.
+          if (error instanceof CommandError && error.code !== "timeout") this.recoveryFlights.delete(body.restart_id);
+          throw error;
+        }
+      },
+      result: async restartId => {
+        recoveryId(restartId);
+        const known = this.recoveryFlights.get(restartId);
+        if (!known || known.scope !== this.recoveryView.scope || !this.recoveryView.connected) throw new CommandError("offline", "重启请求不属于当前连接");
+        const response = await this.request<ResponsePayload>("module.restart.status", { restart_id: restartId });
+        const result = decodeModuleRestartResult(response.data);
+        this.checkRecoveryReceipt(result.receipt, restartId);
+        const flight = this.recoveryFlights.get(restartId)!;
+        if (result.state.owner_epoch < flight.body.expected_owner_epoch) throw new CommandError("conflict", "旧模块结果");
+        const current = this.recoveryView.snapshot?.modules.find(module => module.module_id === result.state.module_id);
+        if (current && (current.owner_epoch > result.state.owner_epoch || current.state_revision > result.state.state_revision)) throw new CommandError("conflict", "旧模块状态");
+        if (result.status !== "pending") this.recoveryFlights.delete(restartId);
+        const snapshot = this.recoveryView.snapshot;
+        if (snapshot) this.publishRecovery({ ...snapshot, modules: snapshot.modules.map(module => module.module_id === result.state.module_id ? result.state : module) });
+        return result;
+      },
+    };
     this.socketFactory = options.socketFactory ?? openBrowserSocket;
     this.staleAfterMs = options.staleAfterMs ?? 5000;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 5000;
@@ -349,6 +424,28 @@ export class RobotClient implements RobotLink {
       const response = await this.request(type, payload, requestId);
       return response.data ?? null;
     }, options.logs ?? this.browserLogs);
+  }
+  private checkRecoveryReceipt(receipt: ModuleRestartReceipt, restartId: string): void {
+    const flight = this.recoveryFlights.get(restartId), current = this.recoveryView;
+    if (!flight || !current.connected || flight.scope !== current.scope || receipt.restart_id !== restartId ||
+        receipt.module_id !== flight.body.module_id || receipt.service_run_id !== flight.body.expected_service_run_id ||
+        current.snapshot?.service_run_id !== receipt.service_run_id || receipt.state_revision <= flight.body.expected_state_revision) {
+      throw new CommandError("conflict", "恢复回执不属于当前模块代次");
+    }
+  }
+  private publishRecovery(snapshot: ModuleRecoverySnapshot | null, connected = this.epoch > 0 && this.robotId !== null && this.socket?.readyState === SOCKET_OPEN): void {
+    const scope = `${this.robotId ?? ""}:${this.generation}:${this.epoch}:${snapshot?.service_run_id ?? ""}`;
+    if (scope !== this.recoveryView.scope) this.recoveryFlights.clear();
+    else if (snapshot && this.recoveryView.snapshot) {
+      const previous = this.recoveryView.snapshot;
+      snapshot = { ...snapshot, modules: snapshot.modules.map(row => {
+        const old = previous.modules.find(module => module.module_id === row.module_id);
+        return old && (old.owner_epoch > row.owner_epoch || old.state_revision > row.state_revision) ? old : row;
+      }) };
+    }
+    this.recoveryView = { scope, connected, snapshot,
+      unavailableReason: !connected ? "车辆离线或管理权限已撤销" : snapshot === null ? "车端不支持模块恢复" : null };
+    this.recoveryListeners.forEach(listener => listener());
   }
   connect(robotId: string): Promise<void> {
     this.teardown();
@@ -414,12 +511,14 @@ export class RobotClient implements RobotLink {
   request<T = ResponsePayload>(type: string, payload: unknown, requestId: string = newId()): Promise<T> {
     if (!isRequestType(type) && !VEHICLE_REQUEST_TYPES.includes(type)) return Promise.reject(new CommandError("validation", "unsupported request type"));
     if (type === "drive.intent") return Promise.reject(new CommandError("validation", "intent uses the send-only stream"));
+    const recovery = RECOVERY_REQUEST_TYPES.some(kind => kind === type);
     const manual = type === "control.acquire" || type === "control.release";
     const urgent = type === "safety.estop" || type === "drive.stop";
     const safety = urgent || type === "control.release";
     const socket = this.socket, robotId = this.robotId;
     if (socket === null || robotId === null || socket.readyState !== SOCKET_OPEN) return Promise.reject(new CommandError("offline", "control socket is not open"));
-    if (!urgent && (this.epoch < 1 || (!manual && (this.latest === null || (!safety && (this.latest.stale || !this.latest.connected)))))) return Promise.reject(new CommandError("offline", "no live vehicle snapshot"));
+    if (!urgent && (this.epoch < 1 || (!recovery && !manual && (this.latest === null || (!safety && (this.latest.stale || !this.latest.connected)))))) return Promise.reject(new CommandError("offline", "no live vehicle snapshot"));
+    if (recovery && type !== "module.status" && (!this.recoveryView.connected || this.recoveryView.snapshot?.capability !== "module.recovery.v1")) return Promise.reject(new CommandError("offline", "恢复管理通道未连接"));
     const required = type.startsWith("learning.") ? "learning.v1" : type.startsWith("settings.") ? "settings.v1" : type === "task.execution.command" ? "task.execution.v1" : type === "safety.estop.reset" || type === "safety.fault.recover" ? "runtime.v1" : null;
     const vehicle = this.vehicle.getSnapshot();
     if (required && (!vehicle.connected || !vehicle.available || !vehicle.frame?.capabilities.includes(required))) return Promise.reject(new CommandError("unavailable", "vehicle capability is not connected"));
@@ -508,9 +607,12 @@ export class RobotClient implements RobotLink {
     if (text.length > MAX_MESSAGE_BYTES) {
       throw new CommandError("validation", "video signaling frame is too large");
     }
+    if (type === "video.offer") this.videoOfferId = envelope.request_id;
+    if (type === "video.close") this.videoOfferId = null;
     try {
       socket.send(text);
     } catch {
+      this.videoOfferId = null;
       // A media signaling failure must not tear down the control socket or its drive slot.
       throw new CommandError("offline", "control socket rejected the video signaling frame");
     }
@@ -530,9 +632,11 @@ export class RobotClient implements RobotLink {
     return () => this.statusListeners.delete(listener);
   }
   private teardown(): void {
+    this.videoOfferId = null;
     this.browserLogs.close();
     this.generation++;
     this.vehicle.setConnection(false);
+    this.publishRecovery(null, false);
     const socket = this.socket;
     this.socket = null;
     if (socket) {
@@ -553,6 +657,8 @@ export class RobotClient implements RobotLink {
     this.pending.clear();
   }
   private onClosed(code: number): void {
+    this.videoOfferId = null;
+    this.publishRecovery(null, false);
     this.vehicle.setConnection(false);
     this.failPending();
     this.markStale();
@@ -567,7 +673,7 @@ export class RobotClient implements RobotLink {
     const envelope = parseInbound(raw);
     if (envelope === null) {
       const video = parseVideoInbound(raw);
-      if (video && video.robot_id === this.robotId) this.videoListeners.forEach(l => l(video));
+      if (video && video.robot_id === this.robotId && video.connection_epoch === this.epoch && video.session_id === this.sessionId && video.request_id === this.videoOfferId) this.videoListeners.forEach(l => l(video));
       return;
     }
     if (envelope.robot_id !== this.robotId) return;
@@ -577,7 +683,7 @@ export class RobotClient implements RobotLink {
     }
     const entry = this.pending.get(envelope.request_id);
     if (!entry || entry.type !== envelope.payload.request_type) return;
-    const strict = isWorkspaceRequestType(entry.type) || VEHICLE_REQUEST_TYPES.includes(entry.type) || entry.type === "control.acquire" || entry.type === "control.release";
+    const strict = RECOVERY_REQUEST_TYPES.some(type => type === entry.type) || isWorkspaceRequestType(entry.type) || VEHICLE_REQUEST_TYPES.includes(entry.type) || entry.type === "control.acquire" || entry.type === "control.release";
     if (strict && (entry.sessionId !== envelope.session_id || entry.epoch !== envelope.connection_epoch || entry.seq !== envelope.seq)) return;
     this.pending.delete(envelope.request_id);
     clearTimeout(entry.timer);
@@ -593,7 +699,9 @@ export class RobotClient implements RobotLink {
     if (incomingEpoch > 0 && (incomingEpoch < this.epochFrontier || incomingEpoch <= this.retiredEpoch)) return;
     if (incomingEpoch === 0) this.retiredEpoch = Math.max(this.retiredEpoch, this.epochFrontier);
     else this.epochFrontier = Math.max(this.epochFrontier, incomingEpoch);
-    if (incomingEpoch !== this.epoch) {
+    const changed = incomingEpoch !== this.epoch;
+    if (changed) {
+      this.videoOfferId = null;
       this.vehicle.fenceManual();
       this.snapshotSequence = 0;
       if (this.latest?.scan_layer !== undefined) {
@@ -604,6 +712,8 @@ export class RobotClient implements RobotLink {
       }
     }
     this.epoch = incomingEpoch;
+    // Management identity belongs to the authenticated control scope, independently of motion reports.
+    if (changed) this.publishRecovery(null);
     this.vehicle.setManualConnection(incomingEpoch > 0);
   }
   private onSnapshot(envelope: SnapshotEnvelope): void {
@@ -628,6 +738,9 @@ export class RobotClient implements RobotLink {
       client: this.displayClient, generation: this.generation,
       epoch: this.epoch, sequence: envelope.seq,
     } };
+    //Compatible: a confirmed status-only capability survives snapshots without its optional projection.
+    // Connection/epoch retirement already clears this independent store.
+    this.publishRecovery(this.latest.module_recovery ?? this.recoveryView.snapshot);
     this.clearStaleTimer();
     if (!this.latest.stale) {
       this.staleTimer = setTimeout(() => this.markStale(), this.staleAfterMs);
