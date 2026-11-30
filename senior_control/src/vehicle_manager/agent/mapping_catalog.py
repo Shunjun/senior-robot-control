@@ -294,7 +294,7 @@ class ProductionMappingRequests:
             from senior_mapping.workspace import WorkspaceMap
 
             if self._runtime.owns_reference:
-                return WorkspaceMap(self._runtime.grid).read(kind, fields)
+                return {"v": 1, **WorkspaceMap(self._runtime.grid).read(kind, fields)}
         owner = self._writes if kind in {"map.import", "map.export", "map.clear"} else self._reads
         return await owner.request(kind, **fields)
 
