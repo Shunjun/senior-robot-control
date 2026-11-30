@@ -4,6 +4,23 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from senior_contracts.mapping import MapRefPayload
+
+
+class NavigationReferenceBody(MapRefPayload):
+    grid_id: str = Field(min_length=1, max_length=128)
+
+
+class NavigationGoalBody(NavigationReferenceBody):
+    x: float
+    y: float
+    yaw: float
+
+
+class WaypointCreateBody(NavigationGoalBody):
+    waypoint_id: str = Field(min_length=1, max_length=128)
+
+
 MAX_ROUTE_WAYPOINTS = 64
 RouteStatus = Literal["starting", "running", "succeeded", "failed", "cancel_pending", "canceled"]
 
