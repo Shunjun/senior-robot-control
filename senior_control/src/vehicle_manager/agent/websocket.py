@@ -1,19 +1,21 @@
 """Authenticated cloud WebSocket link."""
 
+# //Compatible: public forwarding imports retain their original names.
 import asyncio
 import json
 import math
 import secrets
 import time
 from collections.abc import Callable
-from typing import Any, Generic, Protocol
+from typing import Generic, Protocol
 
+from senior_contracts.responses import TypedResponseEnvelope as ResponseEnvelope
+from senior_contracts.transport import HeartbeatReply, HeartbeatRequest
 from senior_contracts.wire import (
     DEVICE_REVOKED_CLOSE_CODE,
     HEARTBEAT_WINDOW_SECONDS,
     MAX_MESSAGE_BYTES,
     Envelope,
-    ResponseEnvelope,
     VideoEnvelope,
     serialize_envelope,
     validate_frame,
@@ -104,15 +106,15 @@ class WebSocketLink(Generic[SnapshotT, HeartbeatT]):
         nonce = secrets.token_hex(16)
         sent_at = self._wall()
         self._pending[nonce] = now, sent_at
-        request = {
-            "v": 1,
-            "type": "heartbeat.request",
-            "robot_id": self._robot_id,
-            "connection_epoch": self.epoch,
-            "nonce": nonce,
-            "sent_at": sent_at,
-        }
-        await self._send(json.dumps(request))
+        request = HeartbeatRequest(
+            v=1,
+            type="heartbeat.request",
+            robot_id=self._robot_id,
+            connection_epoch=self.epoch,
+            nonce=nonce,
+            sent_at=sent_at,
+        )
+        await self._send(request.model_dump_json())
 
     async def recv(self) -> Envelope | VideoEnvelope | HeartbeatT:
         from websockets.exceptions import ConnectionClosed
@@ -122,7 +124,7 @@ class WebSocketLink(Generic[SnapshotT, HeartbeatT]):
             expired = self._expiry_signal()
             reader = asyncio.ensure_future(self._socket.recv())
             try:
-                waiters: set[asyncio.Future[Any]] = {reader, expired}
+                waiters: set[asyncio.Task[str | bytes] | asyncio.Future[None]] = {reader, expired}
                 await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
                 if expired.done():
                     raise ConnectionError("heartbeat reply timed out")
@@ -139,35 +141,24 @@ class WebSocketLink(Generic[SnapshotT, HeartbeatT]):
         if len(raw) > MAX_MESSAGE_BYTES:
             raise ProtocolRejected("frame too large")
         try:
-            data = json.loads(raw)
+            data: object = json.loads(raw)
             if isinstance(data, dict) and data.get("type") == "heartbeat.reply":
-                nonce = data.get("nonce")
-                pending = self._pending.get(nonce) if isinstance(nonce, str) else None
+                reply = HeartbeatReply.model_validate_json(raw)
+                nonce = reply.nonce
+                pending = self._pending.get(nonce)
                 now = self._clock()
-                fields = {
-                    "v",
-                    "type",
-                    "robot_id",
-                    "connection_epoch",
-                    "nonce",
-                    "sent_at",
-                    "server_time",
-                }
                 if (
-                    not isinstance(nonce, str)
-                    or pending is None
-                    or set(data) != fields
-                    or data["v"] != 1
-                    or data["robot_id"] != self._robot_id
-                    or data["connection_epoch"] != self.epoch
-                    or data["sent_at"] != pending[1]
-                    or isinstance(data["server_time"], bool)
-                    or not isinstance(data["server_time"], (int, float))
+                    pending is None
+                    or reply.robot_id != self._robot_id
+                    or reply.connection_epoch != self.epoch
+                    or reply.sent_at != pending[1]
                 ):
                     raise ConnectionError("invalid heartbeat reply")
                 elapsed = now - pending[0]
-                server_time = data["server_time"]
-                if not math.isfinite(server_time) or not 0 <= elapsed < HEARTBEAT_WINDOW_SECONDS:
+                if (
+                    not math.isfinite(reply.server_time)
+                    or not 0 <= elapsed < HEARTBEAT_WINDOW_SECONDS
+                ):
                     raise ConnectionError("invalid heartbeat reply timestamp or reply timed out")
                 del self._pending[nonce]
                 self._online_deadline = now + HEARTBEAT_WINDOW_SECONDS

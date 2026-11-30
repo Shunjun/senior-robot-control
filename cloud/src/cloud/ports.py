@@ -6,10 +6,18 @@ These interfaces carry no implementation, process state or vehicle policy.
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
 from types import TracebackType
-from typing import Any, Protocol
+from typing import Protocol
 
 import aiosqlite
 from pydantic import SecretStr
+from senior_contracts.logs import (
+    AgentLogClose,
+    AgentLogFailure,
+    AgentLogRequest,
+    AgentLogSuccess,
+    LogFailure,
+    LogSuccess,
+)
 
 
 class Settings(Protocol):
@@ -51,6 +59,9 @@ class FrameQueue(Protocol):
 
 
 DequeFactory = Callable[[str, int], FrameQueue]
-LogQueueFactory = Callable[[str, int], asyncio.Queue[dict[str, Any]]]
+LogFrame = (
+    AgentLogRequest | AgentLogClose | AgentLogSuccess | AgentLogFailure | LogSuccess | LogFailure
+)
+LogQueueFactory = Callable[[str, int], asyncio.Queue[LogFrame]]
 PrepareDatabase = Callable[[], Awaitable[None]]
 ConfigureDiagnostics = Callable[[], object]

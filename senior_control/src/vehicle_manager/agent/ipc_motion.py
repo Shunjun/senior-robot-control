@@ -3,14 +3,38 @@
 import asyncio
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import TypeVar, overload
 
 from senior_contracts.errors import ErrorCode
+from senior_contracts.json_types import JsonValue
+from senior_contracts.learning import (
+    LearningStartEnvelope,
+    LearningStartReceipt,
+    LearningStatus,
+    LearningStatusEnvelope,
+)
+from senior_contracts.settings import DrivingValues
 from senior_contracts.wire import Envelope, ManualIntentEnvelope, SimpleEnvelope, serialize_envelope
 
-from vehicle_manager.agent.local_ports import MotionClient, MotionErrors
+from vehicle_core.control_messages import (
+    DisableMotionRequest,
+    ExitRequest,
+    IdentityRequest,
+    LearningCapabilityRequest,
+    LearningRequest,
+    ManualIntentRequest,
+    ManualReply,
+    ManualRequest,
+    RosCallRequest,
+    SafetyRequest,
+)
+from vehicle_core.ipc_models import IpcFailure, IpcSuccess
+from vehicle_manager.agent.local_clients import LocalClient as MotionClient
+from vehicle_manager.agent.local_ports import MotionErrors
 from vehicle_manager.settings.service import SettingsService
 from vehicle_manager.tasks.executor import TaskExecutor
+
+SuccessT = TypeVar("SuccessT", bound=IpcSuccess)
 
 
 class IpcMotion:
@@ -33,70 +57,101 @@ class IpcMotion:
         self._disable_client = disable_client if disable_client is not None else client
         self._safety_client = safety_client if safety_client is not None else client
 
-    async def _ok(
-        self, kind: str, *, client: MotionClient | None = None, **fields: Any
-    ) -> dict[str, Any]:
-        reply = await (client if client is not None else self._client).request(kind, **fields)
-        if reply.get("ok") is not True and reply.get("error") in {"unsupported", "unavailable"}:
-            raise self._errors.domain(ErrorCode.UNAVAILABLE, f"ROS {kind} is unavailable")
-        if reply.get("ok") is not True:
-            if reply.get("accepted") is False:
+    def _ok(self, reply: SuccessT | IpcFailure, kind: str) -> SuccessT:
+        if isinstance(reply, IpcFailure):
+            if reply.error in {"unsupported", "unavailable"}:
+                raise self._errors.domain(ErrorCode.UNAVAILABLE, f"ROS {kind} is unavailable")
+            if reply.accepted is False:
                 try:
-                    code = ErrorCode(reply.get("error"))
-                except (TypeError, ValueError):
+                    code = ErrorCode(reply.error)
+                except ValueError:
                     code = None
                 raise self._errors.rejected(kind, code)
             raise self._errors.ipc(f"ros side refused {kind}")
         return reply
 
     async def verify_robot(self, robot_id: str) -> None:
-        await self._ok("identity", robot_id=robot_id)
+        self._ok(await self._client.identity(IdentityRequest(v=1, robot_id=robot_id)), "identity")
 
     async def stop(self, envelope: SimpleEnvelope) -> None:
-        await self._ok(
-            "stop", client=self._safety_client, envelope=serialize_envelope(envelope).decode()
+        self._ok(
+            await self._safety_client.safety(
+                SafetyRequest(v=1, type="stop", envelope=serialize_envelope(envelope).decode())
+            ),
+            "stop",
         )
 
     async def estop(self, envelope: SimpleEnvelope) -> None:
-        await self._ok(
-            "estop", client=self._safety_client, envelope=serialize_envelope(envelope).decode()
+        self._ok(
+            await self._safety_client.safety(
+                SafetyRequest(v=1, type="estop", envelope=serialize_envelope(envelope).decode())
+            ),
+            "estop",
         )
 
     async def estop_received(self, envelope: SimpleEnvelope, *, received_steady: float) -> None:
-        await self._ok(
+        self._ok(
+            await self._safety_client.safety(
+                SafetyRequest(
+                    v=1,
+                    type="estop",
+                    envelope=serialize_envelope(envelope).decode(),
+                    received_at=received_steady,
+                )
+            ),
             "estop",
-            client=self._safety_client,
-            envelope=serialize_envelope(envelope).decode(),
-            received_at=received_steady,
         )
 
     async def learning_available(self) -> bool:
         if self._learning_available is None:
             try:
-                response = await self._client.request("learning_capability")
-                self._learning_available = response.get("learning_protocol_version") == 1
+                reply = await self._client.learning_capability(LearningCapabilityRequest(v=1))
+                self._learning_available = (
+                    not isinstance(reply, IpcFailure) and reply.learning_protocol_version == 1
+                )
             except (self._errors.ipc, OSError):
                 return False
         return self._learning_available
 
+    @overload
     async def learning(
-        self, envelope: Envelope, *, received_steady: float, deadline_steady: float
-    ) -> dict[str, Any]:
+        self, envelope: LearningStartEnvelope, *, received_steady: float, deadline_steady: float
+    ) -> LearningStartReceipt: ...
+    @overload
+    async def learning(
+        self, envelope: LearningStatusEnvelope, *, received_steady: float, deadline_steady: float
+    ) -> LearningStatus: ...
+
+    async def learning(
+        self,
+        envelope: LearningStartEnvelope | LearningStatusEnvelope,
+        *,
+        received_steady: float,
+        deadline_steady: float,
+    ) -> LearningStartReceipt | LearningStatus:
         try:
-            result = await self._ok(
+            reply = self._ok(
+                await self._client.learning(
+                    LearningRequest(
+                        v=1,
+                        envelope=serialize_envelope(envelope).decode(),
+                        received_steady=received_steady,
+                        deadline_steady=deadline_steady,
+                    )
+                ),
                 "learning",
-                envelope=serialize_envelope(envelope).decode(),
-                received_steady=received_steady,
-                deadline_steady=deadline_steady,
             )
         except self._errors.rejected as exc:
             raise self._errors.domain(
                 exc.code or ErrorCode.CONFLICT, "learning request was refused"
             ) from exc
-        data = result.get("data")
-        if not isinstance(data, dict):
-            raise self._errors.domain(ErrorCode.UNAVAILABLE, "learning reply unavailable")
-        return data
+        if isinstance(envelope, LearningStartEnvelope) and isinstance(
+            reply.data, LearningStartReceipt
+        ):
+            return reply.data
+        if isinstance(envelope, LearningStatusEnvelope) and isinstance(reply.data, LearningStatus):
+            return reply.data
+        raise self._errors.domain(ErrorCode.UNAVAILABLE, "learning reply unavailable")
 
     async def send_intent_frame(
         self,
@@ -104,16 +159,18 @@ class IpcMotion:
         *,
         received_steady: float,
         deadline_steady: float,
-        driving: dict[str, Any],
+        driving: DrivingValues,
         driving_version: int,
     ) -> None:
-        await self._intent_client.send(
-            "manual_intent",
-            envelope=serialize_envelope(envelope).decode(),
-            received_steady=received_steady,
-            deadline_steady=deadline_steady,
-            driving=driving,
-            driving_version=driving_version,
+        await self._intent_client.send_intent(
+            ManualIntentRequest(
+                v=1,
+                envelope=serialize_envelope(envelope).decode(),
+                received_steady=received_steady,
+                deadline_steady=deadline_steady,
+                driving=driving,
+                driving_version=driving_version,
+            )
         )
 
     async def manual(
@@ -122,16 +179,23 @@ class IpcMotion:
         *,
         received_steady: float | None = None,
         deadline_steady: float | None = None,
-        **fields: Any,
-    ) -> dict[str, Any]:
+        driving: DrivingValues | None = None,
+        driving_version: int | None = None,
+    ) -> ManualReply:
+        client = self._safety_client if envelope.type == "control.release" else self._client
         try:
-            return await self._ok(
+            return self._ok(
+                await client.manual(
+                    ManualRequest(
+                        v=1,
+                        envelope=serialize_envelope(envelope).decode(),
+                        received_steady=received_steady,
+                        deadline_steady=deadline_steady,
+                        driving=driving,
+                        driving_version=driving_version,
+                    )
+                ),
                 "manual",
-                client=self._safety_client if envelope.type == "control.release" else None,
-                envelope=serialize_envelope(envelope).decode(),
-                received_steady=received_steady,
-                deadline_steady=deadline_steady,
-                **fields,
             )
         except self._errors.rejected as exc:
             raise self._errors.domain(
@@ -143,15 +207,20 @@ class IpcMotion:
             ) from exc
 
     async def disable(self, connection_epoch: int) -> None:
-        await self._ok(
-            "disable_motion", client=self._disable_client, connection_epoch=connection_epoch
+        self._ok(
+            await self._disable_client.disable(
+                DisableMotionRequest(v=1, connection_epoch=connection_epoch)
+            ),
+            "disable_motion",
         )
 
     async def exit(self) -> None:
-        await self._ok("exit", client=self._disable_client)
+        self._ok(await self._disable_client.exit(ExitRequest(v=1)), "exit")
 
-    async def call(self, name: str) -> Any:
-        return (await self._ok("ros_call", name=name)).get("result")
+    async def call(self, name: str) -> JsonValue:
+        return self._ok(
+            await self._client.ros_call(RosCallRequest(v=1, name=name)), "ros_call"
+        ).result
 
     async def close(self) -> None:
         for client in {
@@ -192,7 +261,7 @@ class TaskAwareMotion(IpcMotion):
             envelope,
             received_steady=received_steady,
             deadline_steady=deadline_steady,
-            driving=snapshot.driving.model_dump(),
+            driving=snapshot.driving,
             driving_version=snapshot.driving_version,
         )
 
@@ -202,8 +271,9 @@ class TaskAwareMotion(IpcMotion):
         *,
         received_steady: float | None = None,
         deadline_steady: float | None = None,
-        **fields: Any,
-    ) -> dict[str, Any]:
+        driving: DrivingValues | None = None,
+        driving_version: int | None = None,
+    ) -> ManualReply:
         if envelope.type in {"control.release", "safety.estop.reset", "safety.fault.recover"}:
             return await super().manual(
                 envelope,
@@ -232,7 +302,7 @@ class TaskAwareMotion(IpcMotion):
                     envelope,
                     received_steady=received_steady,
                     deadline_steady=deadline_steady,
-                    driving=snapshot.driving.model_dump(),
+                    driving=snapshot.driving,
                     driving_version=snapshot.driving_version,
                 )
         raise self._errors.domain(

@@ -6,7 +6,7 @@ from collections.abc import Callable
 import aiosqlite
 from senior_contracts.errors import ErrorCode
 
-from vehicle_manager.waypoints.ports import PoseT, StoredT, WaypointStorePorts, WaypointT
+from vehicle_manager.waypoints.ports import MapT, PoseT, StoredT, WaypointStorePorts, WaypointT
 
 
 def _stored(
@@ -14,7 +14,7 @@ def _stored(
     *,
     adopted: bool | None,
     link_status: str | None,
-    ports: WaypointStorePorts[WaypointT, StoredT, PoseT],
+    ports: WaypointStorePorts[WaypointT, StoredT, PoseT, MapT],
 ) -> StoredT:
     latitude = _optional_real(row[10], error=ports.error)
     longitude = _optional_real(row[11], error=ports.error)

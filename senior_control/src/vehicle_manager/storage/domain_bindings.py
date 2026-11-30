@@ -56,7 +56,7 @@ class StoredWaypoint:
     link_status: str | None
 
 
-class WaypointStore(_WaypointStore[Waypoint, StoredWaypoint, Pose2D]):
+class WaypointStore(_WaypointStore[Waypoint, StoredWaypoint, Pose2D, MapRef]):
     """//Compatible: original signature and concrete values; inherited SQL/transactions."""
 
     def __init__(self, database: Database, *, robot_id: str) -> None:

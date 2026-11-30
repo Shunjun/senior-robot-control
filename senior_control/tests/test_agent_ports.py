@@ -1,11 +1,18 @@
+# //Compatible: public forwarding imports retain their original names.
 from pathlib import Path
 from typing import Any
 
 import pytest
+from agent_fakes import FixtureTransport, JsonEndpoint
 from vehicle_manager.agent.local_adapters import IpcMapPort
+from vehicle_manager.agent.local_clients import LocalClient
 
 from vehicle_core.errors import DomainError, ErrorCode
 from vehicle_core.values import MapRef
+
+
+def _client(endpoint: JsonEndpoint) -> LocalClient:
+    return LocalClient(FixtureTransport(endpoint))
 
 
 class UnsupportedIpc:
@@ -14,7 +21,7 @@ class UnsupportedIpc:
 
 
 async def test_missing_map_consumer_is_explicitly_unavailable(tmp_path: Path) -> None:
-    maps = IpcMapPort(UnsupportedIpc())
+    maps = IpcMapPort(_client(UnsupportedIpc()))
     with pytest.raises(DomainError) as caught:
         await maps.export("operation-1", MapRef("yard", 1), tmp_path / "bundle")
     assert caught.value.code is ErrorCode.UNAVAILABLE
@@ -23,7 +30,7 @@ async def test_missing_map_consumer_is_explicitly_unavailable(tmp_path: Path) ->
 async def test_missing_state_consumer_reports_unavailable() -> None:
     from vehicle_manager.agent.local_adapters import IpcState
 
-    state = IpcState(UnsupportedIpc())
+    state = IpcState(_client(UnsupportedIpc()))
     with pytest.raises(DomainError) as caught:
         await state.read()
     assert caught.value.code is ErrorCode.UNAVAILABLE
@@ -37,7 +44,7 @@ async def test_home_set_requires_real_localization(tmp_path: Path) -> None:
     async with Database(tmp_path / "robot.db") as database:
         store = WaypointStore(database, robot_id="robot-a")
         await store.prepare()
-        home = IpcHomePort(UnsupportedIpc(), store, robot_id="robot-a")
+        home = IpcHomePort(_client(UnsupportedIpc()), store, robot_id="robot-a")
         with pytest.raises(DomainError) as caught:
             await home.set_current(0)
         assert caught.value.code is ErrorCode.UNAVAILABLE
@@ -86,7 +93,7 @@ async def test_legacy_ipc_pose_without_reference_generation_cannot_set_home(tmp_
     async with Database(tmp_path / "robot.db") as database:
         store = WaypointStore(database, robot_id="robot-a")
         await store.prepare()
-        home = IpcHomePort(LegacyPose(), store, robot_id="robot-a")
+        home = IpcHomePort(_client(LegacyPose()), store, robot_id="robot-a")
         with pytest.raises(DomainError) as error:
             await home.set_current(0)
         assert error.value.code is ErrorCode.LOCALIZATION_UNAVAILABLE
@@ -101,7 +108,7 @@ async def test_stop_uses_an_independent_motion_ipc_client() -> None:
 
     motion_ipc = AsyncMock()
     safety_ipc = AsyncMock()
-    safety_ipc.request.return_value = {"ok": True}
+    safety_ipc.request.return_value = {"v": 1, "ok": True}
     stop = SimpleEnvelope(
         type="drive.stop",
         robot_id="robot-a",
@@ -113,7 +120,9 @@ async def test_stop_uses_an_independent_motion_ipc_client() -> None:
         request_id="stop",
         payload={},
     )
-    motion = IpcMotion(motion_ipc, safety_client=safety_ipc, intent_client=AsyncMock())
+    motion = IpcMotion(
+        _client(motion_ipc), safety_client=_client(safety_ipc), intent_client=_client(AsyncMock())
+    )
     await motion.stop(stop)
     motion_ipc.request.assert_not_awaited()
     safety_ipc.request.assert_awaited_once()
@@ -165,7 +174,7 @@ async def test_fresh_generic_reference_can_set_home_without_environment_permissi
     async with Database(tmp_path / "robot.db") as database:
         store = WaypointStore(database, robot_id="robot-a")
         await store.prepare()
-        home = IpcHomePort(GenericReference(), store, robot_id="robot-a")
+        home = IpcHomePort(_client(GenericReference()), store, robot_id="robot-a")
         assert await home.set_current(0) == 1
         saved = await store.home()
         assert saved is not None
@@ -183,14 +192,15 @@ async def test_learning_uses_regular_request_lane_with_original_deadline_and_typ
         async def request(self, kind, **fields):
             calls.append((kind, fields))
             if kind == "learning_capability":
-                return {"ok": True, "learning_protocol_version": 1}
+                return {"v": 1, "ok": True, "learning_protocol_version": 1}
             return {
+                "v": 1,
                 "ok": True,
                 "data": {"start_request_id": "start", "attempt_id": "a" * 32, "state": "accepted"},
             }
 
     client = Client()
-    motion = IpcMotion(client, intent_client=UnsupportedIpc())
+    motion = IpcMotion(_client(client), intent_client=_client(UnsupportedIpc()))
     assert await motion.learning_available()
     assert await motion.learning_available()
     envelope = LearningStartEnvelope(
@@ -206,7 +216,7 @@ async def test_learning_uses_regular_request_lane_with_original_deadline_and_typ
         payload={"expected_active_revision": 0, "expected_authority_id": None},
     )
     receipt = await motion.learning(envelope, received_steady=1.0, deadline_steady=1.2)
-    assert receipt["state"] == "accepted"
+    assert receipt.state == "accepted"
     assert [kind for kind, _ in calls] == ["learning_capability", "learning"]
     assert calls[-1][1]["deadline_steady"] == 1.2
     assert '"controller_generation":2' in calls[-1][1]["envelope"]
@@ -235,7 +245,7 @@ async def test_ipc_grid_id_is_optional_and_does_not_grant_localization():
             assert kind == "state.get"
             return dict(raw)
 
-    ipc = IpcState(Client(), clock=lambda: 10.1)
+    ipc = IpcState(_client(Client()), clock=lambda: 10.1)
     assert (await ipc.read()).map_grid_id is None
     for grid_id in ("grid-a", "x" * 128):
         raw["map_grid_id"] = grid_id

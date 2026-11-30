@@ -8,14 +8,14 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import TypeVar
 
 from vehicle_manager.settings.models import (
     DrivingSettings,
     LoggingSettings,
     SettingsCapabilities,
+    SettingsCommand,
     SettingsProfile,
-    SettingsRequest,
     SettingsResult,
     SettingsSnapshot,
 )
@@ -24,7 +24,7 @@ from vehicle_manager.settings.store import SettingsStore
 T = TypeVar("T")
 
 
-async def _settle(operation: Coroutine[Any, Any, T]) -> T:
+async def _settle(operation: Coroutine[object, object, T]) -> T:
     """Cancellation cannot separate SQLite commit from immutable publication."""
     task = asyncio.create_task(operation)
     cancelled = False
@@ -217,19 +217,13 @@ class SettingsService:
                 stored = await self._store.lookup(connection, request_id)
             return None if stored is None else stored[1]
 
-    async def apply(self, request: SettingsRequest) -> SettingsResult:
-        copied = SettingsRequest(
-            request.request_id,
-            request.expected_version,
-            request.group,
-            dict(request.values),
-            request.restore_defaults,
-        )
+    async def apply(self, request: SettingsCommand) -> SettingsResult:
+        copied = request.model_copy(deep=True)
         return await _settle(self._apply(copied))
 
-    async def _apply(self, request: SettingsRequest) -> SettingsResult:
-        # Copy caller-owned dict before the first await; it cannot mutate an in-flight command.
-        values = dict(request.values)
+    async def _apply(self, request: SettingsCommand) -> SettingsResult:
+        # A private typed copy is captured before the first await.
+        values = request.values.model_dump(mode="json", exclude_unset=True)
         if (
             not request.request_id.strip()
             or request.group not in ("driving", "logging")
@@ -276,7 +270,7 @@ class SettingsService:
                         reason = "stop_required"
                     else:
                         try:
-                            updated = self._candidate(request, values, current)
+                            updated = self._candidate(request, current)
                         except ValueError:
                             reason = "invalid_values"
                     result = SettingsResult(
@@ -301,29 +295,41 @@ class SettingsService:
                     )
                 return result
 
-    def _candidate(
-        self, request: SettingsRequest, values: dict[str, object], current: SettingsSnapshot
-    ) -> SettingsSnapshot:
+    def _candidate(self, request: SettingsCommand, current: SettingsSnapshot) -> SettingsSnapshot:
         if request.group == "driving":
-            driving = (
-                self.profile.driving_defaults
-                if request.restore_defaults
-                else (DrivingSettings.model_validate(values))
-            )
+            if request.restore_defaults:
+                driving = self.profile.driving_defaults
+            else:
+                value = request.values
+                driving = DrivingSettings(
+                    low_linear_mps=value.low_linear_mps,
+                    high_linear_mps=value.high_linear_mps,
+                    low_angular_rps=value.low_angular_rps,
+                    high_angular_rps=value.high_angular_rps,
+                    reverse_linear_mps=value.reverse_linear_mps,
+                    degraded_linear_mps=value.degraded_linear_mps,
+                )
             self.profile.validate_driving(driving)
-            return current.model_copy(
-                update={
-                    "driving": driving,
-                    "driving_version": current.driving_version + 1,
-                }
+            return SettingsSnapshot(
+                driving=driving,
+                driving_version=current.driving_version + 1,
+                logging=current.logging,
+                logging_version=current.logging_version,
+                debug_original_level=current.debug_original_level,
+                debug_deadline_utc=current.debug_deadline_utc,
             )
-        if not request.restore_defaults and set(values) != set(LoggingSettings.model_fields):
-            raise ValueError("complete logging group required")
-        logging = (
-            self.profile.logging_defaults
-            if request.restore_defaults
-            else (LoggingSettings.model_validate(values))
-        )
+        if request.restore_defaults:
+            logging = self.profile.logging_defaults
+        else:
+            logging_value = request.values
+            if logging_value.model_fields_set != set(LoggingSettings.model_fields):
+                raise ValueError("complete logging group required")
+            logging = LoggingSettings(
+                level=logging_value.level,
+                retention_seconds=logging_value.retention_seconds,
+                debug_enabled=logging_value.debug_enabled,
+                debug_restore_seconds=logging_value.debug_restore_seconds,
+            )
         original = current.debug_original_level
         deadline = current.debug_deadline_utc
         if logging.debug_enabled and not current.logging.debug_enabled:
@@ -338,17 +344,29 @@ class SettingsService:
             deadline = now + logging.debug_restore_seconds
         elif not logging.debug_enabled:
             if current.logging.debug_enabled and not request.restore_defaults:
-                logging = logging.model_copy(update={"level": original})
+                assert original is not None
+                logging = LoggingSettings(
+                    level=original,
+                    retention_seconds=logging.retention_seconds,
+                    debug_enabled=False,
+                    debug_restore_seconds=logging.debug_restore_seconds,
+                )
             original, deadline = None, None
         if logging.debug_enabled:
-            logging = logging.model_copy(update={"level": original})
-        return current.model_copy(
-            update={
-                "logging": logging,
-                "logging_version": current.logging_version + 1,
-                "debug_original_level": original,
-                "debug_deadline_utc": deadline,
-            }
+            assert original is not None
+            logging = LoggingSettings(
+                level=original,
+                retention_seconds=logging.retention_seconds,
+                debug_enabled=True,
+                debug_restore_seconds=logging.debug_restore_seconds,
+            )
+        return SettingsSnapshot(
+            driving=current.driving,
+            driving_version=current.driving_version,
+            logging=logging,
+            logging_version=current.logging_version + 1,
+            debug_original_level=original,
+            debug_deadline_utc=deadline,
         )
 
     async def _expire_locked(self) -> None:
@@ -366,19 +384,20 @@ class SettingsService:
             and steady < self._deadline_steady
         ):
             return
-        logging = snapshot.logging.model_copy(
-            update={
-                "debug_enabled": False,
-                "level": snapshot.debug_original_level,
-            }
+        assert snapshot.debug_original_level is not None
+        logging = LoggingSettings(
+            level=snapshot.debug_original_level,
+            retention_seconds=snapshot.logging.retention_seconds,
+            debug_enabled=False,
+            debug_restore_seconds=snapshot.logging.debug_restore_seconds,
         )
-        updated = snapshot.model_copy(
-            update={
-                "logging": logging,
-                "logging_version": snapshot.logging_version + 1,
-                "debug_original_level": None,
-                "debug_deadline_utc": None,
-            }
+        updated = SettingsSnapshot(
+            driving=snapshot.driving,
+            driving_version=snapshot.driving_version,
+            logging=logging,
+            logging_version=snapshot.logging_version + 1,
+            debug_original_level=None,
+            debug_deadline_utc=None,
         )
         async with self._store.transaction() as connection:
             await self._store.assert_current(connection, snapshot)

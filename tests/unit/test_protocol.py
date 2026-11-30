@@ -210,3 +210,39 @@ def test_learning_contract_keeps_start_identity_separate_from_status_query():
             type="learning.status",
             payload={"start_request_id": "start-1", "attempt_id": "a" * 32},
         )
+
+
+async def test_task_schedule_extensions_reach_store_but_known_fields_stay_typed(tmp_path):
+    from senior_contracts.tasks import TaskCreateRequest
+    from vehicle_manager.agent.request_bindings import StoreTaskPort
+    from vehicle_manager.storage.bindings import Database
+    from vehicle_manager.storage.domain_bindings import TaskStore
+
+    body = {
+        "task_id": "schedule-ext",
+        "map_id": "yard",
+        "reference_revision": 1,
+        "waypoint_ids": ["wp"],
+        "schedule": {"kind": "cron", "expression": "0 8 * * *", "timezone": "UTC"},
+        "timezone": "Asia/Shanghai",
+        "enabled": True,
+        "created_at": "2026-01-01T00:00:00+00:00",
+    }
+    frame = validate_envelope(
+        message(type="task.create", payload={"operation_id": "schedule-ext", "body": body}), "r1"
+    )
+    assert isinstance(frame, TaskCreateRequest)
+    assert frame.payload.body.schedule.__pydantic_extra__ == {"timezone": "UTC"}
+    async with Database(tmp_path / "schedule.db") as database:
+        store = TaskStore(database, robot_id="r1")
+        await store.prepare()
+        assert await StoreTaskPort(store, robot_id="r1").create(frame.payload.body) == 1
+        saved = await store.get("schedule-ext")
+        assert saved is not None and saved.schedule.timezone == "Asia/Shanghai"
+        assert saved.schedule.expression == "0 8 * * *"
+    body["schedule"]["expression"] = 42
+    with pytest.raises(ValueError, match="invalid envelope"):
+        validate_envelope(
+            message(type="task.create", payload={"operation_id": "schedule-ext", "body": body}),
+            "r1",
+        )

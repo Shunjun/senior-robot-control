@@ -9,25 +9,29 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Literal, TypeVar
+from typing import Literal, Protocol, TypeVar
 
+from senior_contracts.json_types import JsonObject
+from senior_contracts.snapshot import ModuleFault
+
+from vehicle_core.values import OperationResult
 from vehicle_manager.agent.bootstrap_ports import (
     AgentBootstrapPorts,
     AgentConfiguration,
-    LocalClient,
 )
-from vehicle_manager.agent.dispatcher import Deadlines
+from vehicle_manager.agent.dispatcher import Deadlines, HomePort
+from vehicle_manager.agent.local_clients import LocalClient, MapReader, MapWriter
 from vehicle_manager.agent.logs_wire import AgentLogHandler, CloudLogGrants
 from vehicle_manager.agent.main import Agent
-from vehicle_manager.agent.request_ports import Requester
+from vehicle_manager.agent.mapping_catalog import ProductionMappingRequests
 from vehicle_manager.agent.settings_wire import SettingsRuntime
 from vehicle_manager.observability import APPLICATION_LOG_NAMES
 from vehicle_manager.performance.monitor import PerformanceMonitor
 from vehicle_manager.settings.models import vehicle_settings_profile
 from vehicle_manager.settings.service import RuntimeGate, SettingsService
 from vehicle_manager.settings.store import SettingsStore
-from vehicle_manager.storage.database import Database
-from vehicle_manager.tasks.executor import TaskExecutor
+from vehicle_manager.storage.bindings import Database
+from vehicle_manager.tasks.executor import NavigationPort, TaskExecutor
 from vehicle_manager.tasks.lifecycle import Context
 from vehicle_manager.tasks.lifecycle_service import LifecycleService
 from vehicle_manager.tasks.lifecycle_store import Admission, ContextProvider, LifecycleStore
@@ -41,6 +45,26 @@ logger = logging.getLogger("vehicle_manager.agent")
 ExecutorT = TypeVar("ExecutorT", bound=TaskExecutor)
 
 
+ExecutorCo = TypeVar("ExecutorCo", bound=TaskExecutor, covariant=True)
+
+
+class ExecutorFactory(Protocol[ExecutorCo]):
+    def __call__(
+        self,
+        database: Database,
+        store: TaskStore,
+        navigation: NavigationPort | None,
+        *,
+        lifecycle: LifecycleService | None = None,
+    ) -> ExecutorCo: ...
+
+
+class EffectsFactory(Protocol):
+    def __call__(
+        self, store: LifecycleStore, navigation: TaskNavigation, *, timeout_ms: float = 300.0
+    ) -> NavigationEffects: ...
+
+
 def build_task_runtime(
     database: Database,
     tasks: TaskStore,
@@ -49,8 +73,8 @@ def build_task_runtime(
     boot_id: str,
     connected: Callable[[], bool] | None = None,
     admission: Admission | None = None,
-    executor_factory: Callable[..., ExecutorT],
-    navigation_effects: Callable[..., NavigationEffects],
+    executor_factory: ExecutorFactory[ExecutorT],
+    navigation_effects: EffectsFactory,
 ) -> tuple[TaskRuntime, ExecutorT]:
     """Assembly only; all transitions and effects stay in the task driver/ports."""
     durable = LifecycleStore(tasks, boot_id=boot_id, admission=admission)
@@ -112,8 +136,8 @@ async def run_agent(config: AgentConfiguration, *, ports: AgentBootstrapPorts) -
         workspace_client = ipc()
         display_client = ipc()
         mapping_protocol_version: Literal[1, 2] | None = None
-        map_requests: Requester = map_client
-        workspace_requests: Requester = workspace_client
+        map_requests: MapWriter = map_client
+        workspace_requests: MapReader = workspace_client
         mapped = None
         if ports.mapping_requests is not None:
             mapped = await ports.mapping_requests(
@@ -126,10 +150,10 @@ async def run_agent(config: AgentConfiguration, *, ports: AgentBootstrapPorts) -
             )
             if mapped is not None:
                 map_requests = workspace_requests = mapped
-                mapping_protocol_version = 2 if hasattr(mapped, "coordinate_home") else 1
+                mapping_protocol_version = 2 if isinstance(mapped, ProductionMappingRequests) else 1
         state = ports.state(
             mapped.state_requests(state_client)
-            if mapped is not None and hasattr(mapped, "state_requests")
+            if isinstance(mapped, ProductionMappingRequests)
             else state_client
         )
         exported_grid = None
@@ -153,16 +177,16 @@ async def run_agent(config: AgentConfiguration, *, ports: AgentBootstrapPorts) -
             mapped if mapped is not None else display_client,
             exported_grid=exported_grid,
         )
-        home = ports.home(
+        home: HomePort = ports.home(
             mapped.state_requests(state_client)
-            if mapped is not None and hasattr(mapped, "state_requests")
+            if isinstance(mapped, ProductionMappingRequests)
             else state_client,
             waypoints,
             robot_id=config.robot_id,
         )
-        if mapped is not None and hasattr(mapped, "coordinate_home"):
+        if isinstance(mapped, ProductionMappingRequests):
             home = mapped.coordinate_home(home)
-        agent: Agent[Any]
+        agent: Agent[OperationResult]
         navigation = ports.navigation(
             navigation_client,
             waypoints,
@@ -193,7 +217,7 @@ async def run_agent(config: AgentConfiguration, *, ports: AgentBootstrapPorts) -
                     local = replace(
                         local,
                         manual_driving=local.manual_driving
-                        or bool(authority and authority.get("state") in {"prepared", "active"}),
+                        or bool(authority and authority.state in {"prepared", "active"}),
                     )
                 async with gate.lock:
                     if gate.generation != generation:
@@ -270,7 +294,7 @@ async def run_agent(config: AgentConfiguration, *, ports: AgentBootstrapPorts) -
         video_session = media.session
 
         async def cleanup() -> None:
-            if mapped is not None and hasattr(mapped, "close"):
+            if isinstance(mapped, ProductionMappingRequests):
                 try:
                     await mapped.close()
                 except Exception:
@@ -304,11 +328,11 @@ async def run_agent(config: AgentConfiguration, *, ports: AgentBootstrapPorts) -
             executor.context = replace(context, admission_ready=False)
             if not await pause_failed_tasks(executor):
                 agent.report_runtime_event(
-                    {
-                        "module": "tasks",
-                        "phase": "unconfirmed",
-                        "detail": "task pause/revocation is pending",
-                    }
+                    ModuleFault(
+                        module="tasks",
+                        phase="unconfirmed",
+                        detail="task pause/revocation is pending",
+                    )
                 )
 
         performance = PerformanceMonitor()
@@ -317,11 +341,11 @@ async def run_agent(config: AgentConfiguration, *, ports: AgentBootstrapPorts) -
         async def lifecycle_loop() -> None:
             assert event_fd is not None
 
-            def receive(event: dict[str, Any]) -> None:
+            def receive(event: JsonObject) -> None:
                 if event.get("module") == "resources":
                     performance.event(event)
                 else:
-                    agent.report_runtime_event(event)
+                    agent.report_runtime_event(ModuleFault.model_validate(event))
 
             await ports.observe(int(event_fd), receive)
             # EOF is already recorded by observe; no global shutdown or restart.
@@ -368,7 +392,7 @@ async def run_agent(config: AgentConfiguration, *, ports: AgentBootstrapPorts) -
                 "tasks": task_loop,
                 "performance": performance.run,
                 **(
-                    {"mapping": mapped.run} if mapped is not None and hasattr(mapped, "run") else {}
+                    {"mapping": mapped.run} if isinstance(mapped, ProductionMappingRequests) else {}
                 ),
                 **({"logs": logs_loop} if logs is not None else {}),
                 **({"observer": lifecycle_loop} if event_fd is not None else {}),
@@ -376,7 +400,7 @@ async def run_agent(config: AgentConfiguration, *, ports: AgentBootstrapPorts) -
             background_fault=background_fault,
             cleanup=cleanup,
             cleanup_timeout_ms=(
-                Deadlines().map * 1000 if mapped is not None and hasattr(mapped, "close") else None
+                Deadlines().map * 1000 if isinstance(mapped, ProductionMappingRequests) else None
             ),
             # Accepted tasks are vehicle-owned; only manual authority follows eligibility.
         )

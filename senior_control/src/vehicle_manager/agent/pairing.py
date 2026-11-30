@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 if TYPE_CHECKING:
     import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from senior_contracts.http import PairBody
 
 
 class Credentials(BaseModel):
@@ -72,7 +73,7 @@ async def pair_device(
     try:
         async with httpx.AsyncClient(transport=transport, timeout=5.0) as client:
             async with client.stream(
-                "POST", endpoint, json={"code": code, "name": name}
+                "POST", endpoint, json=PairBody(code=code, name=name).model_dump(mode="json")
             ) as response:
                 if response.status_code != 200:
                     raise ValueError("pairing failed")

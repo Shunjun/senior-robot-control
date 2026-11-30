@@ -1,14 +1,23 @@
 """Settings wire adapter; the service remains the sole policy and persistence owner."""
 
+# //Compatible: public forwarding imports retain their original names.
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, overload
 
-from senior_contracts.wire import SettingsApplyEnvelope, SettingsEnvelope, SettingsResultEnvelope
+from senior_contracts.settings import (
+    SettingsApplyRequest,
+    SettingsGetData,
+    SettingsGetEnvelope,
+    SettingsResultData,
+    SettingsResultEnvelope,
+)
 
 from vehicle_manager.agent.state_ports import StatePort as IpcState
 from vehicle_manager.agent.state_ports import StateReading as RuntimeState
-from vehicle_manager.settings.models import SettingsRequest
 from vehicle_manager.settings.service import RuntimeCheck, SettingsService
+
+SettingsEnvelope = SettingsApplyRequest | SettingsGetEnvelope | SettingsResultEnvelope
+
 
 if TYPE_CHECKING:
     from vehicle_manager.tasks.lifecycle_store import LifecycleStore
@@ -51,19 +60,37 @@ class SettingsRuntime:
             stationary=runtime.stationary,
             executing_motion_task=self.executing or runtime.mode == "task",
             manual_active=live.manual_driving
-            or bool(authority and authority.get("state") in {"prepared", "active"}),
+            or bool(authority and authority.state in {"prepared", "active"}),
         )
+
+
+@overload
+async def settings_command(
+    service: SettingsService, envelope: SettingsApplyRequest
+) -> SettingsResultData: ...
+
+
+@overload
+async def settings_command(
+    service: SettingsService, envelope: SettingsResultEnvelope
+) -> SettingsResultData | None: ...
+
+
+@overload
+async def settings_command(
+    service: SettingsService, envelope: SettingsGetEnvelope
+) -> SettingsGetData: ...
 
 
 async def settings_command(
     service: SettingsService, envelope: SettingsEnvelope
-) -> dict[str, Any] | None:
-    if isinstance(envelope, SettingsApplyEnvelope):
-        result = await service.apply(SettingsRequest(**envelope.payload.model_dump()))
-        return result.model_dump(mode="json")
+) -> SettingsGetData | SettingsResultData | None:
+    if isinstance(envelope, SettingsApplyRequest):
+        result = await service.apply(envelope.payload)
+        return result
     if isinstance(envelope, SettingsResultEnvelope):
         stored = await service.result(envelope.payload.request_id)
-        return stored.model_dump(mode="json") if stored else None
+        return stored
     snapshot = await service.get()
     async with service.runtime.lock:
         await service.runtime.refresh()
@@ -71,8 +98,6 @@ async def settings_command(
         allowed = (
             runtime.stationary and not runtime.executing_motion_task and not runtime.manual_active
         )
-    return {
-        "snapshot": snapshot.model_dump(mode="json"),
-        "capabilities": service.capabilities.model_dump(mode="json"),
-        "can_apply_driving": allowed,
-    }
+    return SettingsGetData(
+        snapshot=snapshot, capabilities=service.capabilities, can_apply_driving=allowed
+    )

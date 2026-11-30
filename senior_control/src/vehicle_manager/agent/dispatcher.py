@@ -10,25 +10,42 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Generic, Protocol, TypeVar, runtime_checkable
 
 from senior_contracts.errors import ErrorCode
+from senior_contracts.navigation import (
+    WaypointCreateBody,
+)
+from senior_contracts.snapshot import TaskExecutionView
+from senior_contracts.tasks import (
+    NavigationGoalRequest,
+    NavigationReturnHomeRequest,
+    TaskCommandReceiptPayload,
+    TaskEditBody,
+    TaskNavigationState,
+)
 from senior_contracts.wire import (
-    OperationEnvelope,
+    OperationRequest,
     TaskExecutionEnvelope,
-    parse_mapping_body,
 )
 
-from vehicle_manager.agent.journal import AgentJournal
+from vehicle_core.values import MapRef, OperationResult, OperationStatus, Pose2D
+from vehicle_manager.agent.local_clients import MapLifecycleRequest
+from vehicle_manager.agent.ports import Journal, JournalEntryReading
 from vehicle_manager.agent.request_ports import HomeServicePort, Metrics, RequestValues, ResultT
 from vehicle_manager.agent.state_ports import StatePort
 from vehicle_manager.agent.workspace import WorkspaceReader
+from vehicle_manager.storage.domain_bindings import StoredWaypoint, Waypoint
 from vehicle_manager.tasks.executor import TaskExecutor
 from vehicle_manager.tasks.models import TaskDefinition
 from vehicle_manager.tasks.ports import MapReference, PoseReading
 from vehicle_manager.tasks.schedule import Schedule
 from vehicle_manager.tasks.store import TaskStore
+from vehicle_manager.waypoints.home_ports import LocalizedReading
 from vehicle_manager.waypoints.store import WaypointStore
+
+if TYPE_CHECKING:
+    from senior_mapping.archive import BundleManifest
 
 logger = logging.getLogger("vehicle_manager.agent")
 
@@ -49,9 +66,9 @@ class Deadlines:
 
 
 class TaskPort(Protocol):
-    async def create(self, body: Mapping[str, Any]) -> int: ...
+    async def create(self, body: TaskEditBody) -> int: ...
 
-    async def update(self, body: Mapping[str, Any], expected_revision: int) -> int: ...
+    async def update(self, body: TaskEditBody, expected_revision: int) -> int: ...
 
     async def delete(self, task_id: str, expected_revision: int, *, operation_id: str) -> int: ...
 
@@ -75,8 +92,18 @@ class MapPort(Protocol[MapConsumerT]):
     async def clear(self, operation_id: str, expected: MapConsumerT) -> None: ...
 
 
+@runtime_checkable
+class ManagedMapPort(Protocol):
+    async def manage(self, request: MapLifecycleRequest) -> None: ...
+
+
 Action = Callable[[], Awaitable[int | None]]
-NavigationAction = Callable[[str, str, Mapping[str, Any]], Awaitable[None]]
+
+
+class NavigationAction(Protocol):
+    async def __call__(
+        self, request: NavigationGoalRequest | NavigationReturnHomeRequest
+    ) -> None: ...
 
 
 class Dispatcher(Generic[ResultT]):
@@ -86,17 +113,17 @@ class Dispatcher(Generic[ResultT]):
         self,
         robot_id: str,
         *,
-        journal: AgentJournal[Any, Any],
+        journal: Journal,
         values: RequestValues[ResultT],
         tasks: TaskPort,
         home: HomePort,
-        maps: MapPort[Any],
+        maps: MapPort[MapReference],
         deadlines: Deadlines,
         metrics: Metrics,
         map_root: Path,
-        admit: Callable[[OperationEnvelope], None],
+        admit: Callable[[OperationRequest], None],
         navigation: NavigationAction | None = None,
-        waypoint_create: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
+        waypoint_create: Callable[[WaypointCreateBody], Awaitable[None]] | None = None,
     ) -> None:
         self._values = values
         self._robot_id = robot_id
@@ -115,7 +142,7 @@ class Dispatcher(Generic[ResultT]):
             key: values.counter("tasks." + key + ".lock_wait") for key in self._lanes
         }
 
-    async def run(self, envelope: OperationEnvelope) -> ResultT:
+    async def run(self, envelope: OperationRequest) -> ResultT:
         payload = envelope.payload
         operation_id = payload.operation_id
         durable: LifecycleNavigationOperations[ResultT] | None = (
@@ -137,7 +164,9 @@ class Dispatcher(Generic[ResultT]):
         existing = await self._journal.get(operation_id)
         if existing is not None and existing.fingerprint != fingerprint:
             raise self._values.error(ErrorCode.CONFLICT, "operation id was used for other content")
-        if durable is not None and envelope.type in {"navigation.goal", "navigation.return_home"}:
+        if durable is not None and (
+            envelope.type == "navigation.goal" or envelope.type == "navigation.return_home"
+        ):
             if existing is None:
                 self._admit(envelope)
             elif await durable.query(operation_id) is None:
@@ -153,7 +182,7 @@ class Dispatcher(Generic[ResultT]):
         self._note("operation_accepted", envelope)
         return await self._execute(envelope, lane, action)
 
-    def _replay(self, entry: Any, fingerprint: str) -> ResultT:
+    def _replay(self, entry: JournalEntryReading, fingerprint: str) -> ResultT:
         if entry.fingerprint != fingerprint:
             raise self._values.error(ErrorCode.CONFLICT, "operation id was used for other content")
         # A retry is acknowledged as success only when the robot's commit is on record.
@@ -171,7 +200,7 @@ class Dispatcher(Generic[ResultT]):
             ErrorCode.CONFLICT, "operation is still running", entry.status
         )
 
-    async def _execute(self, envelope: OperationEnvelope, lane: str, action: Action) -> ResultT:
+    async def _execute(self, envelope: OperationRequest, lane: str, action: Action) -> ResultT:
         operation_id = envelope.payload.operation_id
         started = False
 
@@ -220,14 +249,14 @@ class Dispatcher(Generic[ResultT]):
         return self._values.result(operation_id, self._values.status.SUCCEEDED)
 
     async def _close(
-        self, envelope: OperationEnvelope, status: Any, error: ErrorCode | None
+        self, envelope: OperationRequest, status: OperationStatus, error: ErrorCode | None
     ) -> None:
         await self._journal.finish(envelope.payload.operation_id, status, error=error)
         result = error.value if status is self._values.status.FAILED and error else status.value
         self._metrics.inc("agent_operations_total", operation=envelope.type, result=result)
         self._note("operation_failed", envelope)
 
-    def _note(self, event: str, envelope: OperationEnvelope) -> None:
+    def _note(self, event: str, envelope: OperationRequest) -> None:
         # Only the event name and correlation ids are logged; bodies may hold secrets.
         logger.info(
             event,
@@ -239,76 +268,64 @@ class Dispatcher(Generic[ResultT]):
             },
         )
 
-    def _plan(self, envelope: OperationEnvelope) -> tuple[str, Action]:
-        kind = envelope.type
-        payload = envelope.payload
-        body = payload.body
-        expected = payload.expected_revision
-        operation_id = payload.operation_id
+    def _plan(self, envelope: OperationRequest) -> tuple[str, Action]:
+        operation_id = envelope.payload.operation_id
         try:
-            if kind == "task.create":
-                if expected is not None:
-                    raise ValueError("create takes no expected revision")
-                return "edit", lambda: self._tasks.create(body)
-            if kind == "task.update":
-                revision = _required(expected)
-                return "edit", lambda: self._tasks.update(body, revision)
-            if kind == "task.delete":
-                revision = _required(expected)
-                task_id = _text(body, "task_id")
-                return "edit", lambda: self._tasks.delete(
-                    task_id, revision, operation_id=operation_id
+            if envelope.type == "task.create":
+                return "edit", lambda: self._tasks.create(envelope.payload.body)
+            if envelope.type == "task.update":
+                return "edit", lambda: self._tasks.update(
+                    envelope.payload.body, envelope.payload.expected_revision
                 )
-            if kind == "task.enable":
-                revision = _required(expected)
-                enabled = body.get("enabled")
-                if not isinstance(enabled, bool):
-                    raise ValueError("enabled must be a boolean")
-                task_id = _text(body, "task_id")
-                return "edit", lambda: self._tasks.set_enabled(task_id, enabled, revision)
-            if kind == "waypoint.create":
-                if expected is not None:
-                    raise ValueError("create takes no expected revision")
+            if envelope.type == "task.delete":
+                return "edit", lambda: self._tasks.delete(
+                    envelope.payload.body.task_id,
+                    envelope.payload.expected_revision,
+                    operation_id=operation_id,
+                )
+            if envelope.type == "task.enable":
+                return "edit", lambda: self._tasks.set_enabled(
+                    envelope.payload.body.task_id,
+                    envelope.payload.body.enabled,
+                    envelope.payload.expected_revision,
+                )
+            if envelope.type == "waypoint.create":
                 waypoint_create = self._waypoint_create
                 if waypoint_create is None:
                     raise self._values.error(
                         ErrorCode.UNAVAILABLE, "waypoint editing is unavailable"
                     )
-                return "edit", lambda: self._none(waypoint_create(body))
-            if kind == "home.set":
-                revision = _required(expected)
-                return "edit", lambda: self._set_home(revision)
-            if kind in {"navigation.goal", "navigation.return_home"}:
+                return "edit", lambda: self._none(waypoint_create(envelope.payload.body))
+            if envelope.type == "home.set":
+                return "edit", lambda: self._set_home(envelope.payload.expected_revision)
+            if envelope.type in {"navigation.goal", "navigation.return_home"}:
                 navigation = self._navigation
                 if navigation is None:
                     raise self._values.error(
                         ErrorCode.UNAVAILABLE, "qualified navigation is unavailable"
                     )
-                if expected is not None:
-                    raise ValueError("navigation takes no expected revision")
-                return "edit", lambda: self._none(navigation(kind, operation_id, body))
-            if kind in {"map.create", "map.activate", "map.delete", "map.calibrate", "map.home"}:
-                if expected is not None:
-                    raise ValueError("map lifecycle uses its own generation")
-
-                command = parse_mapping_body(kind, body)
-                # //Compatible: older injected map ports have no lifecycle capability.
-                manage = getattr(self._maps, "manage", None)
-                if manage is None:
+                return "edit", lambda: self._none(navigation(envelope))
+            if envelope.type in {
+                "map.create",
+                "map.activate",
+                "map.delete",
+                "map.calibrate",
+                "map.home",
+            }:
+                maps = self._maps
+                if not isinstance(maps, ManagedMapPort):
                     raise self._values.error(ErrorCode.UNAVAILABLE, "map lifecycle unavailable")
-                return "map", lambda: self._none(manage(kind, operation_id, command.model_dump()))
-            if kind == "map.export":
-                map_ref = _map_ref(body, self._values.map_reference)
-                destination = self._transfer_path(body)
-                return "map", lambda: self._none(
-                    self._maps.export(operation_id, map_ref, destination)
-                )
-            if kind == "map.import":
-                source = self._transfer_path(body)
+                return "map", lambda: self._none(maps.manage(envelope))
+            if envelope.type == "map.export":
+                ref = _map_ref(envelope.payload.body, self._values.map_reference)
+                destination = self._transfer_path(envelope.payload.body.name)
+                return "map", lambda: self._none(self._maps.export(operation_id, ref, destination))
+            if envelope.type == "map.import":
+                source = self._transfer_path(envelope.payload.body.name)
                 return "map", lambda: self._none(self._maps.import_(operation_id, source))
-            if kind == "map.clear":
-                map_ref = _map_ref(body, self._values.map_reference)
-                return "map", lambda: self._none(self._maps.clear(operation_id, map_ref))
+            if envelope.type == "map.clear":
+                ref = _map_ref(envelope.payload.body, self._values.map_reference)
+                return "map", lambda: self._none(self._maps.clear(operation_id, ref))
         except (KeyError, TypeError, ValueError) as exc:
             raise self._values.error(ErrorCode.VALIDATION, "invalid operation body") from exc
         raise self._values.error(ErrorCode.VALIDATION, "unsupported operation")
@@ -321,18 +338,17 @@ class Dispatcher(Generic[ResultT]):
         await call
         return None
 
-    def _transfer_path(self, body: Mapping[str, Any]) -> Path:
+    def _transfer_path(self, name: str) -> Path:
         """Map bundles live under one robot-chosen directory; the cloud names only a file."""
-        name = _text(body, "name")
         if not _NAME.fullmatch(name):
             raise ValueError("bundle name is not allowed")
         return self._map_root / name
 
 
-def _fingerprint(envelope: OperationEnvelope) -> str:
+def _fingerprint(envelope: OperationRequest) -> str:
     payload = envelope.payload
     canonical = json.dumps(
-        [envelope.type, payload.expected_revision, payload.body],
+        [envelope.type, payload.expected_revision, payload.body.model_dump(mode="json")],
         sort_keys=True,
         separators=(",", ":"),
         default=str,
@@ -346,21 +362,26 @@ def _required(expected: int | None) -> int:
     return expected
 
 
-def _text(body: Mapping[str, Any], key: str) -> str:
+MapT = TypeVar("MapT", bound=MapReference)
+
+
+# //Compatible: retained for historical external readers; actual requests use DTO attributes.
+def _text(body: Mapping[str, object], key: str) -> str:
     value = body[key]
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{key} must be text")
     return value
 
 
-MapT = TypeVar("MapT", bound=MapReference)
+class ReferenceBody(Protocol):
+    @property
+    def map_id(self) -> str: ...
+    @property
+    def reference_revision(self) -> int: ...
 
 
-def _map_ref(body: Mapping[str, Any], map_reference: Callable[[str, int], MapT]) -> MapT:
-    revision = body["reference_revision"]
-    if isinstance(revision, bool) or not isinstance(revision, int):
-        raise ValueError("reference revision must be an integer")
-    return map_reference(_text(body, "map_id"), revision)
+def _map_ref(body: ReferenceBody, map_reference: Callable[[str, int], MapT]) -> MapT:
+    return map_reference(body.map_id, body.reference_revision)
 
 
 # ---------------------------------------------------------------- adapters over the existing stores
@@ -382,24 +403,21 @@ class StoreTaskPort(Generic[ResultT]):
         self._robot_id = robot_id
         self._verify_workspace = verify_workspace
 
-    async def create(self, body: Mapping[str, Any]) -> int:
+    async def create(self, body: TaskEditBody) -> int:
         definition = self._definition(body)
         await self._qualify_workspace(body, definition)
         stored = await self._store.create(definition)
         return stored.revision
 
-    async def update(self, body: Mapping[str, Any], expected_revision: int) -> int:
-        if "name" not in body:
-            # //Compatible: old clients preserve the actual persisted display name.
-            try:
-                task_id = _text(body, "task_id")
-            except (KeyError, TypeError, ValueError) as exc:
-                raise self._values.error(ErrorCode.VALIDATION, "invalid task definition") from exc
-            current = await self._store.get(task_id)
+    async def update(self, body: TaskEditBody, expected_revision: int) -> int:
+        name = body.name
+        if "name" not in body.model_fields_set:
+            # //Compatible: old clients preserve the persisted display name.
+            current = await self._store.get(body.task_id)
             if current is None:
                 raise self._values.error(ErrorCode.CONFLICT, "task does not exist")
-            body = {**body, "name": current.name}
-        definition = self._definition(body)
+            name = current.name
+        definition = self._definition(body, name=name)
         await self._qualify_workspace(body, definition)
         stored = await self._store.update(definition, expected_revision)
         return stored.revision
@@ -414,59 +432,40 @@ class StoreTaskPort(Generic[ResultT]):
         stored = await self._store.update(replace(current, enabled=enabled), expected_revision)
         return stored.revision
 
-    async def _qualify_workspace(self, body: Mapping[str, Any], definition: TaskDefinition) -> None:
-        # //Compatible: older clients submit without a workspace raster id.
-        if "grid_id" not in body:
-            return
-        grid_id = body["grid_id"]
-        if not isinstance(grid_id, str) or not grid_id.strip() or len(grid_id) > 128:
+    async def _qualify_workspace(self, body: TaskEditBody, definition: TaskDefinition) -> None:
+        if "grid_id" not in body.model_fields_set:
+            return  # //Compatible: older clients omit the raster ID.
+        grid_id = body.grid_id
+        if grid_id is None or not grid_id.strip():
             raise self._values.error(ErrorCode.VALIDATION, "invalid workspace grid id")
-        if any(not isinstance(point, str) for point in body["waypoint_ids"]):
-            raise self._values.error(ErrorCode.VALIDATION, "invalid waypoint id")
         if self._verify_workspace is None:
             raise self._values.error(ErrorCode.UNAVAILABLE, "workspace editing is unavailable")
         await self._verify_workspace(definition, grid_id)
 
-    def _definition(self, body: Mapping[str, Any]) -> TaskDefinition:
+    def _definition(self, body: TaskEditBody, *, name: str | None = None) -> TaskDefinition:
         try:
-            created = datetime.fromisoformat(_text(body, "created_at"))
-            raw = body["schedule"]
-            timezone_name = _text(body, "timezone")
-            if raw["kind"] == "interval":
-                schedule = Schedule(
-                    "interval",
-                    timezone_name,
-                    created_at=created,
-                    every_seconds=raw["every_seconds"],
+            created = datetime.fromisoformat(body.created_at)
+            raw = body.schedule
+            schedule = (
+                Schedule(
+                    "interval", body.timezone, created_at=created, every_seconds=raw.every_seconds
                 )
-            else:
-                schedule = Schedule(
-                    str(raw["kind"]), timezone_name, expression=raw.get("expression")
-                )
-            waypoints = body["waypoint_ids"]
-            if not isinstance(waypoints, list):
-                raise ValueError("waypoint_ids must be a list")
-            enabled = body["enabled"]
-            if "name" in body:
-                name = body["name"]
-                if not isinstance(name, str):
-                    raise ValueError("name must be text")
-            else:
-                # //Compatible: old API creation uses the stable ID as display metadata.
-                name = _text(body, "task_id")
+                if raw.kind == "interval"
+                else Schedule("cron", body.timezone, expression=raw.expression)
+            )
             return TaskDefinition(
-                task_id=_text(body, "task_id"),
+                task_id=body.task_id,
                 robot_id=self._robot_id,
                 map_ref=_map_ref(body, self._values.map_reference),
-                waypoint_ids=tuple(str(point) for point in waypoints),
+                waypoint_ids=tuple(body.waypoint_ids),
                 schedule=schedule,
-                timezone=timezone_name,
-                enabled=enabled,
+                timezone=body.timezone,
+                enabled=body.enabled,
                 revision=0,
                 created_at=created,
-                name=name,
+                name=name if name is not None else body.name or body.task_id,
             )
-        except (KeyError, TypeError, ValueError) as exc:
+        except (TypeError, ValueError) as exc:
             raise self._values.error(ErrorCode.VALIDATION, "invalid task definition") from exc
 
 
@@ -476,7 +475,7 @@ class StoreHomePort(Generic[ResultT]):
     def __init__(
         self,
         service: HomeServicePort,
-        localized: Callable[[], Any],
+        localized: Callable[[], LocalizedReading[Pose2D, MapRef] | None],
         *,
         values: RequestValues[ResultT],
     ) -> None:
@@ -495,21 +494,39 @@ class StoreHomePort(Generic[ResultT]):
         return await self._service.home_revision()
 
 
+class MapOperationOwner(Protocol):
+    async def export_bundle(
+        self, map_ref: MapRef, destination: Path, *, operation_id: str | None = None
+    ) -> "BundleManifest": ...
+    async def import_bundle(
+        self, path: Path, robot_id: str, *, operation_id: str | None = None
+    ) -> OperationResult: ...
+    async def clear_map(
+        self, expected: MapRef, *, operation_id: str | None = None
+    ) -> OperationResult: ...
+
+
 class StoreMapPort:
     """Map export, import, and clear through ``MapOperations``, which owns its own journal."""
 
-    def __init__(self, operations: Any, *, robot_id: str) -> None:
+    def __init__(self, operations: MapOperationOwner, *, robot_id: str) -> None:
         self._operations = operations
         self._robot_id = robot_id
 
     async def export(self, operation_id: str, map_ref: MapReference, destination: Path) -> None:
-        await self._operations.export_bundle(map_ref, destination, operation_id=operation_id)
+        await self._operations.export_bundle(
+            MapRef(map_ref.map_id, map_ref.reference_revision),
+            destination,
+            operation_id=operation_id,
+        )
 
     async def import_(self, operation_id: str, path: Path) -> None:
         await self._operations.import_bundle(path, self._robot_id, operation_id=operation_id)
 
     async def clear(self, operation_id: str, expected: MapReference) -> None:
-        await self._operations.clear_map(expected, operation_id=operation_id)
+        await self._operations.clear_map(
+            MapRef(expected.map_id, expected.reference_revision), operation_id=operation_id
+        )
 
 
 class _TaskRouteReceiver(Generic[ResultT]):
@@ -549,7 +566,7 @@ class LifecycleNavigationOperations(Generic[ResultT]):
         executor: "TaskExecutor",
         state: StatePort,
         workspace: WorkspaceReader,
-        waypoints: WaypointStore[Any, Any, Any],
+        waypoints: WaypointStore[Waypoint, StoredWaypoint, Pose2D, MapRef],
         *,
         values: RequestValues[ResultT],
     ) -> None:
@@ -579,19 +596,21 @@ class LifecycleNavigationOperations(Generic[ResultT]):
                 "succeeded": self._values.status.SUCCEEDED,
                 "failed": self._values.status.FAILED,
             }.get(state.phase, status)
+        if state.phase == "empty":
+            raise self._values.error(ErrorCode.UNAVAILABLE, "task execution is empty")
         return self._values.task_result(
             operation_id,
             status,
-            {
-                "execution_id": receipt.task_id,
-                "phase": state.phase,
-                "epoch": state.epoch,
-                "completed": list(state.completed),
-                "remaining": list(state.remaining),
-            },
+            TaskNavigationState(
+                execution_id=receipt.task_id,
+                phase=state.phase,
+                epoch=state.epoch,
+                completed=list(state.completed),
+                remaining=list(state.remaining),
+            ),
         )
 
-    async def execution_view(self, execution_id: str) -> dict[str, Any]:
+    async def execution_view(self, execution_id: str) -> TaskExecutionView:
         """T6 projection only; T2/T5 own the enclosing vehicle frame and authority."""
         service = self.executor.lifecycle
         assert service is not None
@@ -607,19 +626,17 @@ class LifecycleNavigationOperations(Generic[ResultT]):
             actions.extend(("cancel", "takeover"))
         elif state.phase in {"starting", "running", "revoking"}:
             actions.extend(("pause", "cancel", "takeover"))
-        return {
-            "task_id": execution_id,
-            "version": state.version,
-            "phase": state.phase,
-            "completed": len(state.completed),
-            "total": len(state.actions),
-            "stopped_for": state.stopped_for,
-            "allowed_actions": actions,
-        }
+        return TaskExecutionView(
+            task_id=execution_id,
+            version=state.version,
+            phase=state.phase,
+            completed=len(state.completed),
+            total=len(state.actions),
+            stopped_for=state.stopped_for,
+            allowed_actions=actions,
+        )
 
     async def execution_command(self, envelope: TaskExecutionEnvelope) -> ResultT:
-        from dataclasses import asdict
-
         from vehicle_manager.tasks.lifecycle import Command
         from vehicle_manager.tasks.lifecycle_store import RequestConflict, VersionConflict
 
@@ -655,10 +672,20 @@ class LifecycleNavigationOperations(Generic[ResultT]):
         # The regular runtime also reconciles if this request is interrupted here.
         await service.reconcile(payload.task_id)
         return self._values.task_result(
-            payload.request_id, self._values.status.ACCEPTED, asdict(result.receipt)
+            payload.request_id,
+            self._values.status.ACCEPTED,
+            TaskCommandReceiptPayload(
+                request_id=result.receipt.request_id,
+                task_id=result.receipt.task_id,
+                accepted=result.receipt.accepted,
+                reason=result.receipt.reason,
+                version=result.receipt.version,
+            ),
         )
 
-    async def accept(self, envelope: OperationEnvelope, fingerprint: str) -> ResultT:
+    async def accept(
+        self, envelope: NavigationGoalRequest | NavigationReturnHomeRequest, fingerprint: str
+    ) -> ResultT:
         operation_id = envelope.payload.operation_id
         previous = await self.query(operation_id, acceptance=True)
         if previous is not None:
@@ -667,14 +694,12 @@ class LifecycleNavigationOperations(Generic[ResultT]):
         validate = self._values.direct_navigation(
             self.state, self.workspace, self.waypoints, receiver
         )
-        await asyncio.wait_for(validate(envelope.type, operation_id, envelope.payload.body), 3.0)
+        await asyncio.wait_for(validate(envelope), 3.0)
         result = await self.query(operation_id, acceptance=True)
         assert result is not None
         return result
 
-    async def __call__(self, kind: str, execution_id: str, body: Mapping[str, Any]) -> None:
-        if kind != "navigation.cancel":
-            raise self._values.error(
-                ErrorCode.VALIDATION, "navigation submission requires its operation envelope"
-            )
-        await self.executor.control_current("cancel", execution_id)
+    async def __call__(self, request: NavigationGoalRequest | NavigationReturnHomeRequest) -> None:
+        raise self._values.error(
+            ErrorCode.VALIDATION, "navigation submission requires its operation envelope"
+        )

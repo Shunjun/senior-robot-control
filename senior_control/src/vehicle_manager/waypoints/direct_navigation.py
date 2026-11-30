@@ -1,10 +1,9 @@
 """Original management target validation, before the existing durable task receiver."""
 
-from collections.abc import Mapping
-from typing import Any, Generic
+from typing import Generic
 
-from pydantic import ValidationError
 from senior_contracts.errors import ErrorCode
+from senior_contracts.tasks import NavigationGoalRequest, NavigationReturnHomeRequest
 from senior_contracts.wire import MapRefPayload, ShortText
 
 from vehicle_manager.waypoints.ports import (
@@ -44,23 +43,17 @@ class DirectNavigation(Generic[MapT, PoseT]):
         self._navigation = navigation
         self._values = values
 
-    async def __call__(self, kind: str, execution_id: str, body: Mapping[str, Any]) -> None:
-        if kind == "navigation.cancel":
-            await self._navigation.cancel_current()
-            return
-        try:
-            if kind == "navigation.goal":
-                goal = _Goal.model_validate(body)
-                target: _Reference = goal
-                pose = self._values.pose(goal.x, goal.y, goal.yaw)
-            elif kind == "navigation.return_home":
-                target = _Reference.model_validate(body)
-                pose = None
-            else:
-                raise ValueError("unsupported navigation operation")
-            map_ref = self._values.map_reference(target.map_id, target.reference_revision)
-        except (ValidationError, ValueError) as exc:
-            raise self._values.error(ErrorCode.VALIDATION, "invalid navigation target") from exc
+    async def __call__(self, request: NavigationGoalRequest | NavigationReturnHomeRequest) -> None:
+        execution_id = request.payload.operation_id
+        target = request.payload.body
+        map_ref = self._values.map_reference(target.map_id, target.reference_revision)
+        pose = (
+            self._values.pose(
+                request.payload.body.x, request.payload.body.y, request.payload.body.yaw
+            )
+            if request.type == "navigation.goal"
+            else None
+        )
 
         if pose is None:
             home = await self._waypoints.home()

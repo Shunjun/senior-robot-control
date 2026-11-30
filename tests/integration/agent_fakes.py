@@ -3,27 +3,65 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, overload
 
+from pydantic import TypeAdapter
+from senior_contracts.json_types import JsonObject, JsonValue
+from senior_contracts.learning import (
+    LearningStartEnvelope,
+    LearningStartReceipt,
+    LearningStatus,
+    LearningStatusEnvelope,
+)
+from senior_contracts.responses import TypedResponseEnvelope
+from senior_contracts.settings import DrivingValues
+from senior_contracts.tasks import TaskEditBody
 from senior_contracts.wire import (
     EmptyPayload,
     Envelope,
     ManualIntentEnvelope,
     ManualIntentPayload,
-    OperationEnvelope,
-    OperationPayload,
-    ResponseEnvelope,
+    OperationRequest,
     SimpleEnvelope,
+    validate_envelope,
 )
-from vehicle_manager.agent.snapshots import LiveState
+from vehicle_manager.agent.snapshots import LiveState, RobotSnapshot
 from vehicle_manager.storage.domain_bindings import Waypoint
 
+from vehicle_core.control_messages import ManualIntentRequest, ManualReply
 from vehicle_core.errors import DomainError, ErrorCode
+from vehicle_core.ipc_models import IpcRequest
 from vehicle_core.values import MapRef, Pose2D
+
+
+class JsonEndpoint(Protocol):
+    async def request(self, kind: str, **fields: JsonValue) -> object: ...
+
+
+class FixtureTransport:
+    """Synthetic raw JSON peer for tests of the real typed local decoder."""
+
+    def __init__(self, endpoint: JsonEndpoint) -> None:
+        self.endpoint = endpoint
+
+    async def exchange(self, request: IpcRequest) -> object:
+        fields = TypeAdapter(JsonObject).validate_json(request.model_dump_json())
+        kind = fields.pop("type")
+        fields.pop("v")
+        assert isinstance(kind, str)
+        return await self.endpoint.request(kind, **fields)
+
+    async def notify(self, request: ManualIntentRequest) -> None:
+        raise AssertionError("this fixture only supplies request replies")
+
+    async def close(self) -> None:
+        pass
+
 
 ROBOT = "robot-1"
 MAP = MapRef("map-1", 3)
@@ -38,20 +76,41 @@ def operation(
     expected_revision: int | None = None,
     robot_id: str = ROBOT,
     expires_in: float = 30.0,
-) -> OperationEnvelope:
-    return OperationEnvelope(
-        v=1,
-        robot_id=robot_id,
-        session_id="session-1",
-        connection_epoch=epoch,
-        request_id=f"req-{operation_id}",
-        seq=1,
-        expires_at=time.time() + expires_in,
-        type=kind,  # type: ignore[arg-type]
-        payload=OperationPayload(
-            operation_id=operation_id, expected_revision=expected_revision, body=body or {}
-        ),
+) -> OperationRequest:
+    fields = dict(body) if body is not None else {"task_id": "fixture-task"}
+    if kind in {"task.create", "task.update"}:
+        fields = {
+            "map_id": MAP.map_id,
+            "reference_revision": MAP.reference_revision,
+            "waypoint_ids": ["point-a"],
+            "schedule": {"kind": "interval", "every_seconds": 60},
+            "timezone": "Asia/Shanghai",
+            "enabled": True,
+            "created_at": "2026-01-01T00:00:00+00:00",
+            **fields,
+        }
+    request = validate_envelope(
+        json.dumps(
+            {
+                "v": 1,
+                "robot_id": robot_id,
+                "session_id": "session-1",
+                "connection_epoch": epoch,
+                "request_id": f"req-{operation_id}",
+                "seq": 1,
+                "expires_at": time.time() + expires_in,
+                "type": kind,
+                "payload": {
+                    "operation_id": operation_id,
+                    "expected_revision": expected_revision,
+                    "body": fields,
+                },
+            }
+        ).encode(),
+        robot_id,
     )
+    assert isinstance(request, OperationRequest)
+    return request
 
 
 def simple(
@@ -104,8 +163,8 @@ class FakeLink:
     def __init__(self, epoch: int) -> None:
         self.epoch = epoch
         self.inbox: asyncio.Queue[Envelope | object | None] = asyncio.Queue()
-        self.responses: list[ResponseEnvelope] = []
-        self.snapshots: list[Any] = []
+        self.responses: list[TypedResponseEnvelope] = []
+        self.snapshots: list[RobotSnapshot] = []
         self.heartbeats = 0
         self.closed = False
 
@@ -115,10 +174,10 @@ class FakeLink:
             raise ConnectionError("link dropped")
         return item
 
-    async def send_response(self, envelope: ResponseEnvelope) -> None:
+    async def send_response(self, envelope: TypedResponseEnvelope) -> None:
         self.responses.append(envelope)
 
-    async def send_snapshot(self, snapshot: Any) -> None:
+    async def send_snapshot(self, snapshot: RobotSnapshot) -> None:
         self.snapshots.append(snapshot)
 
     async def send_heartbeat(self) -> None:
@@ -150,11 +209,41 @@ class FakeMotion:
     def __init__(self, events: list[str] | None = None) -> None:
         self.events: list[str] = events if events is not None else []
 
-    async def manual(self, envelope, **fields):
+    async def manual(
+        self,
+        envelope: Envelope,
+        *,
+        received_steady: float | None = None,
+        deadline_steady: float | None = None,
+        driving: DrivingValues | None = None,
+        driving_version: int | None = None,
+    ) -> ManualReply:
         self.events.append(f"forward:{envelope.type}")
-        return {"ok": True, "authority_id": "test-authority", "state": "prepared"}
+        return ManualReply(v=1, authority_id="test-authority", state="prepared")
 
-    async def send_intent(self, envelope, *, received_steady, deadline_steady):
+    async def learning_available(self) -> bool:
+        return False
+
+    @overload
+    async def learning(
+        self, envelope: LearningStartEnvelope, *, received_steady: float, deadline_steady: float
+    ) -> LearningStartReceipt: ...
+    @overload
+    async def learning(
+        self, envelope: LearningStatusEnvelope, *, received_steady: float, deadline_steady: float
+    ) -> LearningStatus: ...
+    async def learning(
+        self,
+        envelope: LearningStartEnvelope | LearningStatusEnvelope,
+        *,
+        received_steady: float,
+        deadline_steady: float,
+    ) -> LearningStartReceipt | LearningStatus:
+        raise DomainError(ErrorCode.UNAVAILABLE, "learning fixture unavailable")
+
+    async def send_intent(
+        self, envelope: ManualIntentEnvelope, *, received_steady: float, deadline_steady: float
+    ) -> None:
         self.events.append(f"forward:{envelope.type}")
 
     async def stop(self, envelope: SimpleEnvelope) -> None:
@@ -202,11 +291,11 @@ class FakeTasks:
         self.committed.append(name)
         return self.revision
 
-    async def create(self, body: Mapping[str, Any]) -> int:
-        return await self._commit("create", body, None)
+    async def create(self, body: TaskEditBody) -> int:
+        return await self._commit("create", body.model_dump(mode="json"), None)
 
-    async def update(self, body: Mapping[str, Any], expected_revision: int) -> int:
-        return await self._commit("update", body, expected_revision)
+    async def update(self, body: TaskEditBody, expected_revision: int) -> int:
+        return await self._commit("update", body.model_dump(mode="json"), expected_revision)
 
     async def delete(self, task_id: str, expected_revision: int, *, operation_id: str) -> int:
         return await self._commit("delete", {"task_id": task_id}, expected_revision)

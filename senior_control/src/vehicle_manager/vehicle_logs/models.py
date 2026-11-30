@@ -8,6 +8,15 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
+from senior_contracts.logs import (
+    LogEntry as WireLogEntry,
+)
+from senior_contracts.logs import (
+    LogGap as WireLogGap,
+)
+from senior_contracts.logs import (
+    LogPage as WireLogPage,
+)
 from senior_contracts.logs import LogQuery as WireLogQuery
 
 from vehicle_manager.settings.models import Level
@@ -69,7 +78,7 @@ class LogQuery(WireLogQuery):
         )
 
 
-class LogEntry(FrozenModel):
+class LogEntry(WireLogEntry):
     sequence: int = 0
     kind: Literal["event", "gap"] = "event"
     level: Level = "INFO"
@@ -85,7 +94,7 @@ class LogEntry(FrozenModel):
     loss_count: int | None = 0
 
 
-class LogGap(FrozenModel):
+class LogGap(WireLogGap):
     reason: str
     count: int | None = None
     after: int | None = None
@@ -93,7 +102,7 @@ class LogGap(FrozenModel):
     durable: bool = False
 
 
-class LogPage(FrozenModel):
+class LogPage(WireLogPage):
     entries: tuple[LogEntry, ...] = ()
     gaps: tuple[LogGap, ...] = ()
     next_cursor: int

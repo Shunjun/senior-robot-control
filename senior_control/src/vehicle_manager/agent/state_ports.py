@@ -3,13 +3,17 @@
 These are consumption shapes, never replacements for IPC or motion values.
 """
 
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Protocol
 
 from senior_contracts.navigation import RouteProgress
+from senior_contracts.snapshot import TaskExecutionView, VehicleUI
 from senior_contracts.wire import RobotPosePayload, ScanLayerPayload, ScanPointPayload
 
+from vehicle_core.control_messages import ManualAuthority
+from vehicle_core.errors import DomainError
+from vehicle_core.motion_state import MotionMode, MotionState
+from vehicle_core.runtime_state import MotionRuntimeState, RuntimeObservation
 from vehicle_manager.tasks.executor import TaskExecutor
 from vehicle_manager.tasks.models import ExecutionContext
 from vehicle_manager.tasks.ports import MapReference
@@ -64,46 +68,13 @@ class BodyReading(Protocol):
     def valid_until_steady(self) -> float: ...
 
 
-class ObservationReading(Protocol):
-    @property
-    def status(self) -> str: ...
-    @property
-    def last_sampled_steady(self) -> float | None: ...
-    def model_dump(self) -> dict[str, Any]: ...
-
-
-class RuntimeReading(Protocol):
-    @property
-    def boot_id(self) -> str: ...
-    @property
-    def estop_revision(self) -> int: ...
-    @property
-    def fault_revision(self) -> int: ...
-    @property
-    def sampled_steady(self) -> float: ...
-    @property
-    def mode(self) -> str: ...
-    @property
-    def reason(self) -> str: ...
-    @property
-    def task_id(self) -> str | None: ...
-    @property
-    def stationary(self) -> bool: ...
-    @property
-    def allowed_actions(self) -> Sequence[str]: ...
-    @property
-    def body_reference(self) -> Any: ...
-    @property
-    def confirmed_estop_status(self) -> str: ...
-    @property
-    def wheel_linear_mps(self) -> float | None: ...
-    @property
-    def evidence_stamp_steady(self) -> float | None: ...
-    @property
-    def evidence_deadline_steady(self) -> float | None: ...
+RuntimeReading = MotionRuntimeState
+ObservationReading = RuntimeObservation
 
 
 class StateReading(Protocol):
+    @property
+    def safety_clear(self) -> bool: ...
     @property
     def localized(self) -> bool: ...
     @property
@@ -131,7 +102,7 @@ class StateReading(Protocol):
     @property
     def manual_driving(self) -> bool: ...
     @property
-    def manual_authority(self) -> dict[str, Any] | None: ...
+    def manual_authority(self) -> ManualAuthority | None: ...
     @property
     def manual_protocol_version(self) -> int: ...
     @property
@@ -147,20 +118,38 @@ class StatePort(Protocol):
 
 @dataclass(frozen=True)
 class ProjectionPorts:
-    observation: Callable[..., ObservationReading]
-    motion: Callable[..., MotionReading]
-    mode: Callable[[str], ModeReading]
-    estop_mode: ModeReading
+    observation: type[RuntimeObservation]
+    motion: type[MotionState]
+    mode: type[MotionMode]
+    estop_mode: MotionMode
+
+
+class FrameFactory(Protocol):
+    def __call__(
+        self,
+        runtime: MotionRuntimeState | None,
+        *,
+        sequence: int,
+        connected: bool,
+        task: TaskExecutionView | None,
+        manual: ManualAuthority | None,
+        manual_enabled: bool,
+        tasks_enabled: bool,
+        runtime_enabled: bool,
+        safety_revisions: tuple[int, int],
+        now: float,
+        observation: RuntimeObservation | None = None,
+    ) -> VehicleUI: ...
 
 
 @dataclass(frozen=True)
 class SnapshotPorts:
-    frame: Callable[..., dict[str, object]]
-    observation: Callable[..., ObservationReading]
-    error: type[Any]
+    frame: FrameFactory
+    observation: type[RuntimeObservation]
+    error: type[DomainError]
 
 
 class SnapshotNavigation(Protocol):
     @property
     def executor(self) -> TaskExecutor: ...
-    async def execution_view(self, execution_id: str) -> dict[str, Any]: ...
+    async def execution_view(self, execution_id: str) -> TaskExecutionView: ...

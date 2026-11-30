@@ -1,9 +1,10 @@
 """Bounded product settings. Profile limits are policy, not physical proof."""
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, overload
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from senior_contracts import settings as wire_settings
 
 Group = Literal["driving", "logging"]
 Level = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
@@ -13,7 +14,7 @@ class FrozenModel(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
 
 
-class DrivingSettings(FrozenModel):
+class DrivingSettings(wire_settings.DrivingValues, FrozenModel):
     low_linear_mps: float = Field(ge=0)
     high_linear_mps: float = Field(ge=0)
     low_angular_rps: float = Field(ge=0)
@@ -32,7 +33,7 @@ class DrivingSettings(FrozenModel):
         return min(self.high_linear_mps if high else self.low_linear_mps, self.reverse_linear_mps)
 
 
-class LoggingSettings(FrozenModel):
+class LoggingSettings(wire_settings.LoggingValues, FrozenModel):
     level: Level = "INFO"
     retention_seconds: int = Field(default=604800, ge=3600, le=2592000)
     debug_enabled: bool = False
@@ -68,7 +69,7 @@ class SettingsProfile:
                 raise ValueError(f"{field} outside vehicle profile range")
 
 
-class SettingsSnapshot(FrozenModel):
+class SettingsSnapshot(wire_settings.SettingsSnapshot, FrozenModel):
     driving: DrivingSettings
     logging: LoggingSettings
     driving_version: int = Field(default=0, ge=0)
@@ -95,16 +96,97 @@ class SettingsSnapshot(FrozenModel):
         return self.driving_version if group == "driving" else self.logging_version
 
 
-@dataclass(frozen=True)
-class SettingsRequest:
-    request_id: str
-    expected_version: int
-    group: Group
-    values: dict[str, object]
-    restore_defaults: bool = False
+SettingsCommand = (
+    wire_settings.DrivingApplyPayload
+    | wire_settings.LoggingApplyPayload
+    | wire_settings.DrivingRestorePayload
+    | wire_settings.LoggingRestorePayload
+)
 
 
-class SettingsCapabilities(FrozenModel):
+@overload
+def SettingsRequest(
+    request_id: str,
+    expected_version: int,
+    group: Literal["driving"],
+    values: wire_settings.DrivingValues,
+    restore_defaults: Literal[False] = False,
+) -> wire_settings.DrivingApplyPayload: ...
+
+
+@overload
+def SettingsRequest(
+    request_id: str,
+    expected_version: int,
+    group: Literal["logging"],
+    values: wire_settings.LoggingValues,
+    restore_defaults: Literal[False] = False,
+) -> wire_settings.LoggingApplyPayload: ...
+
+
+@overload
+def SettingsRequest(
+    request_id: str,
+    expected_version: int,
+    group: Literal["driving"],
+    values: wire_settings.DrivingValues | wire_settings.RestoreValues,
+    restore_defaults: Literal[True],
+) -> wire_settings.DrivingRestorePayload: ...
+
+
+@overload
+def SettingsRequest(
+    request_id: str,
+    expected_version: int,
+    group: Literal["logging"],
+    values: wire_settings.LoggingValues | wire_settings.RestoreValues,
+    restore_defaults: Literal[True],
+) -> wire_settings.LoggingRestorePayload: ...
+
+
+def SettingsRequest(
+    request_id: str,
+    expected_version: int,
+    group: Group,
+    values: object,
+    restore_defaults: bool = False,
+) -> SettingsCommand:
+    # //Compatible: the historical constructor accepts raw JSON at runtime only.
+    # Its public overloads enforce group/value correlation on every typed caller.
+    if group == "driving":
+        if restore_defaults:
+            return wire_settings.DrivingRestorePayload(
+                request_id=request_id,
+                expected_version=expected_version,
+                group="driving",
+                values=wire_settings.RestoreValues.model_validate(values),
+                restore_defaults=True,
+            )
+        return wire_settings.DrivingApplyPayload(
+            request_id=request_id,
+            expected_version=expected_version,
+            group="driving",
+            values=wire_settings.DrivingValues.model_validate(values),
+        )
+    if group == "logging":
+        if restore_defaults:
+            return wire_settings.LoggingRestorePayload(
+                request_id=request_id,
+                expected_version=expected_version,
+                group="logging",
+                values=wire_settings.RestoreValues.model_validate(values),
+                restore_defaults=True,
+            )
+        return wire_settings.LoggingApplyPayload(
+            request_id=request_id,
+            expected_version=expected_version,
+            group="logging",
+            values=wire_settings.LoggingValues.model_validate(values),
+        )
+    raise ValueError("invalid settings group")
+
+
+class SettingsCapabilities(wire_settings.SettingsCapabilities, FrozenModel):
     driving_defaults: DrivingSettings
     driving_minimum: DrivingSettings
     driving_maximum: DrivingSettings
@@ -115,7 +197,7 @@ class SettingsCapabilities(FrozenModel):
     debug_restore_max_seconds: int = 3600
 
 
-class SettingsResult(FrozenModel):
+class SettingsResult(wire_settings.SettingsResultData, FrozenModel):
     request_id: str
     group: Group
     reason: str
