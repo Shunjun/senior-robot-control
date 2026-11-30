@@ -1,6 +1,6 @@
 """Versioned, bounded remote control wire format."""
 
-from typing import Annotated, Any, Literal, get_args
+from typing import Annotated, Any, Literal, Protocol, get_args
 
 from pydantic import (
     BaseModel,
@@ -31,6 +31,102 @@ class StrictModel(BaseModel):
         revalidate_instances="always",
         hide_input_in_errors=True,
     )
+
+
+RecoveryModuleId = Literal[
+    "chassis_driver",
+    "lidar_driver",
+    "camera_capture",
+    "camera_jpeg",
+    "camera_depth_compressed",
+    "motion_receiver",
+    "sensor_receiver",
+    "motion_stack",
+    "adapter",
+    "mapping_runtime",
+]
+RecoveryPhase = Literal[
+    "idle",
+    "starting",
+    "healthy",
+    "waiting",
+    "backoff",
+    "failed",
+    "exhausted",
+    "cleanup_blocked",
+]
+RecoveryBlockReason = Literal[
+    "not_failed",
+    "in_progress",
+    "cleanup_unproven",
+    "provider_unavailable",
+    "permanent_failure",
+    "ledger_unavailable",
+]
+RecoveryIdentity = Annotated[str, Field(min_length=1, max_length=32, pattern=r"^[a-zA-Z0-9_-]+$")]
+
+
+class ModuleRecoveryState(StrictModel):
+    module_id: RecoveryModuleId
+    phase: RecoveryPhase
+    retries_used: int = Field(ge=0, le=3)
+    retry_limit: Literal[3] = 3
+    owner_epoch: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
+    state_revision: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
+    failure_id: RecoveryIdentity | None = None
+    root_cause_module: RecoveryModuleId | None = None
+    last_error_at: float | None = None
+    reason: str = Field(default="", max_length=24)
+    can_restart: bool
+    restart_block_reason: RecoveryBlockReason | None = None
+
+
+class ModuleRecoverySnapshot(StrictModel):
+    service_run_id: RecoveryIdentity
+    capability: Literal["module.recovery.v1"] = "module.recovery.v1"
+    modules: list[ModuleRecoveryState] = Field(max_length=10)
+
+    @model_validator(mode="after")
+    def unique_modules(self) -> "ModuleRecoverySnapshot":
+        if len({row.module_id for row in self.modules}) != len(self.modules):
+            raise ValueError("duplicate recovery module")
+        return self
+
+
+class ModuleRestartBody(StrictModel):
+    module_id: RecoveryModuleId
+    restart_id: RecoveryIdentity
+    expected_service_run_id: RecoveryIdentity
+    expected_owner_epoch: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
+    expected_state_revision: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
+
+
+class ModuleRestartReceipt(StrictModel):
+    restart_id: RecoveryIdentity
+    module_id: RecoveryModuleId
+    service_run_id: RecoveryIdentity
+    status: Literal["accepted"] = "accepted"
+    state_revision: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
+
+
+class ModuleRestartQuery(StrictModel):
+    restart_id: RecoveryIdentity
+
+
+class ModuleRestartResult(StrictModel):
+    receipt: ModuleRestartReceipt
+    status: Literal["pending", "recovered", "exhausted", "cleanup_blocked", "canceled"]
+    state: ModuleRecoveryState
+
+
+class ModuleStatusBody(StrictModel):
+    pass
+
+
+class ModuleRecoveryPort(Protocol):
+    async def status(self) -> ModuleRecoverySnapshot: ...
+    async def restart(self, body: ModuleRestartBody) -> ModuleRestartReceipt: ...
+    async def result(self, restart_id: str) -> ModuleRestartResult: ...
 
 
 class HeartbeatRequest(StrictModel):
@@ -181,6 +277,21 @@ class SettingsResultEnvelope(SettingsEnvelopeBase):
 
 
 SettingsEnvelope = SettingsGetEnvelope | SettingsApplyEnvelope | SettingsResultEnvelope
+
+
+class ModuleStatusEnvelope(SettingsEnvelopeBase):
+    type: Literal["module.status"]
+    payload: ModuleStatusBody
+
+
+class ModuleRestartEnvelope(SettingsEnvelopeBase):
+    type: Literal["module.restart"]
+    payload: ModuleRestartBody
+
+
+class ModuleRestartStatusEnvelope(SettingsEnvelopeBase):
+    type: Literal["module.restart.status"]
+    payload: ModuleRestartQuery
 
 
 class LearningStartPayload(StrictModel):
@@ -538,6 +649,8 @@ class SnapshotPayload(StrictModel):
 
     # //Compatible: older vehicles omit resource telemetry.
     performance: PerformancePayload | None = None
+    # //Compatible: missing recovery state means unsupported, never healthy.
+    module_recovery: ModuleRecoverySnapshot | None = None
     # //Compatible: older managers do not understand lifecycle catalog commands.
     mapping_protocol_version: Literal[1, 2] | None = None
     connected: bool
@@ -583,6 +696,7 @@ class SnapshotPayload(StrictModel):
         for optional in (
             "scan_layer",
             "performance",
+            "module_recovery",
             "mapping_protocol_version",
             "vehicle_ui",
             "manual_controller_generation",
@@ -648,6 +762,9 @@ class PreparedAuthorityPayload(StrictModel):
 
 class ResponsePayload(StrictModel):
     request_type: Literal[
+        "module.status",
+        "module.restart",
+        "module.restart.status",
         "learning.start",
         "learning.status",
         "safety.estop.reset",
@@ -701,6 +818,9 @@ class ResponsePayload(StrictModel):
             raise ValueError("response success and error conflict")
         settings = self.request_type.startswith("settings.")
         learning = self.request_type.startswith("learning.")
+        module = self.request_type.startswith("module.")
+        if module and (self.data is not None) != self.ok:
+            raise ValueError("module_response_data")
         if learning and (self.data is not None) != self.ok:
             raise ValueError("learning_response_data")
         workspace = self.request_type in WORKSPACE_REQUEST_TYPES
@@ -716,10 +836,23 @@ class ResponsePayload(StrictModel):
         }
         if self.data is not None:
             if not self.ok or not (
-                workspace or task or optional_task or optional_manual or settings or learning
+                workspace
+                or task
+                or optional_task
+                or optional_manual
+                or settings
+                or learning
+                or module
             ):
                 raise ValueError("response data does not match its request")
-            if learning:
+            if module:
+                if self.request_type == "module.status":
+                    ModuleRecoverySnapshot.model_validate(self.data)
+                elif self.request_type == "module.restart":
+                    ModuleRestartReceipt.model_validate(self.data)
+                else:
+                    ModuleRestartResult.model_validate(self.data)
+            elif learning:
                 dto = (
                     LearningStartReceipt
                     if self.request_type == "learning.start"
@@ -794,6 +927,9 @@ VideoEnvelope = VideoSdpEnvelope | VideoCandidateEnvelope | VideoCloseEnvelope
 Envelope = Annotated[
     SimpleEnvelope
     | TaskExecutionEnvelope
+    | ModuleStatusEnvelope
+    | ModuleRestartEnvelope
+    | ModuleRestartStatusEnvelope
     | LearningStartEnvelope
     | LearningStatusEnvelope
     | SettingsGetEnvelope
@@ -811,6 +947,9 @@ Envelope = Annotated[
 Frame = Annotated[
     SimpleEnvelope
     | TaskExecutionEnvelope
+    | ModuleStatusEnvelope
+    | ModuleRestartEnvelope
+    | ModuleRestartStatusEnvelope
     | LearningStartEnvelope
     | LearningStatusEnvelope
     | SettingsGetEnvelope

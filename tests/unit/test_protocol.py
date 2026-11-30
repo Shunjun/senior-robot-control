@@ -210,3 +210,26 @@ def test_learning_contract_keeps_start_identity_separate_from_status_query():
             type="learning.status",
             payload={"start_request_id": "start-1", "attempt_id": "a" * 32},
         )
+
+
+def test_module_recovery_contract_is_fixed_bounded_and_round_trips():
+    import senior_contracts.wire as wire
+
+    assert hasattr(wire, "ModuleRestartEnvelope")
+    body = dict(
+        module_id="camera_capture",
+        restart_id="restart-1",
+        expected_service_run_id="a" * 32,
+        expected_owner_epoch=1,
+        expected_state_revision=2,
+    )
+    envelope = validate_envelope(
+        message(type="module.restart", payload=body, controller_generation=7), "r1"
+    )
+    assert envelope.payload.module_id == "camera_capture"
+    with pytest.raises(ValueError):
+        validate_envelope(message(type="module.restart", payload={**body, "pid": 1}), "r1")
+    with pytest.raises(ValueError):
+        validate_envelope(
+            message(type="module.restart", payload={**body, "module_id": "shell"}), "r1"
+        )
