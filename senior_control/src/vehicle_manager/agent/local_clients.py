@@ -2,7 +2,7 @@
 
 from typing import Protocol, TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from senior_contracts import mapping
 from senior_contracts.mapping import MapCatalogReply, MapRuntimeStatus
 
@@ -45,6 +45,7 @@ from vehicle_core.map_messages import (
 from vehicle_core.navigation_messages import (
     NavigationCurrentRequest,
     NavigationEffectRequest,
+    NavigationFailure,
     NavigationReply,
     NavigationStartRequest,
 )
@@ -62,11 +63,24 @@ ReplyT = TypeVar("ReplyT", bound=BaseModel)
 
 def _decode(model: type[ReplyT], value: object) -> ReplyT | IpcFailure:
     try:
+        if isinstance(value, BaseModel):
+            # Both direct owner DTOs and socket JSON enter the same reply decoder.
+            value = value.model_dump(mode="json")
         if isinstance(value, dict) and value.get("ok") is False:
             return IpcFailure.model_validate(value)
         return model.model_validate(value)
     except ValidationError as exc:
         raise IpcError("invalid local IPC reply") from exc
+
+
+_NAVIGATION_REPLY = TypeAdapter(NavigationReply | NavigationFailure | IpcFailure)
+
+
+def _decode_navigation(value: object) -> NavigationReply | NavigationFailure | IpcFailure:
+    try:
+        return _NAVIGATION_REPLY.validate_python(value)
+    except ValidationError as exc:
+        raise IpcError("invalid navigation IPC reply") from exc
 
 
 class MapReader(Protocol):
@@ -184,18 +198,18 @@ class LocalClient:
 
     async def navigation_current(
         self, request: NavigationCurrentRequest
-    ) -> NavigationReply | IpcFailure:
-        return _decode(NavigationReply, await self._transport.exchange(request))
+    ) -> NavigationReply | NavigationFailure | IpcFailure:
+        return _decode_navigation(await self._transport.exchange(request))
 
     async def navigation_start(
         self, request: NavigationStartRequest
-    ) -> NavigationReply | IpcFailure:
-        return _decode(NavigationReply, await self._transport.exchange(request))
+    ) -> NavigationReply | NavigationFailure | IpcFailure:
+        return _decode_navigation(await self._transport.exchange(request))
 
     async def navigation_effect(
         self, request: NavigationEffectRequest
-    ) -> NavigationReply | IpcFailure:
-        return _decode(NavigationReply, await self._transport.exchange(request))
+    ) -> NavigationReply | NavigationFailure | IpcFailure:
+        return _decode_navigation(await self._transport.exchange(request))
 
     async def state(self, request: StateRequest) -> StateReply | IpcFailure:
         return _decode(StateReply, await self._transport.exchange(request))

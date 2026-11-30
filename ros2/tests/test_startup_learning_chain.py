@@ -12,6 +12,7 @@ import pytest
 from control_process_test_support import generic_motion_profile
 from learning_test_support import TestRun, learning_point
 from senior_motion_control.motion_core_output import MotionCoreOutput
+from senior_motion_control.report_projection import StatusReport
 from senior_motion_control.vehicle_speed import limit_velocity as reference_limit_velocity
 from senior_motion_estimation.observations import Source
 from senior_perception.raw_safety_observation import RawSafetyObservation
@@ -47,7 +48,7 @@ class LearningRig:
         monkeypatch.setattr(
             "senior_motion_control.runtime_reports.RuntimeReports",
             lambda node: SimpleNamespace(
-                publish=lambda message: node.runtime.append(json.loads(message.data)),
+                publish=lambda runtime: node.runtime.append(runtime.model_dump(mode="json")),
                 status=lambda _: None,
                 close=lambda: None,
             ),
@@ -988,14 +989,14 @@ def test_started_filter_failure_is_sticky_in_status_without_changing_hold(rig, m
     selected = rig.core.node._scans[-1]
     statuses = []
     monkeypatch.setattr(rig.core._runtime, "status", statuses.append)
-    value = dict(
+    value = StatusReport(
         body="base_link",
         reason="learning_scan_unavailable",
         values={"timing.sampled_steady": str(now - 0.05), "timing.tick_ms": "1.2"},
     )
     rig.core.report_status(value)
-    assert "learning_failure" not in value["values"]
-    fact = json.loads(statuses[-1]["values"]["learning_failure"])
+    assert "learning_failure" not in value.values
+    fact = json.loads(statuses[-1].values["learning_failure"])
     assert fact["boot"] == rig.core.boot and fact["sequence"] == rig.core.sequence
     assert fact["now"] == now and fact["stage"] == "filter"
     assert fact["exception"] == dict(
@@ -1013,15 +1014,17 @@ def test_started_filter_failure_is_sticky_in_status_without_changing_hold(rig, m
     assert fact["startup"] == dict(state="moving", reason=reason, start=start, deadline=deadline)
     assert fact["age"] == dict(band="normal", seconds=0.0)
     assert fact["client_error"] is None and fact["record_phase"] == "moving"
-    assert len(statuses[-1]["values"]["learning_failure"].encode()) < 4096
-    original = statuses[-1]["values"]["learning_failure"]
+    assert len(statuses[-1].values["learning_failure"].encode()) < 4096
+    original = statuses[-1].values["learning_failure"]
     assert rig.step(now + 0.05) == Velocity(0, 0)
     assert rig.core.startup.state == "validating" and rig.core.target.source == "idle"
     rig.core.report_status(
-        dict(body="base_link", reason="standby", values={"timing.sampled_steady": str(now + 0.05)})
+        StatusReport(
+            body="base_link", reason="standby", values={"timing.sampled_steady": str(now + 0.05)}
+        )
     )
-    assert statuses[-1]["values"]["learning_failure"] == original
-    assert statuses[-1]["values"]["timing.sampled_steady"] == str(now + 0.05)
+    assert statuses[-1].values["learning_failure"] == original
+    assert statuses[-1].values["timing.sampled_steady"] == str(now + 0.05)
 
 
 def test_core_trace_preserves_velocities_deadlines_ties_and_scan_expiry(

@@ -12,10 +12,12 @@ import time
 import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable, Hashable, Mapping
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from threading import RLock
-from typing import Any, ClassVar, Generic, Literal, SupportsIndex, TypeVar
+from typing import Any, ClassVar, Generic, Literal, SupportsIndex, TypedDict, TypeVar
+
+from senior_contracts.json_types import JsonObject, JsonValue
 
 from vehicle_core.sensor_policy import Age, default_policy
 
@@ -34,6 +36,70 @@ class QueueSnapshot:
     depth_basis: str = "owner_counter"
     kind: str = "pending"
     retained: int | None = None
+
+
+class QueueReading(TypedDict):
+    name: str
+    pending: int | None
+    capacity: int | None
+    oldest_wait_ms: float | None
+    dropped_total: int | None
+    overwritten_total: int | None
+    running: int | None
+    depth_basis: str
+    kind: str
+    retained: int | None
+
+
+class QueueBacklog(QueueReading):
+    event: Literal["queue_backlog"]
+    queue: str
+    threshold: int
+    peak: int | None
+    suppressed: int
+    trigger_pending: int | None
+    trigger_oldest_wait_ms: float | None
+    burst_recovered: bool
+
+
+class QueueRecovered(QueueReading):
+    event: Literal["queue_recovered"]
+    queue: str
+
+
+class StreamReport(TypedDict):
+    count: int
+    avg: float
+    max: float
+    over_soft: int
+    over_hard: int
+
+
+class RuntimeStatistics(TypedDict):
+    event: Literal["runtime_statistics"]
+    streams: dict[str, StreamReport]
+    summaries: dict[str, JsonObject]
+    sensor_results: dict[str, int]
+    unregistered: int
+    queues: dict[str, QueueReading]
+
+
+DiagnosticEvent = QueueBacklog | QueueRecovered | RuntimeStatistics
+
+
+def _queue_reading(value: QueueSnapshot) -> QueueReading:
+    return QueueReading(
+        name=value.name,
+        pending=value.pending,
+        capacity=value.capacity,
+        oldest_wait_ms=value.oldest_wait_ms,
+        dropped_total=value.dropped_total,
+        overwritten_total=value.overwritten_total,
+        running=value.running,
+        depth_basis=value.depth_basis,
+        kind=value.kind,
+        retained=value.retained,
+    )
 
 
 @dataclass(frozen=True)
@@ -78,8 +144,8 @@ class _Stats:
         self.over_soft = min(_LIMIT, self.over_soft + soft)
         self.over_hard = min(_LIMIT, self.over_hard + hard)
 
-    def report(self) -> dict[str, float | int]:
-        return dict(
+    def report(self) -> StreamReport:
+        return StreamReport(
             count=self.count,
             avg=self.total / self.count if self.count else 0.0,
             max=self.maximum,
@@ -105,7 +171,7 @@ class _QueueState:
 class RuntimeDiagnostics:
     def __init__(
         self,
-        emit: Callable[[int, dict[str, Any]], None] | None = None,
+        emit: Callable[[int, DiagnosticEvent], None] | None = None,
         *,
         period_s: float | None = None,
         max_streams: int = 128,
@@ -122,7 +188,7 @@ class RuntimeDiagnostics:
         self._policy = queue_policy or QueueWarningPolicy()
         self._lock = RLock()
         self._stats: dict[str, _Stats] = {}
-        self._summaries: dict[str, dict[str, Any]] = {}
+        self._summaries: dict[str, JsonObject] = {}
         self._last_keys: dict[str, OrderedDict[Hashable, None]] = {}
         self._sensor_results: dict[str, int] = {}
         self._queues: dict[str, _QueueState] = {}
@@ -213,7 +279,7 @@ class RuntimeDiagnostics:
         with self._lock:
             self._record(name, value)
 
-    def summary(self, name: str, values: dict[str, Any]) -> None:
+    def summary(self, name: str, values: Mapping[str, JsonValue]) -> None:
         """Bounded latest context, emitted by the existing periodic DEBUG pump."""
         with self._lock:
             if name not in self._summaries and len(self._summaries) >= self._max:
@@ -342,7 +408,7 @@ class RuntimeDiagnostics:
     def pump(self, now: float) -> None:
         if not math.isfinite(now):
             return
-        events: list[tuple[int, dict[str, Any]]] = []
+        events: list[tuple[int, DiagnosticEvent]] = []
         with self._lock:
             if self._emitting:
                 return
@@ -402,17 +468,25 @@ class RuntimeDiagnostics:
                 if (state.over or state.crossing is not None) and due:
                     warning = state.value if state.over else state.crossing
                     assert warning is not None
-                    data = asdict(state.value)
-                    data["oldest_wait_ms"] = wait
-                    data["trigger_pending"] = warning.pending
-                    data["trigger_oldest_wait_ms"] = warning.oldest_wait_ms
-                    data["burst_recovered"] = not state.over
-                    data.update(
+                    data = QueueBacklog(
                         event="queue_backlog",
                         queue=state.value.name,
+                        name=state.value.name,
+                        pending=state.value.pending,
+                        capacity=state.value.capacity,
+                        oldest_wait_ms=wait,
+                        dropped_total=state.value.dropped_total,
+                        overwritten_total=state.value.overwritten_total,
+                        running=state.value.running,
+                        depth_basis=state.value.depth_basis,
+                        kind=state.value.kind,
+                        retained=state.value.retained,
                         threshold=state.policy.threshold(state.value.capacity),
                         peak=state.peak,
                         suppressed=state.suppressed,
+                        trigger_pending=warning.pending,
+                        trigger_oldest_wait_ms=warning.oldest_wait_ms,
+                        burst_recovered=not state.over,
                     )
                     events.append((logging.WARNING, data))
                     state.last_warning = now
@@ -425,10 +499,19 @@ class RuntimeDiagnostics:
                     events.append(
                         (
                             logging.INFO,
-                            dict(
+                            QueueRecovered(
                                 event="queue_recovered",
                                 queue=state.value.name,
-                                **asdict(state.value),
+                                name=state.value.name,
+                                pending=state.value.pending,
+                                capacity=state.value.capacity,
+                                oldest_wait_ms=state.value.oldest_wait_ms,
+                                dropped_total=state.value.dropped_total,
+                                overwritten_total=state.value.overwritten_total,
+                                running=state.value.running,
+                                depth_basis=state.value.depth_basis,
+                                kind=state.value.kind,
+                                retained=state.value.retained,
                             ),
                         )
                     )
@@ -441,14 +524,15 @@ class RuntimeDiagnostics:
                 events.append(
                     (
                         logging.DEBUG,
-                        dict(
+                        RuntimeStatistics(
                             event="runtime_statistics",
                             streams={name: s.report() for name, s in self._stats.items()},
                             summaries=dict(self._summaries),
                             sensor_results=dict(self._sensor_results),
                             unregistered=self.unregistered,
                             queues={
-                                name: asdict(state.value) for name, state in self._queues.items()
+                                name: _queue_reading(state.value)
+                                for name, state in self._queues.items()
                             },
                         ),
                     )
@@ -459,9 +543,9 @@ class RuntimeDiagnostics:
                 self._last_flush = now
             self._emitting = True
         try:
-            for level, data in events:
+            for level, event_data in events:
                 try:
-                    self._emit(level, data)
+                    self._emit(level, event_data)
                 except Exception:
                     # Diagnostics never change motion or caller lifecycle.
                     pass

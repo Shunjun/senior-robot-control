@@ -3,6 +3,7 @@
 from typing import Annotated, Literal, TypeAlias
 
 from pydantic import Field, TypeAdapter, model_validator
+from senior_contracts.learning import LearningStartReceipt, LearningStatus
 from senior_contracts.wire import LearningStartPayload, LearningStatusPayload
 
 from senior_perception.learning_record import (
@@ -75,7 +76,7 @@ class RecordedFrame(FrozenFact):
     ranges: tuple[float | Literal["inf", "-inf", "nan"], ...] = Field(min_length=1)
 
     @model_validator(mode="after")
-    def original_shape(self):
+    def original_shape(self) -> "RecordedFrame":
         if len(self.ranges) != self.geometry.count or not self.capture.valid:
             raise ValueError("learning_frame_geometry")
         return self
@@ -169,7 +170,7 @@ class Reply(FrozenFact):
     active_record: LearningRecord | None = None
     proposal: BeginAttempt | None = None
     attempt_id: RunId | None = None
-    data: dict[str, object] | None = None
+    data: LearningStartReceipt | LearningStatus | None = None
     accepted_frames: Nonnegative = 0
     session: RunId | None = None
     revision: int | None = None

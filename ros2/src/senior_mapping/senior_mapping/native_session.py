@@ -15,27 +15,52 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
 
-from senior_perception.vision.raw_capture import RawCaptureHeader
+if TYPE_CHECKING:
+    from vehicle_manager.agent.local_clients import LocalTransport
+
 
 from senior_mapping.active import ActiveMap
 from senior_mapping.archive import MapArchive
+from senior_mapping.backend_messages import (
+    BackendCaptureRequest,
+    BackendGateRequest,
+    BackendGridRequest,
+    BackendInstallRequest,
+    BackendNextRequest,
+    BackendPendingReply,
+    BackendReferenceRequest,
+    BackendStartRequest,
+    BackendStatusRequest,
+    BackendStopRequest,
+    BackendTransferReply,
+    ScanChannelInfo,
+    TransferReceipt,
+    exchange_backend,
+)
 from senior_mapping.catalog import CatalogEntry, MapCatalog
 from senior_mapping.checkpoint_worker import CheckpointWorker
 from senior_mapping.checkpoints import MapCheckpoints
-from senior_mapping.evidence import OccupancyThresholds, SourceIdentity, VerifiedBasis
+from senior_mapping.evidence import (
+    FixedWatermark,
+    OccupancyThresholds,
+    SourceIdentity,
+    VerifiedBasis,
+)
 from senior_mapping.fixed_evidence import FixedEvidenceConsumer
+from senior_mapping.messages import GraphCapture, GraphCut, GraphObservation, RasterCut
 from senior_mapping.references import (
     AnchoredWaypoint,
     AnchorPose,
     AnchorSnapshot,
+    FixedSnapshot,
     GridExtent,
     SlamSnapshot,
     WaypointBinding,
-    _watermark_payload,
     encode_fixed_snapshot,
     migrate_legacy,
     snapshot_from_fixed,
@@ -48,9 +73,9 @@ from vehicle_core.sample_time import SampleTime
 from vehicle_core.values import MapRef, Pose2D
 
 
-async def transferred(reply: dict[str, Any]) -> dict[str, Any]:
-    def read() -> dict[str, Any]:
-        path = Path(reply["path"])
+async def _transfer_bytes(reply: BackendTransferReply | TransferReceipt) -> bytes:
+    def read() -> bytes:
+        path = Path(reply.path)
         # Only a private, owned regular file is accepted from the already verified IPC peer.
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
@@ -67,32 +92,35 @@ async def transferred(reply: dict[str, Any]) -> dict[str, Any]:
             payload = stream.read(8 * 1024 * 1024 + 1)
         if len(payload) > 8 * 1024 * 1024:
             raise DomainError(ErrorCode.VALIDATION, "mapping transfer grew beyond budget")
-        if hashlib.sha256(payload).hexdigest() != reply["sha256"]:
+        if hashlib.sha256(payload).hexdigest() != reply.sha256:
             raise DomainError(ErrorCode.CONFLICT, "mapping transfer changed")
-        result = json.loads(payload)
-        if not isinstance(result, dict):
-            raise DomainError(ErrorCode.VALIDATION, "mapping transfer is not an object")
-        return result
+        return payload
 
     return await asyncio.to_thread(read)
 
 
+async def transferred(reply: BackendTransferReply | TransferReceipt) -> GraphObservation:
+    return GraphObservation.model_validate_json(await _transfer_bytes(reply))
+
+
+async def transferred_graph(reply: BackendTransferReply | TransferReceipt) -> GraphCut:
+    return GraphCut.model_validate_json(await _transfer_bytes(reply))
+
+
+async def transferred_capture(reply: BackendTransferReply | TransferReceipt) -> GraphCapture:
+    return GraphCapture.model_validate_json(await _transfer_bytes(reply))
+
+
+async def transferred_raster(reply: BackendTransferReply | TransferReceipt) -> RasterCut:
+    return RasterCut.model_validate_json(await _transfer_bytes(reply))
+
+
 class NativeGraph:
-    def __init__(self, client: Any, map_ref: MapRef) -> None:
+    def __init__(self, client: "LocalTransport", map_ref: MapRef) -> None:
         self.client, self._ref = client, map_ref
         self.boot = ""
         self.sequence = 0
         self._io: asyncio.Task[None] | None = None
-
-    async def request(self, kind: str, **fields: Any) -> dict[str, Any]:
-        result = await self.client.request("map.backend." + kind, **fields)
-        if result.get("ok") is not True:
-            try:
-                code = ErrorCode(result.get("error", "unavailable"))
-            except ValueError:
-                code = ErrorCode.UNAVAILABLE
-            raise DomainError(code, "mapping backend rejected request")
-        return cast(dict[str, Any], result)
 
     def map_ref(self) -> MapRef:
         return self._ref
@@ -106,17 +134,19 @@ class NativeGraph:
     async def capture_consistent(
         self, directory: Path, snapshot: Callable[[], SlamSnapshot]
     ) -> SlamSnapshot:
-        receipt = await transferred(await self.request("capture", boot_id=self.boot))
+        receipt = await transferred_capture(
+            await exchange_backend(self.client, BackendCaptureRequest(v=1, boot_id=self.boot))
+        )
         captured = snapshot()
         if (
-            receipt["boot_id"] != self.boot
-            or receipt["sequence"] != self.sequence
+            receipt.boot_id != self.boot
+            or receipt.sequence != self.sequence
             or not _same_anchors(receipt, captured)
             or (
                 captured.fixed is not None
                 and (
-                    captured.fixed.watermark.backend_boot != receipt["boot_id"]
-                    or captured.fixed.watermark.graph_sequence != receipt["sequence"]
+                    captured.fixed.watermark.backend_boot != receipt.boot_id
+                    or captured.fixed.watermark.graph_sequence != receipt.sequence
                 )
             )
         ):
@@ -126,7 +156,7 @@ class NativeGraph:
 
         def materialize() -> None:
             directory.mkdir(parents=True, exist_ok=True)
-            prefix = Path(receipt["prefix"])
+            prefix = Path(receipt.prefix)
             files = []
             for suffix in (".posegraph", ".data"):
                 source = Path(str(prefix) + suffix)
@@ -139,9 +169,11 @@ class NativeGraph:
                 destination = directory / ("graph" + suffix)
                 shutil.copyfile(source, destination)
                 files.append(hashlib.sha256(destination.read_bytes()).digest())
-            if hashlib.sha256(b"".join(files)).hexdigest() != receipt["pair_digest"]:
+            if hashlib.sha256(b"".join(files)).hexdigest() != receipt.pair_digest:
                 raise DomainError(ErrorCode.CONFLICT, "native graph digest changed")
-            (directory / "native-proof.json").write_text(json.dumps(receipt, allow_nan=False))
+            (directory / "native-proof.json").write_text(
+                json.dumps(receipt.model_dump(mode="json"), allow_nan=False)
+            )
             # A native capture slot is consumed only after copying and verifying both files.
             for suffix in (".posegraph", ".data"):
                 Path(str(prefix) + suffix).unlink()
@@ -156,7 +188,7 @@ class NativeGraph:
 
     async def verify_consistent(self, directory: Path, snapshot: SlamSnapshot) -> bool:
         def verify() -> bool:
-            proof = json.loads((directory / "native-proof.json").read_text())
+            proof = GraphCapture.model_validate_json((directory / "native-proof.json").read_bytes())
             digests = [
                 hashlib.sha256((directory / ("graph" + suffix)).read_bytes()).digest()
                 for suffix in (".posegraph", ".data")
@@ -166,11 +198,11 @@ class NativeGraph:
                 and (
                     snapshot.fixed is None
                     or (
-                        snapshot.fixed.watermark.backend_boot == proof["boot_id"]
-                        and snapshot.fixed.watermark.graph_sequence == proof["sequence"]
+                        snapshot.fixed.watermark.backend_boot == proof.boot_id
+                        and snapshot.fixed.watermark.graph_sequence == proof.sequence
                     )
                 )
-                and hashlib.sha256(b"".join(digests)).hexdigest() == proof["pair_digest"]
+                and hashlib.sha256(b"".join(digests)).hexdigest() == proof.pair_digest
             )
 
         return await asyncio.to_thread(verify)
@@ -186,23 +218,51 @@ class NativeGraph:
         raise DomainError(ErrorCode.UNAVAILABLE, "graph loads require a serial map switch")
 
     async def reset(self) -> None:
-        await self.request("stop")
+        await exchange_backend(self.client, BackendStopRequest(v=1))
 
 
-def _same_anchors(receipt: dict[str, Any], snapshot: SlamSnapshot) -> bool:
-    actual = {str(row["id"]): Pose2D(row["x"], row["y"], row["yaw"]) for row in receipt["anchors"]}
+def _same_anchors(receipt: GraphCut, snapshot: SlamSnapshot) -> bool:
+    actual = {str(row.id): Pose2D(row.x, row.y, row.yaw) for row in receipt.anchors}
     return actual == {anchor.anchor_id: anchor.pose for anchor in snapshot.anchors}
 
 
-class NativeMappingBackend:
+class HomeCoordinator(Protocol):
+    def transaction(self) -> AbstractAsyncContextManager[None]: ...
+    async def restore(self, snapshot: SlamSnapshot | FixedSnapshot, home_id: str) -> None: ...
+    async def edit(
+        self,
+        map_ref: MapRef,
+        home_id: str,
+        active: ActiveMap,
+        source: object,
+        poses: dict[str, Pose2D],
+        pose: Pose2D,
+        expected_revision: int,
+    ) -> None: ...
+    async def __call__(
+        self,
+        map_ref: MapRef,
+        home_id: str,
+        active: ActiveMap,
+        source: object,
+        poses: dict[str, Pose2D],
+        *,
+        before: bool,
+    ) -> None: ...
+
+
+HomeT = TypeVar("HomeT", bound=HomeCoordinator)
+
+
+class NativeMappingBackend(Generic[HomeT]):
     def __init__(
         self,
-        client: Any,
+        client: "LocalTransport",
         catalog: MapCatalog,
         root: Path,
         *,
         robot_id: str,
-        home: Any,
+        home: HomeT,
         home_id: str,
         max_delay_s: float = 10,
     ) -> None:
@@ -215,8 +275,12 @@ class NativeMappingBackend:
         self.clock_ns = time.monotonic_ns
 
     async def stopped(self) -> bool:
-        result = await self.client.request("map.backend.status")
-        self.idle = result.get("ok") is True and result.get("stopped") is True
+        try:
+            result = await exchange_backend(self.client, BackendStatusRequest(v=1))
+        except DomainError:
+            self.idle = False
+            return False
+        self.idle = result.stopped
         return self.idle
 
     async def delete(self, entry: CatalogEntry) -> None:
@@ -234,7 +298,7 @@ class NativeMappingBackend:
 
     async def open(
         self, entry: CatalogEntry, *, restore: bool, seed: Pose2D | None = None
-    ) -> "NativeSession":
+    ) -> "NativeSession[HomeT]":
         session = NativeSession(self, entry)
         try:
             await session.open(restore=restore, seed=seed)
@@ -244,8 +308,8 @@ class NativeMappingBackend:
             raise
 
 
-class NativeSession:
-    def __init__(self, backend: NativeMappingBackend, entry: CatalogEntry) -> None:
+class NativeSession(Generic[HomeT]):
+    def __init__(self, backend: NativeMappingBackend[HomeT], entry: CatalogEntry) -> None:
         self.backend, self.entry = backend, entry
         self.localized = False
         self.graph = NativeGraph(backend.client, entry.map_ref)
@@ -285,42 +349,46 @@ class NativeSession:
         )
         self._fixed_retired = False
         self._scan_revision = 0
-        self._last_scan_capture = None
-        self._scan_path = None
+        self._last_scan_capture: SampleTime | None = None
+        self._scan_path: Path | None = None
         self._scan_nonce = self._host_boot_id = ""
         self._odom_frame = self._lidar_frame = ""
-        self._graph_cut = None
+        self._graph_cut: GraphObservation | None = None
+        self._graph_generation: str | None = None
         self._fixed_bound = False
-        self._installed_watermark = None
+        self._installed_watermark: FixedWatermark | None = None
         self._capturing = False
         self._notified_sequence = 0
 
     async def open(self, *, restore: bool, seed: Pose2D | None = None) -> None:
-        fields: dict[str, Any] = {
-            "capture_root": str(self.backend.root / "live" / uuid.uuid4().hex)
-        }
-        self._capture_root = Path(fields["capture_root"])
+        self._capture_root = self.backend.root / "live" / uuid.uuid4().hex
         if restore:
             async with self.repository.open(self.entry) as loaded:
                 proof = await asyncio.to_thread(
-                    lambda: json.loads((loaded.graph_directory / "native-proof.json").read_text())
+                    lambda: GraphCapture.model_validate_json(
+                        (loaded.graph_directory / "native-proof.json").read_bytes()
+                    )
                 )
                 waypoint = next(
                     item.waypoint
                     for item in loaded.snapshot.waypoint_bindings
                     if item.waypoint.waypoint_id == loaded.home_id
                 )
-                fields.update(
-                    prefix=str(loaded.graph_directory / "graph"),
-                    pair_digest=proof["pair_digest"],
-                    seed=[waypoint.pose.x, waypoint.pose.y, waypoint.pose.yaw]
-                    if seed is None
-                    else [seed.x, seed.y, seed.yaw],
+                reply = await exchange_backend(
+                    self.graph.client,
+                    BackendStartRequest(
+                        v=1,
+                        capture_root=str(self._capture_root),
+                        prefix=str(loaded.graph_directory / "graph"),
+                        pair_digest=proof.pair_digest,
+                        seed=[waypoint.pose.x, waypoint.pose.y, waypoint.pose.yaw]
+                        if seed is None
+                        else [seed.x, seed.y, seed.yaw],
+                    ),
                 )
-                reply = await self.graph.request("start", **fields)
-                self.graph.boot = reply["boot_id"]
+                self.graph.boot = reply.boot_id
                 self._configure_scan_channel(reply)
-                initial = await transferred(reply["loaded"])
+                initial = await transferred_graph(reply.loaded)
                 if not _same_anchors(initial, loaded.snapshot):
                     raise DomainError(
                         ErrorCode.CONFLICT, "loaded native graph differs from checkpoint"
@@ -344,11 +412,15 @@ class NativeSession:
                 }
                 await self.backend.home.restore(loaded.snapshot, loaded.home_id)
         else:
-            reply = await self.graph.request("start", **fields)
-            self.graph.boot = reply["boot_id"]
+            reply = await exchange_backend(
+                self.graph.client, BackendStartRequest(v=1, capture_root=str(self._capture_root))
+            )
+            self.graph.boot = reply.boot_id
             self._configure_scan_channel(reply)
             self._restore_snapshot = None
-        await self.graph.request("gate", boot_id=self.graph.boot, accepting=True)
+        await exchange_backend(
+            self.graph.client, BackendGateRequest(v=1, boot_id=self.graph.boot, accepting=True)
+        )
         # A start acknowledgement is insufficient; require a bounded first commit.
         deadline = asyncio.get_running_loop().time() + 15
         while self.graph.sequence == 0:
@@ -356,7 +428,10 @@ class NativeSession:
                 await self.ingest(None)
             except DomainError as exc:
                 if restore and exc.code is ErrorCode.LOCALIZATION_UNAVAILABLE:
-                    await self.graph.request("gate", boot_id=self.graph.boot, accepting=False)
+                    await exchange_backend(
+                        self.graph.client,
+                        BackendGateRequest(v=1, boot_id=self.graph.boot, accepting=False),
+                    )
                     self._paused = True
                     return
                 raise
@@ -369,6 +444,7 @@ class NativeSession:
             await self._save(0)
         else:
             async with self.backend.home.transaction():
+                assert self.active is not None
                 await self.backend.home(
                     self.entry.map_ref,
                     self.home_id,
@@ -389,16 +465,19 @@ class NativeSession:
             and selection.map_ref == self.entry.map_ref
             and selection.token
         ):
-            await self.graph.request(
-                "reference",
-                boot_id=self.graph.boot,
-                active=True,
-                navigation_selected=True,
-                map_id=self.entry.map_ref.map_id,
-                reference_revision=self.entry.map_ref.reference_revision,
-                generation=self.active.map_generation,
-                selection_token=selection.token,
-                selection_generation=selection.generation,
+            await exchange_backend(
+                self.graph.client,
+                BackendReferenceRequest(
+                    v=1,
+                    boot_id=self.graph.boot,
+                    active=True,
+                    navigation_selected=True,
+                    map_id=self.entry.map_ref.map_id,
+                    reference_revision=self.entry.map_ref.reference_revision,
+                    generation=self.active.map_generation,
+                    selection_token=selection.token,
+                    selection_generation=selection.generation,
+                ),
             )
         self._task = asyncio.create_task(self._worker.run())
         if self.active.change_sequence > self._durable_sequence:
@@ -412,23 +491,23 @@ class NativeSession:
             return self._navigation_grid
         return self.active.grid()
 
-    def _configure_scan_channel(self, reply: dict[str, Any]) -> None:
-        if reply.get("qualified_scan_schema") != 1:
+    def _configure_scan_channel(self, reply: ScanChannelInfo) -> None:
+        if reply.qualified_scan_schema != 1:
             raise DomainError(
                 ErrorCode.UNAVAILABLE, "qualified scan owner requires a coordinated rebuild"
             )
-        odom_frame, lidar_frame = reply.get("odom_frame"), reply.get("lidar_frame")
+        odom_frame, lidar_frame = reply.odom_frame, reply.lidar_frame
         if (
             not isinstance(odom_frame, str)
             or not odom_frame
             or not isinstance(lidar_frame, str)
             or not lidar_frame
-            or reply.get("map_frame") != "map"
+            or reply.map_frame != "map"
         ):
             raise DomainError(ErrorCode.CONFLICT, "SLAM startup frame identity unavailable")
         self._odom_frame, self._lidar_frame = odom_frame, lidar_frame
-        self._scan_path = Path(reply["qualified_scan_path"])
-        self._scan_nonce, self._host_boot_id = reply["qualified_scan_nonce"], reply["host_boot_id"]
+        self._scan_path = Path(reply.qualified_scan_path)
+        self._scan_nonce, self._host_boot_id = reply.qualified_scan_nonce, reply.host_boot_id
 
     def _retire_fixed(self) -> None:
         self._fixed_retired = True
@@ -443,15 +522,18 @@ class NativeSession:
                 if exc.code is not ErrorCode.CONFLICT:
                     raise
 
-    async def ingest(self, observation: Any) -> None:
+    async def ingest(self, observation: object) -> None:
         async with self._lock:
             if self._capturing or self._fixed_retired:
                 return
             try:
-                reply = await self.graph.request(
-                    "next", boot_id=self.graph.boot, sequence=self.graph.sequence + 1
+                reply = await exchange_backend(
+                    self.graph.client,
+                    BackendNextRequest(
+                        v=1, boot_id=self.graph.boot, sequence=self.graph.sequence + 1
+                    ),
                 )
-                if not reply.get("pending"):
+                if not isinstance(reply, BackendPendingReply):
                     await self._apply_cut(await transferred(reply))
                 await self._consume_latest_scan()
                 await self._refresh_navigation()
@@ -483,6 +565,8 @@ class NativeSession:
         if not result.changed:
             return
         row = result.envelope
+        if row is None:
+            raise ValueError("changed scan slot has no envelope")
         self._scan_revision = row.revision
         if row.status == "retired":
             self._retire_fixed()
@@ -509,6 +593,8 @@ class NativeSession:
             return
         if basis is None:
             return
+        if row.scan is None or row.key is None:
+            raise ValueError("valid scan slot has no qualified scan/key")
         cut = self.active.fixed_snapshot(self.source)
         verified = VerifiedBasis(
             basis.anchor_id,
@@ -526,12 +612,14 @@ class NativeSession:
             self._evidence.reset()
             return
         graph = self._graph_cut
-        anchor = next((a for a in graph["anchors"] if str(a["id"]) == basis.anchor_id), None)
+        if graph is None:
+            raise DomainError(ErrorCode.CONFLICT, "verified graph cut unavailable")
+        anchor = next((a for a in graph.anchors if str(a.id) == basis.anchor_id), None)
         if (
             anchor is None
-            or basis.anchor_id != str(graph["keyframe_id"])
-            or basis.map_basis != Pose2D(anchor["x"], anchor["y"], anchor["yaw"])
-            or basis.odom_basis != Pose2D(*graph["odom"])
+            or basis.anchor_id != str(graph.keyframe_id)
+            or basis.map_basis != Pose2D(anchor.x, anchor.y, anchor.yaw)
+            or basis.odom_basis != Pose2D(*graph.odom)
             or row.acceptance_floor_steady_ns < self._reference_floor_ns
         ):
             raise DomainError(
@@ -563,16 +651,19 @@ class NativeSession:
         except DomainError as exc:
             if exc.code is ErrorCode.VALIDATION and "fixed_capacity" in str(exc):
                 self._evidence.reason = "coverage_limit"
-                await self.graph.request(
-                    "reference",
-                    boot_id=self.graph.boot,
-                    active=True,
-                    sequence=self.graph.sequence,
-                    map_id=self.entry.map_ref.map_id,
-                    reference_revision=self.entry.map_ref.reference_revision,
-                    generation=self.active.map_generation,
-                    acceptance_floor_steady_ns=self._reference_floor_ns,
-                    coverage_reason="coverage_limit",
+                await exchange_backend(
+                    self.graph.client,
+                    BackendReferenceRequest(
+                        v=1,
+                        boot_id=self.graph.boot,
+                        active=True,
+                        sequence=self.graph.sequence,
+                        map_id=self.entry.map_ref.map_id,
+                        reference_revision=self.entry.map_ref.reference_revision,
+                        generation=self.active.map_generation,
+                        acceptance_floor_steady_ns=self._reference_floor_ns,
+                        coverage_reason="coverage_limit",
+                    ),
                 )
                 return
             raise
@@ -594,24 +685,28 @@ class NativeSession:
         if cut.watermark == self._installed_watermark:
             return
         if self._navigation_generation != cut.watermark.reference_generation:
-            await self.graph.request(
-                "reference",
-                boot_id=self.graph.boot,
-                active=True,
-                sequence=self.graph.sequence,
-                map_id=self.entry.map_ref.map_id,
-                reference_revision=self.entry.map_ref.reference_revision,
-                generation=cut.watermark.reference_generation,
-                acceptance_floor_steady_ns=self._reference_floor_ns,
+            await exchange_backend(
+                self.graph.client,
+                BackendReferenceRequest(
+                    v=1,
+                    boot_id=self.graph.boot,
+                    active=True,
+                    sequence=self.graph.sequence,
+                    map_id=self.entry.map_ref.map_id,
+                    reference_revision=self.entry.map_ref.reference_revision,
+                    generation=cut.watermark.reference_generation,
+                    acceptance_floor_steady_ns=self._reference_floor_ns,
+                ),
             )
-        path = (
-            self._capture_root / "fixed.json"
-            if self._capture_root
-            else self._scan_path.parent / "fixed.json"
-        )
+        if self._capture_root is not None:
+            path = self._capture_root / "fixed.json"
+        elif self._scan_path is not None:
+            path = self._scan_path.parent / "fixed.json"
+        else:
+            raise DomainError(ErrorCode.CONFLICT, "scan channel unavailable")
         payload = encode_fixed_snapshot(cut, transfer=True)
 
-        def write():
+        def write() -> None:
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as stream:
@@ -620,22 +715,25 @@ class NativeSession:
 
         await asyncio.to_thread(write)
         try:
-            ack = await self.graph.request(
-                "install_fixed",
-                boot_id=self.graph.boot,
-                path=str(path),
-                sha256=hashlib.sha256(payload).hexdigest(),
-                acceptance_floor_steady_ns=self._reference_floor_ns,
-                map_id=self.entry.map_ref.map_id,
-                reference_revision=self.entry.map_ref.reference_revision,
-                generation=self.active.map_generation,
-                coverage_reason="coverage_limit"
-                if self._evidence.reason == "coverage_limit"
-                else None,
+            ack = await exchange_backend(
+                self.graph.client,
+                BackendInstallRequest(
+                    v=1,
+                    boot_id=self.graph.boot,
+                    path=str(path),
+                    sha256=hashlib.sha256(payload).hexdigest(),
+                    acceptance_floor_steady_ns=self._reference_floor_ns,
+                    map_id=self.entry.map_ref.map_id,
+                    reference_revision=self.entry.map_ref.reference_revision,
+                    generation=self.active.map_generation,
+                    coverage_reason="coverage_limit"
+                    if self._evidence.reason == "coverage_limit"
+                    else None,
+                ),
             )
             if (
-                ack.get("watermark") != _watermark_payload(cut.watermark)
-                or ack.get("grid_id") != cut.grid.grid_id
+                ack.watermark != cut.watermark
+                or ack.grid_id != cut.grid.grid_id
                 or self._fixed_retired
             ):
                 raise DomainError(ErrorCode.CONFLICT, "bridge fixed ACK changed cut")
@@ -648,7 +746,10 @@ class NativeSession:
 
     async def _publish_reference(self) -> None:
         if self._fixed_retired:
-            await self.graph.request("reference", boot_id=self.graph.boot, active=False)
+            await exchange_backend(
+                self.graph.client,
+                BackendReferenceRequest(v=1, boot_id=self.graph.boot, active=False),
+            )
             return
         await self._refresh_navigation()
 
@@ -667,7 +768,7 @@ class NativeSession:
             )
         await self._save(0)
 
-    async def _apply_cut(self, cut: dict[str, Any]) -> None:
+    async def _apply_cut(self, cut: GraphObservation) -> None:
         if (
             self.active is None
             and self._restore_snapshot is not None
@@ -675,24 +776,27 @@ class NativeSession:
         ):
             # Exactly one legacy cut may consume the diagnostic native raster.
             prior = self._restore_snapshot
-            reply = await self.graph.request(
-                "grid", boot_id=self.graph.boot, sequence=cut["sequence"], purpose="migrate_legacy"
+            reply = await exchange_backend(
+                self.graph.client,
+                BackendGridRequest(
+                    v=1, boot_id=self.graph.boot, sequence=cut.sequence, purpose="migrate_legacy"
+                ),
             )
             native = None
-            if not reply.get("pending"):
+            if not isinstance(reply, BackendPendingReply):
                 import base64
 
-                raster = await transferred(reply)
-                if raster["boot_id"] != self.graph.boot or raster["sequence"] != cut["sequence"]:
+                raster = await transferred_raster(reply)
+                if raster.boot_id != self.graph.boot or raster.sequence != cut.sequence:
                     raise DomainError(ErrorCode.CONFLICT, "legacy raster belongs to another cut")
                 native = WorkspaceGrid(
                     prior.map_ref,
-                    raster["grid_id"],
-                    raster["width"],
-                    raster["height"],
-                    raster["resolution"],
-                    Pose2D(*raster["origin"]),
-                    base64.b64decode(raster["cells_b64"], validate=True),
+                    raster.grid_id,
+                    raster.width,
+                    raster.height,
+                    raster.resolution,
+                    Pose2D(*raster.origin),
+                    base64.b64decode(raster.cells_b64, validate=True),
                 )
             fixed = migrate_legacy(
                 prior,
@@ -711,30 +815,28 @@ class NativeSession:
             )
         self._apply(cut)
 
-    def _apply(self, cut: dict[str, Any]) -> None:
+    def _apply(self, cut: GraphObservation) -> None:
         if (
-            cut["boot_id"] != self.graph.boot
-            or cut["sequence"] != self.graph.sequence + 1
+            cut.boot_id != self.graph.boot
+            or cut.sequence != self.graph.sequence + 1
             or not self._odom_frame
-            or cut["odom_frame"] != self._odom_frame
-            or cut["map_frame"] != "map"
+            or cut.odom_frame != self._odom_frame
+            or cut.map_frame != "map"
         ):
             raise DomainError(ErrorCode.CONFLICT, "SLAM observation identity changed")
-        frames = {str(row["id"]): Pose2D(row["x"], row["y"], row["yaw"]) for row in cut["anchors"]}
-        anchor_id = str(cut["keyframe_id"])
+        frames = {str(row.id): Pose2D(row.x, row.y, row.yaw) for row in cut.anchors}
+        anchor_id = str(cut.keyframe_id)
         anchor_pose = frames[anchor_id]
-        sensor = Pose2D(*cut["sensor"])
-        raw_capture = cut["capture"]
-        capture = RawCaptureHeader(**{**raw_capture, "time": SampleTime(**raw_capture["time"])})
+        sensor = Pose2D(*cut.sensor)
+        capture = cut.capture
         if capture.frame_id != self._lidar_frame:
             raise DomainError(ErrorCode.CONFLICT, "SLAM capture frame identity changed")
         identity = SourceIdentity.from_key(ScanKey.of(self.graph.boot, capture))
-        if (
-            self._fixed_bound
-            and identity != self.active.fixed_snapshot(self.source).watermark.source
-        ):
-            self._retire_fixed()
-            raise DomainError(ErrorCode.CONFLICT, "graph source changed within fixed session")
+        if self._fixed_bound:
+            assert self.active is not None
+            if identity != self.active.fixed_snapshot(self.source).watermark.source:
+                self._retire_fixed()
+                raise DomainError(ErrorCode.CONFLICT, "graph source changed within fixed session")
         if self.active is None:
             if self._restore_snapshot is None:
                 self.active = ActiveMap(self.entry.map_ref, self._odom_frame, 0.05)
@@ -776,7 +878,7 @@ class NativeSession:
             tuple(AnchorPose(k, v, True) for k, v in frames.items()),
             GridExtent(width, height, x0 * 0.05, y0 * 0.05),
         )
-        self.active.commit(self.source, cut["sequence"], anchor_id, anchors, ())
+        self.active.commit(self.source, cut.sequence, anchor_id, anchors, ())
         if self.graph.sequence == 0 and self._restore_snapshot is None:
             self.active.update_waypoints(
                 self.source,
@@ -800,16 +902,15 @@ class NativeSession:
                 profiles=self._evidence.profiles(),
             )
             self._fixed_bound = True
-        elif self._graph_cut is not None and self.active.map_generation != self._graph_cut.get(
-            "generation"
-        ):
+        elif self._graph_cut is not None and self.active.map_generation != self._graph_generation:
             self._reference_floor_ns = self.backend.clock_ns()
             self._evidence.reset()
-        self._graph_cut = {**cut, "generation": self.active.map_generation}
-        self.graph.sequence = cut["sequence"]
+        self._graph_cut = cut
+        self._graph_generation = self.active.map_generation
+        self.graph.sequence = cut.sequence
         self.localized = True
 
-    def _matches(self, cut: dict[str, Any], sensor: Pose2D) -> bool:
+    def _matches(self, cut: GraphObservation, sensor: Pose2D) -> bool:
         # Confirmation uses saved stable geometry, not the new scan inserted into SLAM itself.
         assert self._restore_snapshot is not None
         saved = self._restore_snapshot
@@ -830,10 +931,10 @@ class NativeSession:
         else:
             cells = {item.cell for item in saved.occupancy.cells}
         total = matched = 0
-        for i, distance in enumerate(cut["ranges"]):
-            if distance is None or not cut["range_min"] <= distance <= cut["range_max"]:
+        for i, distance in enumerate(cut.ranges):
+            if distance is None or not cut.range_min <= distance <= cut.range_max:
                 continue
-            heading = sensor.yaw + cut["angle_min"] + i * cut["angle_increment"]
+            heading = sensor.yaw + cut.angle_min + i * cut.angle_increment
             x = math.floor((sensor.x + distance * math.cos(heading)) / 0.05)
             y = math.floor((sensor.y + distance * math.sin(heading)) / 0.05)
             total += 1
@@ -846,14 +947,18 @@ class NativeSession:
                 assert self.active is not None
                 self._capturing = True
                 try:
-                    barrier = await self.graph.request(
-                        "gate", boot_id=self.graph.boot, accepting=False
+                    barrier = await exchange_backend(
+                        self.graph.client,
+                        BackendGateRequest(v=1, boot_id=self.graph.boot, accepting=False),
                     )
-                    while self.graph.sequence < barrier["sequence"]:
-                        reply = await self.graph.request(
-                            "next", boot_id=self.graph.boot, sequence=self.graph.sequence + 1
+                    while self.graph.sequence < barrier.sequence:
+                        reply = await exchange_backend(
+                            self.graph.client,
+                            BackendNextRequest(
+                                v=1, boot_id=self.graph.boot, sequence=self.graph.sequence + 1
+                            ),
                         )
-                        if reply.get("pending"):
+                        if isinstance(reply, BackendPendingReply):
                             raise DomainError(
                                 ErrorCode.CONFLICT, "capture drain lost a graph commit"
                             )
@@ -907,8 +1012,9 @@ class NativeSession:
                         self._retire_fixed()
                     elif not self._paused:
                         try:
-                            await self.graph.request(
-                                "gate", boot_id=self.graph.boot, accepting=True
+                            await exchange_backend(
+                                self.graph.client,
+                                BackendGateRequest(v=1, boot_id=self.graph.boot, accepting=True),
                             )
                         except BaseException:
                             self._paused = True
@@ -937,8 +1043,12 @@ class NativeSession:
             return
         self._paused = True
         self._activated = False
-        await self.graph.request("reference", boot_id=self.graph.boot, active=False)
-        await self.graph.request("gate", boot_id=self.graph.boot, accepting=False)
+        await exchange_backend(
+            self.graph.client, BackendReferenceRequest(v=1, boot_id=self.graph.boot, active=False)
+        )
+        await exchange_backend(
+            self.graph.client, BackendGateRequest(v=1, boot_id=self.graph.boot, accepting=False)
+        )
         if self._task is not None:
             await self._worker.flush()
         # A graph cut accepted since the last checkpoint must also be drained and saved.
@@ -946,7 +1056,7 @@ class NativeSession:
 
     async def abort(self) -> None:
         self._retire_fixed()
-        await self.graph.request("stop")
+        await exchange_backend(self.graph.client, BackendStopRequest(v=1))
         if self._capture_root is not None:
             await asyncio.to_thread(shutil.rmtree, self._capture_root, True)
 

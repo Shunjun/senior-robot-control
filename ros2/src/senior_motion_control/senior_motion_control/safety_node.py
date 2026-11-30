@@ -23,6 +23,7 @@ from rclpy.clock import ClockType
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
+from senior_contracts.json_types import JsonObject
 from senior_interfaces.msg import (
     BoundedDepthEvidence,
     FencedDepthEvidence,
@@ -45,6 +46,7 @@ from senior_sensor_ingress.ros_lifecycle import MotionExecutor, run
 
 from senior_motion_control.arbiter import FinalCommandFence
 from senior_motion_control.native import native_executable
+from senior_motion_control.report_projection import StatusReport
 from senior_motion_control.source_fences import ProducerTopology, SourceEpochFence
 from vehicle_core.ros_wiring import TOPICS, publisher
 from vehicle_core.sensor_policy import default_policy
@@ -729,14 +731,14 @@ class SafetyGate(Node):
         if steady - self._last_status < 0.5:
             return
         self._last_status = steady
-        values = {
+        values: JsonObject = {
             "buffered_scans": str(len(self._scans)),
             "motion_trace": json.dumps(self._output_transport.trace_status()),
             **{f"count.{key}": str(value) for key, value in self._status_counts.items()},
             # Temporary stage timings describe the last completed control callback.
             **{f"timing.{key}": str(value) for key, value in self._control_timing.items()},
         }
-        self._motion_core.report_status(dict(body=self._body, reason=reason, values=values))
+        self._motion_core.report_status(StatusReport(body=self._body, reason=reason, values=values))
 
     def _on_timer(self) -> None:
         started = False

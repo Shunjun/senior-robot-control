@@ -13,6 +13,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from urllib.parse import SplitResult, urlsplit
 
+from vehicle_core.operator_messages import OperatorMetadata
 from vehicle_manager.agent.pairing import read_credentials
 from vehicle_manager.platform_ports import OperatorPorts
 from vehicle_manager.profile import VehicleProfile, load_profile
@@ -310,19 +311,15 @@ def execute(
             validate_pair(profile, cloud_url, name, ports=ports)
             return 0
         if command == "log-route":
-            import json
-
             from vehicle_manager.simulation import _unit as simulation_unit
 
             print(
-                json.dumps(
-                    {
-                        "unit": simulation_unit(profile_path)
-                        if profile.kind == "simulation"
-                        else _unit(profile_path),
-                        "user": profile.kind == "simulation",
-                    }
-                )
+                OperatorMetadata(
+                    unit=simulation_unit(profile_path)
+                    if profile.kind == "simulation"
+                    else _unit(profile_path),
+                    user=profile.kind == "simulation",
+                ).model_dump_json()
             )
             return 0
         if command == "doctor":

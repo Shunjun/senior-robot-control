@@ -3,8 +3,10 @@
 import asyncio
 import time
 from collections.abc import Mapping
-from typing import Any, Literal, cast
+from typing import Literal
 
+from pydantic import TypeAdapter
+from senior_contracts.json_types import JsonValue
 from senior_contracts.wire import ModulePerformance, PerformancePayload
 
 from vehicle_manager.performance.proc import ProcSampler, _read
@@ -22,10 +24,10 @@ class PerformanceMonitor:
         self._known: set[str] = set()
         self._cached: PerformancePayload | None = None
 
-    def event(self, value: Mapping[str, Any]) -> None:
+    def event(self, value: Mapping[str, JsonValue]) -> None:
         """Only process owners register identities; executable names never grant ownership."""
         name = value.get("resource_module")
-        if name not in MODULES:
+        if not isinstance(name, str) or name not in MODULES:
             return
         pid, birth = value.get("pid"), value.get("process_start")
         if type(pid) is not int or type(birth) is not int or pid < 1 or birth < 0:
@@ -101,7 +103,9 @@ class PerformanceMonitor:
             modules=[
                 ModulePerformance(
                     # The sampler receives only this monitor's fixed MODULES registry.
-                    name=cast(Literal["video", "navigation", "mapping"], row.name),
+                    name=TypeAdapter(Literal["video", "navigation", "mapping"]).validate_python(
+                        row.name
+                    ),
                     status="unavailable" if row.name in unavailable else row.status,
                     cpu_percent=None if row.name in unavailable else row.cpu_percent,
                     rss_bytes=None if row.name in unavailable else row.rss_bytes,

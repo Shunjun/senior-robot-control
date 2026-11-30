@@ -2,11 +2,14 @@
 
 import math
 from dataclasses import asdict
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from senior_motion_control.motion_core_output import MotionCoreOutput
 
 from senior_perception.vision.raw_capture import capture_from_message
 
-from vehicle_core.motion_state import MotionMode
-from vehicle_core.runtime_state import MotionRuntimeState
+from senior_motion_control.report_projection import StatusReport, reference_body, runtime_report
 from vehicle_core.sensor_policy import default_policy
 
 _OUTPUT_BUDGET_S = 0.25
@@ -15,7 +18,7 @@ _OUTPUT_BUDGET_S = 0.25
 class CoreDiagnostics:
     """Owns diagnostics state; context supplies runtime ports."""
 
-    def __init__(self, context):
+    def __init__(self, context: "MotionCoreOutput") -> None:
         self.context = context
 
     def _trace_mark(self, stage):
@@ -167,81 +170,50 @@ class CoreDiagnostics:
             trace._trace_marks.clear()
             trace._trace_gc.clear()
 
-    def _publish_runtime(self, now, reason):
+    def _publish_runtime(self, now: float, reason: str) -> None:
         state = self.context.arbitration.machine.state
         independent = self.context.sensors.independent
         packet = getattr(self.context.sensors, "input_reference", None)
         reference = None if packet is None else packet[0]
-        average = None if reference is None else reference.get("average")
-        body = None
-        if (
-            independent is not None
-            and average
-            and all(value is not None and math.isfinite(value) for value in average.values())
-        ):
-            body = {
-                "average": reference["average"],
-                "source": reference["mode"],
-                "computed_steady": independent.stamp_steady,
-                "valid_until_steady": independent.deadline_steady,
-            }
-        actions = list(state.allowed_actions)
-        if (
-            state.task_id == self.context.boot
-            and state.mode not in {MotionMode.ESTOP, MotionMode.EXECUTION_FAULT}
-            and "acquire" not in actions
-        ):
-            actions.append("acquire")
-        runtime = MotionRuntimeState.model_validate(
-            {
-                "schema": 1,
-                "robot_id": str(self.context.node.get_parameter("robot_id").value),
-                "boot_id": self.context.boot,
-                "sequence": self.context.sequence,
-                "sampled_steady": now,
-                "mode": state.mode.value,
-                "reason": reason,
-                "stationary": bool(self.context.sensors.stationary(now)),
-                "healthy": bool(
-                    self.context.sensors.latest is not None and self.context.sensors.latest.healthy
-                ),
-                "evidence_stamp_steady": None,
-                "evidence_deadline_steady": None,
-                "estop_revision": state.estop_revision,
-                "fault_revision": state.fault_revision,
-                "confirmed_estop_status": "software_latched"
-                if state.mode is MotionMode.ESTOP
-                else "clear",
-                "allowed_actions": actions,
-                "task_id": state.task_id,
-                "output_generation": self.context.arbitration.output_generation,
-                "body_reference": body,
-                "wheel_linear_mps": self.context.sensors.wheel_linear(now),
-            }
+        body = (
+            None
+            if independent is None
+            else reference_body(
+                reference,
+                computed_steady=independent.stamp_steady,
+                valid_until_steady=independent.deadline_steady,
+            )
         )
-        msg = self._runtime_type()
-        msg.data = runtime.model_dump_json()
-        self._runtime.publish(msg)
+        runtime = runtime_report(
+            robot_id=str(self.context.node.get_parameter("robot_id").value),
+            boot_id=self.context.boot,
+            sequence=self.context.sequence,
+            now=now,
+            state=state,
+            reason=reason,
+            stationary=bool(self.context.sensors.stationary(now)),
+            healthy=bool(
+                self.context.sensors.latest is not None and self.context.sensors.latest.healthy
+            ),
+            output_generation=self.context.arbitration.output_generation,
+            body=body,
+            wheel_linear_mps=self.context.sensors.wheel_linear(now),
+        )
+        self._runtime.publish(runtime)
 
-    def report_status(self, value):
+    def report_status(self, value: StatusReport) -> None:
         if self.context.learning.failure_report is not None:
-            value = {
-                **value,
-                "values": {
-                    **value["values"],
-                    "learning_failure": self.context.learning.failure_report,
-                },
-            }
+            value = StatusReport(body=value.body, reason=value.reason, values=dict(value.values))
+            value.values["learning_failure"] = self.context.learning.failure_report
         self._runtime.status(value)
 
-    def initialize(self):
-        from std_msgs.msg import String
-
+    def initialize(self) -> None:
         from senior_motion_control.diagnostic_pump import DiagnosticPump
         from senior_motion_control.runtime_reports import RuntimeReports
 
-        self._runtime = RuntimeReports(self.context.node)
+        self._runtime: RuntimeReports = RuntimeReports(self.context.node)
         self.context._resources.callback(self._runtime.close)
-        self._diagnostic_pump = DiagnosticPump(self.context.diagnostics)
+        diagnostics = self.context.diagnostics
+        assert diagnostics is not None  # MotionCoreOutput configures it before initialize.
+        self._diagnostic_pump = DiagnosticPump(diagnostics)
         self.context._resources.callback(self._diagnostic_pump.close)
-        self._runtime_type = String

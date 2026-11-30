@@ -12,6 +12,7 @@ from senior_perception.collision import CollisionPrediction
 from senior_perception.learning_runtime import LearningControlInput, LearningPorts, LearningRuntime
 from senior_perception.scan_access import SensorAccess
 
+from senior_motion_control.report_projection import StatusReport
 from senior_motion_control.vehicle_arbitration import ArbitrationPorts, CommandArbitration
 from senior_motion_control.vehicle_capabilities import VehicleCapabilities
 from senior_motion_control.vehicle_diagnostics import CoreDiagnostics
@@ -324,13 +325,13 @@ class MotionCoreOutput:
             self._trace_tick(now, bounds, candidate, output, reason, facts)
         self.diagnostics.duration("control_compute", time.monotonic() - now)
 
-    def _publish_runtime(self, *args, **kwargs):
+    def _publish_runtime(self, now: float, reason: str) -> None:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.diagnostics_owner._publish_runtime(*args, **kwargs)
+        self.diagnostics_owner._publish_runtime(now, reason)
 
-    def report_status(self, *args, **kwargs):
+    def report_status(self, value: StatusReport) -> None:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.diagnostics_owner.report_status(*args, **kwargs)
+        self.diagnostics_owner.report_status(value)
 
     def close(self) -> None:
         self._closed = True

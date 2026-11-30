@@ -7,7 +7,7 @@ import re
 import threading
 import traceback
 from collections import deque
-from typing import Any, TextIO
+from typing import Literal, TextIO, TypedDict
 
 _EVENTS = frozenset(
     {
@@ -64,14 +64,45 @@ _REVOCATION_REASONS = frozenset(
 )
 
 
-def _exception_details(error: BaseException) -> list[dict[str, Any]]:
+class LogLocation(TypedDict):
+    file: str
+    function: str
+    line: int
+
+
+class ExceptionRequired(TypedDict):
+    type: str
+    frames: list[LogLocation]
+
+
+class ExceptionDetail(ExceptionRequired, total=False):
+    errno: int
+    http_status: int
+
+
+class LogRequired(TypedDict):
+    level: str
+    event: str
+
+
+class DiagnosticLog(LogRequired, total=False):
+    logger: str
+    source: LogLocation
+    exceptions: list[ExceptionDetail]
+    reason: str
+    robot_id: str
+    request_id: str
+    operation_id: str
+    execution_id: str
+
+
+def _exception_details(error: BaseException) -> list[ExceptionDetail]:
     """Bounded exception chain with code locations, never messages or locals."""
-    details: list[dict[str, Any]] = []
+    details: list[ExceptionDetail] = []
     seen: set[int] = set()
     while id(error) not in seen and len(details) < 4:
         seen.add(id(error))
-        item: dict[str, Any] = {"type": type(error).__name__[:128]}
-        frames: deque[dict[str, Any]] = deque(maxlen=8)
+        frames: deque[LogLocation] = deque(maxlen=8)
         for frame, line in traceback.walk_tb(error.__traceback__):
             frames.append(
                 {
@@ -80,7 +111,7 @@ def _exception_details(error: BaseException) -> list[dict[str, Any]]:
                     "line": line,
                 }
             )
-        item["frames"] = list(frames)
+        item: ExceptionDetail = {"type": type(error).__name__[:128], "frames": list(frames)}
         if isinstance(error, OSError) and isinstance(error.errno, int):
             item["errno"] = error.errno
         status = getattr(getattr(error, "response", None), "status_code", None)
@@ -115,16 +146,18 @@ class JsonFormatter(logging.Formatter):
     """Emit approved events, identifiers and exception metadata without payloads."""
 
     def format(self, record: logging.LogRecord) -> str:
-        event = getattr(record, "event", None)
+        event: object = getattr(record, "event", None)
         diagnostic = (
             _DIAGNOSTICS.get(record.msg)
             if isinstance(record.msg, str)
             and record.name.startswith(tuple(name + "." for name in APPLICATION_LOG_NAMES))
             else None
         )
-        data: dict[str, Any] = {
+        data: DiagnosticLog = {
             "level": record.levelname,
-            "event": event if event in _EVENTS else diagnostic or "unstructured_log",
+            "event": event
+            if isinstance(event, str) and event in _EVENTS
+            else diagnostic or "unstructured_log",
         }
         if _IDENTIFIER.fullmatch(record.name):
             data["logger"] = record.name
@@ -140,7 +173,15 @@ class JsonFormatter(logging.Formatter):
             reason = record.args[0]
             if isinstance(reason, str) and reason in _REVOCATION_REASONS:
                 data["reason"] = reason
-        for key in ("robot_id", "request_id", "operation_id", "execution_id"):
+        identifier_fields: tuple[
+            Literal["robot_id", "request_id", "operation_id", "execution_id"], ...
+        ] = (
+            "robot_id",
+            "request_id",
+            "operation_id",
+            "execution_id",
+        )
+        for key in identifier_fields:
             value = getattr(record, key, None)
             if isinstance(value, str) and _IDENTIFIER.fullmatch(value):
                 data[key] = value

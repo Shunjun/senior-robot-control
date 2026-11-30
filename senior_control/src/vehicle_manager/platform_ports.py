@@ -10,11 +10,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from senior_contracts.json_types import JsonValue
+
+from vehicle_manager.agent.local_clients import LocalTransport
 from vehicle_manager.agent.pairing import Credentials
 from vehicle_manager.profile import VehicleProfile
 
 
 class Client(Protocol):
+    # //Compatible: simulation's unchanged external adapter still exposes its legacy codec.
     async def request(self, kind: str, **fields: Any) -> dict[str, Any]: ...
     async def close(self) -> None: ...
 
@@ -35,7 +39,19 @@ class Events(Protocol):
 
     def child_environment(self, environment: Mapping[str, str]) -> dict[str, str]: ...
     def agent_environment(self, environment: Mapping[str, str]) -> dict[str, str]: ...
-    def report(self, module: str, phase: str, detail: str = "", **facts: Any) -> None: ...
+    def report(
+        self,
+        module: str,
+        phase: str,
+        detail: str = "",
+        *,
+        pid: int | None = None,
+        returncode: int | None = None,
+        component: str | None = None,
+        resource_module: str | None = None,
+        process_start: int | None = None,
+        **facts: JsonValue,
+    ) -> None: ...
     def close_reader(self) -> None: ...
     def close(self) -> None: ...
 
@@ -70,7 +86,7 @@ class DeploymentPorts:
 
 @dataclass(frozen=True)
 class ServicePorts:
-    client: Callable[..., Client]
+    client: Callable[..., LocalTransport]
     server: Callable[..., Server]
     error: type[Exception]
     read_credentials: Callable[[Path], Credentials]

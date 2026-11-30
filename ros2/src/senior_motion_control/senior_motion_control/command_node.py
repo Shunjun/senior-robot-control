@@ -30,11 +30,24 @@ from vehicle_manager.settings.models import DrivingSettings
 from senior_motion_control.arbiter import Arbiter, CommandResult
 from senior_motion_control.contracts import ManualIntent
 from senior_motion_control.manual_authority import ManualAuthorityError, ManualAuthorityState
-from senior_motion_control.manual_control import ManualIngress, ManualTarget, MotionRuntimeReceiver
+from senior_motion_control.manual_control import (
+    LearningAdmission,
+    ManualIngress,
+    ManualTarget,
+    MotionRuntimeReceiver,
+)
 from vehicle_core.clock import Clock, SystemClock
+from vehicle_core.control_messages import (
+    LearningRequest,
+    ManualAuthority,
+    ManualIntentRequest,
+    ManualReply,
+    ManualRequest,
+)
 from vehicle_core.errors import ErrorCode
+from vehicle_core.ipc_models import IpcFailure
 from vehicle_core.ros_wiring import TOPICS, publisher
-from vehicle_core.runtime_state import MotionRuntimeState
+from vehicle_core.runtime_state import MotionRuntimeState, RuntimeObservation
 from vehicle_core.values import Velocity
 
 
@@ -845,7 +858,9 @@ class CommandNode(Node):
         self._retirement_core = None
         self._retirement_feedback_gid = None
 
-    def _on_output_incarnation_changed(self, previous, current) -> None:
+    def _on_output_incarnation_changed(
+        self, previous: MotionRuntimeState | None, current: MotionRuntimeState
+    ) -> None:
         """Retire old sources before echoing the verified output boot in a zero."""
         now = self._monotonic_clock.monotonic()
         self._output_handoff_boot = current.boot_id
@@ -935,39 +950,43 @@ class CommandNode(Node):
             # while the original latch/source handoff is still unconfirmed.
             self._motion_runtime.invalidate()
 
-    def runtime_observation(self) -> dict[str, Any]:
-        return self._motion_runtime.observation(self._monotonic_clock.monotonic()).model_dump()
+    def runtime_observation(self) -> RuntimeObservation:
+        return self._motion_runtime.observation(self._monotonic_clock.monotonic())
 
-    def motion_runtime(self) -> dict[str, Any] | None:
+    def motion_runtime(self) -> MotionRuntimeState | None:
         value = self._motion_runtime.current(self._monotonic_clock.monotonic())
-        return value.model_dump(by_alias=True) if value is not None else None
+        return value
 
-    def manual_view(self) -> dict[str, Any] | None:
+    def manual_view(self) -> ManualAuthority | None:
         receipt = self._manual_ingress.view(self._monotonic_clock.monotonic())
-        return (
-            {
-                "authority_id": receipt.authority_id,
-                "state": receipt.state.value,
-                "controller_generation": receipt.context.controller_generation,
-                "connection_epoch": receipt.context.agent_epoch,
-            }
-            if receipt is not None
-            else None
+        if receipt is None:
+            return None
+        return ManualAuthority(
+            authority_id=receipt.authority_id,
+            state="prepared"
+            if receipt.state is ManualAuthorityState.PREPARED
+            else "active"
+            if receipt.state is ManualAuthorityState.ACTIVE
+            else "closed",
+            controller_generation=receipt.context.controller_generation,
+            connection_epoch=receipt.context.agent_epoch,
         )
 
-    def manual_request(self, message: dict[str, Any]) -> dict[str, Any]:
+    def manual(
+        self, message: ManualRequest | ManualIntentRequest | LearningRequest
+    ) -> ManualReply | LearningAdmission | IpcFailure:
         from senior_contracts.wire import validate_envelope
 
         try:
             envelope = validate_envelope(
-                message["envelope"].encode(), str(self.get_parameter("robot_id").value)
+                message.envelope.encode(), str(self.get_parameter("robot_id").value)
             )
             now = self._monotonic_clock.monotonic()
             from senior_contracts.wire import LearningStartEnvelope, LearningStatusEnvelope
 
             if isinstance(envelope, (LearningStartEnvelope, LearningStatusEnvelope)):
                 if envelope.controller_generation is None:
-                    return {"ok": False, "accepted": False, "error": "conflict"}
+                    return IpcFailure(v=1, accepted=False, error="conflict")
                 runtime = self._motion_runtime.current(now)
                 manual = self._manual_ingress.view(now)
                 prepared = manual is not None and manual.state is ManualAuthorityState.PREPARED
@@ -1000,40 +1019,41 @@ class CommandNode(Node):
                         and no_holder
                         or prepared
                         and same_operator
+                        and manual is not None
                         and manual.authority_id == expected
                     )
-                    deadline = message.get("deadline_steady")
-                    if type(deadline) not in {int, float}:
-                        return {"ok": False, "accepted": False, "error": "timeout"}
+                    deadline = message.deadline_steady
+                    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+                        return IpcFailure(v=1, accepted=False, error="timeout")
                     can_start = can_start and now < deadline
                 else:
                     deadline = now
-                return {
-                    "ok": True,
-                    "owner_boot_id": self._owner_boot,
-                    "output_boot_id": None if runtime is None else runtime.boot_id,
-                    "generation": self._generation,
-                    "deadline_steady": deadline,
-                    "can_start": can_start,
-                }
+                return LearningAdmission(
+                    v=1,
+                    owner_boot_id=self._owner_boot,
+                    output_boot_id=None if runtime is None else runtime.boot_id,
+                    generation=self._generation,
+                    deadline_steady=deadline,
+                    can_start=can_start,
+                )
             if isinstance(envelope, RecoveryEnvelope):
                 key = "estop_reset" if envelope.type == "safety.estop.reset" else "fault_recover"
                 if (
                     getattr(self, "_pending_estop_request", None) is not None
                     or getattr(self, "_output_handoff_boot", None) is not None
                 ):
-                    return {"ok": False, "accepted": False, "error": "conflict"}
-                current = envelope.payload.revision
+                    return IpcFailure(v=1, accepted=False, error="conflict")
+                revision = envelope.payload.revision
                 self._manual_ingress.revoke(now)
                 self._close_manual("fault")
                 self._generation += 1
-                self._publish_barrier(envelope.request_id, reason=key, revision=current)
-                return {"ok": True, "accepted": True}
+                self._publish_barrier(envelope.request_id, reason=key, revision=revision)
+                return ManualReply(v=1, accepted=True)
             if not isinstance(envelope, (ManualIntentEnvelope, SimpleEnvelope)):
-                return {"ok": False, "error": "bad_request"}
+                return IpcFailure(v=1, error="bad_request")
             generation = envelope.controller_generation
             if generation is None:
-                return {"ok": False, "error": "bad_request"}
+                return IpcFailure(v=1, error="bad_request")
             previous_context = self._manual_ingress.context
             self._manual_ingress.bind(
                 envelope.connection_epoch, generation, envelope.session_id, now
@@ -1047,16 +1067,16 @@ class CommandNode(Node):
                     self._manual_ingress.retire(now)
                     self._close_manual("connection_retired")
                 elif not self._manual_ingress.release(identity, now):
-                    return {"ok": False, "accepted": False, "error": "conflict"}
+                    return IpcFailure(v=1, accepted=False, error="conflict")
                 else:
                     current = self._manual_ingress.view(now)
                     if current is not None and current.authority_id == identity:
                         self._close_manual("release")
-                return {"ok": True, "accepted": True}
+                return ManualReply(v=1, accepted=True)
             if getattr(self, "_pending_estop_request", None) is not None:
-                return {"ok": False, "error": "unavailable"}
+                return IpcFailure(v=1, error="unavailable")
             if self._navigation_source is not None or self._arbiter.task_navigation_active:
-                return {"ok": False, "accepted": False, "error": "conflict"}
+                return IpcFailure(v=1, accepted=False, error="conflict")
             if envelope.type == "control.acquire":
                 previous = self._manual_ingress.view(now)
                 receipt = self._manual_ingress.acquire(envelope.request_id, now)
@@ -1064,30 +1084,73 @@ class CommandNode(Node):
                     previous is None or previous.authority_id != receipt.authority_id
                 ):
                     self._close_manual("prepared")
-                return {
-                    "ok": True,
-                    "authority_id": receipt.authority_id,
-                    "state": receipt.state.value,
-                }
+                return ManualReply(
+                    v=1,
+                    authority_id=receipt.authority_id,
+                    state="prepared"
+                    if receipt.state is ManualAuthorityState.PREPARED
+                    else "active"
+                    if receipt.state is ManualAuthorityState.ACTIVE
+                    else "closed",
+                )
             if not isinstance(envelope, ManualIntentEnvelope):
-                return {"ok": False, "error": "bad_request"}
+                return IpcFailure(v=1, error="bad_request")
             view = self._manual_ingress.view(now)
             if view is None:
-                return {"ok": False, "accepted": False, "error": "safety_rejected"}
+                return IpcFailure(v=1, accepted=False, error="safety_rejected")
+            if (
+                isinstance(message, LearningRequest)
+                or message.driving is None
+                or message.received_steady is None
+                or message.deadline_steady is None
+            ):
+                return IpcFailure(v=1, accepted=False, error="validation")
             sample = self._manual_ingress.accept(
-                ManualIntent(**envelope.payload.model_dump()),
-                DrivingSettings.model_validate(message["driving"]),
-                message["received_steady"],
-                message["deadline_steady"],
+                ManualIntent(
+                    authority_id=envelope.payload.authority_id,
+                    gesture=envelope.payload.gesture,
+                    sequence=envelope.payload.sequence,
+                    linear=envelope.payload.linear,
+                    turn=envelope.payload.turn,
+                    gear=envelope.payload.gear,
+                ),
+                DrivingSettings(
+                    low_linear_mps=message.driving.low_linear_mps,
+                    high_linear_mps=message.driving.high_linear_mps,
+                    low_angular_rps=message.driving.low_angular_rps,
+                    high_angular_rps=message.driving.high_angular_rps,
+                    reverse_linear_mps=message.driving.reverse_linear_mps,
+                    degraded_linear_mps=message.driving.degraded_linear_mps,
+                ),
+                message.received_steady,
+                message.deadline_steady,
                 now,
             )
             if sample is None:
-                return {"ok": False, "accepted": False, "error": "conflict"}
+                return IpcFailure(v=1, accepted=False, error="conflict")
             self._manual_target = replace(sample, request_id=envelope.request_id)
             self.publish_command()
-            return {"ok": True, "accepted": True}
+            return ManualReply(v=1, accepted=True)
         except (ValueError, KeyError, TypeError, ManualAuthorityError):
-            return {"ok": False, "accepted": False, "error": "validation"}
+            return IpcFailure(v=1, accepted=False, error="validation")
+
+    def manual_request(
+        self, value: object
+    ) -> ManualReply | LearningAdmission | IpcFailure | dict[str, object]:
+        # //Compatible: old direct Node callers retain their unversioned business receipt.
+        # Production AdapterCore calls manual with the canonical request and gets a DTO.
+        from pydantic import TypeAdapter
+        from senior_contracts.json_types import JsonObject
+
+        try:
+            if isinstance(value, (ManualRequest, ManualIntentRequest, LearningRequest)):
+                return self.manual(value)
+            raw = TypeAdapter(JsonObject).validate_python(value)
+            fields = {key: item for key, item in raw.items() if key in ManualRequest.model_fields}
+            fields["v"], fields["type"] = 1, "manual"
+            return self.manual(ManualRequest.model_validate(fields)).model_dump(exclude={"v"})
+        except (ValueError, KeyError, TypeError):
+            return IpcFailure(v=1, accepted=False, error="validation").model_dump(exclude={"v"})
 
     def _close_manual(self, reason: str) -> bool:
         target, self._manual_target = self._manual_target, None

@@ -10,9 +10,16 @@ from collections import deque
 from collections.abc import Iterable
 from pathlib import Path
 
+from senior_contracts.learning import LearningActiveModel, LearningStartReceipt, LearningStatus
+
 from senior_perception.learning_compute import ComputeRequest, LearningCompute
 from senior_perception.learning_owner import LearningRecordOwner
-from senior_perception.learning_record import MAX_RECORD_BYTES, CaptureSummary, attempt_identity
+from senior_perception.learning_record import (
+    MAX_RECORD_BYTES,
+    CaptureSummary,
+    LearningRecord,
+    attempt_identity,
+)
 from senior_perception.learning_wire import (
     REQUEST,
     AcceptAttempt,
@@ -28,6 +35,7 @@ from senior_perception.learning_wire import (
     QueryAttempt,
     RecordedFrame,
     Reply,
+    Request,
     Reserve,
     RetireMotionOwner,
     SessionRequest,
@@ -90,13 +98,13 @@ class LearningService:
         self.ingress_through = 0
         self.motion_through = 0
         self._stationary = False
-        self.first_takeover = None
-        self.validation_after = None
+        self.first_takeover: int | None = None
+        self.validation_after: int | None = None
         self.accepted_frames = 0
-        self._frame_origin = None
-        self._last_measurement = None
+        self._frame_origin: tuple[str, str, str, int, int] | None = None
+        self._last_measurement: tuple[int, int, int] | None = None
         self._compute_submitted = False
-        self._pending_failure = None
+        self._pending_failure: str | None = None
 
     def _accept_frames(self, batch: FrameBatch) -> None:
         assert self.owner is not None
@@ -215,7 +223,16 @@ class LearningService:
             if result.error is not None:
                 self._fail_capture(result.error)
             else:
-                summary = owner.record.capture_summary.model_copy(update={"compute_complete": True})
+                previous = owner.record.capture_summary
+                summary = CaptureSummary(
+                    state=previous.state,
+                    stream_id=previous.stream_id,
+                    through_index=previous.through_index,
+                    validation_after_steady_ns=previous.validation_after_steady_ns,
+                    closed_steady_ns=previous.closed_steady_ns,
+                    accepted_frames=previous.accepted_frames,
+                    compute_complete=True,
+                )
                 owner.capture(summary)
                 if result.points is None:
                     if owner._session is not None:
@@ -246,7 +263,7 @@ class LearningService:
         self.frames.clear()
         self._compute_submitted = True
 
-    async def _lookup(self, attempt_id):
+    async def _lookup(self, attempt_id: str) -> LearningRecord | None:
         assert self.owner is not None
         until = asyncio.get_running_loop().time() + 1.5
         while asyncio.get_running_loop().time() < until:
@@ -256,19 +273,19 @@ class LearningService:
             await asyncio.sleep(0.005)
         raise ValueError("learning_lookup_pending")
 
-    def _status(self, selected=None):
+    def _status(self, selected: LearningRecord | None = None) -> LearningStatus:
         assert self.owner is not None
         owner = self.owner
         record = owner.record if selected is None else selected
         active = owner.active_record
         public = owner.public_record if record.attempt_id == owner.record.attempt_id else record
         manifest = owner.public_manifest
-        return dict(
+        return LearningStatus(
             run_id=record.run_id,
             active_revision=manifest.active_revision,
             active_model=None
             if active is None or active.model is None
-            else dict(
+            else LearningActiveModel(
                 attempt_id=active.attempt_id,
                 model_id=active.model.model_id,
                 point_count=len(active.model.anchors),
@@ -333,14 +350,16 @@ class LearningService:
             accepting.cancel()
             await asyncio.gather(accepting, return_exceptions=True)
 
-    async def handle(self, request, *, earlier=()) -> Reply:
+    async def handle(
+        self, request: Request, *, earlier: tuple[asyncio.Task[None], ...] = ()
+    ) -> Reply:
         assert self.owner is not None
         owner = self.owner
         owner.poll()
-        data = None
-        revision = None
+        data: LearningStartReceipt | LearningStatus | None = None
+        revision: int | None = None
         ready = False
-        session = None
+        session: str | None = None
         if isinstance(request, Attach):
             if owner.record.trigger == "manual" and owner.record.model is None:
                 proposal = self.proposal
@@ -427,7 +446,13 @@ class LearningService:
                 if state == "accepted" and previous_attempt != attempt:
                     self._reset_capture()
                     self.proposal = request
-            data = dict(start_request_id=request.start_request_id, attempt_id=attempt, state=state)
+            if state not in {"accepted", "busy"}:
+                raise ValueError("learning_attempt_state")
+            data = LearningStartReceipt(
+                start_request_id=request.start_request_id,
+                attempt_id=attempt,
+                state="accepted" if state == "accepted" else "busy",
+            )
         elif isinstance(request, AcceptAttempt):
             owner._check(request.session)
             if request.attempt_id != owner.record.attempt_id:
@@ -461,14 +486,18 @@ class LearningService:
                 self._fail_capture(request.reason)
                 self.proposal = None
         elif isinstance(request, QueryAttempt):
-            identity = request.payload.attempt_id
+            query_identity = request.payload.attempt_id
             if request.payload.start_request_id is not None:
-                identity = attempt_identity(owner.record.run_id, request.payload.start_request_id)
-            selected = owner.record if identity is None else await self._lookup(identity)
-            if selected is None:
+                query_identity = attempt_identity(
+                    owner.record.run_id, request.payload.start_request_id
+                )
+            selected_record = (
+                owner.record if query_identity is None else await self._lookup(query_identity)
+            )
+            if selected_record is None:
                 raise ValueError("learning_request_unknown")
-            data = self._status(selected)
-        record = (
+            data = self._status(selected_record)
+        public_record: LearningRecord | None = (
             owner.public_record
             if not isinstance(request, FrameBatch)
             and (
@@ -484,14 +513,14 @@ class LearningService:
             else None
         )
         # The current completed attempt IS the active record: transmit its catalog once.
-        if record == active and active is not None:
-            record = None
+        if public_record == active and active is not None:
+            public_record = None
         return Reply(
             ok=True,
             recording=owner.record.capture_summary.state == "open"
             and owner.record.phase not in {"completed", "failed", "unconfirmed"},
             error=owner.error,
-            record=record,
+            record=public_record,
             manifest=owner.public_manifest,
             attempt_id=owner.record.attempt_id,
             active_record=active,

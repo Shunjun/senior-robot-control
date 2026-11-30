@@ -237,7 +237,7 @@ def test_new_attempt_manifest_and_failed_replacement_preserve_durable_active_mod
         assert persisted.latest_attempt_id == owner.record.attempt_id != old.attempt_id
         assert persisted.active_ref == published.active_ref
         assert owner.active_record == old
-        assert run.service._status()["active_model"] == dict(
+        assert run.service._status().active_model.model_dump() == dict(
             attempt_id=old.attempt_id, model_id=old.model.model_id, point_count=1
         )
         assert owner.public_manifest.active_revision == 1
@@ -258,7 +258,7 @@ def test_new_attempt_manifest_and_failed_replacement_preserve_durable_active_mod
         assert owner.active_record == old
         assert owner.public_manifest.active_ref == persisted.active_ref
         assert read_manifest(run.path).active_ref == persisted.active_ref
-        assert run.service._status()["active_model"]["model_id"] == old.model.model_id
+        assert run.service._status().active_model.model_id == old.model.model_id
     finally:
         run.close()
 
@@ -311,8 +311,8 @@ def test_explicit_attempt_requests_are_idempotent_busy_and_preserve_old_action(t
             admitted=True,
         )
         accepted = run.rpc(request)
-        identity = accepted.data["attempt_id"]
-        assert accepted.data["state"] == "accepted"
+        identity = accepted.data.attempt_id
+        assert accepted.data.state == "accepted"
         duplicate = run.rpc(
             request.model_copy(
                 update={
@@ -326,14 +326,14 @@ def test_explicit_attempt_requests_are_idempotent_busy_and_preserve_old_action(t
         assert duplicate.data == accepted.data
         assert run.service.proposal.deadline_steady == 100.0
         busy = run.rpc(request.model_copy(update={"start_request_id": "another"}))
-        assert busy.data["state"] == "busy" and busy.data["attempt_id"] == identity
+        assert busy.data.state == "busy" and busy.data.attempt_id == identity
         assert run.owner.record.attempt_id == identity and not run.owner.record.action.consumed
         assert read_record(attempt_path(run.path, old.attempt_id)).action == old.action
         from senior_contracts.wire import LearningStatusPayload
         from senior_perception.learning_wire import QueryAttempt
 
         queried = run.rpc(QueryAttempt(payload=LearningStatusPayload(attempt_id=old.attempt_id)))
-        assert queried.data["phase"] == "failed" and queried.data["reason"] == "control_takeover"
+        assert queried.data.phase == "failed" and queried.data.reason == "control_takeover"
 
     finally:
         run.close()

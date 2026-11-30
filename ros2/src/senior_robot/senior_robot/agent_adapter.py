@@ -19,16 +19,75 @@ import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol, get_args
 
+from pydantic import TypeAdapter, ValidationError
+from senior_contracts.json_types import JsonObject
+from senior_contracts.learning import LearningStatus
 from senior_contracts.wire import SimpleEnvelope, validate_envelope
+from senior_mapping.backend_messages import (
+    BackendCaptureRequest,
+    BackendGateRequest,
+    BackendGridRequest,
+    BackendInstallRequest,
+    BackendNextRequest,
+    BackendReferenceRequest,
+    BackendReply,
+    BackendRequest,
+    BackendStartRequest,
+    BackendStatusRequest,
+    BackendStopRequest,
+)
+from senior_mapping.catalog_api import CatalogEndpoint
 from senior_mapping.workspace import WorkspaceMap
 from senior_motion_control.arbiter import CommandResult
+from senior_motion_control.manual_control import LearningAdmission
+from senior_navigation.navigation_adapter import RouteService
 
+from vehicle_core.control_messages import (
+    DisableMotionRequest,
+    ExitRequest,
+    IdentityReply,
+    IdentityRequest,
+    LearningCapabilityReply,
+    LearningCapabilityRequest,
+    LearningReply,
+    LearningRequest,
+    ManualIntentRequest,
+    ManualReply,
+    ManualRequest,
+    PingRequest,
+    RosCallRequest,
+    SafetyRequest,
+)
+from vehicle_core.ipc import VersionedReply
+from vehicle_core.ipc_models import IpcFailure, IpcRequest, IpcSuccess
+from vehicle_core.map_messages import (
+    ActiveMapRequest,
+    CatalogRequest,
+    ManifestRequest,
+    MapCalibrationRequest,
+    MapClearRequest,
+    MapCreateRequest,
+    MapExportRequest,
+    MapHomeRequest,
+    MapImportRequest,
+    MapStatusRequest,
+    MapTargetRequest,
+    MapWriteRequest,
+    TileRequest,
+    VersionedManifestReply,
+)
+from vehicle_core.navigation_messages import (
+    NavigationCurrentRequest,
+    NavigationEffectRequest,
+    NavigationFailure,
+    NavigationReply,
+    NavigationStartRequest,
+)
 from vehicle_core.route_plan import RoutePlan
-
-if TYPE_CHECKING:
-    from senior_navigation.navigation_adapter import RouteService
+from vehicle_core.state_messages import PoseReply, PoseRequest, StateReply, StateRequest
+from vehicle_core.values import MapRef
 
 SOCKET_ENV = "SENIOR_AGENT_SOCKET"
 
@@ -48,7 +107,49 @@ def _spin_ready_callbacks(executor: Any, *, clock: Callable[[], float] = time.mo
 
 
 class MappingRequests(Protocol):
-    async def request(self, kind: str, **fields: Any) -> dict[str, Any]: ...
+    async def backend(self, request: BackendRequest) -> BackendReply: ...
+
+
+LocalRequest = (
+    DisableMotionRequest
+    | ExitRequest
+    | IdentityRequest
+    | LearningCapabilityRequest
+    | LearningRequest
+    | ManualIntentRequest
+    | ManualRequest
+    | PingRequest
+    | RosCallRequest
+    | SafetyRequest
+    | ActiveMapRequest
+    | CatalogRequest
+    | ManifestRequest
+    | MapStatusRequest
+    | MapWriteRequest
+    | TileRequest
+    | NavigationCurrentRequest
+    | NavigationStartRequest
+    | NavigationEffectRequest
+    | PoseRequest
+    | StateRequest
+    | BackendRequest
+)
+_LOCAL_REQUEST = TypeAdapter(LocalRequest)
+_JSON_OBJECT = TypeAdapter(JsonObject)
+
+
+def _request_models() -> dict[str, type[IpcRequest]]:
+    models: dict[str, type[IpcRequest]] = {}
+    for model in get_args(LocalRequest):
+        if not isinstance(model, type) or not issubclass(model, IpcRequest):
+            raise TypeError("local request union must contain canonical request models")
+        for kind in get_args(model.model_fields["type"].annotation):
+            if isinstance(kind, str):
+                models[kind] = model
+    return models
+
+
+_LOCAL_MODELS = _request_models()
 
 
 class AdapterCore:
@@ -58,18 +159,22 @@ class AdapterCore:
         self,
         *,
         robot_id: str,
-        submit: Callable[..., CommandResult],
+        submit: Callable[[SimpleEnvelope, float | None], CommandResult],
         disconnect: Callable[[int], None],
         request_exit: Callable[[], None],
         workspace_map: WorkspaceMap | None = None,
-        mapping: MappingRequests | None = None,
-        state_provider: Callable[[], dict[str, Any]] | None = None,
-        pose_provider: Callable[[], dict[str, Any]] | None = None,
-        state_preview: Callable[[dict[str, Any], int], None] | None = None,
+        mapping: MappingRequests | CatalogEndpoint | None = None,
+        state_provider: Callable[[], StateReply | IpcFailure] | None = None,
+        pose_provider: Callable[[], PoseReply | IpcFailure] | None = None,
+        state_preview: Callable[[StateReply, int], None] | None = None,
         routes: "RouteService | None" = None,
         navigation_ready: Callable[[], bool] | None = None,
         ros_domain: int | None = None,
-        manual: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        manual: Callable[
+            [ManualRequest | ManualIntentRequest | LearningRequest],
+            ManualReply | LearningAdmission | IpcFailure,
+        ]
+        | None = None,
     ) -> None:
         self._mapping = mapping
         self._robot_id = robot_id
@@ -86,7 +191,7 @@ class AdapterCore:
         self._settled_sequence = 0
         self._task_effect_sequences: dict[str, int] = {}
         self._task_effects: dict[str, tuple[str, str, int] | tuple[str, str, int, str]] = {}
-        self._task_plans: dict[str, dict[str, Any]] = {}
+        self._task_plans: dict[str, RoutePlan] = {}
         self._navigation_ready = navigation_ready
         self._connection_epoch: int | None = None
         self._disabled_through_epoch = -1
@@ -98,181 +203,246 @@ class AdapterCore:
         if epoch is not None:
             self._disconnect(epoch)
 
-    async def handle(self, message: dict[str, Any]) -> dict[str, Any]:
-        kind = message["type"]
-        if kind.startswith("map.backend."):
-            if self._mapping is None or self._exiting:
-                return {"ok": False, "error": "unavailable"}
-            return await self._mapping.request(
-                kind, **{key: value for key, value in message.items() if key not in {"v", "type"}}
-            )
-        if kind in {"map.status", "map.catalog", "map.create", "map.activate", "map.delete"}:
-            if self._mapping is None or self._exiting:
-                return {"ok": False, "error": "unavailable"}
-            return await self._mapping.request(
-                kind, **{key: value for key, value in message.items() if key not in {"v", "type"}}
-            )
-        if kind in {
-            "navigation.task_start",
-            "navigation.task_status",
-            "navigation.task_cancel",
-            "navigation.task_terminal",
-            "navigation.task_settled",
-            "navigation.current",
-        }:
-            return await self._route_request(kind, message)
-        if kind == "learning_capability":
-            import os
-
-            return {
-                "ok": True,
-                "learning_protocol_version": 1
-                if (self._manual is not None and os.environ.get("SENIOR_STARTUP_LEARNING_CLAIM"))
+    async def handle(self, message: object) -> VersionedReply:
+        """Decode unknown IPC JSON once, then construct every reply at its owner."""
+        try:
+            raw = _JSON_OBJECT.validate_python(message)
+        except ValidationError:
+            return IpcFailure(v=1, error="bad_request")
+        kind = raw.get("type")
+        if not isinstance(kind, str):
+            return IpcFailure(v=1, error="bad_request")
+        model = _LOCAL_MODELS.get(kind)
+        if model is None:
+            return IpcFailure(v=1, error="unknown_type")
+        # //Compatible: ignored top-level extensions stay ignored; strict nested plans stay strict.
+        fields = {key: value for key, value in raw.items() if key in model.model_fields}
+        if model is CatalogRequest or model in get_args(MapWriteRequest):
+            fields = raw
+        if model is SafetyRequest:
+            received = fields.get("received_at")
+            if isinstance(received, bool) or not isinstance(received, (int, float)):
+                fields["received_at"] = None
+        try:
+            request = _LOCAL_REQUEST.validate_python(fields)
+        except ValidationError:
+            if kind.startswith("map."):
+                if kind in {"map.manifest", "map.tile"}:
+                    ref = raw.get("reference_revision")
+                    identity = raw.get("map_id")
+                    if (
+                        type(ref) is not int
+                        or ref < 0
+                        or not isinstance(identity, str)
+                        or not 1 <= len(identity) <= 128
+                    ):
+                        return IpcFailure(v=1, error="conflict")
+                    grid = raw.get("grid_id")
+                    if kind == "map.tile" and (
+                        not isinstance(grid, str) or not 1 <= len(grid) <= 128
+                    ):
+                        return IpcFailure(v=1, error="conflict")
+                return IpcFailure(v=1, error="validation")
+            return IpcFailure(v=1, error="bad_request")
+        if isinstance(
+            request, (NavigationCurrentRequest, NavigationStartRequest, NavigationEffectRequest)
+        ):
+            return await self._route_request(request)
+        if isinstance(
+            request,
+            (
+                CatalogRequest,
+                MapStatusRequest,
+                MapCreateRequest,
+                MapTargetRequest,
+                MapCalibrationRequest,
+                MapHomeRequest,
+                MapExportRequest,
+                MapImportRequest,
+                MapClearRequest,
+            ),
+        ):
+            if not isinstance(self._mapping, CatalogEndpoint) or self._exiting:
+                return IpcFailure(v=1, error="unavailable")
+            if isinstance(request, CatalogRequest):
+                return await self._mapping.read_catalog(request)
+            if isinstance(request, MapStatusRequest):
+                return await self._mapping.map_status(request)
+            return await self._mapping.map_write(request)
+        if isinstance(
+            request,
+            (
+                BackendStatusRequest,
+                BackendStartRequest,
+                BackendStopRequest,
+                BackendGateRequest,
+                BackendGridRequest,
+                BackendReferenceRequest,
+                BackendInstallRequest,
+                BackendNextRequest,
+                BackendCaptureRequest,
+            ),
+        ):
+            if self._mapping is None or isinstance(self._mapping, CatalogEndpoint) or self._exiting:
+                return IpcFailure(v=1, error="unavailable")
+            return await self._mapping.backend(request)
+        if isinstance(request, LearningCapabilityRequest):
+            return LearningCapabilityReply(
+                v=1,
+                learning_protocol_version=1
+                if self._manual is not None and os.environ.get("SENIOR_STARTUP_LEARNING_CLAIM")
                 else 0,
-            }
-        if kind == "learning":
-            import asyncio
-            import hashlib
-            import os
-            from pathlib import Path
-
-            from senior_contracts.wire import LearningStartEnvelope, LearningStatusEnvelope
-            from senior_perception.learning_client import request_once
-            from senior_perception.learning_wire import BeginAttempt, QueryAttempt
-
+            )
+        if isinstance(request, LearningRequest):
+            return await self._learning(request)
+        if isinstance(request, (ManualRequest, ManualIntentRequest)):
             if self._manual is None or self._exiting:
-                return {"ok": False, "error": "unavailable"}
+                return IpcFailure(v=1, error="unsupported")
             try:
-                envelope = validate_envelope(message["envelope"].encode(), self._robot_id)
-                if not isinstance(envelope, (LearningStartEnvelope, LearningStatusEnvelope)):
-                    raise ValueError("learning_envelope")
-                if envelope.connection_epoch <= self._disabled_through_epoch:
-                    return {"ok": False, "accepted": False, "error": "offline"}
-                claim = os.environ.get("SENIOR_STARTUP_LEARNING_CLAIM")
-                if not claim:
-                    return {"ok": False, "error": "unavailable"}
-                admission = self._manual(message)
-                if not admission.get("ok"):
-                    return admission
-                request = (
-                    QueryAttempt(payload=envelope.payload)
-                    if isinstance(envelope, LearningStatusEnvelope)
-                    else BeginAttempt(
-                        start_request_id=envelope.request_id,
-                        payload=envelope.payload,
-                        fingerprint=hashlib.sha256(
-                            json.dumps(
-                                [
-                                    envelope.robot_id,
-                                    envelope.session_id,
-                                    envelope.connection_epoch,
-                                    envelope.controller_generation,
-                                    envelope.payload.model_dump(),
-                                ],
-                                sort_keys=True,
-                                separators=(",", ":"),
-                            ).encode()
-                        ).hexdigest(),
-                        owner_boot_id=admission["owner_boot_id"],
-                        output_boot_id=admission["output_boot_id"],
-                        generation=admission["generation"],
-                        admitted=admission["can_start"],
-                        deadline_steady=admission["deadline_steady"],
-                    )
-                )
-                reply = await asyncio.to_thread(
-                    request_once, Path(claim).name.removeprefix(".startup-learning-"), request
-                )
-                if not reply.ok or reply.data is None:
-                    return {"ok": False, "accepted": False, "error": "conflict"}
-                data = dict(reply.data)
-                if isinstance(envelope, LearningStatusEnvelope):
-                    data["can_start"] = bool(data["can_start"] and admission["can_start"])
-                    if not admission["can_start"]:
-                        data["cannot_start_reason"] = "control_source_conflict"
-                return {"ok": True, "data": data}
-            except (KeyError, TypeError, ValueError, OSError):
-                return {"ok": False, "error": "unavailable"}
-        if kind in {"manual", "manual_intent"}:
-            if self._manual is None or self._exiting:
-                return {"ok": False, "error": "unsupported"}
-            raw = message.get("envelope")
-            if not isinstance(raw, str):
-                return {"ok": False, "error": "bad_request"}
-            try:
-                envelope = validate_envelope(raw.encode(), self._robot_id)
+                envelope = validate_envelope(request.envelope.encode(), self._robot_id)
             except ValueError:
-                return {"ok": False, "error": "bad_request"}
-            if kind == "manual_intent" and envelope.type != "drive.intent":
-                return {"ok": False, "error": "bad_request"}
-            if kind == "manual" and envelope.type == "drive.intent":
-                return {"ok": False, "error": "bad_request"}
+                return IpcFailure(v=1, error="bad_request")
+            if (isinstance(request, ManualIntentRequest)) != (envelope.type == "drive.intent"):
+                return IpcFailure(v=1, error="bad_request")
             if envelope.connection_epoch <= self._disabled_through_epoch:
-                return {"ok": False, "error": "offline"}
-            reply = self._manual(message)
-            if reply.get("ok"):
+                return IpcFailure(v=1, error="offline")
+            manual_reply = self._manual(request)
+            if manual_reply.ok:
                 self._connection_epoch = max(self._connection_epoch or 0, envelope.connection_epoch)
-            return reply
-        if kind == "identity":
-            reply = {"ok": message.get("robot_id") == self._robot_id}
-            # //Compatible: legacy adapters omit their runtime ROS domain.
-            if reply["ok"] and self._ros_domain is not None:
-                return {**reply, "ros_domain": self._ros_domain}
-            return reply
-        if kind in {"state.get", "pose.get"}:
-            provider = self._state_provider if kind == "state.get" else self._pose_provider
-            if provider is None or self._exiting:
-                return {"ok": False, "error": "unavailable"}
-            result = provider()
-            if kind == "state.get":
-                result["task_lifecycle_version"] = 2 if self._routes is not None else 0
-                result["manual_protocol_version"] = 1 if self._manual is not None else 0
-                # Match ipc._answer/_encode after all provider/runtime/version fields exist.
-                result["v"] = 1
-                if result.get("scan_layer") is not None and self._state_preview is not None:
-                    for budget in range(96, -1, -1):
-                        self._state_preview(result, budget)
-                        body = json.dumps(
-                            result, separators=(",", ":"), allow_nan=False, ensure_ascii=True
-                        ).encode()
-                        if len(body) <= 8192:
-                            break
-                    # If the original non-preview reply exceeds the limit, IPC still rejects it.
-            return result
-        if kind in {"map.active", "map.manifest", "map.tile"}:
+            return manual_reply
+        if isinstance(request, IdentityRequest):
+            if request.robot_id != self._robot_id:
+                return IpcFailure(v=1)
+            # //Compatible: old adapters omit their runtime ROS domain.
+            return (
+                IdentityReply(v=1)
+                if self._ros_domain is None
+                else IdentityReply(v=1, ros_domain=self._ros_domain)
+            )
+        if isinstance(request, StateRequest):
+            if self._state_provider is None or self._exiting:
+                return IpcFailure(v=1, error="unavailable")
+            state = self._state_provider()
+            if isinstance(state, IpcFailure):
+                return state
+            state.manual_protocol_version = 1 if self._manual is not None else 0
+            state.task_lifecycle_version = 2 if self._routes is not None else 0
+            if state.scan_layer is not None and self._state_preview is not None:
+                for budget in range(96, -1, -1):
+                    self._state_preview(state, budget)
+                    body = json.dumps(
+                        state.model_dump(mode="json"),
+                        separators=(",", ":"),
+                        allow_nan=False,
+                        ensure_ascii=True,
+                    ).encode()
+                    if len(body) <= 8192:
+                        break
+            return state
+        if isinstance(request, PoseRequest):
+            if self._pose_provider is None or self._exiting:
+                return IpcFailure(v=1, error="unavailable")
+            return self._pose_provider()
+        if isinstance(request, (ActiveMapRequest, ManifestRequest, TileRequest)):
             if self._workspace_map is None or self._exiting:
-                return {"ok": False, "error": "unavailable"}
-            result = self._workspace_map.read(kind, message)
+                return IpcFailure(v=1, error="unavailable")
+            if isinstance(request, ActiveMapRequest):
+                return self._workspace_map.active(request)
+            if isinstance(request, TileRequest):
+                return self._workspace_map.tile(request)
+            manifest = self._workspace_map.manifest(request)
             if (
-                kind == "map.manifest"
-                and result.get("ok") is True
+                isinstance(manifest, VersionedManifestReply)
                 and self._navigation_ready is not None
                 and self._navigation_ready()
             ):
-                result["navigation_ready"] = True
-            return result
-        if kind == "ping":
-            return {"ok": True}
-        if kind == "disable_motion":
-            epoch = message.get("connection_epoch")
-            if not isinstance(epoch, int) or isinstance(epoch, bool):
-                return {"ok": False, "error": "bad_request"}
+                manifest.navigation_ready = True
+            return manifest
+        if isinstance(request, PingRequest):
+            return IpcSuccess(v=1)
+        if isinstance(request, DisableMotionRequest):
+            epoch = request.connection_epoch
             if epoch < max(self._disabled_through_epoch, self._connection_epoch or 0):
-                return {"ok": True}
+                return IpcSuccess(v=1)
             self._disabled_through_epoch = epoch
             self._connection_epoch = None
             self._disconnect(epoch)
-            return {"ok": True}
-        if kind == "exit":
+            return IpcSuccess(v=1)
+        if isinstance(request, ExitRequest):
             self._exiting = True
             self.release()
             self._request_exit()
-            return {"ok": True}
-        if kind in {"stop", "estop"}:
-            return self._send(message, kind, safety=True)
-        if kind == "ros_call":
-            return {"ok": False, "error": "unsupported"}
-        return {"ok": False, "error": "unknown_type"}
+            return IpcSuccess(v=1)
+        if isinstance(request, SafetyRequest):
+            return self._send(request)
+        if isinstance(request, RosCallRequest):
+            return IpcFailure(v=1, error="unsupported")
+        return IpcFailure(v=1, error="unknown_type")
+
+    async def _learning(self, request: LearningRequest) -> LearningReply | IpcFailure:
+        import hashlib
+
+        from senior_contracts.wire import LearningStartEnvelope, LearningStatusEnvelope
+        from senior_perception.learning_client import request_once
+        from senior_perception.learning_wire import BeginAttempt, QueryAttempt
+
+        if self._manual is None or self._exiting:
+            return IpcFailure(v=1, error="unavailable")
+        try:
+            envelope = validate_envelope(request.envelope.encode(), self._robot_id)
+            if not isinstance(envelope, (LearningStartEnvelope, LearningStatusEnvelope)):
+                raise ValueError("learning_envelope")
+            if envelope.connection_epoch <= self._disabled_through_epoch:
+                return IpcFailure(v=1, accepted=False, error="offline")
+            claim = os.environ.get("SENIOR_STARTUP_LEARNING_CLAIM")
+            if not claim:
+                return IpcFailure(v=1, error="unavailable")
+            admission = self._manual(request)
+            if isinstance(admission, IpcFailure):
+                return admission
+            if not isinstance(admission, LearningAdmission):
+                return IpcFailure(v=1, error="unavailable")
+            local = (
+                QueryAttempt(payload=envelope.payload)
+                if isinstance(envelope, LearningStatusEnvelope)
+                else BeginAttempt(
+                    start_request_id=envelope.request_id,
+                    payload=envelope.payload,
+                    fingerprint=hashlib.sha256(
+                        json.dumps(
+                            [
+                                envelope.robot_id,
+                                envelope.session_id,
+                                envelope.connection_epoch,
+                                envelope.controller_generation,
+                                envelope.payload.model_dump(mode="json"),
+                            ],
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode()
+                    ).hexdigest(),
+                    owner_boot_id=admission.owner_boot_id,
+                    output_boot_id=admission.output_boot_id,
+                    generation=admission.generation,
+                    admitted=admission.can_start,
+                    deadline_steady=admission.deadline_steady,
+                )
+            )
+            reply = await asyncio.to_thread(
+                request_once, Path(claim).name.removeprefix(".startup-learning-"), local
+            )
+            if not reply.ok or reply.data is None:
+                return IpcFailure(v=1, accepted=False, error="conflict")
+            data = reply.data
+            if isinstance(envelope, LearningStatusEnvelope):
+                if not isinstance(data, LearningStatus):
+                    return IpcFailure(v=1, error="unavailable")
+                data.can_start = data.can_start and admission.can_start
+                if not admission.can_start:
+                    data.cannot_start_reason = "control_source_conflict"
+            return LearningReply(v=1, data=data)
+        except (KeyError, TypeError, ValueError, OSError):
+            return IpcFailure(v=1, error="unavailable")
 
     def _compact_task_effects(self, frontier: int) -> None:
         self._settled_sequence = max(self._settled_sequence, frontier)
@@ -282,22 +452,25 @@ class AdapterCore:
                 self._task_effects.pop(key, None)
                 self._task_plans.pop(key, None)
 
-    async def _route_request(self, kind: str, message: dict[str, Any]) -> dict[str, Any]:
+    async def _route_request(
+        self, request: NavigationCurrentRequest | NavigationStartRequest | NavigationEffectRequest
+    ) -> NavigationReply | IpcFailure:
+        kind = request.type
         routes = self._routes
         if routes is None:
-            return {"ok": False, "error": "unavailable"}
-        if kind == "navigation.current":
+            return IpcFailure(v=1, error="unavailable")
+        if isinstance(request, NavigationCurrentRequest):
             current = routes.current
-            return {"ok": True, "progress": current.model_dump() if current is not None else None}
-        execution_id = message.get("execution_id")
+            return NavigationReply(v=1, progress=current)
+        execution_id = request.execution_id
         if not isinstance(execution_id, str) or not 1 <= len(execution_id) <= 128:
-            return {"ok": False, "error": "bad_request"}
-        sequence = message.get("effect_sequence", 0)
+            return IpcFailure(v=1, error="bad_request")
+        sequence = request.effect_sequence
         if type(sequence) is not int or sequence < 0:
-            return {"ok": False, "error": "bad_request"}
-        if kind == "navigation.task_settled":
-            epoch, effect_id = message.get("task_epoch"), message.get("effect_id")
-            frontier = message.get("settled_through")
+            return IpcFailure(v=1, error="bad_request")
+        if isinstance(request, NavigationEffectRequest) and kind == "navigation.task_settled":
+            epoch, effect_id = request.task_epoch, request.effect_id
+            frontier = request.settled_through
             if (
                 type(epoch) is not int
                 or epoch < 1
@@ -307,12 +480,12 @@ class AdapterCore:
                 or type(frontier) is not int
                 or frontier < 0
             ):
-                return {"ok": False, "error": "bad_request"}
+                return IpcFailure(v=1, error="bad_request")
             if sequence <= self._settled_sequence:
                 # An old cleanup retry is only an ACK. Never apply its frontier
                 # or scope to newer in-flight records, even with altered payload.
-                return dict(
-                    ok=True,
+                return NavigationReply(
+                    v=1,
                     lifecycle_version=2,
                     execution_id=execution_id,
                     effect_id=effect_id,
@@ -321,14 +494,18 @@ class AdapterCore:
                     collected=True,
                 )
             if frontier >= sequence:
-                return {"ok": False, "error": "bad_request"}
+                return IpcFailure(v=1, error="bad_request")
             self._compact_task_effects(frontier)
-            identity = ("terminal_settled", execution_id, epoch)
+            identity: tuple[str, str, int] | tuple[str, str, int, str] = (
+                "terminal_settled",
+                execution_id,
+                epoch,
+            )
             known = self._task_effects.get(effect_id)
             if known is not None and (
                 known != identity or self._task_effect_sequences.get(effect_id) != sequence
             ):
-                return {"ok": False, "error": "conflict"}
+                return IpcFailure(v=1, error="conflict")
             covered = [
                 key
                 for key, old in self._task_effects.items()
@@ -342,7 +519,7 @@ class AdapterCore:
                     execution_id, epoch, effect_id, sequence, frontier
                 )
                 if not found:
-                    return {"ok": False, "error": "unavailable"}
+                    return IpcFailure(v=1, error="unavailable")
             else:
                 # The business identity is durably settled. Replace its old live
                 # records with one immutable GC reservation BEFORE issuing I/O.
@@ -355,8 +532,8 @@ class AdapterCore:
                 collected = routes.collect_terminal(
                     execution_id, epoch, effect_id, sequence, frontier
                 )
-            return dict(
-                ok=True,
+            return NavigationReply(
+                v=1,
                 lifecycle_version=2,
                 execution_id=execution_id,
                 effect_id=effect_id,
@@ -364,50 +541,46 @@ class AdapterCore:
                 accepted=collected,
                 collected=collected is True,
             )
-        plan_value = message.get("plan")
-        has_effect = message.get("effect_id") is not None or (
-            kind == "navigation.task_start"
-            and isinstance(plan_value, dict)
-            and plan_value.get("effect_id") is not None
+        has_effect = (
+            request.plan.effect_id is not None
+            if isinstance(request, NavigationStartRequest)
+            else request.effect_id is not None
         )
         if has_effect:
             if self._settled_sequence > 0 and sequence <= self._settled_sequence:
-                return {"ok": False, "error": "retired_scope", "execution_id": execution_id}
-            frontier = message.get("settled_through", 0)
+                return IpcFailure(v=1, error="retired_scope", execution_id=execution_id)
+            frontier = request.settled_through
             if type(frontier) is not int or frontier < 0 or (sequence > 0 and frontier >= sequence):
-                return {"ok": False, "error": "bad_request"}
+                return IpcFailure(v=1, error="bad_request")
             self._compact_task_effects(frontier)
         requested_epoch = (
-            message.get("plan", {}).get("task_epoch")
-            if kind == "navigation.task_start" and isinstance(message.get("plan"), dict)
-            else message.get("task_epoch")
+            request.plan.task_epoch
+            if isinstance(request, NavigationStartRequest)
+            else request.task_epoch
         )
         if type(requested_epoch) is int and any(
             old[0] == "terminal_settled" and old[1] == execution_id and requested_epoch <= old[2]
             for old in self._task_effects.values()
         ):
-            return {"ok": False, "error": "retired_scope", "execution_id": execution_id}
-        if kind == "navigation.task_start":
+            return IpcFailure(v=1, error="retired_scope", execution_id=execution_id)
+        if isinstance(request, NavigationStartRequest):
             if self._exiting:
-                return {"ok": False, "error": "unavailable"}
-            try:
-                plan = RoutePlan.model_validate(message.get("plan"))
-            except ValueError:
-                return {"ok": False, "error": "bad_request"}
+                return IpcFailure(v=1, error="unavailable")
+            plan = request.plan
             if sequence < 1:
-                return {"ok": False, "error": "bad_request"}
+                return IpcFailure(v=1, error="bad_request")
             if plan.execution_id != execution_id:
-                return {"ok": False, "error": "bad_request"}
+                return IpcFailure(v=1, error="bad_request")
             retained = sum(
                 not (old[1] == execution_id and old[2] < plan.task_epoch)
                 for old in self._task_effects.values()
             )
             if plan.effect_id not in self._task_effects and retained >= 256:
-                return {"ok": False, "error": "unavailable"}
+                return IpcFailure(v=1, error="unavailable")
             if plan.effect_id in self._task_effects:
                 matched = (
                     self._task_effect_sequences.get(plan.effect_id) == sequence
-                    and self._task_plans.get(plan.effect_id) == plan.model_dump()
+                    and self._task_plans.get(plan.effect_id) == plan
                     and self._task_effects[plan.effect_id]
                     == (
                         "plan",
@@ -415,83 +588,99 @@ class AdapterCore:
                         plan.task_epoch,
                     )
                 )
-                return {
-                    "ok": matched,
-                    "execution_id": execution_id,
-                    "task_epoch": plan.task_epoch,
-                    "effect_id": plan.effect_id,
-                    "lifecycle_version": 2,
-                    "accepted": matched,
-                    "map_generation": plan.map_generation,
-                }
+                return (
+                    NavigationReply(
+                        v=1,
+                        execution_id=execution_id,
+                        task_epoch=plan.task_epoch,
+                        effect_id=plan.effect_id,
+                        lifecycle_version=2,
+                        accepted=matched,
+                        map_generation=plan.map_generation,
+                    )
+                    if matched
+                    else NavigationFailure(
+                        v=1,
+                        execution_id=execution_id,
+                        task_epoch=plan.task_epoch,
+                        effect_id=plan.effect_id,
+                        lifecycle_version=2,
+                        accepted=False,
+                        map_generation=plan.map_generation,
+                    )
+                )
             if not await routes.start(plan, wait_for_goal=False):
-                return {"ok": False, "error": "rejected", "execution_id": execution_id}
+                return IpcFailure(v=1, error="rejected", execution_id=execution_id)
             for key, old in list(self._task_effects.items()):
                 if old[1] == execution_id and old[2] < plan.task_epoch:
                     self._task_effects.pop(key)
                     self._task_effect_sequences.pop(key, None)
                     self._task_plans.pop(key, None)
             self._task_effects[plan.effect_id] = ("plan", execution_id, plan.task_epoch)
-            self._task_plans[plan.effect_id] = plan.model_dump()
+            self._task_plans[plan.effect_id] = plan
             self._task_effect_sequences[plan.effect_id] = sequence
-            return {
-                "ok": True,
-                "accepted": True,
-                "lifecycle_version": 2,
-                "effect_id": plan.effect_id,
-                "task_epoch": plan.task_epoch,
-                "execution_id": execution_id,
-                "map_generation": plan.map_generation,
-            }
-        effect_id, epoch = message.get("effect_id"), message.get("task_epoch")
+            return NavigationReply(
+                v=1,
+                accepted=True,
+                lifecycle_version=2,
+                effect_id=plan.effect_id,
+                task_epoch=plan.task_epoch,
+                execution_id=execution_id,
+                map_generation=plan.map_generation,
+            )
+        effect_id, epoch = request.effect_id, request.task_epoch
         if effect_id is not None:
             if (
                 sequence < 1
                 or len(self._task_effects) >= 256
                 and effect_id not in self._task_effects
             ):
-                return {"ok": False, "error": "unavailable"}
+                return IpcFailure(v=1, error="unavailable")
             if (
                 not isinstance(effect_id, str)
                 or not 1 <= len(effect_id) <= 128
                 or type(epoch) is not int
                 or epoch < 1
             ):
-                return {"ok": False, "error": "bad_request"}
+                return IpcFailure(v=1, error="bad_request")
             effect_kind = (
                 "revoke"
                 if kind == "navigation.task_cancel"
                 else "terminal_release"
                 if kind == "navigation.task_terminal"
-                else message.get("effect_kind")
+                else request.effect_kind
             )
-            outcome = message.get("terminal_outcome")
+            outcome = request.terminal_outcome
             if effect_kind == "terminal_release" and (
                 not isinstance(outcome, str) or outcome not in {"succeeded", "canceled", "failed"}
             ):
-                return {"ok": False, "error": "bad_request"}
-            identity = (
-                (effect_kind, execution_id, epoch, outcome)
-                if effect_kind == "terminal_release"
-                else (effect_kind, execution_id, epoch)
-            )
+                return IpcFailure(v=1, error="bad_request")
+            if effect_kind is None:
+                return IpcFailure(v=1, error="bad_request")
+            if effect_kind == "terminal_release" and outcome is None:
+                return IpcFailure(v=1, error="bad_request")
+            if effect_kind == "terminal_release":
+                assert outcome is not None
+                identity = (effect_kind, execution_id, epoch, outcome)
+            else:
+                identity = (effect_kind, execution_id, epoch)
             known = self._task_effects.get(effect_id)
             if known is not None and self._task_effect_sequences.get(effect_id, 0) != sequence:
-                return {"ok": False, "error": "conflict"}
+                return IpcFailure(v=1, error="conflict")
             if known is not None and known != identity:
-                return {"ok": False, "error": "conflict"}
+                return IpcFailure(v=1, error="conflict")
             if effect_kind == "terminal_release":
                 if kind == "navigation.task_terminal":
                     self._task_effects[effect_id] = identity
                     self._task_effect_sequences[effect_id] = sequence
                 released = None
                 if effect_id in self._task_effects:
-                    options = {"dispatch_sequence": sequence} if sequence else {}
+                    assert outcome is not None
                     released = await routes.release_terminal(
-                        execution_id, epoch, effect_id, outcome, **options
+                        execution_id, epoch, effect_id, outcome, dispatch_sequence=sequence
                     )
-                return dict(
-                    ok=True,
+                return NavigationReply(
+                    v=1,
                     lifecycle_version=2,
                     execution_id=execution_id,
                     effect_id=effect_id,
@@ -507,48 +696,37 @@ class AdapterCore:
             retired = (
                 routes.output_retired(execution_id, epoch) if effect_kind == "revoke" else False
             )
-            return {
-                "ok": True,
-                "lifecycle_version": 2,
-                "execution_id": execution_id,
-                "effect_id": effect_id,
-                "task_epoch": epoch,
-                "accepted": (retired if effect_kind == "revoke" else True)
+            return NavigationReply(
+                v=1,
+                lifecycle_version=2,
+                execution_id=execution_id,
+                effect_id=effect_id,
+                task_epoch=epoch,
+                accepted=(retired if effect_kind == "revoke" else True)
                 if effect_id in self._task_effects
                 else None,
-                "sources_fenced_through_epoch": epoch if retired else None,
-                "controller_output_exited": retired,
-            }
+                sources_fenced_through_epoch=epoch if retired else None,
+                controller_output_exited=retired,
+            )
         if kind in {"navigation.task_terminal", "navigation.task_cancel"}:
-            return {"ok": False, "error": "bad_request"}
+            return IpcFailure(v=1, error="bad_request")
         progress = routes.status(execution_id)
-        return {
-            "ok": True,
-            "execution_id": execution_id,
-            "progress": progress.model_dump() if progress is not None else None,
-        }
+        return NavigationReply(v=1, execution_id=execution_id, progress=progress)
 
-    def _send(self, message: dict[str, Any], kind: str | None, *, safety: bool) -> dict[str, Any]:
-        del safety
-        raw = message.get("envelope")
-        if not isinstance(raw, str):
-            return {"ok": False, "error": "bad_request"}
+    def _send(self, request: SafetyRequest) -> ManualReply | IpcFailure:
         try:
-            envelope = validate_envelope(raw.encode(), self._robot_id)
+            envelope = validate_envelope(request.envelope.encode(), self._robot_id)
         except ValueError:
-            return {"ok": False, "error": "bad_request"}
-        if kind is not None and envelope.type != _ENVELOPE_KINDS[kind]:
-            return {"ok": False, "error": "bad_request"}
-        if not isinstance(envelope, SimpleEnvelope):
-            return {"ok": False, "error": "bad_request"}
-        received_at = message.get("received_at")
-        if isinstance(received_at, bool) or not isinstance(received_at, (int, float)):
-            received_at = None
-        result = self._submit(envelope, received_at)
+            return IpcFailure(v=1, error="bad_request")
+        if envelope.type != _ENVELOPE_KINDS[request.type] or not isinstance(
+            envelope, SimpleEnvelope
+        ):
+            return IpcFailure(v=1, error="bad_request")
+        result = self._submit(envelope, request.received_at)
         if not result.accepted:
-            # The agent distinguishes stale frames from an unconfirmed safety request.
-            return {"ok": False, "accepted": False, "error": result.error.value}
-        return {"ok": True, "accepted": True}
+            assert result.error is not None
+            return IpcFailure(v=1, accepted=False, error=result.error.value)
+        return ManualReply(v=1, accepted=True)
 
 
 @asynccontextmanager
@@ -586,65 +764,49 @@ async def _launch_endpoint(path: Path) -> AsyncIterator[str | None]:
 
 def main() -> None:
     import rclpy
+    from senior_mapping.ros_runtime import RosMappingBackend
     from senior_motion_control.command_node import CommandNode
     from senior_sensor_ingress.ros_lifecycle import MotionExecutor, run
 
     from vehicle_core.ipc import IpcServer
 
-    def spin(node, executor, should_stop: Callable[[], bool]) -> None:
+    def spin(node: CommandNode, executor: MotionExecutor, should_stop: Callable[[], bool]) -> None:
+        mapping_backend: RosMappingBackend
         robot_id = str(node.get_parameter("robot_id").value)
         path = Path(os.environ[SOCKET_ENV])
         node.declare_parameter("ipc_replace_existing_socket", True)
         node.declare_parameter("hardware_navigation_reference", "")
         hardware_reference = str(node.get_parameter("hardware_navigation_reference").value)
-        reference = None
+        fallback_reference = None
         if hardware_reference:
             from senior_localization.hardware_reference import HardwareReference
 
-            reference = HardwareReference(node, Path(hardware_reference))
+            fallback_reference = HardwareReference(node, Path(hardware_reference))
         from senior_localization.live_mapping_reference import LiveMappingReference
 
-        reference = LiveMappingReference(node, reference)
+        reference = LiveMappingReference(node, fallback_reference)
         exiting = False
 
-        def state() -> dict[str, Any]:
+        def state() -> StateReply:
             current = routes.current if routes is not None else None
             manual = node.manual_view()
-            manual_active = manual is not None and manual["state"] == "active"
-            result = (
-                reference.state(
-                    "manual" if manual_active else "idle",
-                    current.status if current is not None else "idle",
-                    navigation_ready=navigation_ready is not None and navigation_ready(),
-                )
-                if reference is not None
-                else {
-                    "v": 1,
-                    "ok": True,
-                    "sampled_at": time.monotonic(),
-                    "localized": False,
-                    "map_id": None,
-                    "reference_revision": None,
-                    "execution_status": current.status if current is not None else "idle",
-                    "manual_driving": False,
-                    "safety_clear": False,
-                    "navigation_ready": False,
-                    "map_generation": None,
-                    "localization_generation": None,
-                }
+            manual_active = manual is not None and manual.state == "active"
+            result = reference.state(
+                "manual" if manual_active else "idle",
+                current.status if current is not None else "idle",
+                navigation_ready=navigation_ready is not None and navigation_ready(),
             )
-            result["task_evidence_ready"] = node.task_motion_allowed(continuing=True)
-            runtime = node.motion_runtime()
-            result["runtime_observation"] = node.runtime_observation()
-            result["motion_runtime"] = runtime
-            result["motion_runtime_version"] = 1
-            result["manual_authority"] = manual
-            result["manual_driving"] = manual_active
-            result["navigation_block_reason"] = (
-                None if result["navigation_ready"] else previous_failure or "navigation unavailable"
+            result.task_evidence_ready = node.task_motion_allowed(continuing=True)
+            result.runtime_observation = node.runtime_observation()
+            result.motion_runtime = node.motion_runtime()
+            result.motion_runtime_version = 1
+            result.manual_authority = manual
+            result.manual_driving = manual_active
+            result.navigation_block_reason = (
+                None if result.navigation_ready else previous_failure or "navigation unavailable"
             )
-            if current is not None and current.map_generation == result["map_generation"]:
-                result["route_progress"] = current.model_dump()
+            if current is not None and current.map_generation == result.map_generation:
+                result.route_progress = current
             return result
 
         def request_exit() -> None:
@@ -652,10 +814,10 @@ def main() -> None:
             node.shutdown_motion()
             exiting = True
 
-        routes = None
+        routes: RouteService | None = None
         controller = None
         navigation_ready: Callable[[], bool] | None = None
-        previous_failure = None
+        previous_failure: str | None = None
         previous_route_failure = None
         node.declare_parameter("navigation_controller_params", "")
         nav_params = str(node.get_parameter("navigation_controller_params").value)
@@ -670,7 +832,6 @@ def main() -> None:
         if reference is not None and nav_params and Path(nav_params).is_file():
             from senior_navigation.dedicated_controller import DedicatedController
             from senior_navigation.navigation_adapter import (
-                RouteService,
                 create_nav2_adapter,
                 create_planner_readiness,
             )
@@ -685,12 +846,16 @@ def main() -> None:
                 ),
             )
 
-            def qualified(ref, generation, *, continuing=True):
+            def qualified(ref: MapRef, generation: str | None, *, continuing: bool = True) -> bool:
                 nonlocal previous_failure, previous_route_failure
                 failure = None
                 if exiting:
                     failure = "adapter exiting"
-                elif reference is None or not reference.qualified(ref, generation):
+                elif (
+                    reference is None
+                    or generation is None
+                    or not reference.qualified(ref, generation)
+                ):
                     failure = "map or localization generation changed"
                 elif not planner_active() or not controller.available():
                     failure = "planner state unavailable"
@@ -724,16 +889,24 @@ def main() -> None:
                 return qualified(grid.map_ref, reference.map_generation, continuing=False)
 
             navigation_ready = can_navigate
+
+            def bind_navigation(execution_id: str, topic: str, guard: Callable[[], bool]) -> bool:
+                assert routes is not None
+                current = routes.current
+                epoch = 0 if current is None else current.task_epoch
+                assert epoch is not None
+                return node.bind_navigation_source(
+                    execution_id,
+                    topic,
+                    qualified=guard,
+                    task_epoch=epoch,
+                )
+
             routes = RouteService(
                 create_nav2_adapter(node),
                 qualified=qualified,
                 prepare=controller.open,
-                bind_source=lambda execution_id, topic, guard: node.bind_navigation_source(
-                    execution_id,
-                    topic,
-                    qualified=guard,
-                    task_epoch=routes.current.task_epoch if routes.current else 0,
-                ),
+                bind_source=bind_navigation,
                 clear_source=node.clear_navigation_source,
                 complete_source=node.complete_navigation_source,
                 source_active=node.navigation_source_matches,
@@ -744,21 +917,19 @@ def main() -> None:
                 query_collection=node.query_terminal_collection,
             )
 
-        from senior_mapping.ros_runtime import RosMappingBackend
-
-        def mapping_stopped():
+        def mapping_stopped() -> bool:
             current = node.motion_runtime()
             route = routes.current if routes is not None else None
             return (
                 current is not None
-                and current.get("stationary") is True
-                and current.get("mode") not in {"task", "braking"}
+                and current.stationary is True
+                and current.mode not in {"task", "braking"}
                 and (route is None or route.status in {"succeeded", "failed", "canceled"})
             )
 
         preparing_live = False
 
-        async def prepare_live():
+        async def prepare_live() -> None:
             nonlocal preparing_live
             if contract is None:
                 raise RuntimeError("live navigation handoff incomplete: no startup contract")
@@ -774,6 +945,7 @@ def main() -> None:
                 if controller is not None:
                     await controller.close()
                 await request_live_handoff(contract)
+                assert mapping_backend._navigation.contract is not None
                 mapping_backend._navigation.contract.update(contract)
             finally:
                 preparing_live = False
@@ -797,14 +969,14 @@ def main() -> None:
             pose_provider=reference.pose_reply if reference is not None else None,
             routes=routes,
             navigation_ready=navigation_ready,
-            manual=node.manual_request,
+            manual=node.manual,
             ros_domain=node.context.get_domain_id(),
         )
 
         async def serve() -> None:
             server = IpcServer(
                 path,
-                core.handle,
+                typed_handler=core.handle,
                 replace_existing=node.get_parameter("ipc_replace_existing_socket").value,
             )
             started = False
@@ -814,7 +986,7 @@ def main() -> None:
             async def warm_controller() -> None:
                 assert controller is not None
 
-                def diagnose(phase, pose_available):
+                def diagnose(phase: str, pose_available: bool | None) -> None:
                     try:
                         diagnostic = dict(
                             phase=phase,

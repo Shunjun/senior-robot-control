@@ -13,6 +13,22 @@ from types import SimpleNamespace
 
 import pytest
 from senior_contracts.wire import validate_envelope
+from senior_mapping.backend_messages import (
+    BACKEND_REQUEST,
+    BackendGateReply,
+    BackendGateRequest,
+    BackendPendingReply,
+    BackendReferenceRequest,
+    BackendReply,
+    BackendRequest,
+    BackendStartReply,
+    BackendStatusReply,
+    BackendTransferReply,
+    ScanChannelInfo,
+    TransferReceipt,
+    exchange_backend,
+)
+from senior_mapping.messages import GraphObservation
 from senior_robot.agent_adapter import AdapterCore
 from test_agent import rig as rig
 from vehicle_manager.agent.local_clients import LocalClient
@@ -21,6 +37,7 @@ from vehicle_manager.storage.bindings import Database
 from vehicle_manager.storage.domain_bindings import WaypointStore
 
 from vehicle_core.ipc import IpcClient, IpcServer
+from vehicle_core.ipc_models import IpcFailure, IpcSuccess
 from vehicle_core.map_messages import (
     ActiveMapRequest,
     CatalogRequest,
@@ -34,6 +51,58 @@ from vehicle_core.map_messages import (
 )
 from vehicle_core.state_messages import PoseRequest, StateRequest
 from vehicle_core.values import Pose2D
+
+
+async def test_task5_workspace_direct_socket_returns_identical_owner_data():
+    from senior_mapping.workspace import WorkspaceGrid, WorkspaceMap
+    from vehicle_manager.agent.local_clients import LocalClient
+
+    from vehicle_core.map_messages import ActiveMapRequest, ManifestRequest, TileRequest
+    from vehicle_core.values import MapRef
+
+    grid = WorkspaceGrid(
+        MapRef("owner-map", 2),
+        "grid-cut",
+        2,
+        2,
+        0.05,
+        Pose2D(1.0, 2.0, 0.0),
+        bytes([0, 100, 255, 0]),
+        display_only=True,
+        waypoint_writes=True,
+    )
+    owner = WorkspaceMap(lambda: grid)
+    core = AdapterCore(
+        robot_id="r1",
+        submit=lambda *_: None,
+        disconnect=lambda _: None,
+        request_exit=lambda: None,
+        workspace_map=owner,
+    )
+    active = ActiveMapRequest(v=1)
+    manifest = ManifestRequest(v=1, map_id="owner-map", reference_revision=2)
+    tile = TileRequest(
+        v=1, map_id="owner-map", reference_revision=2, grid_id="grid-cut", tile_x=0, tile_y=0
+    )
+    with tempfile.TemporaryDirectory(prefix="task5-map-", dir="/tmp") as raw:
+        server = IpcServer(Path(raw) / "m.sock", typed_handler=core.handle)
+        transport = IpcClient(Path(raw) / "m.sock")
+        client = LocalClient(transport)
+        await server.start()
+        try:
+            assert owner.active(active) == await client.active(active)
+            assert owner.manifest(manifest) == await client.manifest(manifest)
+            assert owner.tile(tile) == await client.tile(tile)
+            direct = await core.handle(tile.model_dump(mode="json"))
+            assert direct == await client.tile(tile)
+            assert direct.v == 1
+            assert direct.model_dump(mode="json")["map_ref"] == {
+                "map_id": "owner-map",
+                "reference_revision": 2,
+            }
+        finally:
+            await client.close()
+            await server.close()
 
 
 def admitted_profile():
@@ -77,20 +146,33 @@ class NativeFixture:
             local_instance_permit="l",
         )
 
+    async def exchange(self, request):
+        return await self.backend(BACKEND_REQUEST.validate_python(request.model_dump(mode="json")))
+
+    async def notify(self, request):
+        raise AssertionError("mapping has no intent notifications")
+
+    async def close(self):
+        pass
+
     def transfer(self, cut):
         path = self.root / "transfer.json"
         payload = json.dumps(cut).encode()
         path.write_bytes(payload)
         path.chmod(0o600)
-        return dict(ok=True, path=str(path), sha256=hashlib.sha256(payload).hexdigest())
+        return TransferReceipt(path=str(path), sha256=hashlib.sha256(payload).hexdigest())
 
-    async def request(self, kind, **fields):
-        action = kind.removeprefix("map.backend.")
+    def wire_transfer(self, cut) -> BackendTransferReply:
+        receipt = self.transfer(cut)
+        return BackendTransferReply(v=1, path=receipt.path, sha256=receipt.sha256)
+
+    async def backend(self, request: BackendRequest) -> BackendReply:
+        action = request.type.removeprefix("map.backend.")
         if action == "status":
-            return dict(ok=True, stopped=True)
+            return BackendStatusReply(v=1, stopped=True)
         if action == "start":
             self.started += 1
-            self.seeds.append(fields.get("seed"))
+            self.seeds.append(request.seed)
             self.boot, self.sequence = str(uuid.uuid4()), 0
             self.cuts.clear()
             self.pose_sequence = 0
@@ -106,12 +188,12 @@ class NativeFixture:
                 host_boot_id="host",
             )
             self.anchors = (
-                json.loads(Path(fields["prefix"] + ".posegraph").read_text())
-                if fields.get("prefix")
+                json.loads(Path(request.prefix + ".posegraph").read_text())
+                if request.prefix
                 else []
             )
-            return dict(
-                ok=True,
+            return BackendStartReply(
+                v=1,
                 boot_id=self.boot,
                 loaded=self.transfer(self.cut()),
                 map_frame="map",
@@ -127,8 +209,10 @@ class NativeFixture:
                 self.navigation.slot.close()
                 self.navigation.slot = None
             self.reference.withdraw()
-            return dict(ok=True)
-        assert fields["boot_id"] == self.boot
+            return IpcSuccess(
+                v=1,
+            )
+        assert request.boot_id == self.boot
         if action == "grid":
             if self.corrected and self.sequence == 4:
                 # A real raster RPC yields after the corrected graph commit becomes visible.
@@ -143,42 +227,56 @@ class NativeFixture:
                 origin=[-1.0, -1.0, 0.0],
                 cells_b64=base64.b64encode(bytes(400)).decode(),
             )
-            return self.transfer(self.raster)
+            return self.wire_transfer(self.raster)
         if action == "reference":
-            if not fields["active"]:
+            if not request.active:
                 self.navigation.withdraw()
-                return dict(ok=True)
-            if fields.get("navigation_selected") is True:
+                return IpcSuccess(
+                    v=1,
+                )
+            if request.navigation_selected is True:
                 before = (self.reference.grid() is not None, self.reference._navigation_covered())
-                self.navigation.authorize_reference(fields)
+                self.navigation.authorize(request)
                 self.selection_observations.append((before, self.reference._authorization))
             else:
-                self.navigation.authorize_reference(fields)
-            return dict(ok=True)
+                self.navigation.authorize(request)
+            return IpcSuccess(
+                v=1,
+            )
         if action == "install_fixed":
             from senior_mapping.ros_runtime import _read_fixed_transfer
 
             ack = self.navigation.install_fixed(
-                _read_fixed_transfer(fields["path"], fields["sha256"]),
+                _read_fixed_transfer(request.path, request.sha256),
                 graph_cut=self.navigation._cut,
             )
-            if fields.get("coverage_reason") == "coverage_limit":
-                self.navigation.authorize_reference(
-                    {**fields, "sequence": self.navigation._cut["sequence"]}
+            if request.coverage_reason == "coverage_limit":
+                self.navigation.authorize(
+                    BackendReferenceRequest(
+                        v=1,
+                        boot_id=request.boot_id,
+                        active=True,
+                        sequence=self.navigation._cut["sequence"],
+                        map_id=request.map_id,
+                        reference_revision=request.reference_revision,
+                        generation=request.generation,
+                        acceptance_floor_steady_ns=request.acceptance_floor_steady_ns,
+                        coverage_reason=request.coverage_reason,
+                    )
                 )
             return ack
         if action == "gate":
-            return dict(ok=True, sequence=self.sequence)
+            return BackendGateReply(v=1, sequence=self.sequence)
         if action == "next":
             self.emit_scan()
             if getattr(self, "pending_graph", False):
-                return dict(ok=True, pending=True)
-            sequence = fields["sequence"]
+                return BackendPendingReply(v=1, pending=True)
+            sequence = request.sequence
             if sequence in self.cuts:
-                return self.transfer(self.cuts[sequence])
+                return self.wire_transfer(self.cuts[sequence])
             assert sequence == self.sequence + 1
             if self.sequence >= 4:
-                return dict(ok=True, pending=True)
+                return BackendPendingReply(v=1, pending=True)
             self.sequence += 1
             self.anchors.append(dict(id=len(self.anchors), x=0.0, y=0.0, yaw=0.0))
             if self.corrected and (self.sequence >= 4 or self.started > 1):
@@ -186,10 +284,10 @@ class NativeFixture:
                     row["yaw"] = 0.15
             self.navigation.observe_cut(self.cut())
             self.cuts[sequence] = json.loads(json.dumps(self.cut()))
-            return self.transfer(self.cuts[sequence])
+            return self.wire_transfer(self.cuts[sequence])
         if action == "capture":
             if getattr(self, "fail_capture", False):
-                return dict(ok=False, error="operation_unknown")
+                return IpcFailure(v=1, error="operation_unknown")
             slot = self.root / "capture"
             slot.mkdir(mode=0o700)  # Native CaptureDirectory reserves one directory per pair.
             prefix = slot / "graph"
@@ -205,8 +303,8 @@ class NativeFixture:
                     b"".join(hashlib.sha256(p).digest() for p in data)
                 ).hexdigest(),
             )
-            return self.transfer(cut)
-        raise AssertionError(kind)
+            return self.wire_transfer(cut)
+        raise AssertionError(request.type)
 
     def scan_capture(self):
         from senior_perception.vision.raw_capture import capture_from_message
@@ -437,16 +535,20 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
             ).model_dump(mode="json")
             assert created["ok"], created
             for _ in range(200):
-                grid = managed._runtime.grid()
-                if grid is not None and native.sequence == 4:
-                    break
+                # Freeze only after the complete ingest has left its update boundary.
+                async with managed._runtime._updates:
+                    session = managed._runtime._session
+                    grid = managed._runtime.grid()
+                    if grid is not None and session is not None and session.graph.sequence == 4:
+                        # run() has no cancellation cleanup requiring _updates; a pending
+                        # lock acquisition is cancelled before it can start another ingest.
+                        running.cancel()
+                        await asyncio.gather(running, return_exceptions=True)
+                        break
                 await asyncio.sleep(0.01)
             else:
                 raise AssertionError("owned mapping raster did not become available")
 
-            # Freeze the published cut while checking the production requester/reader boundary.
-            running.cancel()
-            await asyncio.gather(running, return_exceptions=True)
             assert managed._runtime.owns_reference
             grid = managed._runtime.grid()
             assert grid is not None
@@ -978,12 +1080,14 @@ async def test_native_internal_error_is_reported_as_unavailable():
     from vehicle_core.errors import DomainError, ErrorCode
 
     class FailedClient:
-        async def request(self, *args, **kwargs):
-            return dict(ok=False, error="internal")
+        async def exchange(self, request):
+            return IpcFailure(v=1, error="internal")
 
     graph = NativeGraph(FailedClient(), None)
     with pytest.raises(DomainError) as result:
-        await graph.request("gate")
+        await exchange_backend(
+            graph.client, BackendGateRequest(v=1, boot_id="boot", accepting=False)
+        )
     assert result.value.code is ErrorCode.UNAVAILABLE
 
 
@@ -1137,11 +1241,11 @@ def test_native_reference_refresh_preserves_a_fresh_pose_within_the_same_generat
     )
     reference.observe("owned-boot", header, Pose2D(0.02, 0.0, 0.0))
     before = reference.pose_reply()
-    assert before["ok"]
+    assert before.ok
     install_synthetic_fixed(bridge, fields)
     assert reference.pose_reply() == before, "A normal map refresh revoked a still-fresh pose"
     install_synthetic_fixed(bridge, {**fields, "generation": "reference-2"})
-    assert not reference.pose_reply()["ok"], "A corrected reference retained the old qualification"
+    assert not reference.pose_reply().ok, "A corrected reference retained the old qualification"
 
 
 def shared_owner(tmp_path, monkeypatch, *, profile=True):
@@ -1168,7 +1272,7 @@ def shared_owner(tmp_path, monkeypatch, *, profile=True):
     owner = NativeSession(backend, entry)
     owner.graph.boot = native.boot
     owner._configure_scan_channel(
-        dict(
+        ScanChannelInfo(
             map_frame="map",
             odom_frame="odom",
             lidar_frame="laser",
@@ -1180,7 +1284,7 @@ def shared_owner(tmp_path, monkeypatch, *, profile=True):
     )
     cut = native.cut()
     cut["capture"] = asdict(episode_frame(1).capture)
-    owner._apply(cut)
+    owner._apply(GraphObservation.model_validate_json(json.dumps(cut)))
     native.navigation.observe_cut(cut)
     return owner, native, clock
 
@@ -1510,7 +1614,7 @@ async def test_shared_owner_occlusion_then_other_anchor_free_removes_only_wall_f
     native.anchors.append(dict(id=1, x=0.0, y=0.0, yaw=0.0))
     graph = native.cut()
     graph["capture"] = asdict(episode_frame(16).capture)
-    owner._apply(graph)
+    owner._apply(GraphObservation.model_validate_json(json.dumps(graph)))
     native.navigation.observe_cut(graph)
     for sequence in range(17, 31):
         cut = await offer_owner_scan(
@@ -1692,7 +1796,7 @@ async def test_shared_owner_graph_correction_overlaps_independent_wall_before_ob
         native.sequence = sequence
         graph = native.cut()
         graph["capture"] = asdict(episode_frame(sample).capture)
-        owner._apply(graph)
+        owner._apply(GraphObservation.model_validate_json(json.dumps(graph)))
         native.navigation.observe_cut(graph)
         return owner.active.fixed_snapshot(owner.source)
 

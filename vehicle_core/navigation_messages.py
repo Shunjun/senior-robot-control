@@ -4,7 +4,7 @@ from typing import Literal
 
 from senior_contracts.navigation import RouteProgress
 
-from vehicle_core.ipc_models import IpcRequest, IpcSuccess
+from vehicle_core.ipc_models import IpcFailure, IpcRequest, IpcSuccess
 from vehicle_core.route_plan import RoutePlan
 
 
@@ -49,3 +49,14 @@ class NavigationReply(IpcSuccess):
     collected: bool | None = None
     sources_fenced_through_epoch: int | None = None
     controller_output_exited: bool | None = None
+
+
+class NavigationFailure(IpcFailure):
+    """A retained plan replay mismatch carries the original reservation identity."""
+
+    execution_id: str
+    task_epoch: int
+    effect_id: str
+    lifecycle_version: Literal[2] = 2
+    accepted: Literal[False] = False
+    map_generation: str

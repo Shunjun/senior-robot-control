@@ -15,7 +15,23 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from pydantic import TypeAdapter, ValidationError
+from senior_contracts.json_types import JsonObject
+
+from vehicle_core.control_messages import IdentityRequest
+from vehicle_core.ipc_models import IpcFailure, IpcSuccess
 from vehicle_core.lifecycle_events import ResourceProcesses
+from vehicle_core.service_messages import (
+    CameraAcquireRequest,
+    CameraReleaseRequest,
+    CameraRenewRequest,
+    ServiceClient,
+    ServiceStatusReply,
+    ServiceStatusRequest,
+    ServiceStopRequest,
+    decode_service_request,
+)
+from vehicle_manager.agent.local_clients import LocalClient
 from vehicle_manager.deployment import private_directory
 from vehicle_manager.media.camera_demand import CameraDemand
 from vehicle_manager.platform_ports import ServicePorts
@@ -73,7 +89,7 @@ async def _wait_for_adapter(
             )
         client = ports.client(path, timeout_ms=500)
         try:
-            reply = await client.request("identity", robot_id=robot_id)
+            reply = await LocalClient(client).identity(IdentityRequest(v=1, robot_id=robot_id))
         except (ports.error, OSError):
             if asyncio.get_running_loop().time() >= deadline:
                 raise ValueError(
@@ -81,11 +97,9 @@ async def _wait_for_adapter(
                 ) from None
             await asyncio.sleep(0.1)
         else:
-            if reply.get("ok") is not True:
+            if not reply.ok:
                 raise ValueError("ROS adapter robot identity mismatch")
-            if domain is not None and (
-                type(reply.get("ros_domain")) is not int or reply["ros_domain"] != domain
-            ):
+            if domain is not None and (reply.ros_domain is None or reply.ros_domain != domain):
                 raise ValueError("ROS adapter domain mismatch")
             identity = await ports.verify_adapter_peer(path, adapter.pid)
             ports.record(path, identity)
@@ -215,19 +229,33 @@ async def supervise(
 
         camera = CameraDemand(start=start_camera, stop=stop_camera, ready=camera_ready)
 
-        async def handle(request: dict[str, Any]) -> dict[str, Any]:
-            if request["type"].startswith("camera.") and profile is not None:
-                return camera.request(
-                    request["type"], request.get("token"), request.get("capabilities")
+        async def handle(value: object) -> IpcSuccess | IpcFailure:
+            try:
+                raw = TypeAdapter(JsonObject).validate_python(value)
+            except ValidationError:
+                return IpcFailure(v=1, error="unsupported")
+            kind = raw.get("type")
+            if isinstance(kind, str) and kind.startswith("camera.") and profile is None:
+                return IpcFailure(v=1, error="unsupported")
+            request = decode_service_request(raw)
+            if isinstance(request, IpcFailure):
+                return request
+            if isinstance(
+                request, (CameraAcquireRequest, CameraRenewRequest, CameraReleaseRequest)
+            ):
+                if profile is None:
+                    return IpcFailure(v=1, error="unsupported")
+                return camera.lease(request)
+            if isinstance(request, ServiceStatusRequest):
+                return ServiceStatusReply(
+                    v=1, running=process is not None and process.returncode is None
                 )
-            if request["type"] == "status":
-                return {"ok": True, "running": process is not None and process.returncode is None}
-            if request["type"] == "stop":
+            if isinstance(request, ServiceStopRequest):
                 stopping.set()
-                return {"ok": True}
-            return {"ok": False, "error": "unsupported"}
+                return IpcSuccess(v=1)
+            return IpcFailure(v=1, error="unsupported")
 
-        server = ports.server(root / "service.sock", handle, replace_existing=False)
+        server = ports.server(root / "service.sock", typed_handler=handle, replace_existing=False)
         loop = asyncio.get_running_loop()
         signals = (signal.SIGINT, signal.SIGTERM)
         waiters: dict[asyncio.Task[Any], str] = {}
@@ -369,10 +397,10 @@ async def supervise(
 
 async def stop(root: Path, *, ports: ServicePorts) -> int:
     private_directory(root)
-    client = ports.client(root / "service.sock", timeout_ms=3000)
+    client = ServiceClient(ports.client(root / "service.sock", timeout_ms=3000))
     try:
-        reply = await client.request("stop")
-        if reply.get("ok") is not True:
+        reply = await client.stop(ServiceStopRequest(v=1))
+        if not reply.ok:
             return 1
     finally:
         await client.close()
