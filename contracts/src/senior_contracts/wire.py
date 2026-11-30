@@ -324,33 +324,77 @@ class ResponsePayload(StrictModel):
         return result
 
 
-class ResponseEnvelope(EnvelopeBase):
-    type: Literal["response"]
-    payload: ResponsePayload
-    controller_generation: int | None = Field(default=None, ge=1, le=_MAX_SAFE_WEB_INTEGER)
+class ResponseEnvelope(responses.TypedResponseEnvelope):
+    """//Compatible: retain the old import at the concrete codec boundary."""
 
-    @model_serializer(mode="wrap")
-    def serialize_context(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
-        value: dict[str, object] = serialized_object(handler(self))
-        if self.controller_generation is None:
-            value.pop("controller_generation", None)
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_payload(cls, value: object) -> object:
+        if isinstance(value, dict) and isinstance(value.get("payload"), ResponsePayload):
+            value = dict(value)
+            value["payload"] = value["payload"].model_dump(mode="python")
         return value
 
 
 VideoEnvelope = VideoSdpEnvelope | VideoCandidateEnvelope | VideoCloseEnvelope
 
+OperationRequest = (
+    tasks.TaskCreateRequest
+    | tasks.TaskUpdateRequest
+    | tasks.TaskDeleteRequest
+    | tasks.TaskEnableRequest
+    | tasks.HomeSetRequest
+    | tasks.NavigationGoalRequest
+    | tasks.NavigationReturnHomeRequest
+    | tasks.WaypointCreateRequest
+    | tasks.OperationQueryRequest
+    | mapping.MapCreateRequest
+    | mapping.MapActivateRequest
+    | mapping.MapDeleteRequest
+    | mapping.MapCalibrateRequest
+    | mapping.MapHomeRequest
+    | mapping.MapExportRequest
+    | mapping.MapImportRequest
+    | mapping.MapClearRequest
+)
+WorkspaceReadRequest = (
+    workspace.TaskGetRequest
+    | workspace.WaypointListRequest
+    | workspace.MapManifestRequest
+    | workspace.MapTileRequest
+)
+TypedSettingsEnvelope = SettingsGetEnvelope | settings.SettingsApplyRequest | SettingsResultEnvelope
 Envelope = Annotated[
     SimpleEnvelope
     | TaskExecutionEnvelope
     | LearningStartEnvelope
     | LearningStatusEnvelope
     | SettingsGetEnvelope
-    | SettingsApplyEnvelope
+    | settings.SettingsApplyRequest
     | SettingsResultEnvelope
     | ManualIntentEnvelope
     | RecoveryEnvelope
-    | OperationEnvelope
-    | WorkspaceEnvelope
+    | tasks.TaskCreateRequest
+    | tasks.TaskUpdateRequest
+    | tasks.TaskDeleteRequest
+    | tasks.TaskEnableRequest
+    | tasks.HomeSetRequest
+    | tasks.NavigationGoalRequest
+    | tasks.NavigationReturnHomeRequest
+    | tasks.WaypointCreateRequest
+    | tasks.OperationQueryRequest
+    | mapping.MapCreateRequest
+    | mapping.MapActivateRequest
+    | mapping.MapDeleteRequest
+    | mapping.MapCalibrateRequest
+    | mapping.MapHomeRequest
+    | mapping.MapExportRequest
+    | mapping.MapImportRequest
+    | mapping.MapClearRequest
+    | workspace.TaskGetRequest
+    | workspace.WaypointListRequest
+    | workspace.MapManifestRequest
+    | workspace.MapTileRequest
     | MapCatalogEnvelope
     | SnapshotEnvelope
     | ResponseEnvelope,
@@ -362,12 +406,31 @@ Frame = Annotated[
     | LearningStartEnvelope
     | LearningStatusEnvelope
     | SettingsGetEnvelope
-    | SettingsApplyEnvelope
+    | settings.SettingsApplyRequest
     | SettingsResultEnvelope
     | ManualIntentEnvelope
     | RecoveryEnvelope
-    | OperationEnvelope
-    | WorkspaceEnvelope
+    | tasks.TaskCreateRequest
+    | tasks.TaskUpdateRequest
+    | tasks.TaskDeleteRequest
+    | tasks.TaskEnableRequest
+    | tasks.HomeSetRequest
+    | tasks.NavigationGoalRequest
+    | tasks.NavigationReturnHomeRequest
+    | tasks.WaypointCreateRequest
+    | tasks.OperationQueryRequest
+    | mapping.MapCreateRequest
+    | mapping.MapActivateRequest
+    | mapping.MapDeleteRequest
+    | mapping.MapCalibrateRequest
+    | mapping.MapHomeRequest
+    | mapping.MapExportRequest
+    | mapping.MapImportRequest
+    | mapping.MapClearRequest
+    | workspace.TaskGetRequest
+    | workspace.WaypointListRequest
+    | workspace.MapManifestRequest
+    | workspace.MapTileRequest
     | MapCatalogEnvelope
     | SnapshotEnvelope
     | ResponseEnvelope
@@ -407,10 +470,31 @@ def validate_frame(raw: bytes, expected_robot_id: str) -> Envelope | VideoEnvelo
     return frame
 
 
-def serialize_envelope(envelope: Envelope | VideoEnvelope) -> bytes:
+def serialize_envelope(
+    envelope: Envelope
+    | VideoEnvelope
+    | OperationEnvelope
+    | WorkspaceEnvelope
+    | SettingsApplyEnvelope
+    | responses.TypedResponseEnvelope,
+) -> bytes:
     """Serialize a validated envelope with the same size bound as input."""
     try:
-        validated = _frame_adapter.validate_python(envelope)
+        # //Compatible: old public constructors forward through the concrete codec only.
+        value = (
+            envelope.model_dump(mode="python")
+            if isinstance(
+                envelope,
+                (
+                    OperationEnvelope,
+                    WorkspaceEnvelope,
+                    SettingsApplyEnvelope,
+                    responses.TypedResponseEnvelope,
+                ),
+            )
+            else envelope
+        )
+        validated = _frame_adapter.validate_python(value)
     except ValidationError as exc:
         raise ValueError("invalid envelope") from exc
     excluded: dict[str, set[str]] = {}
