@@ -381,6 +381,103 @@ async def native_pair(tmp_path):
             await server.close()
 
 
+async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, native_pair):
+    from dataclasses import asdict
+
+    from senior_contracts.wire import WorkspaceEnvelope
+    from vehicle_manager.agent.workspace_bindings import WorkspaceReader
+    from vehicle_manager.storage.domain_bindings import TaskStore
+
+    native, client = native_pair
+    async with Database(tmp_path / "robot.db") as database:
+        tasks = TaskStore(database, robot_id="r1")
+        points = WaypointStore(database, robot_id="r1")
+        await tasks.prepare()
+        await points.prepare()
+        managed = await mapping_requests(
+            database,
+            client,
+            client,
+            robot_id="r1",
+            root=tmp_path / "maps",
+            waypoints=points,
+            checkpoint_delay_s=0.05,
+        )
+        managed._runtime.backend.geometry_profile = admitted_profile()
+        running = asyncio.create_task(managed.run())
+        try:
+            for _ in range(100):
+                if (await managed.request("map.catalog"))["runtime_available"]:
+                    break
+                await asyncio.sleep(0.01)
+            created = await managed.request(
+                "map.create", operation_id="workspace-map", name="仓库", expected_generation=0
+            )
+            assert created["ok"], created
+            for _ in range(200):
+                grid = managed._runtime.grid()
+                if grid is not None and native.sequence == 4:
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                raise AssertionError("owned mapping raster did not become available")
+
+            # Freeze the published cut while checking the production requester/reader boundary.
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+            assert managed._runtime.owns_reference
+            grid = managed._runtime.grid()
+            assert grid is not None
+            catalog = await managed.request("map.catalog")
+            ref = catalog["selection"]["map_ref"]
+            assert asdict(grid.map_ref) == ref
+            reader = WorkspaceReader("r1", tasks, points, managed)
+
+            def command(kind, **fields):
+                return WorkspaceEnvelope.model_validate(
+                    dict(
+                        v=1,
+                        type=kind,
+                        robot_id="r1",
+                        session_id="web",
+                        request_id=kind,
+                        seq=1,
+                        connection_epoch=2,
+                        expires_at=time.time() + 5,
+                        payload=dict(map_ref=ref, **fields),
+                    )
+                )
+
+            assert await reader.active_map() == grid.map_ref
+            manifest = await reader.read(command("map.manifest"))
+            assert manifest["robot_id"] == "r1"
+            assert manifest["map_ref"] == ref
+            assert manifest["grid_id"] == grid.grid_id
+            assert (manifest["width"], manifest["height"]) == (grid.width, grid.height)
+            assert manifest["resolution"] == grid.resolution
+            assert manifest["origin"] == asdict(grid.origin)
+            assert manifest["tile_size"] == 32
+
+            tile = await reader.read(
+                command("map.tile", grid_id=manifest["grid_id"], tile_x=0, tile_y=0)
+            )
+            assert tile["robot_id"] == "r1"
+            assert tile["map_ref"] == ref
+            assert tile["grid_id"] == manifest["grid_id"]
+            assert (tile["tile_x"], tile["tile_y"]) == (0, 0)
+            width, height = min(32, grid.width), min(32, grid.height)
+            assert (tile["width"], tile["height"]) == (width, height)
+            assert tile["cells"] == [
+                -1 if cell == 255 else cell
+                for row in range(height)
+                for cell in grid.cells[row * grid.width : row * grid.width + width]
+            ]
+        finally:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+            await managed.close()
+
+
 @pytest.mark.parametrize("scenario", ["matched", "pending", "corrected"])
 async def test_production_assembly_continuously_saves_and_reopens_canonical_home(
     tmp_path, native_pair, scenario
