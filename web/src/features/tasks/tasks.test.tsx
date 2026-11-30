@@ -1,3 +1,5 @@
+import type { RequestArgs } from "../../api/generated/messages";
+import type { RequestReplies } from "../../api/client";
 import {
   act,
   cleanup,
@@ -92,19 +94,22 @@ const snapshot: RobotSnapshot = {
   home_revision: 0,
 };
 
-function link(): RobotLink {
+function link() {
+  const rawRequest = vi.fn<(type: string, payload: unknown) => Promise<unknown>>(async () => ({
+    request_type: "task.create", ok: true, status: "succeeded",
+  }));
+  function request<A extends RequestArgs>(...args: A): Promise<RequestReplies[A[0]]>;
+  function request(...args: RequestArgs): Promise<unknown> {
+    return rawRequest(args[0], args[1]);
+  }
   return {
     connect: async () => undefined,
     disconnect: () => undefined,
-    request: vi.fn(async () => ({
-      request_type: "task.create",
-      ok: true,
-      status: "succeeded",
-    })) as unknown as RobotLink["request"],
+    rawRequest,
+    request,
     subscribe: () => () => undefined,
-    subscribeStatus: (_listener: (status: LinkStatus) => void) => () =>
-      undefined,
-  };
+    subscribeStatus: (_listener: (status: LinkStatus) => void) => () => undefined,
+  } satisfies RobotLink & { rawRequest: typeof rawRequest };
 }
 
 describe("task schedules", () => {
@@ -167,7 +172,7 @@ describe("task schedules", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "保存任务" }));
     await screen.findByText("车端已确认保存任务。");
-    const created = vi.mocked(robotLink.request).mock.calls[0]?.[1] as {
+    const created = robotLink.rawRequest.mock.calls[0]?.[1] as {
       body: {
         waypoint_ids: string[];
       };
@@ -176,17 +181,17 @@ describe("task schedules", () => {
 
     fireEvent.click(screen.getByRole("switch", { name: "停用计划" }));
     await waitFor(() =>
-      expect(vi.mocked(robotLink.request).mock.calls).toHaveLength(2),
+      expect(robotLink.rawRequest.mock.calls).toHaveLength(2),
     );
     fireEvent.click(screen.getByRole("switch", { name: "启用计划" }));
     await waitFor(() =>
-      expect(vi.mocked(robotLink.request).mock.calls).toHaveLength(3),
+      expect(robotLink.rawRequest.mock.calls).toHaveLength(3),
     );
     fireEvent.click(screen.getAllByRole("button", { name: "删除" })[1]!);
     await waitFor(() =>
-      expect(vi.mocked(robotLink.request).mock.calls).toHaveLength(4),
+      expect(robotLink.rawRequest.mock.calls).toHaveLength(4),
     );
-    const calls = vi.mocked(robotLink.request).mock.calls;
+    const calls = robotLink.rawRequest.mock.calls;
     expect(calls[1]?.[0]).toBe("task.enable");
     expect(calls[1]?.[1]).toMatchObject({
       expected_revision: 4,
@@ -212,7 +217,7 @@ describe("task schedules", () => {
         .disabled,
     ).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "保存任务" }));
-    await waitFor(() => expect(robotLink.request).not.toHaveBeenCalled());
+    await waitFor(() => expect(robotLink.rawRequest).not.toHaveBeenCalled());
   });
 });
 
@@ -248,12 +253,12 @@ const taskDetails = {
 
 function taskLink(waypointIds: string[]) {
   const robotLink = link();
-  vi.mocked(robotLink.request).mockImplementation(async (type, payload) => {
+  robotLink.rawRequest.mockImplementation(async (type, payload) => {
     if (type === "task.get") {
       return {
         ok: true,
         data: { ...taskDetails, waypoint_ids: waypointIds },
-      } as never;
+      };
     }
     if (type === "task.update") {
       waypointIds = (
@@ -264,7 +269,7 @@ function taskLink(waypointIds: string[]) {
         }
       ).body.waypoint_ids;
     }
-    return { ok: true } as never;
+    return { ok: true };
   });
   return robotLink;
 }
@@ -299,7 +304,7 @@ describe("ordered task route", () => {
     expect(route()).toEqual(["gate", "dock", "hall"]);
     fireEvent.click(screen.getByRole("button", { name: "保存任务" }));
     await screen.findByText("车端已确认保存任务。");
-    expect(robotLink.request).toHaveBeenCalledWith(
+    expect(robotLink.rawRequest).toHaveBeenCalledWith(
       "task.update",
       expect.objectContaining({
         expected_revision: 4,
@@ -315,8 +320,8 @@ describe("ordered task route", () => {
 
   it("test_reference_change_rejects_late_route_read", async () => {
     const robotLink = link();
-    let resolveRead!: (value: never) => void;
-    vi.mocked(robotLink.request).mockImplementation(
+    let resolveRead!: (value: unknown) => void;
+    robotLink.rawRequest.mockImplementation(
       () =>
         new Promise((resolve) => {
           resolveRead = resolve;
@@ -330,7 +335,7 @@ describe("ordered task route", () => {
       />,
     );
     openTask();
-    await waitFor(() => expect(robotLink.request).toHaveBeenCalled());
+    await waitFor(() => expect(robotLink.rawRequest).toHaveBeenCalled());
     view.rerender(
       <TaskList
         snapshot={{
@@ -345,7 +350,7 @@ describe("ordered task route", () => {
       resolveRead({
         ok: true,
         data: { ...taskDetails, waypoint_ids: ["gate"] },
-      } as never),
+      }),
     );
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "移除 gate" })).toBeNull(),
@@ -358,8 +363,8 @@ describe("ordered task route", () => {
 
   it("retains the reordered draft on revision conflict until explicitly reloaded", async () => {
     const robotLink = taskLink(["gate", "hall"]);
-    const fallback = vi.mocked(robotLink.request).getMockImplementation()!;
-    vi.mocked(robotLink.request).mockImplementation(async (type, payload) => {
+    const fallback = robotLink.rawRequest.getMockImplementation()!;
+    robotLink.rawRequest.mockImplementation(async (type, payload) => {
       if (type === "task.update")
         throw new CommandError("conflict", "revision changed");
       return fallback(type, payload);
@@ -399,7 +404,7 @@ describe("ordered task route", () => {
     expect(route()).toEqual(["gate"]);
     fireEvent.click(screen.getByRole("button", { name: "保存任务" }));
     await screen.findByText("车端已确认保存任务。");
-    expect(robotLink.request).toHaveBeenCalledWith(
+    expect(robotLink.rawRequest).toHaveBeenCalledWith(
       "task.update",
       expect.objectContaining({
         expected_revision: 4,
@@ -419,7 +424,7 @@ it("assembles current occupancy tiles and catalog before allowing route edits", 
     map_ref: snapshot.map_ref,
     grid_id: "grid-1",
   };
-  vi.mocked(robotLink.request).mockImplementation(async (type, payload) => {
+  robotLink.rawRequest.mockImplementation(async (type, payload) => {
     if (type === "map.manifest")
       return {
         data: {
@@ -430,7 +435,7 @@ it("assembles current occupancy tiles and catalog before allowing route edits", 
           origin: map.origin,
           tile_size: 32,
         },
-      } as never;
+      };
     if (type === "map.tile") {
       const x = (
         payload as {
@@ -447,11 +452,11 @@ it("assembles current occupancy tiles and catalog before allowing route edits", 
           cells:
             x === 0 ? [...Array(32).fill(0), ...Array(32).fill(-1)] : [5, 75],
         },
-      } as never;
+      };
     }
     return {
       data: { ...identity, waypoints: workspace.waypoints, next_cursor: null },
-    } as never;
+    };
   });
   const { result } = renderHook(() =>
     useWorkspaceMap(robotLink, snapshot, {
@@ -472,14 +477,14 @@ it("assembles current occupancy tiles and catalog before allowing route edits", 
     ...Array(32).fill(-1),
     75,
   ]);
-  expect(vi.mocked(robotLink.request).mock.calls.map(([type]) => type)).toEqual(
+  expect(robotLink.rawRequest.mock.calls.map(([type]) => type)).toEqual(
     ["map.manifest", "map.tile", "map.tile", "waypoint.list"],
   );
 });
 
 it("saves a picked point before exposing it as a selectable route waypoint", async () => {
   const robotLink = link();
-  let confirm!: (response: never) => void;
+  let confirm!: (response: unknown) => void;
   const picked = {
     waypoint_id: "new-point",
     x: 0,
@@ -488,7 +493,7 @@ it("saves a picked point before exposing it as a selectable route waypoint", asy
     kind: "waypoint",
     status: "confirmed",
   };
-  vi.mocked(robotLink.request).mockImplementation(async (type) => {
+  robotLink.rawRequest.mockImplementation(async (type) => {
     if (type === "waypoint.create")
       return new Promise((resolve) => {
         confirm = resolve;
@@ -503,8 +508,8 @@ it("saves a picked point before exposing it as a selectable route waypoint", asy
           waypoints: [...workspace.waypoints, picked],
           next_cursor: null,
         },
-      } as never;
-    return { ok: false } as never;
+      };
+    return { ok: false };
   });
   render(
     <TaskList
@@ -529,7 +534,7 @@ it("saves a picked point before exposing it as a selectable route waypoint", asy
     target: { value: "new-point" },
   });
   fireEvent.click(screen.getByRole("button", { name: "保存航点" }));
-  expect(robotLink.request).toHaveBeenCalledWith(
+  expect(robotLink.rawRequest).toHaveBeenCalledWith(
     "waypoint.create",
     expect.objectContaining({
       body: {
@@ -543,7 +548,7 @@ it("saves a picked point before exposing it as a selectable route waypoint", asy
     }),
   );
   expect(screen.queryByRole("option", { name: "new-point" })).toBeNull();
-  await act(async () => confirm({ ok: true } as never));
+  await act(async () => confirm({ ok: true }));
   await screen.findByRole("option", { name: "new-point" });
   expect(
     screen.getByRole("list", { name: "任务航点顺序" }).children,
@@ -638,7 +643,7 @@ it("shows a selected task route directly and keeps editing order live on the map
   );
   fireEvent.click(screen.getByRole("button", { name: "查看路线 daily" }));
   await screen.findByText("任务路线 · daily");
-  expect(robotLink.request).toHaveBeenCalledWith(
+  expect(robotLink.rawRequest).toHaveBeenCalledWith(
     "task.get",
     expect.objectContaining({ task_id: "daily" }),
   );
@@ -664,14 +669,14 @@ it.each(["missing", "grid"] as const)(
   async (reason) => {
     const robotLink = taskLink(["gate", "missing"]);
     if (reason === "grid")
-      vi.mocked(robotLink.request).mockResolvedValue({
+      robotLink.rawRequest.mockResolvedValue({
         ok: true,
         data: {
           ...taskDetails,
           grid_id: "old-grid",
           waypoint_ids: ["gate", "hall"],
         },
-      } as never);
+      });
     render(
       <TaskList
         snapshot={listedSnapshot}
@@ -692,14 +697,14 @@ it.each(["daily", "weekly", "interval"] as const)(
   async (mode) => {
     const robotLink = link();
     let saved = { ...taskDetails, waypoint_ids: ["gate"] };
-    vi.mocked(robotLink.request).mockImplementation(async (type, payload) => {
-      if (type === "task.get") return { ok: true, data: saved } as never;
+    robotLink.rawRequest.mockImplementation(async (type, payload) => {
+      if (type === "task.get") return { ok: true, data: saved };
       if (type === "task.create" || type === "task.update")
         saved = {
           ...saved,
           ...(payload as { body: typeof saved }).body,
         };
-      return { ok: true } as never;
+      return { ok: true };
     });
     const { rerender } = render(
       <TaskList snapshot={snapshot} link={robotLink} workspace={workspace} />,
@@ -776,8 +781,8 @@ it.each(["daily", "weekly", "interval"] as const)(
 it("keeps an existing complex cron unchanged when saving other task fields", async () => {
   const robotLink = taskLink(["gate"]);
   const expression = "*/15 9-17 * * 1-5";
-  const fallback = vi.mocked(robotLink.request).getMockImplementation()!;
-  vi.mocked(robotLink.request).mockImplementation(async (type, payload) =>
+  const fallback = robotLink.rawRequest.getMockImplementation()!;
+  robotLink.rawRequest.mockImplementation(async (type, payload) =>
     type === "task.get"
       ? ({
           ok: true,
@@ -786,7 +791,7 @@ it("keeps an existing complex cron unchanged when saving other task fields", asy
             waypoint_ids: ["gate"],
             schedule: { kind: "cron", expression },
           },
-        } as never)
+        })
       : fallback(type, payload),
   );
   render(
@@ -806,7 +811,7 @@ it("keeps an existing complex cron unchanged when saving other task fields", asy
   });
   fireEvent.click(screen.getByRole("button", { name: "保存任务" }));
   await screen.findByText("车端已确认保存任务。");
-  expect(robotLink.request).toHaveBeenCalledWith(
+  expect(robotLink.rawRequest).toHaveBeenCalledWith(
     "task.update",
     expect.objectContaining({
       expected_revision: 4,
@@ -865,7 +870,7 @@ it.each([
   async (scenario) => {
     const outcome = scenario === "timeout_failed" ? "failed" : scenario;
     const robotLink = link();
-    const request = vi.mocked(robotLink.request);
+    const request = robotLink.rawRequest;
     const journal = new Map<string, string>();
     const creations: string[] = [];
     let failedOperation: string | undefined;
@@ -878,7 +883,7 @@ it.each([
           ok: true,
           operation_id: outcome === "mismatched" ? "another" : operationId,
           status: outcome === "mismatched" ? "failed" : outcome,
-        } as never;
+        };
       }
       if (type === "waypoint.create") {
         creations.push(operationId);
@@ -913,7 +918,7 @@ it.each([
         }
         journal.set(operationId, "succeeded");
       }
-      return { ok: true, status: "succeeded" } as never;
+      return { ok: true, status: "succeeded" };
     });
     render(
       <TaskList
@@ -996,7 +1001,7 @@ it("makes missing immediate execution and queue actions explicit without sending
   expect(screen.getByText("暂未实现：立即执行已保存任务")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "等待队列" }));
   expect(screen.getByText("暂未实现：FIFO 等待队列")).toBeTruthy();
-  expect(robotLink.request).not.toHaveBeenCalled();
+  expect(robotLink.rawRequest).not.toHaveBeenCalled();
 });
 
 it("persists drag order and a subsequent keyboard-accessible adjustment from the same route", async () => {
@@ -1025,7 +1030,7 @@ it("persists drag order and a subsequent keyboard-accessible adjustment from the
   fireEvent.click(screen.getByRole("button", { name: "上移 hall" }));
   fireEvent.click(screen.getByRole("button", { name: "保存任务" }));
   await screen.findByText("车端已确认保存任务。");
-  expect(robotLink.request).toHaveBeenCalledWith(
+  expect(robotLink.rawRequest).toHaveBeenCalledWith(
     "task.update",
     expect.objectContaining({
       body: expect.objectContaining({ waypoint_ids: ["dock", "hall", "gate"] }),
@@ -1052,7 +1057,7 @@ it("keeps the saved-route preview read-only while retaining the current editable
 it("N7 creates an independent stable ID then renames without changing the accepted plan", async () => {
   const robotLink = link();
   let stored: Record<string, unknown> = {};
-  vi.mocked(robotLink.request).mockImplementation(async (type, payload) => {
+  robotLink.rawRequest.mockImplementation(async (type, payload) => {
     const q = payload as { body: Record<string, unknown> };
     if (type === "task.get")
       return {
@@ -1064,10 +1069,10 @@ it("N7 creates an independent stable ID then renames without changing the accept
           ...stored,
           revision: 1,
         },
-      } as never;
+      };
     if (type === "task.create" || type === "task.update")
       stored = { ...q.body };
-    return { ok: true, status: "succeeded" } as never;
+    return { ok: true, status: "succeeded" };
   });
   const page = render(
     <TaskList snapshot={snapshot} link={robotLink} workspace={workspace} />,
@@ -1114,7 +1119,7 @@ it("N7 creates an independent stable ID then renames without changing the accept
   fireEvent.click(screen.getByRole("button", { name: "保存任务" }));
   await screen.findByText("车端已确认保存任务。");
   expect(stored).toEqual({ ...original, name: "夜班巡检" });
-  expect(robotLink.request).toHaveBeenLastCalledWith(
+  expect(robotLink.rawRequest).toHaveBeenLastCalledWith(
     "task.update",
     expect.objectContaining({ expected_revision: 1 }),
   );
@@ -1136,7 +1141,7 @@ it("N7 creates an independent stable ID then renames without changing the accept
 
 it("N9 locks names on an old empty vehicle and preserves non-name editing", async () => {
   const robotLink = link();
-  vi.mocked(robotLink.request).mockResolvedValue({
+  robotLink.rawRequest.mockResolvedValue({
     ok: true,
     data: {
       robot_id: snapshot.robot_id,
@@ -1150,7 +1155,7 @@ it("N9 locks names on an old empty vehicle and preserves non-name editing", asyn
       revision: 4,
       created_at: "2026-11-24T00:00:00Z",
     },
-  } as never);
+  });
   const old = {
     ...snapshot,
     vehicle_ui: { ...snapshot.vehicle_ui!, capabilities: [] },
@@ -1177,7 +1182,7 @@ it("N9 locks names on an old empty vehicle and preserves non-name editing", asyn
   fireEvent.click(screen.getByRole("button", { name: "保存任务" }));
   await screen.findByText("车端已确认保存任务。");
   const body = (
-    vi.mocked(robotLink.request).mock.calls.at(-1)?.[1] as { body: object }
+    robotLink.rawRequest.mock.calls.at(-1)?.[1] as { body: object }
   ).body;
   expect(body).not.toHaveProperty("name");
   page.rerender(
@@ -1223,7 +1228,7 @@ it("N10 trims names preserving internal spaces and identifies duplicate names by
   expect(screen.getByRole("button", { name: "编辑 two" })).toBeTruthy();
   fireEvent.click(screen.getAllByRole("button", { name: "删除" })[1]!);
   await screen.findByText("车端已确认任务变更。");
-  expect(robotLink.request).toHaveBeenCalledWith(
+  expect(robotLink.rawRequest).toHaveBeenCalledWith(
     "task.delete",
     expect.objectContaining({ body: { task_id: "two" } }),
   );
@@ -1242,7 +1247,7 @@ it("N10 trims names preserving internal spaces and identifies duplicate names by
   });
   fireEvent.click(screen.getByRole("button", { name: "保存任务" }));
   await screen.findByText("车端已确认保存任务。");
-  expect(robotLink.request).toHaveBeenCalledWith(
+  expect(robotLink.rawRequest).toHaveBeenCalledWith(
     "task.create",
     expect.objectContaining({
       body: expect.objectContaining({ name: "东区  巡检" }),
@@ -1254,10 +1259,10 @@ it("rejects FEFF-only and NEL-only names from task.get", async () => {
   const robotLink = link();
   for (const name of ["\uFEFF", "\u0085"]) {
     const details = { ...taskDetails, waypoint_ids: ["gate"], name };
-    vi.mocked(robotLink.request).mockResolvedValue({
+    robotLink.rawRequest.mockResolvedValue({
       ok: true,
       data: details,
-    } as never);
+    });
     await expect(
       getTaskDetails(robotLink, snapshot.robot_id, snapshot.map_ref!, "daily"),
     ).rejects.toThrow();
@@ -1284,19 +1289,19 @@ it('V15 separates the list, multi-point banner and editor while retaining one or
   expect(container.querySelector('[data-task-stage]')?.getAttribute('data-task-stage')).toBe('editor');
   expect(screen.queryByRole('button',{name:'撤销上一点'})).toBeNull();
   expect(screen.getByRole('list',{name:'任务航点顺序'}).querySelectorAll('li')).toHaveLength(2);
-  expect(robotLink.request).not.toHaveBeenCalled();
+  expect(robotLink.rawRequest).not.toHaveBeenCalled();
 });
 
 it("updates Q tail in the task map without rereading tiles and still reloads G", async () => {
   const robotLink = link();
   let grid = "grid-1";
-  vi.mocked(robotLink.request).mockImplementation(async type => {
+  robotLink.rawRequest.mockImplementation(async type => {
     const identity = { robot_id: snapshot.robot_id, map_ref: snapshot.map_ref!, grid_id: grid };
     if (type === "map.manifest") return { ok: true, data: { ...identity, width: 1, height: 1,
-      resolution: 1, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32 } } as never;
+      resolution: 1, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32 } };
     if (type === "map.tile") return { ok: true, data: { ...identity, tile_x: 0, tile_y: 0,
-      width: 1, height: 1, cells: [100] } } as never;
-    return { ok: true } as never;
+      width: 1, height: 1, cells: [100] } };
+    return { ok: true };
   });
   const scan = projectScan({ ...snapshot, map_generation: "R1", map_grid_id: grid,
     scan_points: Array.from({ length: 96 }, () => ({ x: .2, y: .4 })),
@@ -1320,11 +1325,11 @@ it("updates Q tail in the task map without rereading tiles and still reloads G",
     scan_layer: { ...scan.scan_layer!, sequence: 2 } };
   rerender(<TaskMap value={projectScan(next)} />);
   expect(tail()).not.toBe(first);
-  expect(vi.mocked(robotLink.request).mock.calls.filter(([type]) => type === "map.tile")).toHaveLength(1);
-  expect(vi.mocked(robotLink.request).mock.calls.filter(([type]) => type === "map.manifest")).toHaveLength(1);
+  expect(robotLink.rawRequest.mock.calls.filter(([type]) => type === "map.tile")).toHaveLength(1);
+  expect(robotLink.rawRequest.mock.calls.filter(([type]) => type === "map.manifest")).toHaveLength(1);
   grid = "grid-2";
   rerender(<TaskMap value={projectScan({ ...next, map_grid_id: grid })} />);
-  await waitFor(() => expect(vi.mocked(robotLink.request).mock.calls.filter(([type]) => type === "map.tile")).toHaveLength(2));
+  await waitFor(() => expect(robotLink.rawRequest.mock.calls.filter(([type]) => type === "map.tile")).toHaveLength(2));
   await screen.findByLabelText("当前扫描预览");
 });
 

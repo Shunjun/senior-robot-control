@@ -1,4 +1,15 @@
 import { VehicleTransport, type VehicleFrame } from './vehicleState';
+import type { RobotLink, RequestReplies } from './client';
+import type { RequestArgs } from './generated/messages';
+
+/** Unknown replies are intentional test network input, consumed by real decoders. */
+export function testRequest(send: (type: string, payload: unknown) => Promise<unknown>): RobotLink['request'] {
+  function request<A extends RequestArgs>(...args: A): Promise<RequestReplies[A[0]]>;
+  function request(...args: RequestArgs): Promise<unknown> {
+    return send(args[0], args[1]);
+  }
+  return request;
+}
 export function runtime(overrides: Partial<VehicleFrame> = {}): VehicleFrame {
   return {
     manual_authority: null,
@@ -18,7 +29,7 @@ export function runtime(overrides: Partial<VehicleFrame> = {}): VehicleFrame {
   };
 }
 export function testPort(send: (type: string, payload: unknown) => Promise<unknown> = async () => ({ authority_id: 'authority', state: 'prepared' })) {
-  const port = new VehicleTransport(send);
+  const port = new VehicleTransport((...args) => send(args[0], args[1]));
   port.update(runtime(), true);
   port.setManualConnection(true);
   return port;

@@ -1,292 +1,76 @@
-import { isTaskName, decodeLearningStart, decodeLearningStatus, decodeVehicleFrame, VEHICLE_REQUEST_TYPES, type VehicleFrame, type VehicleRequestType } from "./vehicleState";
-// Mirror of src/senior_control/protocol.py and src/senior_control/errors.py (wire format v1).
-// The lists below are hand-mirrored; devices.test.tsx parses the Python sources and fails when
-// a request type, error code, envelope field or snapshot field drifts apart.
+//Compatible: preserve existing imports while wire structures come from the canonical registry.
+import { ERROR_CODES, SIMPLE_REQUEST_TYPES, OPERATION_REQUEST_TYPES, WORKSPACE_REQUEST_TYPES, REQUEST_TYPES, RESPONSE_REQUEST_TYPES, ENVELOPE_FIELDS, SNAPSHOT_FIELDS, RESPONSE_STATUSES, VIDEO_SIGNAL_TYPES } from "./generated/messages";
+export { ERROR_CODES, SIMPLE_REQUEST_TYPES, OPERATION_REQUEST_TYPES, WORKSPACE_REQUEST_TYPES, REQUEST_TYPES, RESPONSE_REQUEST_TYPES, ENVELOPE_FIELDS, SNAPSHOT_FIELDS, RESPONSE_STATUSES, VIDEO_SIGNAL_TYPES };
+import { isTaskName, decodeLearningStart, decodeLearningStatus, decodeVehicleFrame, VEHICLE_REQUEST_TYPES, type VehicleFrame } from "./vehicleState";
+import type { InputControlAcquireRequest, InputFor, OutputMapRefPayload, OutputHomePayload, OutputTaskSummaryPayload, OutputRouteProgress, OutputScanPointPayload, OutputRobotPosePayload, OutputModulePerformance, OutputPerformancePayload, OutputSnapshotPayload, OutputScanLayerPayload, OutputRobotSummary, OutputTaskNavigationState, RequestKind } from "./generated/messages";
+// Wire DTOs are generated; the browser keeps only its normalized state projections.
 
 export const PROTOCOL_VERSION = 1;
 export const MAX_MESSAGE_BYTES = 65536;
 
-export const ERROR_CODES = [
-  "validation",
-  "conflict",
-  "offline",
-  "unavailable",
-  "localization_unavailable",
-  "safety_rejected",
-  "timeout",
-  "operation_unknown",
-] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
-export const SIMPLE_REQUEST_TYPES = [
-  "control.acquire",
-  "control.release",
-  "drive.stop",
-  "safety.estop",
-] as const;
-
-export const OPERATION_REQUEST_TYPES = [
-  "task.create",
-  "task.update",
-  "task.delete",
-  "task.enable",
-  "home.set",
-  "navigation.goal",
-  "navigation.return_home",
-  "waypoint.create",
-  "map.export",
-  "map.import",
-  "map.clear",
-  "map.create",
-  "map.activate",
-  "map.delete",
-  "map.calibrate",
-  "map.home",
-  "operation.query",
-] as const;
-
-export const WORKSPACE_REQUEST_TYPES = [
-  "task.get",
-  "waypoint.list",
-  "map.manifest",
-  "map.tile",
-  "map.catalog",
-] as const;
 export type WorkspaceRequestType = (typeof WORKSPACE_REQUEST_TYPES)[number];
 
 export function isWorkspaceRequestType(type: string): type is WorkspaceRequestType {
   return (WORKSPACE_REQUEST_TYPES as readonly string[]).includes(type);
 }
 
-/** Frames a browser may originate for the agent, excluding video signaling. */
-export const REQUEST_TYPES = [
-  ...SIMPLE_REQUEST_TYPES,
-  ...OPERATION_REQUEST_TYPES,
-  ...WORKSPACE_REQUEST_TYPES,
-] as const;
+/** Requests with correlated responses; streaming intent stays separate. */
+
 export type RequestType = (typeof REQUEST_TYPES)[number];
 
-export const RESPONSE_REQUEST_TYPES = [
-  "task.execution.command",
-  ...OPERATION_REQUEST_TYPES,
-  "control.acquire",
-  "control.release",
-  "drive.stop",
-  "safety.estop",
-  "video.offer",
-  "video.answer",
-  "video.candidate",
-  "video.close",
-  ...WORKSPACE_REQUEST_TYPES,
-] as const;
-
-export const ENVELOPE_FIELDS = [
-  "v",
-  "robot_id",
-  "session_id",
-  "connection_epoch",
-  "request_id",
-  "seq",
-  "expires_at",
-] as const;
-
-export const SNAPSHOT_FIELDS = [
-  "performance",
-  "mapping_protocol_version",
-  "connected",
-  "localized",
-  "map_ref",
-  "home",
-  "task_revision",
-  "runnable_task_ids",
-  "execution_status",
-  "collected_at",
-  "stale",
-  "last_synced_at",
-  "tasks",
-  "home_revision",
-  "map_generation",
-  "map_grid_id",
-  "route_progress",
-  "navigation_ready",
-  "robot_pose",
-  "navigation_block_reason",
-  "scan_points",
-  "scan_layer",
-] as const;
-
-export const RESPONSE_STATUSES = [
-  "accepted",
-  "dispatching",
-  "running",
-  "succeeded",
-  "failed",
-  "needs_review",
-] as const;
 export type ResponseStatus = (typeof RESPONSE_STATUSES)[number];
 
-export const VIDEO_SIGNAL_TYPES = [
-  "video.offer",
-  "video.answer",
-  "video.candidate",
-  "video.close",
-] as const;
 export type VideoSignalType = (typeof VIDEO_SIGNAL_TYPES)[number];
-export type VideoSignalEnvelope = EnvelopeBase &
-  (
-    | {
-      type: "video.offer" | "video.answer";
-      payload: {
-        sdp: string;
-      };
-    }
-    | {
-      type: "video.candidate";
-      payload: {
-        candidate: string;
-      };
-    }
-    | {
-      type: "video.close";
-      payload: Record<string, never>;
-    }
-  );
+export type VideoSignalEnvelope = InputFor<VideoSignalType>;
+export type VideoSignalArgs = { [K in VideoSignalType]: [type: K, payload: InputFor<K>['payload']] }[VideoSignalType];
 
-export interface EnvelopeBase {
-  v: 1;
-  robot_id: string;
-  session_id: string;
-  connection_epoch: number;
-  request_id: string;
-  seq: number;
-  expires_at: number;
-}
+export type EnvelopeBase = Omit<InputControlAcquireRequest, "type" | "payload" | "controller_generation">;
 
-export interface MapRef {
-  map_id: string;
-  reference_revision: number;
-}
+export type MapRef = OutputMapRefPayload;
 
-export interface HomeSummary {
-  waypoint_id: string;
-  map_ref: MapRef;
-  status: string;
-}
+export type HomeSummary = OutputHomePayload;
 
 /**
  * SnapshotPayload: the robot's own view of itself. On the control socket the cloud always adds
  * `stale` and `last_synced_at` from its cache; the console never substitutes its own clock.
  */
-export interface TaskSummary {
-  name?: string;
-  task_id: string;
-  revision: number;
-  enabled: boolean;
-}
+export type TaskSummary = Omit<OutputTaskSummaryPayload, "name"> & { name?: string };
 
 const ROUTE_STATUSES = [
   "starting", "running", "succeeded", "failed", "cancel_pending", "canceled",
 ] as const;
 
-export interface RouteProgress {
-  execution_id: string;
-  task_id: string | null;
-  map_generation: string;
-  status: (typeof ROUTE_STATUSES)[number];
-  active_waypoint_index: number | null;
-}
+export type RouteProgress = Pick<OutputRouteProgress, "execution_id" | "task_id" | "map_generation" | "status" | "active_waypoint_index">;
 
-export interface MapPoint {
-  x: number;
-  y: number;
-}
+export type MapPoint = OutputScanPointPayload;
 
-export interface RobotPose extends MapPoint {
-  yaw: number;
-}
+export type RobotPose = OutputRobotPosePayload;
 
-export interface ModulePerformance {
-  name: "video" | "navigation" | "mapping";
-  status: "running" | "inactive" | "unavailable";
-  cpu_percent: number | null;
-  rss_bytes: number | null;
-  process_count: number;
-}
+export type ModulePerformance = OutputModulePerformance;
 
-export interface PerformanceReading {
-  sequence: number;
-  sampled_at: number;
-  interval_s: number | null;
-  scope: "procfs_visible";
-  cpu_count: number;
-  cpu_percent: number | null;
-  memory_total_bytes: number | null;
-  memory_used_bytes: number | null;
-  modules: ModulePerformance[];
-}
+export type PerformanceReading = OutputPerformancePayload;
 
-export interface SnapshotPayload {
-  //Compatible: older vehicles omit resource telemetry.
-  performance?: PerformanceReading;
-  //Compatible: absence means the manager cannot accept new catalog/lifecycle frames.
-  mapping_protocol_version?: 1 | 2;
-
-  //Compatible: legacy map/video snapshots omit the UI extension and never enable intent driving.
+//Compatible: normalized browser state fills legacy defaults and keeps explicit null telemetry.
+export type SnapshotPayload = Omit<OutputSnapshotPayload, "vehicle_ui" | "tasks" | "robot_pose" | "navigation_block_reason" | "last_synced_at" | "route_progress"> & {
   vehicle_ui?: VehicleFrame;
-  connected: boolean;
-  localized: boolean;
-  map_ref: MapRef | null;
-  home: HomeSummary | null;
-  task_revision: number;
-  runnable_task_ids: string[];
-  execution_status: string;
-  collected_at: number;
-  stale: boolean;
-  last_synced_at: number;
-  /** Missing on older frames. The parser fills an empty list. */
   tasks?: TaskSummary[];
-  /**
-   * `home_edit.revision`. Missing on an older frame means 0, the same answer as a store
-   * with no row.
-   */
-  home_revision: number;
-  //Compatible: legacy snapshots omit the live reference generation.
-  map_generation?: string;
-  //Compatible: legacy snapshots use map_generation for both reference and raster.
-  map_grid_id?: string;
-  route_progress?: RouteProgress;
-  navigation_ready?: boolean;
-  //Compatible: older snapshots omit live map telemetry.
   robot_pose?: RobotPose | null;
-  //Compatible: older vehicles do not report the navigation blocker.
   navigation_block_reason?: string | null;
-  scan_points?: MapPoint[];
-  //Compatible: legacy points alone cannot establish a qualified current scan.
-  scan_layer?: ScanLayer;
-}
+  last_synced_at: number;
+  route_progress?: RouteProgress;
+};
 
-export interface ScanLayer {
-  map_ref: MapRef;
-  map_generation: string;
-  backend_boot: string;
-  source_id: string;
-  sequence: number;
-  sampled_at: number;
-  expires_at: number;
-  remaining_s: number;
-  hit_count: number;
-  preview_count: number;
-  display_mode: "preview";
-  valid: boolean;
-}
+export type ScanLayer = OutputScanLayerPayload;
 
 export interface ResponsePayload {
-  request_type: (typeof RESPONSE_REQUEST_TYPES)[number] | VehicleRequestType;
+  request_type: RequestKind;
   ok: boolean;
   error?: ErrorCode | null;
   operation_id?: string | null;
   status?: ResponseStatus | null;
-  data?: Record<string, unknown>;
+  data?: Record<string, unknown> | null;
 }
 
 export interface SnapshotEnvelope extends EnvelopeBase {
@@ -313,12 +97,8 @@ export interface RobotSnapshot extends SnapshotPayload {
 }
 
 /** One row of `GET /api/robots`. */
-export interface RobotSummary {
-  id: string;
-  name: string;
-  online: boolean;
-  reconnecting?: boolean;
-}
+//Compatible: older cloud summaries omit reconnecting.
+export type RobotSummary = Omit<OutputRobotSummary, "reconnecting"> & { reconnecting?: boolean };
 
 export interface LinkStatus {
   state: "idle" | "connecting" | "open" | "closed";
@@ -441,7 +221,7 @@ function parseSnapshotPayload(value: unknown): SnapshotPayload | null {
     !isCount(value["task_revision"]) ||
     !Array.isArray(runnable) ||
     runnable.length > 200 ||
-    !runnable.every((id) => isText(id, 128)) ||
+    !runnable.every((id: unknown): id is string => isText(id, 128)) ||
     !isText(value["execution_status"], 64) ||
     !isFiniteNumber(value["collected_at"]) ||
     typeof value["stale"] !== "boolean" ||
@@ -492,7 +272,7 @@ function parseSnapshotPayload(value: unknown): SnapshotPayload | null {
     map_ref: mapRef,
     home,
     task_revision: value["task_revision"],
-    runnable_task_ids: runnable as string[],
+    runnable_task_ids: runnable,
     execution_status: value["execution_status"],
     collected_at: value["collected_at"],
     stale: value["stale"],
@@ -515,38 +295,40 @@ function parseTasks(value: unknown): TaskSummary[] | null {
     if (typeof item["enabled"] !== "boolean") return null;
     //Compatible: legacy summaries omit name and display their stable ID.
     if ('name' in item && !isTaskName(item['name'])) return null;
-    tasks.push({ ...('name' in item ? { name: item['name'] as string } : {}), task_id: item["task_id"], revision: item["revision"], enabled: item["enabled"] });
+    tasks.push({ ...(isTaskName(item['name']) ? { name: item['name'] } : {}), task_id: item["task_id"], revision: item["revision"], enabled: item["enabled"] });
   }
   return tasks;
 }
 
 /** Matches the car's TaskNavigationState, including unique action identities. */
-function parseTaskNavigationState(value: unknown): Json | null {
+export function parseTaskNavigationState(value: unknown): OutputTaskNavigationState | null {
   if (!isRecord(value)) return null;
   const keys = ["execution_id", "phase", "epoch", "completed", "remaining"];
   if (keys.some(key => !(key in value))) return null;
   if (!isText(value["execution_id"], 128)) return null;
-  const phase = value["phase"];
-  if (typeof phase !== "string" || !["starting", "running", "revoking", "paused", "succeeded", "canceled", "failed"].includes(phase)) return null;
+  const phase = (["starting", "running", "revoking", "paused", "succeeded", "canceled", "failed"] as const).find(item => item === value["phase"]);
+  if (phase === undefined) return null;
   if (!isCount(value["epoch"]) || !Number.isSafeInteger(value["epoch"])) return null;
   const completed = value["completed"], remaining = value["remaining"];
   if (!Array.isArray(completed) || !Array.isArray(remaining)) return null;
   const actions: unknown[] = [...completed, ...remaining];
-  if (!actions.every(id => isText(id, 256)) || new Set(actions).size !== actions.length) return null;
+  if (!completed.every((id: unknown): id is string => isText(id, 256)) || !remaining.every((id: unknown): id is string => isText(id, 256)) || new Set(actions).size !== actions.length) return null;
   //Compatible: lifecycle extensions do not become part of the defined response state.
   return { execution_id: value["execution_id"], phase, epoch: value["epoch"], completed, remaining };
 }
 
 function parseResponsePayload(value: unknown): ResponsePayload | null {
   if (!isRecord(value) || typeof value["ok"] !== "boolean") return null;
-  const requestType = value["request_type"];
-  if (!(RESPONSE_REQUEST_TYPES as readonly unknown[]).includes(requestType) && !(VEHICLE_REQUEST_TYPES as readonly unknown[]).includes(requestType)) return null;
-  const error = value["error"] ?? null;
-  if (error !== null && !(ERROR_CODES as readonly unknown[]).includes(error)) return null;
+  const requestType = RESPONSE_REQUEST_TYPES.find(item => item === value["request_type"]);
+  if (requestType === undefined) return null;
+  const rawError = value["error"] ?? null;
+  const error = rawError === null ? null : ERROR_CODES.find(item => item === rawError);
+  if (error === undefined) return null;
   // Same rule as ResponsePayload.consistent_result: success and error cannot agree.
   if (value["ok"] === (error !== null)) return null;
-  const status = value["status"] ?? null;
-  if (status !== null && !(RESPONSE_STATUSES as readonly unknown[]).includes(status)) return null;
+  const rawStatus = value["status"] ?? null;
+  const status = rawStatus === null ? null : RESPONSE_STATUSES.find(item => item === rawStatus);
+  if (status === undefined) return null;
   const operationId = value["operation_id"] ?? null;
   if (operationId !== null && typeof operationId !== "string") return null;
   let data = value["data"];
@@ -569,12 +351,12 @@ function parseResponsePayload(value: unknown): ResponsePayload | null {
     }
   } else if (expectsData ? (!isRecord(data) && !(requestType === "settings.result" && data === null)) : data !== undefined && data !== null && (!typed || !isRecord(data))) return null;
   return {
-    ...(isRecord(data) ? { data } : {}),
-    request_type: requestType as ResponsePayload["request_type"],
+    ...(isRecord(data) || (requestType === "settings.result" && data === null) ? { data } : {}),
+    request_type: requestType,
     ok: value["ok"],
-    error: error as ErrorCode | null,
+    error,
     operation_id: operationId,
-    status: status as ResponseStatus | null,
+    status,
   };
 }
 
@@ -676,9 +458,8 @@ export function parseControlConnection(raw: unknown): { robot_id: string; connec
     //Compatible: transport announcements may include additional relay metadata.
     if (!isRecord(value)
       || value.v !== PROTOCOL_VERSION || value.type !== 'control.connection'
-      || !isText(value.robot_id, 128) || !Number.isSafeInteger(value.connection_epoch)
-      || (value.connection_epoch as number) < 0) return null;
-    return { robot_id: value.robot_id as string, connection_epoch: value.connection_epoch as number };
+      || !isText(value.robot_id, 128) || !isCount(value.connection_epoch) || !Number.isSafeInteger(value.connection_epoch)) return null;
+    return { robot_id: value.robot_id, connection_epoch: value.connection_epoch };
   } catch {
     return null;
   }
@@ -689,7 +470,7 @@ function parsePerformance(value: unknown): PerformanceReading | undefined {
   if (!isRecord(value) || !isCount(value["sequence"]) || value["sequence"] < 1 ||
       !isFiniteNumber(value["sampled_at"]) || value["scope"] !== "procfs_visible" ||
       !isCount(value["cpu_count"])) return undefined;
-  const nullable = (v: unknown, max = Number.MAX_SAFE_INTEGER): boolean =>
+  const nullable = (v: unknown, max = Number.MAX_SAFE_INTEGER): v is number | null =>
     v === null || isFiniteNumber(v) && v >= 0 && v <= max;
   if (!nullable(value["cpu_percent"], 100) || !nullable(value["memory_total_bytes"]) ||
       !nullable(value["memory_used_bytes"]) || !(value["interval_s"] === null ||
@@ -697,13 +478,18 @@ function parsePerformance(value: unknown): PerformanceReading | undefined {
   const modules = value["modules"];
   if (!Array.isArray(modules) || modules.length > 3) return undefined;
   const names = new Set<string>();
+  const decoded: ModulePerformance[] = [];
   for (const row of modules) {
+    const name = (["video", "navigation", "mapping"] as const).find(item => item === row?.name);
+    const status = (["running", "inactive", "unavailable"] as const).find(item => item === row?.status);
     if (!isRecord(row) || typeof row["name"] !== "string" ||
         !["video", "navigation", "mapping"].includes(row["name"]) || names.has(row["name"]) ||
         typeof row["status"] !== "string" || !["running", "inactive", "unavailable"].includes(row["status"]) ||
         !nullable(row["cpu_percent"], 100) || !nullable(row["rss_bytes"]) ||
         !isCount(row["process_count"]) || row["process_count"] > 128) return undefined;
     names.add(row["name"]);
+    if (name === undefined || status === undefined) return undefined;
+    decoded.push({ ...row, name, status, cpu_percent: row["cpu_percent"], rss_bytes: row["rss_bytes"], process_count: row["process_count"] });
   }
-  return value as unknown as PerformanceReading;
+  return { ...value, sequence: value["sequence"], sampled_at: value["sampled_at"], scope: value["scope"], cpu_count: value["cpu_count"], cpu_percent: value["cpu_percent"], memory_total_bytes: value["memory_total_bytes"], memory_used_bytes: value["memory_used_bytes"], interval_s: value["interval_s"], modules: decoded };
 }

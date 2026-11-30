@@ -15,6 +15,11 @@ import { Switch } from "../../components/ui/Switch";
 import { VehicleStateView } from "../devices/VehicleStateView";
 import { Button } from "../../components/ui/Button";
 
+type SubmitSettings = (...args:
+  | [group: "driving", values: DrivingSettings, restore_defaults: boolean]
+  | [group: "logging", values: LoggingSettings, restore_defaults: boolean]
+) => void;
+
 // Complete utility strings keep the finite presentation states visible to Tailwind.
 const ui = {
   srOnly: [
@@ -135,11 +140,7 @@ interface FormProps {
   busy: boolean;
   enabled: boolean;
   refreshControls: ReactElement;
-  submit: (
-    group: SettingsGroup,
-    values: DrivingSettings | LoggingSettings,
-    restore: boolean,
-  ) => void;
+  submit: SubmitSettings;
 }
 function DrivingForm({ data, busy, enabled, submit, refreshControls }: FormProps): ReactElement {
   const unit = useSpeedUnit();
@@ -436,11 +437,8 @@ export const VehicleSettings = memo(function VehicleSettings({
       if (token === scope.current) setBusy(null);
     }
   }
-  function submit(
-    group: SettingsGroup,
-    values: DrivingSettings | LoggingSettings,
-    restore_defaults: boolean,
-  ): void {
+  const submit: SubmitSettings = (...args) => {
+    const [group, values, restore_defaults] = args;
     if (!data || unknown) return;
     const request: SettingsRequest = {
       request_id: newId(),
@@ -448,9 +446,7 @@ export const VehicleSettings = memo(function VehicleSettings({
         group === "driving"
           ? data.snapshot.driving_version
           : data.snapshot.logging_version,
-      group,
-      values,
-      restore_defaults,
+      ...(group === "driving" ? { group, values, restore_defaults } : { group, values, restore_defaults }),
     };
     try {
       validateSettingsRequest(request);

@@ -345,13 +345,11 @@ export function ControlSurface({
     setNavigationBusy(true);
     setFeedback({ refKey, note: `等待车端确认${label}…`, severity: "progress", details });
     try {
-      const response = await link.request<ResponsePayload>(
-        `navigation.${action}`,
-        {
-          operation_id: details.operationId,
-          body: { ...snapshot.map_ref, grid_id: gridId, ...pose },
-        },
-      );
+      if (action === "goal" && pose === undefined) return;
+      const body = { ...snapshot.map_ref, grid_id: gridId };
+      const response = action === "goal" && pose !== undefined
+        ? await link.request("navigation.goal", { operation_id: details.operationId, body: { ...body, ...pose } })
+        : await link.request("navigation.return_home", { operation_id: details.operationId, body });
       if (scope === navigationScope.current) {
         //Compatible: a legacy navigation reply acknowledges receipt without lifecycle status.
         setFeedback({
@@ -418,14 +416,10 @@ export function ControlSurface({
       }
       let status: ResponsePayload["status"] = "running";
       try {
-        const reply = await sendMapCommand(link, kind, id, {
-          ...hint.map_ref,
-          ...hint.pose,
-          expected_generation: catalog.selection.generation,
-          ...(kind === "map.home"
-            ? { expected_home_revision: snapshot.home_revision }
-            : {}),
-        });
+        const body = { ...hint.map_ref, ...hint.pose, expected_generation: catalog.selection.generation };
+        const reply = kind === "map.home"
+          ? await sendMapCommand(link, kind, id, { ...body, expected_home_revision: snapshot.home_revision })
+          : await sendMapCommand(link, kind, id, body);
         status = reply.status;
       } catch (reason) {
         if (
@@ -440,7 +434,7 @@ export function ControlSurface({
       ) {
         await new Promise((resolve) => setTimeout(resolve, 1000));
         if (owner !== navigationScope.current) return;
-        const reply = await link.request<ResponsePayload>("operation.query", {
+        const reply = await link.request("operation.query", {
           operation_id: id,
           body: {},
         });

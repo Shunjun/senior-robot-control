@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { RobotClient, type SocketLike } from './client';
 import { runtime } from './vehicleState.testUtils';
-import { parseControlConnection, parseInbound, parseVideoInbound, type ResponsePayload } from './protocol';
+import { parseControlConnection, parseInbound, parseVideoInbound } from './protocol';
 import { ManualController } from '../features/drive/ManualController';
 class Socket implements SocketLike {
   readyState = 0;
@@ -292,11 +292,15 @@ const taskState = {
   execution_id: 'execution-1', phase: 'running', epoch: 4,
   completed: ['action-1'], remaining: ['action-2']
 };
-it.each(['navigation.goal', 'navigation.return_home', 'operation.query'])(
+it.each(['navigation.goal', 'navigation.return_home', 'operation.query'] as const)(
   'accepts serialized %s lifecycle details without claiming completion', async type => {
     const { client, socket } = await connected();
     try {
-      const pending = client.request<ResponsePayload>(type, {});
+      const operation_id = 'lifecycle';
+      const body = { map_id: 'map', reference_revision: 1, grid_id: 'grid', x: 0, y: 0, yaw: 0 };
+      const pending = type === 'navigation.goal' ? client.request(type, { operation_id, body })
+        : type === 'navigation.return_home' ? client.request(type, { operation_id, body })
+        : client.request(type, { operation_id, body: {} });
       void pending.catch(() => {});
       const sent = socket.sent.at(-1)!;
       const raw = JSON.stringify({ ...sent, type: 'response', payload: {
@@ -317,7 +321,7 @@ it.each(['navigation.goal', 'navigation.return_home', 'operation.query'])(
 it('preserves legacy non-task operation query replies without data', async () => {
   const { client, socket } = await connected();
   try {
-    const pending = client.request<ResponsePayload>('operation.query', { operation_id: 'legacy' });
+    const pending = client.request('operation.query', { operation_id: 'legacy', body: {} });
     respond(socket, socket.sent.at(-1)!, undefined);
     expect((await pending).data).toBeUndefined();
   } finally {
@@ -354,7 +358,7 @@ it('sends every 100ms while a 400ms independent receipt is unresolved, with no i
     const preparing = controller.prepare();
     respond(socket, socket.sent.at(-1)!, { authority_id: 'a', state: 'prepared' });
     await preparing;
-    const receipt = client.request('operation.query', { operation_id: 'slow' });
+    const receipt = client.request('operation.query', { operation_id: 'slow', body: {} });
     void receipt.catch(() => {});
     const request = socket.sent.at(-1)!;
     controller.begin(0.1, 0, 'low');
