@@ -70,6 +70,11 @@ def report_ros_exit(event: Any, context: Any) -> list[Any]:
     raw = os.environ.get(WRITE_FD)
     if raw is not None:
         emit(int(raw), "ros_child", "exited", detail, pid=event.pid, returncode=event.returncode)
+    if os.environ.get("SENIOR_RECOVERY_BOUNDARY") == "motion_stack" and not context.is_shutdown:
+        from launch.events import Shutdown
+
+        # Leaf prefixes do not add retry budgets inside the service-owned stack.
+        context.emit_event_sync(Shutdown(reason="owned motion member exited"))
     return []
 
 

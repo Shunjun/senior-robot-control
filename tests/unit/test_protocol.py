@@ -233,3 +233,15 @@ def test_module_recovery_contract_is_fixed_bounded_and_round_trips():
         validate_envelope(
             message(type="module.restart", payload={**body, "module_id": "shell"}), "r1"
         )
+
+
+def test_managed_video_scope_is_optional_to_decode_and_omitted_from_legacy_bytes():
+    from senior_contracts.wire import serialize_envelope, validate_frame
+
+    old = validate_frame(video_message(), "r1")
+    assert old.payload.service_run_id is None
+    assert json.loads(serialize_envelope(old))["payload"] == {"sdp": "v=0\r\n"}
+    current = validate_frame(
+        video_message(payload={"sdp": "v=0\r\n", "service_run_id": "a" * 32}), "r1"
+    )
+    assert current.payload.service_run_id == "a" * 32

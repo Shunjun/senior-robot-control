@@ -73,10 +73,18 @@ def main() -> int:
     if _duplicate_camera_transform(command):
         _LOG.info("skipped vendor base_to_camera: camera_link is owned by the URDF")
         return 0
+    basename = Path(command[0]).name
+    module = (
+        "chassis_driver"
+        if basename == "wheeltec_robot_node"
+        else "lidar_driver"
+        if basename in {"lslidar_driver_node", "ldlidar", "rplidar_node"}
+        else None
+    )
     try:
         if sys.platform == "linux" and Path(command[0]).name == "lslidar_driver_node":
-            return run_node(command, health_check=_deleted_serial)
-        return run_node(command)
+            return run_node(command, health_check=_deleted_serial, module_id=module)
+        return run_node(command, module_id=module)
     except (OSError, ValueError, RuntimeError) as exc:
         _LOG.error("recovery stopped: %s", exc)
         return 1

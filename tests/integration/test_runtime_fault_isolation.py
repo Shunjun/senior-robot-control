@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -186,7 +187,16 @@ async def test_supervise_local_fault_keeps_actual_agent_and_log_transport(
                 children[name].exit(9)
                 module, phase = name, "exited"
             else:
-                module, phase = ("motion" if kind == "real" else "ros"), "unavailable"
+                module, phase = (
+                    (
+                        "adapter"
+                        if kind == "real" and failure == "identity"
+                        else "motion"
+                        if kind == "real"
+                        else "ros"
+                    ),
+                    "unavailable",
+                )
             await until(lambda: agent.module_faults.get(module, {}).get("phase") == phase)
             await until(
                 lambda: any(
@@ -583,3 +593,273 @@ async def test_reporting_ready_cannot_revive_failed_local_module(tmp_path):
         agent.report_runtime_event({"module": "logs", "phase": "ready", "detail": "reported"})
         assert "logs" in agent.failed_modules
         assert agent.module_faults["logs"]["phase"] == "failed"
+
+
+@pytest.mark.parametrize("lost_reply", [None, "submit", "async"])
+async def test_service_private_provider_rejects_foreign_run_and_epoch(
+    monkeypatch, tmp_path, lost_reply
+):
+    import sys
+    from dataclasses import replace
+
+    import senior_robot.service_runtime as helper
+    from vehicle_manager import service
+
+    from vehicle_core.owned_processes import ProcessIdentity
+    from vehicle_core.recovery_transport import ProviderRequest
+
+    captured, children = {}, []
+
+    class Server:
+        def __init__(self, path, handler, **kwargs):
+            captured["handle"] = handler
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+    class Learning:
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+    async def prepare(path):
+        pass
+
+    original = asyncio.create_subprocess_exec
+
+    async def spawn(*args, **kwargs):
+        child = await original(*args, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    ports = replace(
+        helper._ports(),
+        server=Server,
+        learning=lambda path: Learning(),
+        start_environment=lambda env, root: {
+            **env,
+            "SENIOR_STARTUP_LEARNING_CLAIM": str(root / "claim"),
+        },
+        prepare_socket=prepare,
+        record=lambda *args: None,
+    )
+    runner = asyncio.create_task(
+        service.supervise(
+            tmp_path,
+            [sys.executable, "-c", "import time;time.sleep(60)"],
+            dict(os.environ),
+            ports=ports,
+        )
+    )
+    try:
+        await until(lambda: children and "handle" in captured)
+        child = children[0]
+        peer = ProcessIdentity(child.pid, 123, os.getpid(), os.getuid())
+        monkeypatch.setattr(service, "peer_identity", lambda: peer)
+        handle = captured["handle"]
+        snapshot = (await handle({"v": 1, "type": "module.status"}))["data"]
+        if lost_reply is not None:
+            from vehicle_core.ipc import IpcError, IpcServer
+            from vehicle_core.recovery_transport import RecoveryProviderClient
+
+            grants, attempts = [], []
+
+            class DropFirstGrant(IpcServer):
+                async def _answer(self, request):
+                    if request.get("action") == "attempt":
+                        attempts.append(request)
+                    reply = await super()._answer(request)
+                    if request.get("action") == "attempt" and reply.get("permit", {}).get(
+                        "allowed"
+                    ):
+                        grants.append(reply["permit"])
+                        if len(grants) == 1:
+                            if lost_reply == "async":
+                                # Exercise the regular timeout path too: the grant
+                                # is durable while this response exceeds the 1s RPC limit.
+                                await asyncio.sleep(1.1)
+                            raise IpcError("grant committed; reply deliberately lost")
+                    return reply
+
+            with tempfile.TemporaryDirectory(prefix="permit-", dir="/tmp") as directory:
+                path = Path(directory).resolve() / "loss.sock"
+                listener = DropFirstGrant(path, handle)
+                await listener.start()
+                provider = RecoveryProviderClient(
+                    "mapping_runtime", path=path, run_id=snapshot["service_run_id"]
+                )
+
+                async def exchange(action, **kwargs):
+                    if lost_reply == "submit":
+                        future = provider.submit(action, **kwargs)
+                        assert future is not None
+                        return await asyncio.wrap_future(future)
+                    return await provider.request(action, **kwargs)
+
+                try:
+                    missed = await exchange("attempt")
+                    assert not missed.ok
+                    current = (await handle({"v": 1, "type": "module.status"}))["data"]
+                    state = next(
+                        row for row in current["modules"] if row["module_id"] == "mapping_runtime"
+                    )
+                    assert state["phase"] == "backoff", "lost grant stranded owner in starting"
+                    replay = attempts[0]
+                    assert not (await handle(replay))["permit"]["allowed"]
+                    settlement = {**replay, "action": "settle"}
+                    with pytest.raises(ValueError, match="foreign"):
+                        await handle({**settlement, "claim": "f" * 32})
+                    with pytest.raises(ValueError, match="stale provider run"):
+                        await handle({**settlement, "service_run_id": "old"})
+                    peer = ProcessIdentity(child.pid, 124, os.getpid(), os.getuid())
+                    with pytest.raises(ValueError, match="foreign"):
+                        await handle(settlement)
+                    peer = ProcessIdentity(child.pid, 123, os.getpid(), os.getuid())
+                    assert (await handle(settlement))["ok"]
+                    assert (await handle(settlement))["permit"]["state_revision"] == state[
+                        "state_revision"
+                    ]
+                    for retry in range(1, 4):
+                        await asyncio.sleep(2.02)
+                        reply = await exchange("attempt")
+                        assert reply.ok and reply.permit.allowed
+                        assert reply.permit.owner_epoch == retry + 1
+                        assert (
+                            await exchange("failed", reason="fixture exit", cleanup_proven=True)
+                        ).ok
+                    await asyncio.sleep(2.02)
+                    assert not (await exchange("attempt")).permit.allowed
+                    assert len(grants) == 4
+                    current = (await handle({"v": 1, "type": "module.status"}))["data"]
+                    state = next(
+                        row for row in current["modules"] if row["module_id"] == "mapping_runtime"
+                    )
+                    assert state["phase"] == "exhausted" and state["retries_used"] == 3
+                finally:
+                    provider.close()
+                    await listener.close()
+            await handle({"v": 1, "type": "stop"})
+            assert await asyncio.wait_for(runner, 4) == 0
+            return
+        body = ProviderRequest(
+            action="attempt",
+            module_id="mapping_runtime",
+            claim="c" * 32,
+            attempt_sequence=1,
+            service_run_id=snapshot["service_run_id"],
+        )
+        with pytest.raises(ValueError, match="stale provider run"):
+            await handle({**body.model_dump(), "service_run_id": "old"})
+        permission = await handle(body.model_dump())
+        assert permission["permit"]["allowed"]
+        with pytest.raises(ValueError, match="stale provider epoch"):
+            await handle({**body.model_dump(), "action": "health", "owner_epoch": 99})
+        peer = ProcessIdentity(os.getpid(), 123, 1, os.getuid())
+        with pytest.raises(ValueError, match="foreign"):
+            await handle(body.model_dump())
+        await handle({"v": 1, "type": "stop"})
+        assert await asyncio.wait_for(runner, 4) == 0
+    finally:
+        if not runner.done():
+            runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "offered_run,managed,accepted",
+    [
+        (None, True, False),
+        ("a" * 32, True, False),
+        ("b" * 32, True, True),
+        (None, False, True),
+    ],
+)
+async def test_video_offer_is_bound_to_service_run_before_session_factory(
+    tmp_path, offered_run, managed, accepted
+):
+    from agent_fakes import FakeHome, FakeMaps, FakeMotion, FakeState, FakeTasks
+    from senior_contracts.wire import ModuleRecoverySnapshot, SdpPayload, VideoSdpEnvelope
+    from vehicle_manager.agent.production_bindings import AgentJournal
+    from vehicle_manager.media.stream import SessionDescription
+    from vehicle_manager.storage.bindings import Database
+
+    class Link(FakeLink):
+        def __init__(self):
+            super().__init__(1)
+            self.video = asyncio.Queue()
+
+        async def send_video(self, frame):
+            await self.video.put(frame)
+
+    class Recovery:
+        async def status(self):
+            return ModuleRecoverySnapshot(service_run_id="b" * 32, modules=[])
+
+        async def restart(self, body):
+            raise AssertionError("not a recovery request")
+
+        async def result(self, restart_id):
+            raise AssertionError("not a recovery request")
+
+    made = []
+
+    class Session:
+        async def offer(self, robot_id, description):
+            return SessionDescription("answer", "answer-sdp")
+
+        async def add_ice_candidate(self, candidate):
+            pass
+
+        async def close(self):
+            pass
+
+    def factory():
+        made.append(True)
+        return Session()
+
+    link = Link()
+    async with Database(tmp_path / "agent.db") as database:
+        journal = AgentJournal(database, robot_id="robot-1")
+        await journal.prepare()
+        agent = Agent(
+            "robot-1",
+            connector=FakeConnector(link),
+            journal=journal,
+            tasks=FakeTasks(),
+            home=FakeHome(),
+            maps=FakeMaps(),
+            state=FakeState(),
+            motion=FakeMotion(),
+            video_session=factory,
+            heartbeat_ms=20,
+        )
+        if managed:
+            agent.attach_module_recovery(Recovery())
+        running = asyncio.create_task(agent.run())
+        try:
+            await until(lambda: link.snapshots and agent.connected)
+            await link.inbox.put(
+                VideoSdpEnvelope(
+                    v=1,
+                    type="video.offer",
+                    robot_id="robot-1",
+                    session_id="viewer",
+                    request_id="offer",
+                    seq=1,
+                    connection_epoch=1,
+                    expires_at=time.time() + 5,
+                    payload=SdpPayload(sdp="offer-sdp", service_run_id=offered_run),
+                )
+            )
+            reply = await asyncio.wait_for(link.video.get(), 1)
+            assert reply.type == ("video.answer" if accepted else "video.close")
+            assert bool(made) is accepted
+        finally:
+            agent.request_shutdown()
+            await asyncio.wait_for(running, 2)

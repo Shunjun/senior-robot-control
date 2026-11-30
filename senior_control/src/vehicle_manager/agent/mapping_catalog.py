@@ -139,6 +139,7 @@ class ProductionMappingRequests:
         self._reads, self._writes = reads, writes
         self._home = home
         self._runtime.phase = "unavailable"
+        self._stopping = False
 
     def coordinate_home(self, port: Any) -> Any:
         coordinator = self._home
@@ -154,6 +155,17 @@ class ProductionMappingRequests:
         return Home()
 
     async def run(self) -> None:
+        worker = asyncio.create_task(self._run_ingestion())
+        try:
+            # Shield the owner boundary from IPC wait_for cancellation translation.
+            # The explicit stop latch works on Python 3.10 as well as newer Tasks.
+            await asyncio.shield(worker)
+        finally:
+            self._stopping = True
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    async def _run_ingestion(self) -> None:
         import asyncio
         import logging
 
@@ -204,19 +216,25 @@ class ProductionMappingRequests:
 
         # Do not advertise the new lifecycle before the actual ROS adapter is available.
         self._runtime.phase = "unavailable"
-        while True:
+        while not self._stopping:
             try:
                 if await self._runtime.backend.stopped():
                     reply = await self._writes.request("map.backend.stop")
                     if reply.get("ok") is True:
                         break
             except (IpcError, OSError, DomainError):
+                if self._stopping:
+                    raise asyncio.CancelledError from None
                 logging.getLogger(__name__).debug("Mapping adapter not ready", exc_info=True)
             await asyncio.sleep(1)
+        if self._stopping:
+            raise asyncio.CancelledError
         self._runtime.phase = "idle"
         try:
             await self._runtime.restore()
         except (IpcError, OSError, DomainError) as exc:
+            if self._stopping:
+                raise asyncio.CancelledError from exc
             previous_phase = self._runtime.phase
             self._runtime.last_error = exc
             self._runtime.phase = "failed"
@@ -227,7 +245,7 @@ class ProductionMappingRequests:
             # in the same turn as cancellation. Do not lose the owner's pending
             # shutdown request when that completed inner await wins the race.
             task = asyncio.current_task()
-            if task is not None and getattr(task, "cancelling", lambda: 0)():
+            if self._stopping or (task is not None and getattr(task, "cancelling", lambda: 0)()):
                 raise asyncio.CancelledError
             stage = "backend_status"
             try:
@@ -236,16 +254,21 @@ class ProductionMappingRequests:
                     await self._runtime.backend.stopped()
                     checked_at = now
                 stage = "ingest"
-                await self._runtime.ingest(None)
+                if self._runtime.recovery_pending:
+                    await self._runtime.recover_saved()
+                else:
+                    await self._runtime.ingest(None)
                 last_failure = None
             except (IpcError, OSError, DomainError) as exc:
+                if self._stopping:
+                    raise asyncio.CancelledError from exc
                 previous_phase = self._runtime.phase
-                self._runtime.last_error = exc
-                self._runtime.phase = "failed"
+                await self._runtime.failed_session(exc)
                 log_failure(stage, exc, previous_phase)
             await asyncio.sleep(0.05)
 
     async def close(self) -> None:
+        self._stopping = True
         await self._runtime.close()
 
     async def request(self, kind: str, **fields: Any) -> dict[str, Any]:

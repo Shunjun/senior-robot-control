@@ -186,7 +186,8 @@ class NativeGraph:
         raise DomainError(ErrorCode.UNAVAILABLE, "graph loads require a serial map switch")
 
     async def reset(self) -> None:
-        await self.request("stop")
+        if self.boot:
+            await self.request("stop", boot_id=self.boot)
 
 
 def _same_anchors(receipt: dict[str, Any], snapshot: SlamSnapshot) -> bool:
@@ -244,6 +245,16 @@ class NativeMappingBackend:
             raise
 
 
+class _SessionCheckpointWorker(CheckpointWorker):
+    def stop_without_flush(self) -> None:
+        # A canceled IPC await can finish as a transport error on supported Python
+        # versions. Close the actual worker loop as well as canceling its task so
+        # that error cannot turn shutdown into an endless retry/save cycle.
+        self._closing = True
+        self._closed = True
+        self._wake.set()
+
+
 class NativeSession:
     def __init__(self, backend: NativeMappingBackend, entry: CatalogEntry) -> None:
         self.backend, self.entry = backend, entry
@@ -268,7 +279,7 @@ class NativeSession:
         self._restore_snapshot: SlamSnapshot | None = None
         self._capture_root: Path | None = None
         self._task: asyncio.Task[None] | None = None
-        self._worker = CheckpointWorker(
+        self._worker = _SessionCheckpointWorker(
             self._save, idle=lambda: backend.idle, max_delay_s=backend.max_delay_s
         )
         self._durable_sequence = 0
@@ -286,6 +297,7 @@ class NativeSession:
         self._fixed_retired = False
         self._scan_revision = 0
         self._last_scan_capture = None
+        self.recovery_sample: tuple[float, int] | None = None
         self._scan_path = None
         self._scan_nonce = self._host_boot_id = ""
         self._odom_frame = self._lidar_frame = ""
@@ -554,6 +566,7 @@ class NativeSession:
             self.active.accept_scan(self.source, row.scan, verified)
             self._last_scan_capture = current
             self._evidence.consume(self.active, self.source, row.scan, verified)
+            self.recovery_sample = (current.received_steady_ns / 1e9, row.revision)
         except FixedScanExpired:
             # The consumer has rolled back uncommitted support IDs. Keep both
             # replay watermarks while discarding this frame's continuous evidence.
@@ -946,9 +959,26 @@ class NativeSession:
 
     async def abort(self) -> None:
         self._retire_fixed()
-        await self.graph.request("stop")
+        if self.graph.boot:
+            await self.graph.request("stop", boot_id=self.graph.boot)
         if self._capture_root is not None:
             await asyncio.to_thread(shutil.rmtree, self._capture_root, True)
+
+    async def close_failed(self) -> None:
+        """Retire a bad attempt without claiming its unsaved increment was flushed."""
+        self._paused = True
+        self._activated = False
+        self.recovery_sample = None
+        self._retire_fixed()
+        self._worker.stop_without_flush()
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+        try:
+            await self.graph.quiesce()
+            await self.repository.quiesce()
+        finally:
+            await self.abort()
 
     async def close(self) -> None:
         try:

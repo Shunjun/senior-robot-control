@@ -895,6 +895,15 @@ MAX_CANDIDATE_CHARS = 512
 
 class SdpPayload(StrictModel):
     sdp: str = Field(min_length=1, max_length=MAX_SDP_CHARS)
+    # //Compatible: legacy SDP still decodes; managed Agents reject unbound offers before a lease.
+    service_run_id: RecoveryIdentity | None = None
+
+    @model_serializer(mode="plain")
+    def serialize_scope(self) -> dict[str, str]:
+        result = {"sdp": self.sdp}
+        if self.service_run_id is not None:
+            result["service_run_id"] = self.service_run_id
+        return result
 
 
 class CandidatePayload(StrictModel):
