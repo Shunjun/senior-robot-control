@@ -45,11 +45,11 @@ describe('vehicle transport boundary', () => {
   });
   it('keeps outbound settings field checks strict', () => {
     expect(() => validateSettingsRequest({ request_id: 'settings', expected_version: 2, group: 'driving',
-      restore_defaults: false, values: { ...settingsFixture.snapshot.driving, extra: true } as typeof settingsFixture.snapshot.driving })).toThrow();
+      restore_defaults: false, values: { ...settingsFixture.snapshot.driving, extra: true } })).toThrow();
   });
   it('acquires through the independent control connection without a report', async () => {
     const sent: string[] = [];
-    const port = new VehicleTransport(async type => {
+    const port = new VehicleTransport(async (...[type]) => {
       sent.push(type);
       return { authority_id: 'a', state: 'prepared' };
     });
@@ -92,7 +92,7 @@ it('keeps unavailable reports live across reconnect without restoring old permis
 
 it('sends a scoped gesture stop separately from releasing authority', async () => {
   const sent: [string, unknown][] = [];
-  const port = new VehicleTransport(async (type, payload) => { sent.push([type, payload]); });
+  const port = new VehicleTransport(async (...[type, payload]) => { sent.push([type, payload]); });
   await port.stop('a', 3);
   await port.release('a');
   expect(sent).toEqual([

@@ -415,7 +415,7 @@ function TaskEditor({
           operationId: newId(),
         };
       }
-      const response = await link.request<ResponsePayload>("waypoint.create", {
+      const response = await link.request("waypoint.create", {
         operation_id: waypointAttempt.current.operationId,
         body,
       });
@@ -578,7 +578,7 @@ function TaskEditor({
     operationId: string,
   ): Promise<ResponsePayload | null> {
     try {
-      const reply = await link.request<ResponsePayload>("operation.query", {
+      const reply = await link.request("operation.query", {
         operation_id: operationId,
         body: {},
       });
@@ -618,7 +618,7 @@ function TaskEditor({
         if (!point) continue;
         if (!workspace.waypointWrites) throw new Error("航点写入不可用");
         try {
-          const reply = await link.request<ResponsePayload>("waypoint.create", {
+          const reply = await link.request("waypoint.create", {
             operation_id: point.operationId,
             body: {
               ...snapshot.map_ref,
@@ -670,14 +670,9 @@ function TaskEditor({
         );
       }
       if (!alive.current) return;
-      const response = await link.request<ResponsePayload>(
-        editing === null ? "task.create" : "task.update",
-        {
-          operation_id: newId(),
-          ...(editing === null ? {} : { expected_revision: editing.revision }),
-          body,
-        },
-      );
+      const response = editing === null
+        ? await link.request("task.create", { operation_id: newId(), body })
+        : await link.request("task.update", { operation_id: newId(), expected_revision: editing.revision, body });
       if (!alive.current) return;
       if (response.ok) {
         // Require a fresh revision before another update. An old summary is never promoted.
@@ -722,17 +717,10 @@ function TaskEditor({
     setPending(true);
     setMessage("等待车端确认变更…", "progress");
     try {
-      const response = await link.request<ResponsePayload>(
-        action === "delete" ? "task.delete" : "task.enable",
-        {
-          operation_id: newId(),
-          expected_revision: task.revision,
-          body:
-            action === "delete"
-              ? { task_id: task.task_id }
-              : { task_id: task.task_id, enabled: action === "enable" },
-        },
-      );
+      const operation = { operation_id: newId(), expected_revision: task.revision };
+      const response = action === "delete"
+        ? await link.request("task.delete", { ...operation, body: { task_id: task.task_id } })
+        : await link.request("task.enable", { ...operation, body: { task_id: task.task_id, enabled: action === "enable" } });
       setMessage(response.ok ? "车端已确认任务变更。" : "车端未确认任务变更。", response.ok ? "info" : "error");
     } catch (error) {
       setMessage(

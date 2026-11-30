@@ -1,5 +1,7 @@
+import type { RequestArgs } from "../../api/generated/messages";
+import type { RequestReplies } from "../../api/client";
 import { testPort, runtime, settingsFixture } from "../../api/vehicleState.testUtils";
-import { VEHICLE_REQUEST_TYPES, VehicleTransport, type LearningStatus } from "../../api/vehicleState";
+import { VehicleTransport, type LearningStatus } from "../../api/vehicleState";
 import {
   act,
   cleanup,
@@ -9,8 +11,6 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -30,17 +30,8 @@ import {
 import { createDemoBackend } from "../../api/demo";
 import {
   ENVELOPE_FIELDS,
-  ERROR_CODES,
-  MAX_MESSAGE_BYTES,
-  OPERATION_REQUEST_TYPES,
-  REQUEST_TYPES,
-  RESPONSE_REQUEST_TYPES,
-  SIMPLE_REQUEST_TYPES,
-  WORKSPACE_REQUEST_TYPES,
-  SNAPSHOT_FIELDS,
   parseInbound,
   type LinkStatus,
-  type ResponsePayload,
   type RobotSnapshot,
   type RobotSummary,
 } from "../../api/protocol";
@@ -140,9 +131,11 @@ class FakeLink implements RobotLink {
   disconnect(): void {
     this.disconnects += 1;
   }
-  request<T = ResponsePayload>(type: string, payload: unknown): Promise<T> {
+  request<A extends RequestArgs>(...args: A): Promise<RequestReplies[A[0]]>;
+  request(...args: RequestArgs): Promise<unknown> {
+    const [type, payload] = args;
     this.requests.push({ type, payload });
-    return this.requestImpl(type, payload) as Promise<T>;
+    return this.requestImpl(type, payload);
   }
   subscribe(listener: (s: RobotSnapshot) => void): () => void {
     this.snapshotListeners.add(listener);
@@ -716,7 +709,7 @@ describe("RobotClient", () => {
 
   it("sends a v1 envelope and resolves only on an ok response", async () => {
     const { client, socket } = await connected();
-    const result = client.request<ResponsePayload>("safety.estop", {});
+    const result = client.request("safety.estop", {});
     const sent = socket.lastSent();
     expect(Object.keys(sent).sort()).toEqual(
       [...ENVELOPE_FIELDS, "payload", "type"].sort(),
@@ -771,7 +764,7 @@ describe("RobotClient", () => {
       code: "offline",
     });
     const { client } = await connected();
-    await expect(client.request("not.a.type", {})).rejects.toMatchObject({
+    await expect(Reflect.apply(client.request, client, ["not.a.type", {}])).rejects.toMatchObject({
       code: "validation",
     });
   });
@@ -900,7 +893,7 @@ describe("RobotClient", () => {
         stale: true,
       }),
     );
-    await expect(client.request("home.set", {})).rejects.toMatchObject({
+    await expect(client.request("home.set", { operation_id: "home", expected_revision: 0, body: {} })).rejects.toMatchObject({
       code: "offline",
     });
     const stop = client.request("drive.stop", {});
@@ -912,7 +905,7 @@ describe("RobotClient", () => {
   it("still permits urgent stop after the cached snapshot times out", async () => {
     const { client, socket } = await connected({ staleAfterMs: 5_000 });
     await vi.advanceTimersByTimeAsync(5_001);
-    await expect(client.request("home.set", {})).rejects.toMatchObject({
+    await expect(client.request("home.set", { operation_id: "home", expected_revision: 0, body: {} })).rejects.toMatchObject({
       code: "offline",
     });
     const stop = client.request("drive.stop", {});
@@ -1051,110 +1044,12 @@ describe("cached snapshot delivered by the cloud", () => {
   });
 });
 
-// ---------------------------------------------------------------- protocol parity
-
-function pythonClass(source: string, name: string): string {
-  const start = source.indexOf(`class ${name}(`);
-  if (start < 0) throw new Error(`class ${name} not found`);
-  const rest = source.slice(start + 1);
-  const next = rest.search(/\nclass |\n\n\n\S/);
-  return rest.slice(0, next < 0 ? undefined : next);
-}
-
-function quoted(text: string): string[] {
-  return [...text.matchAll(/"([^"]+)"/g)].map((match) => match[1]!);
-}
-
-function literalOf(text: string): string[] {
-  const match = /Literal\[([^\]]*)\]/.exec(text);
-  if (match === null) throw new Error("no Literal found");
-  return quoted(match[1]!);
-}
-
-function fieldsOf(body: string): string[] {
-  return [...body.matchAll(/^ {4}(\w+): (.*)$/gm)]
-    .filter((match) => !/=\s*PrivateAttr\(/.test(match[2]!))
-    .map((match) => match[1]!);
-}
-
-describe("protocol parity with src/senior_control/protocol.py", () => {
-  const root = resolve(import.meta.dirname, "../../../..");
-  const protocol = readFileSync(
-    resolve(root, "contracts/src/senior_contracts/wire.py"),
-    "utf8",
-  );
-  const errors = readFileSync(
-    resolve(root, "contracts/src/senior_contracts/errors.py"),
-    "utf8",
-  );
-
-  it("mirrors the request types", () => {
-    const simple = literalOf(pythonClass(protocol, "SimpleEnvelope"));
-    const operations = quoted(
-      /OPERATION_TYPES = \(([^)]*)\)/.exec(protocol)![1]!,
-    );
-    expect([...SIMPLE_REQUEST_TYPES]).toEqual(simple);
-    expect([...OPERATION_REQUEST_TYPES]).toEqual(operations);
-    const workspace = literalOf(
-      /WorkspaceRequest = Literal\[[^\]]+\]/.exec(protocol)![0],
-    );
-    expect([...WORKSPACE_REQUEST_TYPES]).toEqual(workspace);
-    expect([...REQUEST_TYPES]).toEqual([
-      ...simple,
-      ...operations,
-      ...workspace,
-    ]);
-  });
-
-  it("mirrors the response request types and error codes", () => {
-    const responseBody = pythonClass(protocol, "ResponsePayload");
-    const requests = literalOf(responseBody);
-    expect(
-      [
-        ...new Set([...RESPONSE_REQUEST_TYPES, ...VEHICLE_REQUEST_TYPES]),
-      ].sort(),
-    ).toEqual([...requests].sort());
-    for (const requestType of requests) {
-      expect(
-        parseInbound(
-          JSON.stringify(
-            frame("response", "robot-alpha", {
-              request_type: requestType,
-              ok: false,
-              error: "unavailable",
-            }),
-          ),
-        )?.type,
-      ).toBe("response");
-    }
-    const codes = [
-      ...pythonClass(errors, "ErrorCode").matchAll(/= "(\w+)"/g),
-    ].map((m) => m[1]!);
-    expect([...ERROR_CODES]).toEqual(codes);
-  });
-
-  it("mirrors the envelope and snapshot fields and the size bound", () => {
-    expect([...ENVELOPE_FIELDS]).toEqual(
-      fieldsOf(pythonClass(protocol, "EnvelopeBase")),
-    );
-    // The UI extension has its own decoder; the two owner fields are relay-only
-    // and are cleared before browser delivery (test_manual_wire covers that boundary).
-    expect([
-      ...SNAPSHOT_FIELDS,
-      "vehicle_ui",
-      "manual_controller_generation",
-      "manual_agent_epoch",
-    ]).toEqual(fieldsOf(pythonClass(protocol, "SnapshotPayload")));
-    expect(MAX_MESSAGE_BYTES).toBe(
-      Number(/MAX_MESSAGE_BYTES = (\d+)/.exec(protocol)![1]),
-    );
-  });
-});
-
+// Registry/schema drift is checked by messageContracts.test.ts, replacing the
+// historical regex comparison against the old monolithic Python module.
 describe("remote drive admission", () => {
   it("refuses the retired velocity route without sending it", async () => {
     const { client, socket } = await connected();
-    const attempt = client.request("drive.velocity", { vx: 0.2, wz: 0 });
+    const attempt = Reflect.apply(client.request, client, ["drive.velocity", { vx: 0.2, wz: 0 }]);
     const rejection = attempt.catch((error: unknown) => error);
     try {
       expect(socket.sent).toHaveLength(0);

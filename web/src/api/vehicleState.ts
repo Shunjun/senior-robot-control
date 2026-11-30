@@ -1,58 +1,34 @@
+import type { OutputBodyReference, OutputDrivingValues, OutputLoggingValues, OutputSettingsSnapshot, OutputSettingsCapabilities, OutputSettingsGetData, OutputSettingsResultData, OutputLogGap, OutputLogEntry, OutputLogPage, OutputLogQuery, OutputLogDownloadData, OutputLearningStartReceipt, OutputLearningStatus, OutputVehicleUI, OutputTaskExecutionView, OutputRuntimeObservation, OutputUIManualAuthority, OutputTaskNavigationState, OutputPreparedAuthorityPayload } from "./generated/messages";
 import { newId } from "../ids";
+import type { InputFor, RequestPayloads, RequestResults } from "./generated/messages";
 /** Versioned vehicle UI contract. New routes require an explicit car capability. */
 export type Mode = 'unknown' | 'idle' | 'manual' | 'task' | 'braking' | 'obstacle_hold' | 'feedback_stop' | 'execution_fault' | 'estop';
 export type Capability = 'runtime.v1' | 'motion.intent.v1' | 'settings.v1' | 'task.execution.v1' | 'logs.v1' | 'learning.v1' | 'task.names.v1';
 export type Action = 'acquire' | 'estop_reset' | 'fault_recover';
-export type TaskAction = 'pause' | 'resume' | 'cancel' | 'takeover';
-export type Level = 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR' | 'CRITICAL';
-export interface BodyReference {
-  average: {
-    vx: number;
-    vy: number;
-    wz: number;
-  };
-  source: string;
-  age_seconds: number;
-  stale: boolean;
-  kind: 'independent_body';
-}
-export interface TaskExecution {
+export type TaskAction = RequestPayloads['task.execution.command']['action'];
+export type Level = OutputLogEntry['level'];
+export type BodyReference = OutputBodyReference;
+//Compatible: legacy execution reports omit display metadata; known nulls are rejected.
+export type TaskExecution = Pick<OutputTaskExecutionView, 'task_id' | 'version' | 'completed' | 'total' | 'stopped_for'> & {
   name?: string;
   definition_task_id?: string;
-  task_id: string;
-  version: number;
-  phase: 'starting' | 'running' | 'revoking' | 'paused' | 'succeeded' | 'canceled' | 'failed';
-  completed: number;
-  total: number;
-  stopped_for: string | null;
+  phase: OutputTaskNavigationState['phase'];
   allowed_actions: readonly TaskAction[];
-}
-export interface ManualAuthorityView {
-  authority_id: string;
-  state: 'prepared' | 'active' | 'closed';
-}
-export interface RuntimeObservation {
-  status: 'current' | 'missing' | 'revoked' | 'ipc_unavailable';
-  last_sampled_steady: number | null;
-  age_seconds: number | null;
-}
-export interface VehicleFrame {
+};
+export type ManualAuthorityView = Pick<OutputUIManualAuthority, 'authority_id' | 'state'>;
+export type RuntimeObservation = Pick<OutputRuntimeObservation, 'status' | 'last_sampled_steady' | 'age_seconds'>;
+/** Known control projection after runtime enum checks and extension filtering. */
+export type VehicleFrame = Pick<OutputVehicleUI, 'schema' | 'sequence' | 'reason' | 'estop_revision' | 'fault_revision' | 'wheel_linear_mps'> & {
   //Compatible: previous agents omit observation metadata.
   observation?: RuntimeObservation;
   manual_authority: ManualAuthorityView | null;
-  schema: 1;
-  sequence: number;
   mode: Mode;
-  reason: string;
-  estop_revision: number;
-  fault_revision: number;
   confirmed_estop_status: 'unknown' | 'clear' | 'software_latched';
   body_reference: BodyReference | null;
-  wheel_linear_mps: number | null;
   task: TaskExecution | null;
   allowed_actions: readonly Action[];
   capabilities: readonly Capability[];
-}
+};
 export interface VehicleView {
   manual_connected: boolean;
   available: boolean;
@@ -61,116 +37,28 @@ export interface VehicleView {
   connected: boolean;
   rtt_ms: number | null;
 }
-export interface Authority {
-  authority_id: string;
+export type Authority = Pick<OutputPreparedAuthorityPayload, 'authority_id'> & {
   state: 'prepared';
-}
-export interface Intent {
-  authority_id: string;
-  gesture: number;
-  sequence: number;
-  linear: number;
-  turn: number;
-  gear: 'low' | 'high';
-}
-export interface DrivingSettings {
-  low_linear_mps: number;
-  high_linear_mps: number;
-  low_angular_rps: number;
-  high_angular_rps: number;
-  reverse_linear_mps: number;
-  degraded_linear_mps: number;
-}
-export interface LoggingSettings {
-  level: Level;
-  retention_seconds: number;
-  debug_enabled: boolean;
-  debug_restore_seconds: number;
-}
-export interface SettingsSnapshot {
-  driving: DrivingSettings;
-  logging: LoggingSettings;
-  driving_version: number;
-  logging_version: number;
-  debug_original_level: Level | null;
-  debug_deadline_utc: number | null;
-}
-export interface SettingsCapabilities {
-  driving_defaults: DrivingSettings;
-  driving_minimum: DrivingSettings;
-  driving_maximum: DrivingSettings;
-  logging_defaults: LoggingSettings;
-  retention_min_seconds: number;
-  retention_max_seconds: number;
-  debug_restore_min_seconds: number;
-  debug_restore_max_seconds: number;
-}
-export interface SettingsData {
-  snapshot: SettingsSnapshot;
-  capabilities: SettingsCapabilities;
-  can_apply_driving: boolean;
-}
-export type SettingsGroup = 'driving' | 'logging';
-export interface SettingsRequest {
-  request_id: string;
-  expected_version: number;
-  group: SettingsGroup;
-  values: DrivingSettings | LoggingSettings;
-  restore_defaults: boolean;
-}
-export interface SettingsReceipt {
-  request_id: string;
-  group: SettingsGroup;
+};
+export type Intent = InputFor<'drive.intent'>['payload'];
+export type DrivingSettings = OutputDrivingValues;
+export type LoggingSettings = OutputLoggingValues;
+export type SettingsSnapshot = OutputSettingsSnapshot;
+export type SettingsCapabilities = OutputSettingsCapabilities;
+export type SettingsData = OutputSettingsGetData;
+export type SettingsGroup = OutputSettingsResultData['group'];
+/** The settings form submits complete values, matching its existing local validator. */
+export type SettingsRequest = Pick<RequestPayloads['settings.apply'], 'request_id' | 'expected_version'> &
+  ({ group: 'driving'; values: DrivingSettings } | { group: 'logging'; values: LoggingSettings }) & { restore_defaults: boolean };
+export type SettingsReceipt = Omit<OutputSettingsResultData, 'reason'> & {
   reason: 'applied' | 'version_conflict' | 'stop_required' | 'invalid_values' | 'request_conflict';
-  snapshot: SettingsSnapshot;
-  capabilities: SettingsCapabilities;
-}
-export interface LogGap {
-  reason: string;
-  count: number | null;
-  after: number | null;
-  through: number | null;
-  durable: boolean;
-}
-export interface LogEntry {
-  sequence: number;
-  kind: 'event' | 'gap';
-  level: Level;
-  module: string;
-  summary: string;
-  detail: string;
-  fields_json: string;
-  source_utc: number;
-  received_utc: number;
-  request_id: string | null;
-  task_id: string | null;
-  loss_reason: string | null;
-  loss_count: number | null;
-}
-export interface LogPage {
-  entries: readonly LogEntry[];
-  gaps: readonly LogGap[];
-  next_cursor: number;
-  high_water: number;
-  has_more: boolean;
-  scanned: number;
-}
-export interface LogQuery {
-  after: number;
-  limit: number;
-  levels: readonly Level[];
-  module: string | null;
-  request_id: string | null;
-  task_id: string | null;
-  since_utc: number | null;
-  until_utc: number | null;
-}
-export interface LogDownload {
-  data: string;
-  next_cursor: number;
-  has_more: boolean;
-  gaps: readonly LogGap[];
-}
+};
+export type LogGap = OutputLogGap;
+//Compatible: existing browser logs display unknown future loss reasons verbatim.
+export type LogEntry = Omit<OutputLogEntry, 'loss_reason'> & { loss_reason: string | null };
+export type LogPage = Omit<OutputLogPage, 'entries' | 'gaps'> & { entries: readonly LogEntry[]; gaps: readonly LogGap[] };
+export type LogQuery = Omit<OutputLogQuery, 'levels'> & { levels: readonly Level[] };
+export type LogDownload = Omit<OutputLogDownloadData, 'gaps'> & { gaps: readonly LogGap[] };
 /** Independent authenticated log route: never multiplex its outbox onto control. */
 export interface VehicleLogPort {
   query(query: LogQuery): Promise<LogPage>;
@@ -184,25 +72,8 @@ export class IntentBackpressureError extends Error {
     super('motion socket is buffered');
   }
 }
-export interface LearningStart {
-  start_request_id: string;
-  attempt_id: string;
-  state: 'accepted' | 'busy';
-}
-export interface LearningStatus {
-  run_id: string;
-  active_revision: number;
-  active_model: { attempt_id: string; model_id: string; point_count: number } | null;
-  attempt_id: string;
-  phase: string;
-  reason: string;
-  motion_complete: boolean;
-  capture_complete: boolean;
-  compute_complete: boolean;
-  durable: boolean;
-  can_start: boolean;
-  cannot_start_reason: string | null;
-}
+export type LearningStart = OutputLearningStartReceipt;
+export type LearningStatus = OutputLearningStatus;
 function learningId(value: unknown): string {
   const id = text(value, 32);
   if (!/^[0-9a-f]{32}$/.test(id)) throw new VehicleDecodeError();
@@ -402,7 +273,11 @@ export function decodeVehicleFrame(value: unknown): VehicleFrame {
 }
 export function decodeDriving(value: unknown): DrivingSettings {
   const r = record(value, DRIVING);
-  const d = Object.fromEntries(DRIVING.map(k => [k, number(r[k], 0)])) as unknown as DrivingSettings;
+  const d: DrivingSettings = {
+    low_linear_mps: number(r.low_linear_mps, 0), high_linear_mps: number(r.high_linear_mps, 0),
+    low_angular_rps: number(r.low_angular_rps, 0), high_angular_rps: number(r.high_angular_rps, 0),
+    reverse_linear_mps: number(r.reverse_linear_mps, 0), degraded_linear_mps: number(r.degraded_linear_mps, 0),
+  };
   if (d.low_linear_mps > d.high_linear_mps) throw new VehicleDecodeError();
   return d;
 }
@@ -441,11 +316,11 @@ function capabilities(value: unknown): SettingsCapabilities {
     debug_restore_max_seconds: count(r.debug_restore_max_seconds)
   };
 }
-function settingsData(value: unknown): SettingsData {
+export function settingsData(value: unknown): SettingsData {
   const r = record(value, ['snapshot', 'capabilities', 'can_apply_driving']);
   return { snapshot: decodeSettingsSnapshot(r.snapshot), capabilities: capabilities(r.capabilities), can_apply_driving: boolean(r.can_apply_driving) };
 }
-function settingsReceipt(value: unknown): SettingsReceipt {
+export function settingsReceipt(value: unknown): SettingsReceipt {
   const r = record(value, ['request_id', 'group', 'reason', 'snapshot', 'capabilities']);
   return {
     request_id: text(r.request_id),
@@ -501,8 +376,20 @@ export function decodeLogPage(value: unknown): LogPage {
 }
 export type VehicleRequestType = 'control.acquire' | 'control.release' | 'drive.stop' | 'safety.estop.reset' | 'safety.fault.recover' | 'task.execution.command' | 'settings.get' | 'settings.apply' | 'settings.result' | 'learning.start' | 'learning.status';
 export const VEHICLE_REQUEST_TYPES: readonly string[] = ['safety.estop.reset', 'safety.fault.recover', 'task.execution.command', 'settings.get', 'settings.apply', 'settings.result', 'learning.start', 'learning.status'];
+type VehicleSendArgs = { [K in VehicleRequestType]: [type: K, payload: RequestPayloads[K], requestId: string | undefined] }[VehicleRequestType] | [type: 'drive.intent', payload: InputFor<'drive.intent'>['payload'], requestId: string | undefined];
+
+export function decodeAuthority(value: unknown): NonNullable<RequestResults['control.acquire']['data']> {
+  const r = record(value, ['authority_id', 'state']);
+  return { authority_id: text(r.authority_id), state: oneOf(r.state, ['prepared', 'active', 'closed']) };
+}
+
+export function decodeTaskCommandReceipt(value: unknown): RequestResults['task.execution.command']['data'] {
+  const r = record(value, ['request_id', 'task_id', 'accepted', 'reason', 'version']);
+  return { request_id: text(r.request_id), task_id: text(r.task_id), accepted: boolean(r.accepted), reason: text(r.reason, 512), version: count(r.version) };
+}
 /** Validate locally before marking a request as possibly submitted. */
-export function validateSettingsRequest(request: SettingsRequest): void {
+export function validateSettingsRequest(value: unknown): void {
+  const request = record(value, ['request_id', 'expected_version', 'group', 'values', 'restore_defaults']);
   if (!text(request.request_id)) throw new VehicleDecodeError();
   count(request.expected_version);
   boolean(request.restore_defaults);
@@ -525,7 +412,7 @@ export class VehicleTransport implements VehiclePort {
     this.manualListeners.add(listener);
     return () => this.manualListeners.delete(listener);
   }
-  constructor(private readonly send: (type: VehicleRequestType | 'drive.intent', payload: unknown, requestId?: string) => Promise<unknown>, readonly logs: VehicleLogPort | null = null) {
+  constructor(private readonly send: (...args: VehicleSendArgs) => Promise<unknown>, readonly logs: VehicleLogPort | null = null) {
   }
   getSnapshot = (): VehicleView => this.view;
   subscribe = (listener: () => void): (() => void) => {
@@ -589,18 +476,18 @@ export class VehicleTransport implements VehiclePort {
     return frame;
   }
   async acquire(): Promise<Authority> {
-    const r = record(await this.send('control.acquire', {}));
+    const r = record(await this.send('control.acquire', {}, undefined));
     if (r.state !== 'prepared') throw new VehicleDecodeError();
     const id = text(r.authority_id);
     if (!id) throw new VehicleDecodeError();
     return { authority_id: id, state: 'prepared' };
   }
   async release(id: string): Promise<void> {
-    await this.send('control.release', { authority_id: id });
+    await this.send('control.release', { authority_id: id }, undefined);
   }
   async stop(authorityId: string, gesture: number): Promise<void> {
     if (!text(authorityId) || count(gesture) < 1) throw new VehicleDecodeError();
-    await this.send('drive.stop', { authority_id: authorityId, gesture });
+    await this.send('drive.stop', { authority_id: authorityId, gesture }, undefined);
   }
   async intent(value: Intent): Promise<void> {
     number(value.linear, -1, 1);
@@ -609,12 +496,12 @@ export class VehicleTransport implements VehiclePort {
     count(value.sequence);
     oneOf(value.gear, ['low', 'high']);
     if (!text(value.authority_id)) throw new VehicleDecodeError();
-    await this.send('drive.intent', value);
+    await this.send('drive.intent', value, undefined);
   }
   async recover(kind: 'estop_reset' | 'fault_recover'): Promise<void> {
     const f = this.require('runtime.v1');
     if (!f.allowed_actions.includes(kind)) throw new Error('车端未允许恢复');
-    await this.send(kind === 'estop_reset' ? 'safety.estop.reset' : 'safety.fault.recover', { revision: kind === 'estop_reset' ? f.estop_revision : f.fault_revision });
+    await this.send(kind === 'estop_reset' ? 'safety.estop.reset' : 'safety.fault.recover', { revision: kind === 'estop_reset' ? f.estop_revision : f.fault_revision }, undefined);
   }
   async taskCommand(action: TaskAction): Promise<void> {
     const frame = this.require('task.execution.v1');
@@ -626,7 +513,7 @@ export class VehicleTransport implements VehiclePort {
       expected_version: task.version,
       task_id: task.task_id,
       action
-    }), ['request_id', 'task_id', 'accepted', 'reason', 'version']);
+    }, undefined), ['request_id', 'task_id', 'accepted', 'reason', 'version']);
     if (text(response.request_id) !== requestId || text(response.task_id) !== task.task_id) throw new VehicleDecodeError();
     count(response.version);
     const accepted = boolean(response.accepted), reason = text(response.reason, 512);
@@ -648,22 +535,22 @@ export class VehicleTransport implements VehiclePort {
     if (query.attempt_id !== undefined) learningId(query.attempt_id);
     if (query.start_request_id !== undefined && !text(query.start_request_id)) throw new VehicleDecodeError();
     if (query.attempt_id !== undefined && query.start_request_id !== undefined) throw new VehicleDecodeError();
-    return decodeLearningStatus(await this.send('learning.status', query));
+    return decodeLearningStatus(await this.send('learning.status', query, undefined));
   }
   async settingsRead(): Promise<SettingsData> {
     this.require('settings.v1');
-    return settingsData(await this.send('settings.get', {}));
+    return settingsData(await this.send('settings.get', {}, undefined));
   }
   async settingsApply(request: SettingsRequest): Promise<SettingsReceipt> {
     this.require('settings.v1');
     validateSettingsRequest(request);
-    const r = settingsReceipt(await this.send('settings.apply', request));
+    const r = settingsReceipt(await this.send('settings.apply', request, undefined));
     if (r.request_id !== request.request_id || r.group !== request.group) throw new VehicleDecodeError();
     return r;
   }
   async settingsResult(id: string): Promise<SettingsReceipt | null> {
     this.require('settings.v1');
-    const data = await this.send('settings.result', { request_id: id });
+    const data = await this.send('settings.result', { request_id: id }, undefined);
     if (data === null) return null;
     const r = settingsReceipt(data);
     if (r.request_id !== id) throw new VehicleDecodeError();

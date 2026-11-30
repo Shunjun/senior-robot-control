@@ -7,6 +7,9 @@
     "test": "vitest",
     "test:e2e": "playwright test",
     "typecheck": "tsc --noEmit",
+    "contracts:generate": "PYTHONPATH=../contracts/src \"${MESSAGE_CONTRACTS_PYTHON:-python3}\" ../tools/export_message_contracts.py",
+    "contracts:check": "PYTHONPATH=../contracts/src \"${MESSAGE_CONTRACTS_PYTHON:-python3}\" ../tools/export_message_contracts.py --check",
+    "contracts:examples": "\"${MESSAGE_CONTRACTS_PYTHON:-python3}\" ../tools/export_message_examples.py",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview"
   },

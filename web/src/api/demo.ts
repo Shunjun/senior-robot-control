@@ -62,7 +62,7 @@ class DemoLink implements RobotLink {
     this.generation += 1;
   }
 
-  request<T>(): Promise<T> {
+  request: RobotLink["request"] = () => {
     return Promise.reject(new CommandError("safety_rejected", "演示模式不驱动底盘"));
   }
 

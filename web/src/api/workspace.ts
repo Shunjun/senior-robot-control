@@ -1,6 +1,8 @@
 import { isTaskName } from "./vehicleState";
 import { CommandError, type RobotLink } from "./client";
-import type { MapRef, ResponsePayload, WorkspaceRequestType } from "./protocol";
+import type { MapRef } from "./protocol";
+import type { RequestArgs, RequestResults } from "./generated/messages";
+import type { RequestReplies } from "./client";
 
 const TILE_SIZE = 32;
 const MAX_GRID_SIDE = 65_536;
@@ -18,50 +20,13 @@ interface MapPose {
   yaw: number;
 }
 
-export interface MapManifest extends WorkspaceIdentity {
-  width: number;
-  height: number;
-  resolution: number;
-  origin: MapPose;
-  tile_size: 32;
-  display_only?: boolean;
-  waypoint_writes?: boolean;
-  navigation_ready?: boolean;
-}
-
-export interface MapTile extends WorkspaceIdentity {
-  tile_x: number;
-  tile_y: number;
-  width: number;
-  height: number;
-  cells: number[];
-}
-
-export interface WorkspaceWaypoint extends MapPose {
-  waypoint_id: string;
-  kind: "waypoint" | "home";
-  status: string;
-}
-
-export interface WaypointPage extends WorkspaceIdentity {
-  waypoints: WorkspaceWaypoint[];
-  next_cursor: string | null;
-}
-
-export type TaskSchedule =
-  | { kind: "interval"; every_seconds: number }
-  | { kind: "cron"; expression: string };
-
-export interface TaskDetails extends WorkspaceIdentity {
-  name?: string;
-  task_id: string;
-  waypoint_ids: string[];
-  schedule: TaskSchedule;
-  timezone: string;
-  enabled: boolean;
-  revision: number;
-  created_at: string;
-}
+export type MapManifest = NonNullable<RequestResults["map.manifest"]["data"]>;
+export type MapTile = NonNullable<RequestResults["map.tile"]["data"]>;
+export type WorkspaceWaypoint = NonNullable<RequestResults["waypoint.list"]["data"]>["waypoints"][number] & { kind: "waypoint" | "home" };
+export type WaypointPage = Omit<NonNullable<RequestResults["waypoint.list"]["data"]>, "waypoints"> & { waypoints: WorkspaceWaypoint[] };
+export type TaskSchedule = NonNullable<RequestResults["task.get"]["data"]>["schedule"];
+//Compatible: older task replies omit the display name.
+export type TaskDetails = Omit<NonNullable<RequestResults["task.get"]["data"]>, "name"> & { name?: string };
 
 const queuedReads = new WeakMap<RobotLink, Promise<void>>();
 
@@ -90,39 +55,39 @@ function isPose(value: unknown): value is MapPose {
 }
 
 /** Share the cloud's single workspace-read lane with catalog and raster requests. */
-export function workspaceRequest(link: RobotLink, type: WorkspaceRequestType, payload: unknown): Promise<ResponsePayload> {
-  const next = (queuedReads.get(link) ?? Promise.resolve()).then(() => link.request<ResponsePayload>(type, payload));
+type WorkspaceArgs = Extract<RequestArgs, [type: "task.get" | "waypoint.list" | "map.manifest" | "map.tile" | "map.catalog", ...rest: unknown[]]>;
+export function workspaceRequest<A extends WorkspaceArgs>(link: RobotLink, ...args: A): Promise<RequestReplies[A[0]]> {
+  const next = (queuedReads.get(link) ?? Promise.resolve()).then(() => link.request<A>(...args));
   queuedReads.set(link, next.then(() => undefined, () => undefined));
   return next;
 }
 
-function read(
-  link: RobotLink,
-  robotId: string,
-  mapRef: MapRef,
-  type: WorkspaceRequestType,
-  fields: Record<string, unknown> = {},
-): Promise<WorkspaceIdentity & Record<string, unknown>> {
-  const next = (async () => {
-    const response = await workspaceRequest(link, type, { map_ref: mapRef, ...fields });
-    const data = response.data;
-    valid(isObject(data));
-    const ref = data["map_ref"];
-    if (data["robot_id"] !== robotId || !isObject(ref) ||
-        ref["map_id"] !== mapRef.map_id || ref["reference_revision"] !== mapRef.reference_revision) {
-      throw new CommandError("conflict", "workspace response is from another map or vehicle");
-    }
-    const gridId = data["grid_id"];
-    valid(isText(gridId) && gridId.length <= 128);
-    return { ...data, robot_id: robotId, map_ref: mapRef, grid_id: gridId };
-  })();
-  return next;
+export function decodeWorkspaceIdentity(value: unknown): WorkspaceIdentity & Record<string, unknown> {
+  valid(isObject(value));
+  const ref = value["map_ref"];
+  valid(isText(value["robot_id"]) && isObject(ref) && isText(ref["map_id"]) && isInteger(ref["reference_revision"], 0));
+  valid(isText(value["grid_id"]) && value["grid_id"].length <= 128);
+  return { ...value, robot_id: value["robot_id"], map_ref: { map_id: ref["map_id"], reference_revision: ref["reference_revision"] }, grid_id: value["grid_id"] };
+}
+
+async function read(link: RobotLink, robotId: string, ...args: Exclude<WorkspaceArgs, [type: "map.catalog", ...rest: unknown[]]>): Promise<WorkspaceIdentity & Record<string, unknown>> {
+  const response = await workspaceRequest(link, ...args);
+  const data = decodeWorkspaceIdentity(response.data);
+  const mapRef = args[1].map_ref;
+  if (data.robot_id !== robotId || data.map_ref.map_id !== mapRef.map_id || data.map_ref.reference_revision !== mapRef.reference_revision) {
+    throw new CommandError("conflict", "workspace response is from another map or vehicle");
+  }
+  return data;
 }
 
 export async function getMapManifest(
   link: RobotLink, robotId: string, mapRef: MapRef,
 ): Promise<MapManifest> {
-  const data = await read(link, robotId, mapRef, "map.manifest");
+  return decodeMapManifest(await read(link, robotId, "map.manifest", { map_ref: mapRef }));
+}
+
+export function decodeMapManifest(value: unknown): MapManifest {
+  const data = decodeWorkspaceIdentity(value);
   const { width, height, resolution, origin, tile_size, display_only, waypoint_writes, navigation_ready } = data;
   valid(isInteger(width, 1, MAX_GRID_SIDE) && isInteger(height, 1, MAX_GRID_SIDE) &&
     width * height <= MAX_GRID_CELLS && isNumber(resolution) && resolution > 0 &&
@@ -139,13 +104,20 @@ export async function getMapManifest(
 export async function getMapTile(
   link: RobotLink, robotId: string, mapRef: MapRef, gridId: string, tileX: number, tileY: number,
 ): Promise<MapTile> {
-  const data = await read(link, robotId, mapRef, "map.tile", {
-    grid_id: gridId, tile_x: tileX, tile_y: tileY,
+  const data = await read(link, robotId, "map.tile", {
+    map_ref: mapRef, grid_id: gridId, tile_x: tileX, tile_y: tileY,
   });
-  const { width, height, cells } = data;
   if (data.grid_id !== gridId || data["tile_x"] !== tileX || data["tile_y"] !== tileY) {
     throw new CommandError("conflict", "map grid changed");
   }
+  return decodeMapTile(data);
+}
+
+export function decodeMapTile(value: unknown): MapTile {
+  const data = decodeWorkspaceIdentity(value);
+  const tileX = data["tile_x"], tileY = data["tile_y"];
+  valid(isInteger(tileX, 0) && isInteger(tileY, 0));
+  const { width, height, cells } = data;
   valid(isInteger(width, 1, TILE_SIZE) && isInteger(height, 1, TILE_SIZE) &&
     Array.isArray(cells) && cells.length === width * height &&
     cells.every((cell: unknown) => isInteger(cell, -1, 100)));
@@ -160,10 +132,17 @@ function isWaypoint(value: unknown): value is WorkspaceWaypoint {
 export async function listWaypoints(
   link: RobotLink, robotId: string, mapRef: MapRef, cursor: string | null = null,
 ): Promise<WaypointPage> {
-  const data = await read(link, robotId, mapRef, "waypoint.list", { cursor });
+  const data = await read(link, robotId, "waypoint.list", { map_ref: mapRef, cursor });
+  const page = decodeWaypointPage(data);
+  valid(page.next_cursor === null || page.next_cursor !== cursor);
+  return page;
+}
+
+export function decodeWaypointPage(value: unknown): WaypointPage {
+  const data = decodeWorkspaceIdentity(value);
   const { waypoints, next_cursor } = data;
   valid(Array.isArray(waypoints) && waypoints.length <= 32 && waypoints.every(isWaypoint) &&
-    (next_cursor === null || (isText(next_cursor) && next_cursor !== cursor)));
+    (next_cursor === null || (isText(next_cursor))));
   return { ...data, waypoints, next_cursor };
 }
 
@@ -176,12 +155,21 @@ function isSchedule(value: unknown): value is TaskSchedule {
 export async function getTaskDetails(
   link: RobotLink, robotId: string, mapRef: MapRef, taskId: string,
 ): Promise<TaskDetails> {
-  const data = await read(link, robotId, mapRef, "task.get", { task_id: taskId });
+  const data = await read(link, robotId, "task.get", { map_ref: mapRef, task_id: taskId });
+  const task = decodeTaskDetails(data);
+  valid(task.task_id === taskId);
+  return task;
+}
+
+export function decodeTaskDetails(value: unknown): TaskDetails {
+  const data = decodeWorkspaceIdentity(value);
+  const taskId = data["task_id"];
+  valid(isText(taskId));
   const { waypoint_ids, schedule, timezone, enabled, revision, created_at } = data;
   //Compatible: legacy task.get omits name; an explicitly malformed value is never accepted.
   valid((!("name" in data) || isTaskName(data["name"])) && data["task_id"] === taskId && Array.isArray(waypoint_ids) && waypoint_ids.length > 0 &&
     waypoint_ids.every(isText) && isSchedule(schedule) && isText(timezone) &&
     typeof enabled === "boolean" && isInteger(revision, 0) && isText(created_at) &&
     Number.isFinite(Date.parse(created_at)));
-  return { ...data, ...("name" in data ? {name: data["name"] as string} : {}), task_id: taskId, waypoint_ids, schedule, timezone, enabled, revision, created_at };
+  return { ...data, ...(isTaskName(data["name"]) ? { name: data["name"] } : {}), task_id: taskId, waypoint_ids, schedule, timezone, enabled, revision, created_at };
 }

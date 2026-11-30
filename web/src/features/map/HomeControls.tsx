@@ -1,3 +1,4 @@
+import type { RequestArgs } from "../../api/generated/messages";
 import { newId } from "../../ids";
 import { useState, type ReactElement } from "react";
 
@@ -8,7 +9,6 @@ import {
 } from "../../api/client";
 import type {
   MapRef,
-  ResponsePayload,
   RobotSnapshot,
 } from "../../api/protocol";
 import { useVehicleView } from "../devices/useVehicleView";
@@ -182,13 +182,12 @@ export function HomeControls({
 
   async function run(
     action: ActionName,
-    type: string,
-    payload: unknown,
+    ...args: Extract<RequestArgs, [type: "home.set", ...rest: unknown[]]>
   ): Promise<void> {
     setPending(action);
     setOutcome(null);
     try {
-      const response = await link.request<ResponsePayload>(type, payload);
+      const response = await link.request(args[0], args[1]);
       const status = response.status ?? null;
       const detail =
         status === null ? "" : `（${STATUS_TEXT[status] ?? status}）`;

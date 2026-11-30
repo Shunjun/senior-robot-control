@@ -1,8 +1,9 @@
+import type { RequestPayloads } from "../../api/generated/messages";
 import { newId } from "../../ids";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactElement } from "react";
 import { CommandError, describeCommandError, type RobotLink } from "../../api/client";
 import { readMappingCatalog, sendMapCommand, type MappingCatalog, type MapCommand } from "../../api/mapping";
-import type { ResponsePayload, ResponseStatus } from "../../api/protocol";
+import type { ResponseStatus } from "../../api/protocol";
 import { ControlStatusRegion, useControlFeedback, useControlStatusSource, useControlStatusOwner } from "../devices/ControlStatusRegion";
 import { MAP_CAUSE, LOCALIZATION_CAUSE, operationFeedback, type ControlStatusItem } from "../devices/controlStatus";
 import { MapCatalog } from "./MapCatalog";
@@ -87,7 +88,11 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
   const pending = operation !== null && !FINISHED.has(operation.status);
   const busy = !live || !fresh || data === null || !data.runtime_available || pending || (data.phase === "matching" || data.phase === "loading");
 
-  async function mutate(kind: MapCommand, fields: Record<string, unknown>): Promise<boolean> {
+  async function mutate(...args:
+    | [kind: "map.create", fields: Pick<RequestPayloads['map.create']['body'], 'name'>]
+    | [kind: "map.activate" | "map.delete", fields: Pick<RequestPayloads['map.activate']['body'], 'map_id' | 'reference_revision'>]
+  ): Promise<boolean> {
+    const [kind, fields] = args;
     if (busy || data === null || inFlight.current !== null) return false;
     const token = Symbol(), owner = scope.current, id = newId();
     inFlight.current = token;
@@ -96,7 +101,11 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
     let rejected = false;
     try {
       try {
-        const reply = await sendMapCommand(link, kind, id, { ...fields, expected_generation: data.selection.generation });
+        const reply = kind === "map.create"
+          ? await sendMapCommand(link, kind, id, { ...fields, expected_generation: data.selection.generation })
+          : kind === "map.activate"
+            ? await sendMapCommand(link, kind, id, { ...fields, expected_generation: data.selection.generation })
+            : await sendMapCommand(link, kind, id, { ...fields, expected_generation: data.selection.generation });
         status = reply.status!;
       } catch (reason) {
         if (reason instanceof CommandError && reason.code !== "timeout" && reason.code !== "operation_unknown") { rejected = true; throw reason; }
@@ -106,7 +115,7 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
         setOperation({ id, kind, status });
         await new Promise(resolve => setTimeout(resolve, 1000));
         if (owner !== scope.current) return false;
-        const reply = await link.request<ResponsePayload>("operation.query", { operation_id: id, body: {} });
+        const reply = await link.request("operation.query", { operation_id: id, body: {} });
         if (!reply.ok || reply.operation_id !== id || reply.status == null) throw new CommandError("operation_unknown", "操作未确认");
         status = reply.status;
       }
