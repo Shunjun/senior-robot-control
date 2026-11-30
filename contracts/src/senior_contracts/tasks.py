@@ -16,12 +16,14 @@ from senior_contracts.task_names import normalize_task_name
 from senior_contracts.transport import EnvelopeBase
 
 
-class IntervalSchedule(StrictModel):
+# //Compatible: schedules preserve ignored JSON extensions from legacy operation bodies.
+class IntervalSchedule(OpenBody):
     kind: Literal["interval"]
     every_seconds: int
 
 
-class ExpressionSchedule(StrictModel):
+# //Compatible: the parent timezone remains the business policy owner.
+class ExpressionSchedule(OpenBody):
     kind: Literal["cron"]
     expression: str
 
