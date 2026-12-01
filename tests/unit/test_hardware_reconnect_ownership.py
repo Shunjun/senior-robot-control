@@ -432,6 +432,138 @@ async def test_child_cannot_exec_before_durable_resource_registration(monkeypatc
     assert marker.exists() and executed.read_text() == "executed"
 
 
+@pytest.mark.parametrize("confirmed", [True, False], ids=["confirmed", "still-unconfirmed"])
+def test_managed_exit_confirms_lost_release_before_settling_budget(
+    monkeypatch, tmp_path, confirmed
+):
+    import json
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    from senior_contracts.wire import ModuleRestartBody
+
+    import vehicle_core.launch_recovery as launch
+    import vehicle_core.owned_processes as owned
+    from vehicle_core.module_recovery import RecoveryLedger
+    from vehicle_core.recovery_transport import ProviderReply, RecoveryProviderClient
+
+    module = "lidar_driver"
+    ledger = RecoveryLedger(tmp_path / "recovery.json", run_id="a" * 32)
+    for n in range(3):
+        assert ledger.attempt(module, "prior", now=n * 2).allowed
+        ledger.failed(module, "prior", "driver exited", now=n * 2)
+    provider = RecoveryProviderClient(module, path=tmp_path / "unused.sock", run_id=ledger.run_id)
+    processes, handlers, releases = [], {}, []
+    popen = subprocess.Popen
+
+    def spawn(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        processes.append(child)
+        return child
+
+    def identity(pid):
+        child = next(child for child in processes if child.pid == pid)
+        if child.poll() is not None:
+            raise FileNotFoundError
+        return owned.ProcessIdentity(pid, 1, os.getpid(), os.getuid(), group=pid)
+
+    class Owned:
+        def __init__(self, root, **kwargs):
+            self.root = root
+
+        def discover(self):
+            pass
+
+        def stop_blocking(self):
+            child = next(child for child in processes if child.pid == self.root.pid)
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=2)
+
+    def install(number, handler):
+        previous = handlers.get(number, signal.SIG_DFL)
+        handlers[number] = handler
+        return previous
+
+    def exchange(request):
+        assert request.service_run_id == ledger.run_id and request.claim == provider.claim
+        owner = request.claim
+        if request.action == "attempt":
+            permit = ledger.attempt(module, owner, now=6)
+            if not permit.allowed:
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+            return ProviderReply(ok=True, permit=permit)
+        assert request.owner_epoch == ledger.state(module).owner_epoch == 4
+        if request.action == "resource":
+            proof = request.resource
+            ledger.register_resource(module, proof.pid, proof.birth, os.getuid(), proof.group)
+        elif request.action == "poll":
+            return ProviderReply(ok=True)
+        elif request.action == "release":
+            assert request.cleanup_proven and all(child.poll() is not None for child in processes)
+            releases.append(request.owner_epoch)
+            if len(releases) == 1:
+                ledger.release_resources(module)
+                assert not ledger.resources_for((module,))
+                assert not json.loads(ledger.path.read_text())["resources"]
+                raise OSError("release committed but reply lost")
+            if not confirmed:
+                raise OSError("confirmation unavailable")
+            ledger.release_resources(module)
+        elif request.action == "failed":
+            ledger.failed(
+                module, owner, request.reason, now=6, cleanup_proven=request.cleanup_proven
+            )
+        else:
+            raise AssertionError(request.action)
+        return ProviderReply(ok=True)
+
+    monkeypatch.setenv("PYTHONPATH", "contracts/src")
+    monkeypatch.setenv("SENIOR_RECOVERY_SOCKET", str(provider.path))
+    monkeypatch.setenv("SENIOR_RECOVERY_RUN", provider.run_id)
+    monkeypatch.setattr(provider, "_exchange_blocking", exchange)
+    monkeypatch.setattr(launch, "RecoveryProviderClient", lambda module: provider)
+    monkeypatch.setattr(launch.sys, "platform", "linux")
+    monkeypatch.setattr(launch, "OwnedProcesses", Owned)
+    monkeypatch.setattr(launch, "identity", identity)
+    monkeypatch.setattr(owned, "identity", identity)
+    monkeypatch.setattr(owned, "group_active", lambda group: False)
+    monkeypatch.setattr(launch.subprocess, "Popen", spawn)
+    monkeypatch.setattr(launch.signal, "signal", install)
+    monkeypatch.setattr(launch, "child_lifetime", lambda parent: None)
+    monkeypatch.setattr(launch, "_RETRY_DELAY", 0)
+    try:
+        assert (
+            launch.run_node([sys.executable, "-c", "raise SystemExit(10)"], module_id=module) == 0
+        )
+        state = ledger.state(module)
+        assert state.phase == ("exhausted" if confirmed else "cleanup_blocked")
+        assert state.retries_used == 3 and state.owner_epoch == 4
+        assert state.can_restart is confirmed
+        assert not ledger.attempt(module, provider.claim, now=100).allowed
+        assert len(processes) == 1 and processes[0].returncode == 10
+        assert len(releases) <= 2
+        if not confirmed:
+            with pytest.raises(ValueError, match="unavailable"):
+                ledger.restart(
+                    ModuleRestartBody(
+                        module_id=module,
+                        restart_id="blocked",
+                        expected_service_run_id=ledger.run_id,
+                        expected_owner_epoch=state.owner_epoch,
+                        expected_state_revision=state.state_revision,
+                    )
+                )
+    finally:
+        provider.close()
+        for child in processes:
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=2)
+
+
 def test_adapter_inherited_prefix_registers_before_exec_and_runs_only_once(monkeypatch, tmp_path):
     import os
     import subprocess

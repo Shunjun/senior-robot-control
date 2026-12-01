@@ -255,6 +255,9 @@ def run_node(
                 raise
             if recovery is not None and not stopping.is_set():
                 cleanup = release_resource()
+                if not cleanup and not stopping.is_set():
+                    _LOG.warning("resource release unconfirmed; making final confirmation")
+                    cleanup = release_resource()
                 future = recovery.submit("failed", reason="driver exited", cleanup_proven=cleanup)
                 if future is not None:
                     future.result()
