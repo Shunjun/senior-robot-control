@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from cloud.limits import CloudLimits
@@ -36,8 +37,10 @@ from vehicle_manager.storage.domain_bindings import TaskStore, WaypointStore
 from vehicle_manager.tasks.models import TaskDefinition
 from vehicle_manager.tasks.schedule import Schedule
 
+from vehicle_core.control_messages import ManualIntentRequest
 from vehicle_core.errors import DomainError, ErrorCode
-from vehicle_core.ipc import MAX_FRAME, _encode
+from vehicle_core.ipc import MAX_FRAME, IpcError, _encode
+from vehicle_core.ipc_models import IpcRequest
 from vehicle_core.navigation_messages import NavigationStartRequest
 from vehicle_core.values import MapRef, Pose2D
 
@@ -163,6 +166,75 @@ async def test_workspace_read_is_reference_fenced(tmp_path: Path) -> None:
         with pytest.raises(DomainError) as read_only:
             await fallback.read(command("task.get", task_id=task.task_id))
         assert read_only.value.code is ErrorCode.UNAVAILABLE
+
+
+class WorkspaceReplyTransport:
+    def __init__(self, reply: object) -> None:
+        self.reply = reply
+
+    async def exchange(self, request: IpcRequest) -> object:
+        if isinstance(self.reply, IpcError):
+            raise self.reply
+        return self.reply
+
+    async def notify(self, request: ManualIntentRequest) -> None:
+        raise AssertionError("workspace reads must not notify")
+
+    async def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("kind", ["map.manifest", "map.tile"])
+async def test_workspace_rejects_malformed_local_reply_before_export(
+    tmp_path: Path, kind: str
+) -> None:
+    grid = WorkspaceGrid(REF, "grid", 1, 1, 1.0, Pose2D(0, 0, 0), (0,), display_only=True)
+    async with Database(tmp_path / "malformed.db") as database:
+        reader = WorkspaceReader(
+            "r1",
+            TaskStore(database, robot_id="r1"),
+            WaypointStore(database, robot_id="r1"),
+            LocalClient(WorkspaceReplyTransport({"v": 1, "ok": True})),
+            exported_grid=grid,
+        )
+        request = command(
+            kind, **({"grid_id": "grid", "tile_x": 0, "tile_y": 0} if kind == "map.tile" else {})
+        )
+        with (
+            patch.object(
+                WorkspaceMap, "manifest", autospec=True, side_effect=WorkspaceMap.manifest
+            ) as manifest_export,
+            patch.object(
+                WorkspaceMap, "tile", autospec=True, side_effect=WorkspaceMap.tile
+            ) as tile_export,
+        ):
+            with pytest.raises(DomainError) as rejected:
+                await reader.read(request)
+            assert rejected.value.code is ErrorCode.UNAVAILABLE
+            assert isinstance(rejected.value.__cause__, ValidationError)
+            manifest_export.assert_not_called()
+            tile_export.assert_not_called()
+
+
+async def test_workspace_transport_unavailable_exports_only_for_display(tmp_path: Path) -> None:
+    grid = WorkspaceGrid(REF, "grid", 1, 1, 1.0, Pose2D(0, 0, 0), (0,), display_only=True)
+    async with Database(tmp_path / "transport.db") as database:
+        reader = WorkspaceReader(
+            "r1",
+            TaskStore(database, robot_id="r1"),
+            WaypointStore(database, robot_id="r1"),
+            LocalClient(WorkspaceReplyTransport(IpcError("transport unavailable"))),
+            exported_grid=grid,
+        )
+        manifest = await reader.read(command("map.manifest"))
+        assert manifest.display_only is True
+        assert manifest.waypoint_writes is False
+        assert manifest.navigation_ready is False
+        tile = await reader.read(command("map.tile", grid_id="grid", tile_x=0, tile_y=0))
+        assert tile.cells == [0]
+        with pytest.raises(DomainError) as blocked:
+            await reader.verify_free_target(REF, "grid", Pose2D(0.5, 0.5, 0))
+        assert blocked.value.code is ErrorCode.UNAVAILABLE
 
 
 def test_tile_fits_ipc_frame() -> None:

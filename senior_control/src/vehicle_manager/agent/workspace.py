@@ -312,7 +312,13 @@ class WorkspaceReader:
         request = ManifestRequest(v=1, map_id=ref.map_id, reference_revision=ref.reference_revision)
         try:
             result = await self._maps.manifest(request)
-        except (self._ports.ipc_error, OSError):
+        except (self._ports.ipc_error, OSError) as exc:
+            if isinstance(exc, self._ports.ipc_error) and isinstance(
+                exc.__cause__, ValidationError
+            ):
+                raise self._ports.error(
+                    ErrorCode.UNAVAILABLE, "invalid map manifest reply"
+                ) from exc.__cause__
             result = IpcFailure(v=1, error="unavailable")
         if (
             allow_export
@@ -351,7 +357,13 @@ class WorkspaceReader:
         )
         try:
             result = await self._maps.tile(request)
-        except (self._ports.ipc_error, OSError):
+        except (self._ports.ipc_error, OSError) as exc:
+            if isinstance(exc, self._ports.ipc_error) and isinstance(
+                exc.__cause__, ValidationError
+            ):
+                raise self._ports.error(
+                    ErrorCode.UNAVAILABLE, "invalid map tile reply"
+                ) from exc.__cause__
             result = IpcFailure(v=1, error="unavailable")
         if (
             allow_export
