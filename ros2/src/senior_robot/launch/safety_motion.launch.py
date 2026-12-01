@@ -7,23 +7,20 @@ its private native /cmd_vel transport.
 
 from pathlib import Path
 
-from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
-    GroupAction,
     IncludeLaunchDescription,
     OpaqueFunction,
     RegisterEventHandler,
-    SetLaunchConfiguration,
 )
 from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
+from senior_robot.hardware_launch import motion_hardware_nodes
 from senior_robot.real_runtime import load_real_parameters, validate_real_runtime
-from senior_robot.vendor_launch import restart_prefix as vendor_restart_prefix
 
 from vehicle_core.launch_recovery import restart_prefix
 from vehicle_core.lifecycle_events import report_ros_exit
@@ -40,38 +37,9 @@ def _nodes(context):
     selected = {**shared, "hardware_motion_profile": hardware}
     # Original standard sensor publishers are consumed through native receipts.
     nodes = [
-        # Observe every child exit without terminating healthy modules.
+        # Unexpected long-lived exits retain the motion boundary's cleanup protection.
         RegisterEventHandler(OnProcessExit(on_exit=report_ros_exit)),
-        GroupAction(
-            scoped=True,
-            actions=[
-                SetLaunchConfiguration("launch-prefix", vendor_restart_prefix()),
-                # Exact executable basenames from the vendor includes. The
-                # scope excludes safety, navigation and all project nodes.
-                SetLaunchConfiguration(
-                    "launch-prefix-filter",
-                    r"^(?:wheeltec_robot_node|yesense_node_publisher|ekf_node|"
-                    r"robot_state_publisher|joint_state_publisher|static_transform_publisher|"
-                    r"ultrasonic_enum\.py|ultrasonic_points\.py|lslidar_driver_node|"
-                    r"ldlidar|rplidar_node|pointcloud_to_laserscan_node)$",
-                ),
-                *[
-                    IncludeLaunchDescription(
-                        PythonLaunchDescriptionSource(
-                            str(
-                                Path(get_package_share_directory("turn_on_wheeltec_robot"))
-                                / "launch"
-                                / filename
-                            )
-                        ),
-                    )
-                    for filename in (
-                        "turn_on_wheeltec_robot.launch.py",
-                        "wheeltec_lidar.launch.py",
-                    )
-                ],
-            ],
-        ),
+        *motion_hardware_nodes(context),
         Node(
             package="senior_sensor_ingress",
             executable="scan_receipt_node",
@@ -132,6 +100,37 @@ def generate_launch_description():
             DeclareLaunchArgument("hardware_motion_profile"),
             DeclareLaunchArgument("robot_id"),
             DeclareLaunchArgument("navigation_parameters", default_value=""),
+            # //Compatible: preserve the installed launch's named configuration overrides.
+            *[
+                DeclareLaunchArgument(
+                    argument,
+                    default_value=PathJoinSubstitution(
+                        [
+                            FindPackageShare("turn_on_wheeltec_robot"),
+                            "config",
+                            filename,
+                        ]
+                    ),
+                )
+                for argument, filename in (
+                    ("wheeltec_param_yaml", "wheeltec_param.yaml"),
+                    ("imu_mode_yaml", "wheeltec_param.yaml"),
+                    ("lidar_type_yaml", "wheeltec_param.yaml"),
+                    ("robot_model_yaml", "robot_model.yaml"),
+                )
+            ],
+            *[
+                DeclareLaunchArgument(argument, default_value=default)
+                for argument, default in (
+                    ("car_mode", ""),
+                    ("imu_mode", ""),
+                    ("lidar_type", ""),
+                    ("ranger_avoid_flag", ""),
+                    ("start_state_publisher", "true"),
+                    ("carto_slam", "false"),
+                    ("robot_nav", "false"),
+                )
+            ],
             OpaqueFunction(function=_nodes),
         ]
     )

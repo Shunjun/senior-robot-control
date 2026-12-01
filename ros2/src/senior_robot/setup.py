@@ -11,6 +11,7 @@ setup(
             "share/senior_robot/config",
             [
                 "config/self_filter.yaml",
+                "config/astra_capture.yaml",
             ],
         ),
         (

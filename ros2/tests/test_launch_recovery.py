@@ -14,6 +14,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from types import SimpleNamespace as N
 
 import pytest
@@ -25,7 +26,10 @@ def recovered_process(tmp_path, code):
     from vehicle_core.launch_recovery import restart_prefix
 
     environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(Path(__file__).parents[2])
+    root = Path(__file__).parents[2]
+    environment["PYTHONPATH"] = os.pathsep.join(
+        (str(root), str(root / "contracts/src"), environment.get("PYTHONPATH", ""))
+    )
     environment.pop("SENIOR_LAUNCH_RECOVERED", None)
     environment["SENIOR_STARTUP_LEARNING_CLAIM"] = "unchanged-run"
     with (tmp_path / "recovery.log").open("w+") as log:
@@ -907,7 +911,7 @@ def test_deleted_serial_owner_cleans_before_retry_even_after_exit_zero(
     assert len(processes) == (1 if stopping_during_cleanup else 2)
 
 
-def test_vendor_observer_is_lidar_only_and_camera_skip_remains(monkeypatch):
+def test_vendor_observer_is_lidar_only(monkeypatch):
     from senior_robot import vendor_launch
 
     calls = []
@@ -921,17 +925,418 @@ def test_vendor_observer_is_lidar_only_and_camera_skip_remains(monkeypatch):
         "module_id": "lidar_driver",
     }
     assert calls[1][1] == {"module_id": "chassis_driver"}
-    monkeypatch.setattr(
-        vendor_launch.sys,
-        "argv",
-        [
-            "prefix",
-            "--",
-            "/vendor/static_transform_publisher",
-            "--ros-args",
-            "-r",
-            "__node:=base_to_camera",
-        ],
+
+
+@pytest.fixture
+def hardware_actions(monkeypatch, tmp_path):
+    """Record SDK construction only; these doubles never validate real Humble execution."""
+    import importlib
+    import runpy
+
+    import yaml
+
+    class Action:
+        def __init__(self, *args, **kwargs):
+            self.args, self.kwargs = args, kwargs
+
+    class Node(Action):
+        pass
+
+    class Configuration:
+        def __init__(self, name, default=""):
+            self.name, self.default = name, default
+
+        def perform(self, context):
+            return context.launch_configurations.get(self.name, str(self.default))
+
+    shares = {}
+    for package in (
+        "turn_on_wheeltec_robot",
+        "lslidar_driver",
+        "wheeltec_robot_urdf",
+        "astra_camera",
+    ):
+        folder = tmp_path / package
+        (folder / "config").mkdir(parents=True)
+        shares[package] = str(folder)
+    shares["senior_robot"] = str(Path("ros2/src/senior_robot").resolve())
+    vendor = Path(shares["turn_on_wheeltec_robot"])
+    settings = {
+        "car_mode": "senior_4wd_dl",
+        "imu_mode": "stm32",
+        "lidar_type": "ls_N10Plus_uart",
+        "ranger_avoid_flag": False,
+        "ultrasonic_avoid": False,
+        "camera_mode": "unsupported_unused",
+        "x10": {
+            "lidar_port": "/dev/wheeltec_lidar",
+            "angle_disable_min": [0],
+            "angle_disable_max": [0],
+        },
+    }
+    transforms = {
+        "base_to_link": [0, 0, 0.0593, 0, 0, 0],
+        "base_to_gyro": [0, 0, 0, 0, 0, 0],
+        "base_to_laser": [0.15699, 0.00201, 0.14652, 0, 0, 0],
+        "base_to_radar": [0, 0, 0.3, 0, 0, 0],
+        "base_to_camera": [0.2316, 0.00224, 0.1282, 0, 0, 0],
+    }
+
+    def write_settings():
+        (vendor / "config/wheeltec_param.yaml").write_text(yaml.safe_dump(settings))
+        (vendor / "config/robot_model.yaml").write_text(
+            yaml.safe_dump({"robot_model": {"senior_4wd_dl": transforms}})
+        )
+
+    write_settings()
+    for name in ("ekf", "ekf_carto", "ekf_nav"):
+        (vendor / f"config/{name}.yaml").write_text("{}")
+    (Path(shares["wheeltec_robot_urdf"]) / "urdf").mkdir()
+    urdf = Path(shares["wheeltec_robot_urdf"]) / "urdf/senior_4wd_dl_robot.urdf"
+    urdf.write_text('<robot name="fixture"/>')
+    (Path(shares["lslidar_driver"]) / "config/lslidar_x10.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "x10": {
+                    "lslidar_driver_node": {
+                        "ros__parameters": {
+                            "lidar_type": "X10",
+                            "lidar_model": "M10P",
+                            "frame_id": "laser",
+                            "laserscan_topic": "/scan",
+                            "N10Plus_hz": 10,
+                            "min_range": 0.15,
+                        }
+                    }
+                }
+            }
+        )
     )
-    assert vendor_launch.main() == 0
-    assert len(calls) == 2
+    modules = {
+        "ament_index_python": {},
+        "ament_index_python.packages": {"get_package_share_directory": shares.__getitem__},
+        "launch": {"LaunchDescription": Action, "LaunchContext": N},
+        "launch.launch_context": {"LaunchContext": N},
+        "launch.actions": {
+            name: type(name, (Action,), {})
+            for name in (
+                "DeclareLaunchArgument",
+                "IncludeLaunchDescription",
+                "OpaqueFunction",
+                "RegisterEventHandler",
+                "GroupAction",
+                "SetLaunchConfiguration",
+            )
+        },
+        "launch.event_handlers": {"OnProcessExit": Action},
+        "launch.events": {"Shutdown": type("Shutdown", (Action,), {})},
+        "launch.substitutions": {
+            "LaunchConfiguration": Configuration,
+            "PathJoinSubstitution": Action,
+            "Command": Action,
+        },
+        "launch.launch_description_sources": {
+            "PythonLaunchDescriptionSource": Action,
+            "AnyLaunchDescriptionSource": Action,
+        },
+        "launch_ros": {},
+        "launch_ros.actions": {"Node": Node},
+        "launch_ros.parameter_descriptions": {"ParameterValue": Action},
+        "launch_ros.substitutions": {"FindPackageShare": Action},
+    }
+    for name, members in modules.items():
+        module = ModuleType(name)
+        vars(module).update(members)
+        monkeypatch.setitem(sys.modules, name, module)
+    # Reload this project module against this test's SDK boundary, not a previous double.
+    monkeypatch.delitem(sys.modules, "senior_robot.hardware_launch", raising=False)
+    context = N(launch_configurations={})
+    fixture = N(
+        context=context,
+        settings=settings,
+        transforms=transforms,
+        write=write_settings,
+        shares=shares,
+        urdf=urdf,
+        Node=Node,
+        load=lambda name: runpy.run_path(str(Path("ros2/src/senior_robot/launch") / name)),
+    )
+    yield fixture
+    sys.modules.pop("senior_robot.hardware_launch", None)
+    importlib.invalidate_caches()
+
+
+def test_current_vehicle_motion_actions(hardware_actions, monkeypatch):
+    from senior_robot.hardware_launch import motion_hardware_nodes
+    from senior_robot.vendor_launch import restart_prefix
+
+    fixture = hardware_actions
+    nodes = motion_hardware_nodes(fixture.context)
+    assert all(isinstance(node, fixture.Node) for node in nodes)
+    by_name = {node.kwargs.get("name", node.kwargs["executable"]): node.kwargs for node in nodes}
+    assert set(by_name) == {
+        "wheeltec_robot_node",
+        "ekf_filter_node",
+        "robot_state_publisher",
+        "joint_state_publisher",
+        "lslidar_driver_node",
+        "base_to_link",
+        "base_to_gyro",
+        "base_to_laser",
+        "base_to_radar",
+    }
+    assert all(node.kwargs["prefix"] == restart_prefix() for node in nodes)
+    chassis = by_name["wheeltec_robot_node"]
+    assert chassis["remappings"] == []
+    assert chassis["parameters"][0] == {
+        "usart_port_name": "/dev/wheeltec_controller",
+        "serial_baud_rate": 115200,
+        "robot_frame_id": "base_footprint",
+        "odom_frame_id": "odom_combined",
+        "cmd_vel": "cmd_vel",
+        "akm_cmd_vel": "none",
+        "product_number": 0,
+        "odom_x_scale": 1.0,
+        "odom_y_scale": 1.0,
+        "odom_z_scale_positive": 1.0,
+        "odom_z_scale_negative": 1.0,
+        "car_mode": "senior_4wd_dl",
+        "ranger_avoid_flag": False,
+        "ultrasonic_avoid": False,
+    }
+    lidar = by_name["lslidar_driver_node"]
+    assert lidar["namespace"] == "x10"
+    assert lidar["parameters"][0] == {
+        "lidar_type": "X10",
+        "lidar_model": "N10Plus",
+        "frame_id": "laser",
+        "laserscan_topic": "/scan",
+        "N10Plus_hz": 10,
+        "min_range": 0.15,
+        "serial_port": "/dev/wheeltec_lidar",
+        "angle_disable_min": [0],
+        "angle_disable_max": [0],
+    }
+    for name, child in (
+        ("base_to_link", "base_link"),
+        ("base_to_gyro", "gyro_link"),
+        ("base_to_laser", "laser"),
+        ("base_to_radar", "radar"),
+    ):
+        args = by_name[name]["arguments"]
+        assert args[-4:] == ["--frame-id", "base_footprint", "--child-frame-id", child]
+        assert [float(args[i]) for i in (1, 3, 5, 7, 9, 11)] == fixture.transforms[name]
+    description = by_name["robot_state_publisher"]["parameters"][0]["robot_description"]
+    assert description.args[0].args[0] == ["xacro ", str(fixture.urdf)]
+
+    # Old independent YAML paths and explicit selection/boolean overrides still take precedence.
+    fixture.settings.update(
+        car_mode="unused", imu_mode="unused", lidar_type="unused", ranger_avoid_flag=True
+    )
+    fixture.write()
+    fixture.context.launch_configurations.update(
+        car_mode="senior_4wd_dl",
+        imu_mode="stm32",
+        lidar_type="ls_N10Plus_uart",
+        ranger_avoid_flag="false",
+        start_state_publisher="false",
+        carto_slam="true",
+        robot_nav="true",
+    )
+    changed = motion_hardware_nodes(fixture.context)
+    assert all(
+        n.kwargs.get("name")
+        not in ("robot_state_publisher", "joint_state_publisher", "base_to_camera")
+        for n in changed
+    )
+    assert (
+        next(n for n in changed if n.kwargs["executable"] == "wheeltec_robot_node").kwargs[
+            "parameters"
+        ][0]["ranger_avoid_flag"]
+        is False
+    )
+    ekf = next(n.kwargs for n in changed if n.kwargs["executable"] == "ekf_node")
+    assert ekf["name"] == "carto_ekf_filter_node"
+    assert str(ekf["parameters"][0]).endswith("/config/ekf_carto.yaml")
+
+    import senior_robot.real_runtime as real
+
+    profile = N(diagnostics=N())
+    monkeypatch.setattr(real, "validate_real_runtime", lambda *a: profile)
+    monkeypatch.setattr(
+        real,
+        "load_real_parameters",
+        lambda *a: {
+            k: {}
+            for k in (
+                "scan_receipt",
+                "scan_adapter",
+                "safety_scan_ingress",
+                "scan_motion_node",
+                "safety_gate",
+            )
+        },
+    )
+    import vehicle_core.sensor_parameters as sensors
+
+    monkeypatch.setattr(sensors, "ros_sensor_parameters", lambda *a: {})
+    fixture.context.launch_configurations.update(
+        safety_parameters="/fixture/safety.yaml",
+        hardware_motion_profile="/fixture/hardware.json",
+        robot_id="fixture",
+        navigation_parameters="",
+    )
+    launch = fixture.load("safety_motion.launch.py")
+    actual = launch["_nodes"](fixture.context)
+    assert all(type(action).__name__ != "IncludeLaunchDescription" for action in actual)
+    assert {n.kwargs["executable"] for n in actual if isinstance(n, fixture.Node)} >= {
+        "wheeltec_robot_node",
+        "lslidar_driver_node",
+        "scan_receipt_node",
+        "scan_adapter",
+        "safety_scan_ingress",
+        "scan_motion_node",
+        "safety_node",
+    }
+    fixture.context.launch_configurations["navigation_parameters"] = "/fixture/nav.yaml"
+    with_navigation = launch["_nodes"](fixture.context)
+    includes = [a for a in with_navigation if type(a).__name__ == "IncludeLaunchDescription"]
+    assert len(includes) == 1
+    assert includes[0].kwargs["launch_arguments"] is not None
+
+
+@pytest.mark.parametrize("broken", ["unsupported_car_mode", "missing_base_to_laser"])
+def test_current_vehicle_configuration_error(hardware_actions, broken):
+    from senior_robot.hardware_launch import motion_hardware_nodes
+
+    fixture = hardware_actions
+    if broken == "unsupported_car_mode":
+        fixture.settings["car_mode"] = "other"
+        field = "car_mode"
+    else:
+        del fixture.transforms["base_to_laser"]
+        field = "base_to_laser"
+    fixture.write()
+    with pytest.raises(ValueError, match=field):
+        motion_hardware_nodes(fixture.context)
+
+
+def test_astra_capture_and_compression_actions(hardware_actions):
+    fixture = hardware_actions
+    fixture.settings["camera_mode"] = "astra"
+    fixture.write()
+    camera_actions = fixture.load("camera_demand.launch.py")["camera_actions"]
+    fixture.context.launch_configurations["component"] = "capture"
+    nodes = camera_actions(fixture.context)
+    assert len(nodes) == 1 and isinstance(nodes[0], fixture.Node)
+    capture = nodes[0].kwargs
+    assert (capture["package"], capture["executable"], capture["namespace"], capture["name"]) == (
+        "astra_camera",
+        "astra_camera_node",
+        "camera",
+        "camera",
+    )
+    values = {key: value.args[0] for key, value in capture["parameters"][0].items()}
+    assert values == {
+        "camera_name": "camera",
+        "depth_registration": False,
+        "serial_number": "",
+        "device_num": 1,
+        "vendor_id": "0x2bc5",
+        "product_id": "",
+        "enable_point_cloud": True,
+        "enable_colored_point_cloud": False,
+        "point_cloud_qos": "default",
+        "connection_delay": 100,
+        **{
+            f"{stream}_{field}": value
+            for stream in ("color", "depth", "ir")
+            for field, value in (
+                ("width", 640),
+                ("height", 480),
+                ("fps", 30),
+                ("qos", "default"),
+                ("camera_info_qos", "default"),
+            )
+        },
+        **{
+            f"{flag}_{stream}": value
+            for stream in ("color", "depth", "ir")
+            for flag, value in (("enable", True), ("flip", False))
+        },
+        "publish_tf": True,
+        "tf_publish_rate": 10.0,
+        "ir_info_url": "",
+        "color_info_url": "",
+        "color_depth_synchronization": False,
+        "oni_log_level": "verbose",
+        "oni_log_to_console": False,
+        "oni_log_to_file": False,
+        "enable_d2c_viewer": False,
+        "enable_publish_extrinsic": False,
+    }
+    assert capture["parameters"][0]["vendor_id"].kwargs["value_type"] is str
+    assert capture["parameters"][0]["ir_info_url"].kwargs["value_type"] is str
+    assert capture["remappings"] == [
+        ("/camera/depth/color/points", "/camera/depth_registered/points")
+    ]
+    fixture.context.launch_configurations.update(
+        camera_name="front",
+        enable_depth="false",
+        color_fps="15",
+        tf_publish_rate="5.5",
+        serial_number="00123",
+        ir_info_url="file:///calibration.yaml",
+    )
+    overridden = camera_actions(fixture.context)[0].kwargs
+    values = {k: v.args[0] for k, v in overridden["parameters"][0].items()}
+    assert overridden["namespace"] == "front"
+    assert overridden["remappings"] == [
+        ("/front/depth/color/points", "/front/depth_registered/points")
+    ]
+    assert (
+        values["enable_depth"],
+        values["color_fps"],
+        values["tf_publish_rate"],
+        values["serial_number"],
+        values["ir_info_url"],
+    ) == (False, 15, 5.5, "00123", "file:///calibration.yaml")
+    fixture.context.launch_configurations["enable_depth"] = "not-a-bool"
+    with pytest.raises(ValueError, match="enable_depth"):
+        camera_actions(fixture.context)
+    fixture.settings["camera_mode"] = "other"
+    fixture.write()
+    with pytest.raises(ValueError, match="camera_mode"):
+        camera_actions(fixture.context)
+    for component, codec, output in (
+        ("jpeg", "compressed", "/camera/color/image_raw/compressed"),
+        ("depth_compressed", "compressedDepth", "/camera/depth/image_raw/compressedDepth"),
+    ):
+        fixture.context.launch_configurations["component"] = component
+        limiter, republish = camera_actions(fixture.context)
+        assert limiter.kwargs["executable"] == "camera_rate_limit"
+        assert republish.kwargs["arguments"] == ["raw", codec]
+        assert republish.kwargs["remappings"][-1][1] == output
+        if component == "jpeg":
+            assert republish.kwargs["parameters"] == [{"format": "jpeg", "jpeg_quality": 85}]
+
+
+@pytest.mark.parametrize("code", [0, 7])
+def test_motion_member_exit_still_shuts_down(hardware_actions, monkeypatch, code):
+    from vehicle_core.lifecycle_events import LifecycleEvents
+
+    callback = hardware_actions.load("safety_motion.launch.py")["report_ros_exit"]
+    shutdowns = []
+    context = N(is_shutdown=False, emit_event_sync=shutdowns.append)
+    events = LifecycleEvents()
+    try:
+        monkeypatch.setenv("SENIOR_RECOVERY_BOUNDARY", "motion_stack")
+        monkeypatch.setenv("SENIOR_RUNTIME_EVENTS_WRITE_FD", str(events.writer))
+        assert callback(N(pid=432601, returncode=code), context) == []
+        assert len(shutdowns) == 1
+        assert json.loads(os.read(events.reader, 2048))["returncode"] == code
+        context.is_shutdown = True
+        callback(N(pid=432602, returncode=code), context)
+        assert len(shutdowns) == 1  # Existing shutdown cleanup cannot start another shutdown.
+    finally:
+        events.close()
