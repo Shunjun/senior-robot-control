@@ -9,10 +9,17 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from senior_contracts.logs import LOG_WIRE_BYTES, LogRequest
+from senior_contracts.wire import (
+    ModuleRecoverySnapshot,
+    ModuleRestartBody,
+    ModuleRestartReceipt,
+    ModuleRestartResult,
+)
 
 from vehicle_manager.settings.models import Level
 from vehicle_manager.vehicle_logs.diagnostics import QueueCounter
@@ -193,3 +200,118 @@ class AgentLogConnection:
             except Exception:
                 # Independent best effort logs never fail the control supervisor.
                 await asyncio.sleep(1)
+
+
+class ServiceModuleRecovery:
+    """Independent typed management port; the log socket remains read-only."""
+
+    def __init__(self, path: "Path") -> None:
+        self.path = path
+
+    async def _request(
+        self, kind: str, *, body: "ModuleRestartBody | None" = None, restart_id: str | None = None
+    ) -> object:
+        from vehicle_core.ipc import IpcClient, IpcError
+
+        client = IpcClient(self.path, timeout_ms=1500)
+        try:
+            if body is not None:
+                reply = await client.request(kind, body=body.model_dump(mode="json"))
+            elif restart_id is not None:
+                reply = await client.request(kind, restart_id=restart_id)
+            else:
+                reply = await client.request(kind)
+            if reply.get("ok") is not True:
+                raise IpcError("module management unavailable")
+            return reply.get("data")
+        finally:
+            await client.close()
+
+    async def status(self) -> "ModuleRecoverySnapshot":
+        return ModuleRecoverySnapshot.model_validate(await self._request("module.status"))
+
+    async def restart(self, body: "ModuleRestartBody") -> "ModuleRestartReceipt":
+        return ModuleRestartReceipt.model_validate(await self._request("module.restart", body=body))
+
+    async def result(self, restart_id: str) -> "ModuleRestartResult":
+        return ModuleRestartResult.model_validate(
+            await self._request("module.restart.status", restart_id=restart_id)
+        )
+
+
+async def monitor_camera_recovery(port: ServiceModuleRecovery) -> None:
+    """Observe actual frames only while capture is demanded; never acquire a lease."""
+    from senior_sensor_ingress.ros_video import RosCameraSource
+
+    from vehicle_core.image_frame import ImageFrame
+    from vehicle_core.ipc import IpcClient, IpcError
+    from vehicle_core.recovery_transport import ProviderRequest
+    from vehicle_manager.media.camera_demand import MODULE_IDS, CompressionHealthObserver
+
+    source = None
+    compression = None
+    sequence = 0
+
+    async def report(request: ProviderRequest) -> None:
+        client = IpcClient(port.path, timeout_ms=1000)
+        try:
+            await client.request("module.camera.frame", **request.model_dump(exclude={"v", "type"}))
+        finally:
+            await client.close()
+
+    try:
+        while True:
+            try:
+                snapshot = await port.status()
+                compressed = any(
+                    row.module_id in {"camera_jpeg", "camera_depth_compressed"}
+                    and row.phase in {"starting", "healthy"}
+                    for row in snapshot.modules
+                )
+                if compressed and compression is None:
+                    compression = CompressionHealthObserver()
+                elif not compressed and compression is not None:
+                    await compression.close()
+                    compression = None
+                if compression is not None:
+                    for sample in compression.take():
+                        await report(
+                            ProviderRequest(
+                                action="health",
+                                module_id=MODULE_IDS[sample.component],
+                                service_run_id=snapshot.service_run_id,
+                                claim="0" * 32,
+                                sampled_at=sample.sampled_at,
+                                sequence=sample.sequence,
+                            )
+                        )
+                capture = next(row for row in snapshot.modules if row.module_id == "camera_capture")
+                if capture.phase not in {"starting", "healthy"}:
+                    if source is not None:
+                        await source.close()
+                        source = None
+                    await asyncio.sleep(0.5)
+                    continue
+                if source is None:
+                    source = RosCameraSource("/camera/color/image_raw", frame_factory=ImageFrame)
+                frame = await source.next_frame(0.1)
+                if frame is None:
+                    continue
+                sequence += 1
+                await report(
+                    ProviderRequest(
+                        action="health",
+                        module_id="camera_capture",
+                        service_run_id=snapshot.service_run_id,
+                        claim="0" * 32,
+                        sampled_at=time.monotonic() - (time.time() - frame.stamp),
+                        sequence=sequence,
+                    )
+                )
+            except (OSError, IpcError, ValueError):
+                await asyncio.sleep(1)
+    finally:
+        if source is not None:
+            await source.close()
+        if compression is not None:
+            await compression.close()

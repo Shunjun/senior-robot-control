@@ -665,6 +665,28 @@ def offer_frame(**changes: object) -> bytes:
     return wire_frame("video.offer", {"sdp": video_offer("VP8").sdp}, **changes)
 
 
+def answer_frame(offer: bytes, sdp: str) -> bytes:
+    """Echo the original offer metadata, as the actual VideoSignaling does."""
+    import json
+
+    metadata = json.loads(offer)
+    return wire_frame(
+        "video.answer",
+        {"sdp": sdp},
+        **{
+            key: metadata[key]
+            for key in (
+                "robot_id",
+                "session_id",
+                "connection_epoch",
+                "request_id",
+                "seq",
+                "expires_at",
+            )
+        },
+    )
+
+
 def candidate_frame(kind: str = "video.candidate", **changes: object) -> bytes:
     return wire_frame(kind, {"candidate": "candidate:1 1 udp 1 10.0.0.1 9 typ host"}, **changes)
 
@@ -790,7 +812,7 @@ async def test_video_offer_on_control_connection_is_accepted_not_closed() -> Non
     assert len(drain_outbox(rig.agent)) == 2
     assert drain_outbox(rig.controller) == []  # no error answer either
 
-    answer = wire_frame("video.answer", {"sdp": "answer-for-VP8"}, connection_epoch=1)
+    answer = answer_frame(offer, "answer-for-VP8")
     rig.hub.handle_agent_frame(rig.agent, answer)
     rig.hub.handle_agent_frame(rig.agent, candidate_frame(connection_epoch=1))
     assert not rig.agent.outbox.closed
@@ -804,9 +826,11 @@ async def test_video_answer_reaches_only_the_viewer_that_offered() -> None:
     assert bystander is not None
     kind, _ = bystander.outbox._items.popleft()
     assert kind == "control.connection"
-    rig.hub.handle_control_frame(rig.controller, offer_frame())
+    offer = offer_frame()
+    rig.hub.handle_control_frame(rig.controller, offer)
     rig.hub.handle_agent_frame(
-        rig.agent, wire_frame("video.answer", {"sdp": "a"}, connection_epoch=1)
+        rig.agent,
+        answer_frame(offer, "a"),
     )
     assert len(drain_outbox(rig.controller)) == 1
     assert drain_outbox(bystander) == []
@@ -1004,8 +1028,9 @@ async def test_an_agent_close_for_an_unknown_viewer_is_ignored() -> None:
 async def test_a_full_controller_queue_drops_video_and_keeps_the_socket() -> None:
     pytest.importorskip("fastapi")
     rig = WireRig(outbox_frames=2)
-    rig.hub.handle_control_frame(rig.controller, offer_frame())
-    answer = wire_frame("video.answer", {"sdp": "a"}, connection_epoch=1)
+    offer = offer_frame()
+    rig.hub.handle_control_frame(rig.controller, offer)
+    answer = answer_frame(offer, "a")
     rig.hub.handle_agent_frame(rig.agent, answer)
     rig.hub.handle_agent_frame(rig.agent, candidate_frame(connection_epoch=1))
     assert rig.controller.outbox.pending == 2  # the controller's queue is full of video

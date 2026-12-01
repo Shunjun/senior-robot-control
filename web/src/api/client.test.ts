@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { RobotClient, type SocketLike } from './client';
 import { runtime } from './vehicleState.testUtils';
-import { parseControlConnection, parseInbound, parseVideoInbound, type ResponsePayload } from './protocol';
+import { parseControlConnection, parseInbound, parseVideoInbound, decodeModuleRecoverySnapshot, type ResponsePayload } from './protocol';
 import { ManualController } from '../features/drive/ManualController';
 class Socket implements SocketLike {
   readyState = 0;
@@ -448,4 +448,220 @@ it('fences snapshot publication order before projecting trusted scan metadata', 
     socket.receive(ordered(100, 'R1'));
     expect(latest?.map_generation).toBe('R3');
   } finally { unsubscribe(); client.disconnect(); }
+});
+
+it('exposes recovery independently of missing motion and fences old epochs', async () => {
+  const {client, socket} = await connected();
+  const recovery = { service_run_id: 'run1', capability: 'module.recovery.v1', modules: [{
+    module_id: 'camera_capture', phase: 'exhausted', retries_used: 3, retry_limit: 3,
+    owner_epoch: 2, state_revision: 7, failure_id: 'failure1', root_cause_module: null,
+    last_error_at: 1000, reason: 'camera missing', can_restart: true, restart_block_reason: null,
+  }] };
+  const frame = snapshot();
+  socket.receive({...frame, seq: 2, payload: {...frame.payload, vehicle_ui: undefined, module_recovery: recovery}});
+  expect(client.vehicle.getSnapshot().available).toBe(false);
+  const row = client.recovery.getSnapshot().snapshot!.modules[0]!;
+  const body = {module_id: row.module_id, restart_id: 'restart1', expected_service_run_id: 'run1', expected_owner_epoch: 2, expected_state_revision: 7};
+  const pending = client.recovery.restart(body);
+  const sent = socket.sent.at(-1)!;
+  expect(sent.type).toBe('module.restart');
+  respond(socket, sent, {restart_id: 'restart1', module_id: row.module_id, service_run_id: 'run1', status: 'accepted', state_revision: 8});
+  await expect(pending).resolves.toMatchObject({status: 'accepted'});
+  socket.receive({v: 1, type: 'control.connection', robot_id: 'robot', connection_epoch: 4});
+  const before = socket.sent.length;
+  await expect(client.recovery.restart(body)).rejects.toThrow();
+  await expect(client.recovery.result('restart1')).rejects.toThrow();
+  expect(socket.sent).toHaveLength(before);
+  expect(client.recovery.getSnapshot().snapshot).toBeNull();
+  client.disconnect();
+});
+
+it('decodes canonical Python DTO output through the real control socket', async () => {
+  const {execFileSync} = await import('node:child_process');
+  const canonical: unknown = JSON.parse(execFileSync('python3', ['-c', [
+    'import json',
+    'from senior_contracts.wire import ModuleRecoveryState,ModuleRecoverySnapshot,ModuleRestartReceipt,ModuleRestartResult',
+    's=ModuleRecoveryState(module_id="camera_capture",phase="exhausted",retries_used=3,owner_epoch=2,state_revision=7,failure_id="failure1",reason="camera missing",can_restart=True)',
+    'receipt=ModuleRestartReceipt(restart_id="restart1",module_id="camera_capture",service_run_id="run1",state_revision=8)',
+    'result=ModuleRestartResult(receipt=receipt,status="recovered",state=ModuleRecoveryState.model_validate(dict(s.model_dump(),phase="healthy",state_revision=9,can_restart=False)))',
+    'print(json.dumps({"snapshot":ModuleRecoverySnapshot(service_run_id="run1",modules=[s]).model_dump(),"receipt":receipt.model_dump(),"result":result.model_dump()}))',
+  ].join('\n')], {cwd:'..', env:{...process.env,PYTHONPATH:'contracts/src'},encoding:'utf8'}));
+  if (!canonical || typeof canonical !== 'object' || !('snapshot' in canonical) || !('receipt' in canonical) || !('result' in canonical)) throw new Error('canonical sample missing');
+  const {client,socket} = await connected();
+  const frame = snapshot();
+  socket.receive({...frame,seq:2,payload:{...frame.payload,vehicle_ui:undefined}});
+  const status=client.recovery.status();
+  respond(socket,socket.sent.at(-1)!,canonical.snapshot);
+  await expect(status).resolves.toMatchObject({capability:'module.recovery.v1'});
+  socket.receive({...frame,seq:3,payload:{...frame.payload,vehicle_ui:undefined}});
+  expect(client.recovery.getSnapshot().snapshot?.service_run_id).toBe('run1');
+  expect(client.recovery.getSnapshot().snapshot?.modules[0]?.phase).toBe('exhausted');
+  const decoded=decodeModuleRecoverySnapshot(canonical.snapshot);
+  expect(decodeModuleRecoverySnapshot({...decoded, future:true})).toEqual(decoded);
+  expect(()=>decodeModuleRecoverySnapshot({...decoded, modules:[...decoded.modules,...decoded.modules]})).toThrow();
+  expect(()=>decodeModuleRecoverySnapshot({...decoded, modules:[{...decoded.modules[0],phase:'restarting'}]})).toThrow();
+  expect(()=>decodeModuleRecoverySnapshot({...decoded, service_run_id:'x'.repeat(33)})).toThrow();
+  const restarting=client.recovery.restart({module_id:'camera_capture',restart_id:'restart1',expected_service_run_id:'run1',expected_owner_epoch:2,expected_state_revision:7});
+  respond(socket,socket.sent.at(-1)!,canonical.receipt);
+  await expect(restarting).resolves.toMatchObject({status:'accepted'});
+  const result=client.recovery.result('restart1');
+  respond(socket,socket.sent.at(-1)!,canonical.result);
+  await expect(result).resolves.toMatchObject({status:'recovered',state:{phase:'healthy'}});
+  client.disconnect();
+});
+
+it('does not resend a timed out mutation, rejects stale receipts and disables on revoke', async () => {
+  vi.useFakeTimers();
+  const {client,socket} = await connected();
+  const row = {module_id:'lidar_driver' as const,phase:'exhausted',retries_used:3,retry_limit:3,owner_epoch:2,state_revision:7,failure_id:'f1',root_cause_module:null,last_error_at:1000,reason:'missing',can_restart:true,restart_block_reason:null};
+  const frame=snapshot();
+  socket.receive({...frame,seq:2,payload:{...frame.payload,module_recovery:{service_run_id:'run1',capability:'module.recovery.v1',modules:[row]}}});
+  const body={module_id:row.module_id,restart_id:'original',expected_service_run_id:'run1',expected_owner_epoch:2,expected_state_revision:7};
+  const failure=expect(client.recovery.restart(body)).rejects.toMatchObject({code:'timeout'});
+  await vi.advanceTimersByTimeAsync(119999);
+  socket.receive({...frame,seq:3,payload:{...frame.payload,module_recovery:{service_run_id:'run1',capability:'module.recovery.v1',modules:[row]}}});
+  await vi.advanceTimersByTimeAsync(1);
+  await failure;
+  const lookup=client.recovery.result('original');
+  const sent=socket.sent.at(-1)!;
+  expect(sent.type).toBe('module.restart.status');
+  expect(sent.payload).toEqual({restart_id:'original'});
+  respond(socket,sent,{receipt:{restart_id:'original',module_id:row.module_id,service_run_id:'old-run',status:'accepted',state_revision:8},status:'recovered',state:{...row,phase:'healthy',state_revision:9}});
+  await expect(lookup).rejects.toThrow();
+  expect(client.recovery.getSnapshot().snapshot?.modules[0]?.phase).toBe('exhausted');
+  const again=client.recovery.restart({...body,restart_id:'another'});
+  await expect(again).rejects.toThrow();
+  expect(socket.sent.filter(value=>value.type==='module.restart')).toHaveLength(1);
+  socket.onclose?.({code:4403});
+  const before=socket.sent.length;
+  await expect(client.recovery.restart({...body,restart_id:'revoked'})).rejects.toThrow();
+  expect(socket.sent).toHaveLength(before);
+  client.disconnect();
+});
+
+it('keeps a late video answer from a retired offer out of the new peer', async () => {
+  const {client,socket}=await connected();
+  const received=vi.fn();
+  client.subscribeVideo(received);
+  client.sendVideoSignal('video.offer',{sdp:'first'});
+  const first=socket.sent.at(-1)!;
+  client.sendVideoSignal('video.close',{});
+  client.sendVideoSignal('video.offer',{sdp:'second'});
+  const second=socket.sent.at(-1)!;
+  socket.receive({...first,type:'video.answer',payload:{sdp:'old-answer'}});
+  expect(received).not.toHaveBeenCalled();
+  socket.receive({...second,type:'video.answer',payload:{sdp:'current-answer'}});
+  expect(received).toHaveBeenCalledOnce();
+  client.disconnect();
+});
+
+it('keeps authenticated recovery live with no snapshot and after motion snapshots expire', async () => {
+  vi.useFakeTimers();
+  const socket = new Socket();
+  const client = new RobotClient({socketFactory:()=>socket, staleAfterMs:100, requestTimeoutMs:1000});
+  const row: import('./protocol').ModuleRecoveryState = {module_id:'lidar_driver',phase:'exhausted',retries_used:3,retry_limit:3,owner_epoch:2,state_revision:7,failure_id:'f1',root_cause_module:'lidar_driver',last_error_at:1000,reason:'missing',can_restart:true,restart_block_reason:null};
+  const recovery: import('./protocol').ModuleRecoverySnapshot = {service_run_id:'run1',capability:'module.recovery.v1',modules:[row]};
+  try {
+    const opening=client.connect('robot');
+    socket.readyState=1;
+    socket.onopen?.();
+    await opening;
+    const before=socket.sent.length;
+    await expect(client.recovery.status()).rejects.toThrow();
+    expect(socket.sent).toHaveLength(before);
+    socket.receive({v:1,type:'control.connection',robot_id:'robot',connection_epoch:3});
+    expect(client.recovery.getSnapshot().connected).toBe(true);
+    const status=client.recovery.status();
+    expect(socket.sent.at(-1)?.type).toBe('module.status');
+    respond(socket,socket.sent.at(-1)!,recovery);
+    await expect(status).resolves.toEqual(recovery);
+    const body={module_id:row.module_id,restart_id:'without-snapshot',expected_service_run_id:'run1',expected_owner_epoch:2,expected_state_revision:7};
+    const receipt={restart_id:body.restart_id,module_id:row.module_id,service_run_id:'run1',status:'accepted',state_revision:8};
+    const restart=client.recovery.restart(body);
+    respond(socket,socket.sent.at(-1)!,receipt);
+    await expect(restart).resolves.toMatchObject({status:'accepted'});
+    socket.receive(snapshot());
+    await vi.advanceTimersByTimeAsync(101);
+    expect(client.vehicle.getSnapshot().connected).toBe(false);
+    expect(client.recovery.getSnapshot().connected).toBe(true);
+    expect(client.recovery.getSnapshot().snapshot?.service_run_id).toBe('run1');
+    const afterExpiry=client.recovery.status();
+    respond(socket,socket.sent.at(-1)!,recovery);
+    await expect(afterExpiry).resolves.toEqual(recovery);
+    const result=client.recovery.result(body.restart_id);
+    expect(socket.sent.at(-1)?.payload).toEqual({restart_id:body.restart_id});
+    respond(socket,socket.sent.at(-1)!,{receipt,status:'recovered',state:{...row,phase:'healthy',can_restart:false,state_revision:9}});
+    await expect(result).resolves.toMatchObject({status:'recovered'});
+    const freshFailure={...recovery,modules:[{...row,state_revision:10}]};
+    const refresh=client.recovery.status();
+    respond(socket,socket.sent.at(-1)!,freshFailure);
+    await refresh;
+    const staleRestart=client.recovery.restart({...body,restart_id:'expired-motion',expected_state_revision:10});
+    const lateReceipt={...receipt,restart_id:'expired-motion',state_revision:11};
+    const sent=socket.sent.at(-1)!;
+    expect(sent.type).toBe('module.restart');
+    expect(sent.payload).toMatchObject({restart_id:'expired-motion',expected_state_revision:10});
+    socket.receive({v:1,type:'control.connection',robot_id:'robot',connection_epoch:4});
+    const rejected=expect(staleRestart).rejects.toThrow();
+    respond(socket,sent,lateReceipt);
+    await rejected;
+    const retiredCount=socket.sent.length;
+    await expect(client.recovery.restart({...body,restart_id:'retired'})).rejects.toThrow();
+    await expect(client.recovery.result('expired-motion')).rejects.toThrow();
+    expect(socket.sent).toHaveLength(retiredCount);
+    const newStatus=client.recovery.status();
+    respond(socket,socket.sent.at(-1)!,{...recovery,service_run_id:'run2'});
+    await newStatus;
+    socket.onclose?.({code:4403});
+    const revokedCount=socket.sent.length;
+    await expect(client.recovery.status()).rejects.toThrow();
+    expect(client.recovery.getSnapshot().connected).toBe(false);
+    expect(socket.sent).toHaveLength(revokedCount);
+  } finally {client.disconnect();}
+});
+
+it('binds explicit video offers to the current independent recovery run without trusting caller fields', async () => {
+  const {client,socket}=await connected();
+  const caller={sdp:'offer',service_run_id:'caller-stale-run'};
+  const answers=vi.fn();
+  client.subscribeVideo(answers);
+  try {
+    client.sendVideoSignal('video.offer',caller);
+    expect(socket.sent.at(-1)?.payload).toEqual({sdp:'offer'});
+    const setRun=async (run: string) => {
+      const status=client.recovery.status();
+      respond(socket,socket.sent.at(-1)!,{service_run_id:run,capability:'module.recovery.v1',modules:[]});
+      await status;
+    };
+    await setRun('run1');
+    client.sendVideoSignal('video.offer',caller);
+    const first=socket.sent.at(-1)!;
+    expect(first.payload).toEqual({sdp:'offer',service_run_id:'run1'});
+    const offersBeforeChange=socket.sent.filter(frame=>frame.type==='video.offer').length;
+    await setRun('run2');
+    expect(socket.sent.filter(frame=>frame.type==='video.offer')).toHaveLength(offersBeforeChange);
+    expect(first.payload).toEqual({sdp:'offer',service_run_id:'run1'});
+    client.sendVideoSignal('video.offer',caller);
+    expect(socket.sent.at(-1)?.payload).toEqual({sdp:'offer',service_run_id:'run2'});
+    client.sendVideoSignal('video.answer',{sdp:'answer'});
+    expect(socket.sent.at(-1)?.payload).toEqual({sdp:'answer'});
+    client.sendVideoSignal('video.candidate',{candidate:'candidate:1'});
+    expect(socket.sent.at(-1)?.payload).toEqual({candidate:'candidate:1'});
+    client.sendVideoSignal('video.close',{});
+    expect(socket.sent.at(-1)?.payload).toEqual({});
+    socket.receive({v:1,type:'control.connection',robot_id:'robot',connection_epoch:4});
+    const retiredCount=socket.sent.length;
+    expect(()=>client.sendVideoSignal('video.offer',caller)).toThrow();
+    expect(socket.sent).toHaveLength(retiredCount);
+    await setRun('run3');
+    expect(socket.sent.filter(frame=>frame.type==='video.offer')).toHaveLength(offersBeforeChange+1);
+    client.sendVideoSignal('video.offer',caller);
+    const current=socket.sent.at(-1)!;
+    expect(current.connection_epoch).toBe(4);
+    expect(current.payload).toEqual({sdp:'offer',service_run_id:'run3'});
+    socket.receive({...first,type:'video.answer',payload:{sdp:'late'}});
+    expect(answers).not.toHaveBeenCalled();
+    socket.receive({...current,type:'video.answer',payload:{sdp:'current'}});
+    expect(answers).toHaveBeenCalledOnce();
+  } finally {client.disconnect();}
 });

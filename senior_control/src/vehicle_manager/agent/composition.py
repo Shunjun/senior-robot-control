@@ -17,7 +17,12 @@ from vehicle_manager.agent.bootstrap_ports import (
     LocalClient,
 )
 from vehicle_manager.agent.dispatcher import Deadlines
-from vehicle_manager.agent.logs_wire import AgentLogHandler, CloudLogGrants
+from vehicle_manager.agent.logs_wire import (
+    AgentLogHandler,
+    CloudLogGrants,
+    ServiceModuleRecovery,
+    monitor_camera_recovery,
+)
 from vehicle_manager.agent.main import Agent
 from vehicle_manager.agent.request_ports import Requester
 from vehicle_manager.agent.settings_wire import SettingsRuntime
@@ -330,6 +335,16 @@ async def run_agent(config: AgentConfiguration, *, ports: AgentBootstrapPorts) -
             if log_connection is not None:
                 await log_connection.run(config.cloud_url, config.device_token)
 
+        recovery_port = (
+            ServiceModuleRecovery(config.socket_path.with_name("service.sock"))
+            if os.environ.get("SENIOR_RECOVERY_RUN")
+            else None
+        )
+
+        async def camera_recovery_loop() -> None:
+            if recovery_port is not None:
+                await monitor_camera_recovery(recovery_port)
+
         agent = ports.agent(
             config.robot_id,
             connector=ports.connector(
@@ -367,6 +382,7 @@ async def run_agent(config: AgentConfiguration, *, ports: AgentBootstrapPorts) -
             background={
                 "tasks": task_loop,
                 "performance": performance.run,
+                **({"camera_recovery": camera_recovery_loop} if recovery_port is not None else {}),
                 **(
                     {"mapping": mapped.run} if mapped is not None and hasattr(mapped, "run") else {}
                 ),
@@ -380,6 +396,7 @@ async def run_agent(config: AgentConfiguration, *, ports: AgentBootstrapPorts) -
             ),
             # Accepted tasks are vehicle-owned; only manual authority follows eligibility.
         )
+        agent.attach_module_recovery(recovery_port)
         agent.install_signal_handlers()
         await agent.run()
         if agent.auth_rejected or agent.runtime_failed:

@@ -43,6 +43,7 @@ def channel(monkeypatch):
     group._failed = False
     group._failure_reason = ""
     group._closed = False
+    group._attempt_stopping = False
     group._late_warning_at = float("-inf")
     group._process = None
     receiver, writer = socket.socketpair()
@@ -109,3 +110,67 @@ def test_old_generation_is_skipped_without_failing_the_whole_channel(channel):
     channel.drain(2)
     assert [message for message, _ in channel.delivered] == ["current", "next"]
     assert not channel.group._failed
+
+
+def test_attempt_cleanup_is_not_permanent_close_and_revokes_pending(channel):
+    group = channel.group
+    assert hasattr(group, "_cleanup_attempt")
+    group._cleanup_attempt()
+    assert not group._closed
+    assert not group._thread.is_alive()
+    assert group._boot_id == ""
+    assert group._pending == {}
+
+
+def test_native_exit10_joins_old_attempt_before_permission_and_uses_new_boot(
+    channel, monkeypatch, tmp_path
+):
+    import subprocess
+    from concurrent.futures import Future
+
+    from vehicle_core.module_recovery import AttemptPermit
+    from vehicle_core.recovery_transport import ProviderReply
+
+    group = channel.group
+    old_boot, old_reader = group._boot_id, group._thread
+    child = subprocess.Popen([sys.executable, "-c", "raise SystemExit(10)"])
+    child.wait(timeout=2)
+    group._process = child
+    group._failed = True
+    group._failure_reason = "native exit 10"
+
+    class Provider:
+        def failure(self, reason, *, cleanup_proven):
+            assert child.returncode == 10 and cleanup_proven
+            assert not old_reader.is_alive() and group._process is None and group._boot_id == ""
+            return ProviderReply(ok=True)
+
+        def submit(self, action):
+            assert action == "attempt"
+            future = Future()
+            future.set_result(
+                ProviderReply(
+                    ok=True,
+                    permit=AttemptPermit(
+                        allowed=True, service_run_id="a" * 32, owner_epoch=2, state_revision=2
+                    ),
+                )
+            )
+            return future
+
+        def close(self):
+            pass
+
+    group._recovery = Provider()
+    assert group._recover()
+    assert group._started_at is None and not group._failed and not group._pending
+    helper = tmp_path / "native-helper"
+    helper.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n")
+    helper.chmod(0o700)
+    monkeypatch.setattr(receipt, "native_executable", lambda: helper)
+    group.node.get_parameter = lambda name: SimpleNamespace(value=False)
+    group._start()
+    assert group._boot_id and group._boot_id != old_boot
+    assert group._thread is not old_reader and group._thread.is_alive()
+    group.close()
+    assert not group._thread.is_alive() and group._closed

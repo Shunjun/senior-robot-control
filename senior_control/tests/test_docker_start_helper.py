@@ -286,8 +286,31 @@ Path(sys.argv[1]).write_text(json.dumps([os.getpid(), os.environ['SENIOR_STARTUP
 time.sleep(60)
 """
 
+    agent = """
+import asyncio, json, os, sys
+from pathlib import Path
+from vehicle_core.ipc import IpcClient
+root = Path(sys.argv[1])
+(root / 'agent').write_text(json.dumps([os.getpid(), os.environ['SENIOR_STARTUP_LEARNING_CLAIM']]))
+async def main():
+    client = IpcClient(root / 'service.sock')
+    try:
+        reply = await client.request('camera.acquire', token='recovery-test')
+        (root / 'camera-acquire.json').write_text(json.dumps(reply))
+        if not reply['ok']:
+            raise RuntimeError(reply)
+        while True:
+            await asyncio.sleep(1)
+            assert (await client.request('camera.renew', token='recovery-test'))['ok']
+    finally:
+        await client.close()
+asyncio.run(main())
+"""
+
     def child(name):
-        return [sys.executable, "-c", sleeper, str(service_root / name)]
+        code = agent if name == "agent" else sleeper
+        path = service_root if name == "agent" else service_root / name
+        return [sys.executable, "-c", code, str(path)]
 
     camera = """
 import json, os, resource, signal, sys, time
@@ -297,7 +320,7 @@ root = Path(sys.argv[1])
 record = [os.getpid(), os.environ['SENIOR_STARTUP_LEARNING_CLAIM'], time.monotonic()]
 with (root / 'camera-attempts').open('a') as file:
     file.write(json.dumps(record) + '\\n')
-if not os.environ.get('SENIOR_LAUNCH_RECOVERED'):
+if len((root / 'camera-attempts').read_text().splitlines()) == 1:
     os.kill(os.getpid(), signal.SIGSEGV)
 # The recovered leaf remains healthy until the owner shuts it down.
 time.sleep(60)
@@ -323,8 +346,8 @@ raise SystemExit(subprocess.call([*prefix, sys.executable, '-c', LEAF_CODE, str(
         return environment
 
     async def ready(*args):
-        # No ROS adapter or Linux peer credential claim: readiness is outside
-        # this camera-owner contract. All four child lifetimes remain real.
+        # Only adapter readiness is substituted. The real Agent helper itself
+        # acquires the camera lease; the pytest parent is not that provider.
         for _ in range(200):
             if (service_root / "adapter").exists():
                 return None
@@ -341,16 +364,16 @@ raise SystemExit(subprocess.call([*prefix, sys.executable, '-c', LEAF_CODE, str(
     )
     try:
         await wait_for_socket(service_root, task)
-        client = IpcClient(service_root / "service.sock")
-        try:
-            assert (await client.request("camera.acquire", token="recovery-test"))["ok"] is True
-            for _ in range(500):
-                if (service_root / "camera-attempts").exists():
-                    break
-                assert (await client.request("camera.renew", token="recovery-test"))["ok"] is True
-                await asyncio.sleep(0.01)
-        finally:
-            await client.close()
+        for _ in range(500):
+            assert not task.done()
+            acquisition = service_root / "camera-acquire.json"
+            if acquisition.exists():
+                reply = json.loads(acquisition.read_text())
+                assert reply["ok"] is True, reply
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("management Agent did not acquire camera demand")
         for _ in range(500):
             assert not task.done()
             path = service_root / "camera-attempts"
@@ -380,7 +403,16 @@ raise SystemExit(subprocess.call([*prefix, sys.executable, '-c', LEAF_CODE, str(
         )
         await asyncio.sleep(2.1)
         assert len(path.read_text().splitlines()) == 2
-        assert len((service_root / "launch-attempts").read_text().splitlines()) == 1
+        # Managed leaves have no nested retry owner: CameraDemand replaces the
+        # failed capture tree once; service/Agent/motion/adapter owners stay put.
+        assert len((service_root / "launch-attempts").read_text().splitlines()) == 2
+        ledger = json.loads((service_root / "module-recovery.json").read_text())
+        state = next(
+            row["state"]
+            for row in ledger["modules"]
+            if row["state"]["module_id"] == "camera_capture"
+        )
+        assert state["owner_epoch"] == 2 and state["retries_used"] == 1
         assert not task.done()
         client = IpcClient(service_root / "service.sock")
         try:

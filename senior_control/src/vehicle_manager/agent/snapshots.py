@@ -8,6 +8,7 @@ from senior_contracts.navigation import RouteProgress
 from senior_contracts.wire import (
     HomePayload,
     MapRefPayload,
+    ModuleRecoverySnapshot,
     PerformancePayload,
     RobotPosePayload,
     ScanLayerPayload,
@@ -95,6 +96,7 @@ class RobotSnapshot:
     manual_agent_epoch: int | None = None
     # //Compatible: legacy producers omit an independent raster version.
     map_grid_id: str | None = None
+    module_recovery: ModuleRecoverySnapshot | None = None
     performance: PerformancePayload | None = None
     mapping_protocol_version: Literal[1, 2] | None = None
     # //Compatible: local/legacy snapshots have no ordered uplink publication.
@@ -135,6 +137,7 @@ def snapshot_envelope(
         type="snapshot",
         payload=SnapshotPayload(
             performance=snapshot.performance,
+            module_recovery=snapshot.module_recovery,
             mapping_protocol_version=snapshot.mapping_protocol_version,
             connected=snapshot.connected,
             localized=snapshot.localized,

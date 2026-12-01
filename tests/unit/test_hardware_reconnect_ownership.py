@@ -1,0 +1,445 @@
+"""Real durable recovery transitions; clocks advance without waiting on hardware."""
+
+import pytest
+
+
+def test_budget_survives_owner_rebuild_and_only_fresh_health_clears(tmp_path):
+    from vehicle_core.module_recovery import RecoveryLedger
+
+    ledger = RecoveryLedger(tmp_path / "recovery.json", run_id="a" * 32)
+    module = "motion_receiver"
+    assert ledger.attempt(module, "owner", now=0).allowed
+    for n in range(3):
+        ledger.failed(module, "owner", "exit", now=n * 2)
+        assert not ledger.attempt(module, "owner", now=n * 2 + 1).allowed
+        assert ledger.attempt(module, "owner", now=n * 2 + 2).allowed
+    ledger.failed(module, "owner", "exit", now=7)
+    assert ledger.state(module).phase == "exhausted"
+    reloaded = RecoveryLedger(tmp_path / "recovery.json", run_id="b" * 32)
+    assert not reloaded.attempt(module, "replacement", now=10).allowed
+    assert reloaded.state(module).retries_used == 3
+
+
+def test_bad_ledger_does_not_become_free_initial_attempt(tmp_path):
+    from vehicle_core.module_recovery import RecoveryLedger
+
+    path = tmp_path / "recovery.json"
+    path.write_text("broken")
+    path.chmod(0o600)
+    with pytest.raises(ValueError, match="ledger"):
+        RecoveryLedger(path, run_id="a" * 32)
+
+
+def test_five_seconds_of_advancing_fresh_data_not_pid_clears_budget(tmp_path):
+    from vehicle_core.module_recovery import RecoveryLedger
+
+    ledger = RecoveryLedger(tmp_path / "recovery.json", run_id="a" * 32)
+    ledger.attempt("adapter", "owner", now=0)
+    ledger.failed("adapter", "owner", "exit", now=0)
+    ledger.attempt("adapter", "owner", now=2)
+    assert not ledger.healthy("adapter", "owner", now=3, sampled_at=0, sequence=1)
+    for n in range(101):
+        now = 3 + n * 0.05
+        ledger.healthy("adapter", "owner", now=now, sampled_at=now, sequence=n + 2)
+    assert ledger.state("adapter").phase == "healthy"
+    assert ledger.state("adapter").retries_used == 0
+
+
+def test_manual_restart_idempotent_and_no_new_free_initial(tmp_path):
+    from senior_contracts.wire import ModuleRestartBody
+
+    from vehicle_core.module_recovery import RecoveryLedger
+
+    ledger = RecoveryLedger(tmp_path / "recovery.json", run_id="a" * 32)
+    for n in range(4):
+        assert ledger.attempt("adapter", "owner", now=n * 2).allowed
+        ledger.failed("adapter", "owner", "exit", now=n * 2)
+    state = ledger.state("adapter")
+    body = ModuleRestartBody(
+        module_id="adapter",
+        restart_id="r1",
+        expected_service_run_id="a" * 32,
+        expected_owner_epoch=state.owner_epoch,
+        expected_state_revision=state.state_revision,
+    )
+    receipt = ledger.restart(body)
+    assert ledger.restart(body) == receipt
+    assert ledger.result("r1").status == "pending"
+    assert ledger.attempt("adapter", "new-owner", now=20).allowed
+    assert ledger.state("adapter").retries_used == 1
+    with pytest.raises(ValueError, match="foreign"):
+        ledger.healthy("adapter", "owner", now=20, sampled_at=20, sequence=1)
+
+
+def test_worst_utf8_snapshot_fits_private_ipc(tmp_path):
+    from vehicle_core.ipc import _encode
+    from vehicle_core.module_recovery import MODULES, RecoveryLedger
+
+    ledger = RecoveryLedger(tmp_path / "recovery.json", run_id="a" * 32)
+    for module in MODULES:
+        ledger.attempt(module, "owner", now=0)
+        ledger.failed(module, "owner", "😀" * 24, now=0)
+    snapshot = ledger.snapshot()
+    from senior_contracts.wire import ModuleRecoveryState
+
+    snapshot.modules = [
+        ModuleRecoveryState(
+            module_id=row.module_id,
+            phase="cleanup_blocked",
+            retries_used=3,
+            owner_epoch=2**53 - 1,
+            state_revision=2**53 - 1,
+            failure_id="f" * 32,
+            root_cause_module="camera_depth_compressed",
+            last_error_at=1.7976931348623157e308,
+            reason="😀" * 24,
+            can_restart=False,
+            restart_block_reason="provider_unavailable",
+        )
+        for row in snapshot.modules
+    ]
+    raw = _encode({"v": 1, "ok": True, "data": snapshot.model_dump(mode="json")})
+    assert len(raw) - 4 <= 8192
+
+
+def test_invalid_storage_projects_blocked_without_overwriting_evidence(tmp_path):
+    from vehicle_core.module_recovery import RecoveryLedger
+
+    path = tmp_path / "recovery.json"
+    path.write_text("broken")
+    path.chmod(0o600)
+    ledger = RecoveryLedger(path, run_id="a" * 32, tolerate_corruption=True)
+    assert all(
+        row.phase == "cleanup_blocked" and not row.can_restart for row in ledger.snapshot().modules
+    )
+    assert not ledger.attempt("adapter", "owner", now=0).allowed
+    assert path.read_text() == "broken"
+
+
+def test_cleanup_unproven_never_grants_replacement_or_manual_reset(tmp_path):
+    from senior_contracts.wire import ModuleRestartBody
+
+    from vehicle_core.module_recovery import RecoveryLedger
+
+    ledger = RecoveryLedger(tmp_path / "recovery.json", run_id="a" * 32)
+    assert ledger.attempt("motion_receiver", "owner", now=0).allowed
+    ledger.failed("motion_receiver", "owner", "old child alive", now=0, cleanup_proven=False)
+    state = ledger.state("motion_receiver")
+    assert not ledger.attempt("motion_receiver", "new", now=100).allowed
+    with pytest.raises(ValueError, match="unavailable"):
+        ledger.restart(
+            ModuleRestartBody(
+                module_id="motion_receiver",
+                restart_id="r1",
+                expected_service_run_id="a" * 32,
+                expected_owner_epoch=state.owner_epoch,
+                expected_state_revision=state.state_revision,
+            )
+        )
+
+
+def test_owned_registry_never_signals_reused_or_foreign_pid(monkeypatch):
+    import os
+
+    import vehicle_core.owned_processes as owned
+
+    original = owned.ProcessIdentity(1000, 1, 1, os.getuid())
+    tree = owned.OwnedProcesses(original, run_id="a", lease="stable-device")
+    monkeypatch.setattr(tree, "discover", lambda: None)
+    monkeypatch.setattr(
+        owned, "identity", lambda pid: owned.ProcessIdentity(pid, 2, 1, os.getuid())
+    )
+    signals = []
+    monkeypatch.setattr(os, "kill", lambda *args: signals.append(args))
+    with pytest.raises(RuntimeError, match="ownership changed"):
+        tree.stop_blocking()
+    assert signals == []
+
+
+def test_managed_leaf_has_no_second_retry_budget(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    path = tmp_path / "starts"
+    code = (
+        "from pathlib import Path; import sys; p=Path(sys.argv[1]); "
+        "p.open('a').write('start\\n'); sys.exit(7)"
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "vehicle_core.launch_recovery",
+            "--",
+            sys.executable,
+            "-c",
+            code,
+            str(path),
+        ],
+        env={
+            **os.environ,
+            "SENIOR_RECOVERY_BOUNDARY": "motion_stack",
+            "PYTHONPATH": "contracts/src",
+        },
+        timeout=8,
+        capture_output=True,
+    )
+    assert result.returncode == 7, result.stderr.decode()
+    assert path.read_text().splitlines() == ["start"]
+
+
+def test_missing_checkpoint_stops_automatic_replay_but_manual_restart_is_bounded(tmp_path):
+    from senior_contracts.wire import ModuleRestartBody
+
+    from vehicle_core.module_recovery import RecoveryLedger
+
+    ledger = RecoveryLedger(tmp_path / "recovery.json", run_id="a" * 32)
+    ledger.attempt("mapping_runtime", "owner", now=0)
+    ledger.failed("mapping_runtime", "owner", "no complete checkpoint", now=0, automatic=False)
+    state = ledger.state("mapping_runtime")
+    assert state.phase == "failed" and state.can_restart
+    assert not ledger.attempt("mapping_runtime", "owner", now=10).allowed
+    ledger.restart(
+        ModuleRestartBody(
+            module_id="mapping_runtime",
+            restart_id="r1",
+            expected_service_run_id="a" * 32,
+            expected_owner_epoch=state.owner_epoch,
+            expected_state_revision=state.state_revision,
+        )
+    )
+    assert ledger.attempt("mapping_runtime", "owner", now=10).allowed
+    assert ledger.state("mapping_runtime").retries_used == 1
+
+
+def test_provider_entry_matches_real_adapter_command_and_rejects_sibling(monkeypatch):
+    from pathlib import Path
+
+    from vehicle_core.owned_processes import ProcessIdentity
+    from vehicle_core.recovery_transport import provider_entry_allowed
+
+    peer = ProcessIdentity(123, 1, 1, 1)
+    monkeypatch.setattr(
+        Path,
+        "read_bytes",
+        lambda _: (
+            b"/robot/bin/python\0-c\0"
+            b"from senior_robot.agent_adapter import main; main()\0--ros-args\0"
+        ),
+    )
+    assert provider_entry_allowed("motion_receiver", peer)
+    assert not provider_entry_allowed("chassis_driver", peer)
+    monkeypatch.setattr(Path, "read_bytes", lambda _: b"/robot/bin/python\0safety_node\0")
+    assert provider_entry_allowed("sensor_receiver", peer)
+    assert not provider_entry_allowed("motion_receiver", peer)
+
+
+async def test_canceled_late_permit_is_retired_before_caller_can_spawn(monkeypatch, tmp_path):
+    import asyncio
+
+    import vehicle_core.recovery_transport as transport
+    from vehicle_core.module_recovery import AttemptPermit
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    actions = []
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def request(self, kind, **body):
+            actions.append((body["action"], body["owner_epoch"]))
+            assert body["attempt_sequence"] == 1
+            if body["action"] == "attempt":
+                entered.set()
+                await release.wait()
+                return transport.ProviderReply(
+                    ok=True,
+                    permit=AttemptPermit(
+                        allowed=True, service_run_id="a" * 32, owner_epoch=2, state_revision=3
+                    ),
+                ).model_dump()
+            return transport.ProviderReply(ok=True).model_dump()
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(transport, "IpcClient", Client)
+    provider = transport.RecoveryProviderClient(
+        "mapping_runtime", path=tmp_path / "service.sock", run_id="a" * 32
+    )
+    task = asyncio.create_task(provider.request("attempt"))
+    try:
+        await entered.wait()
+        assert not (await provider.request("attempt")).ok
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert actions == [("attempt", 0), ("settle", 0)]
+    finally:
+        provider.close()
+
+
+def test_prior_run_independent_owned_session_blocks_new_spawn_until_exit(monkeypatch, tmp_path):
+    import os
+    import time
+
+    import vehicle_core.owned_processes as owned
+    from vehicle_core.module_recovery import RecoveryLedger
+
+    path = tmp_path / "recovery.json"
+    ledger = RecoveryLedger(path, run_id="a" * 32)
+    ledger.attempt("motion_stack", "parent", now=0)
+    ledger.attempt("chassis_driver", "prefix", now=0)
+    ledger.register_resource("motion_stack", 1000, 11, os.getuid(), 1000)
+    ledger.register_resource("chassis_driver", 2000, 22, os.getuid(), 2000)
+    live = {2000: owned.ProcessIdentity(2000, 22, 1, os.getuid(), group=2000)}
+
+    def identity(pid):
+        if pid not in live:
+            raise FileNotFoundError
+        return live[pid]
+
+    monkeypatch.setattr(owned, "identity", identity)
+    monkeypatch.setattr(owned, "group_active", lambda group: group in live)
+    restored = RecoveryLedger(path, run_id="b" * 32)
+    now = time.monotonic() + 3
+    scope = ("motion_stack", "chassis_driver")
+    assert not restored.scope_ready(scope, now=now)
+    assert not restored.attempt("chassis_driver", "replacement", now=now).allowed
+    assert restored.state("chassis_driver").phase == "cleanup_blocked"
+    live.clear()
+    assert restored.scope_ready(scope, now=now + 1)
+    assert restored.attempt("chassis_driver", "replacement", now=now + 4).allowed
+    assert restored.state("chassis_driver").retries_used == 1
+
+
+def test_ledger_serializes_concurrent_attempt_requests(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vehicle_core.module_recovery import RecoveryLedger
+
+    ledger = RecoveryLedger(tmp_path / "recovery.json", run_id="a" * 32)
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        replies = list(
+            workers.map(lambda n: ledger.attempt("adapter", f"owner-{n}", now=0), range(16))
+        )
+    assert sum(reply.allowed for reply in replies) == 1
+    assert ledger.state("adapter").owner_epoch == 1
+
+
+async def test_child_cannot_exec_before_durable_resource_registration(monkeypatch, tmp_path):
+    import os
+    import sys
+
+    import vehicle_core.owned_processes as owned
+
+    marker, executed = tmp_path / "registered", tmp_path / "executed"
+
+    class Registrar:
+        def register_resource(self, module, pid, birth, uid, group):
+            assert not executed.exists()
+            marker.write_text(str(pid))
+
+        def release_resources(self, module):
+            pass
+
+    monkeypatch.setattr(owned.sys, "platform", "linux")
+    monkeypatch.setattr(
+        owned,
+        "identity",
+        lambda pid: owned.ProcessIdentity(pid, 1, os.getpid(), os.getuid(), group=pid),
+    )
+    program = (
+        "from pathlib import Path; import sys; "
+        "assert Path(sys.argv[1]).exists(); Path(sys.argv[2]).write_text('executed')"
+    )
+    child = await owned.spawn_registered(
+        [sys.executable, "-c", program, str(marker), str(executed)],
+        {**os.environ, "PYTHONPATH": "contracts/src"},
+        module="motion_stack",
+        registrar=Registrar(),
+    )
+    assert await child.wait() == 0
+    assert marker.exists() and executed.read_text() == "executed"
+
+
+def test_adapter_inherited_prefix_registers_before_exec_and_runs_only_once(monkeypatch, tmp_path):
+    import os
+    import subprocess
+    import sys
+    from concurrent.futures import Future
+
+    import vehicle_core.launch_recovery as launch
+    from vehicle_core.owned_processes import ProcessIdentity
+    from vehicle_core.recovery_transport import ProviderReply
+
+    registered = tmp_path / "registered"
+    executed = tmp_path / "executed"
+    processes, actions = [], []
+    popen = subprocess.Popen
+
+    def spawn(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        processes.append(child)
+        return child
+
+    class Provider:
+        run_id = "a" * 32
+
+        def __init__(self, module):
+            assert module == "adapter"
+
+        def submit(self, action, **kwargs):
+            actions.append(action)
+            assert action == "owned", "leaf must not acquire a separate retry budget"
+            registered.write_text(str(kwargs["resource"].pid))
+            result = Future()
+            result.set_result(ProviderReply(ok=True))
+            return result
+
+        def close(self):
+            pass
+
+    class Owned:
+        def __init__(self, root, **kwargs):
+            self.root = root
+
+        def discover(self):
+            pass
+
+        def stop_blocking(self):
+            child = next(child for child in processes if child.pid == self.root.pid)
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=2)
+
+    monkeypatch.setenv("PYTHONPATH", "contracts/src")
+    monkeypatch.setenv("SENIOR_RECOVERY_SOCKET", str(tmp_path / "unused.sock"))
+    monkeypatch.setenv("SENIOR_RECOVERY_RUN", "a" * 32)
+    monkeypatch.setenv("SENIOR_RECOVERY_RESOURCE_MODULE", "adapter")
+    monkeypatch.setattr(launch.sys, "platform", "linux")
+    monkeypatch.setattr(launch, "RecoveryProviderClient", Provider)
+    monkeypatch.setattr(launch, "OwnedProcesses", Owned)
+    monkeypatch.setattr(
+        launch, "identity", lambda pid: ProcessIdentity(pid, 1, os.getpid(), os.getuid(), group=pid)
+    )
+    monkeypatch.setattr(launch.subprocess, "Popen", spawn)
+    monkeypatch.setattr(launch, "child_lifetime", lambda parent: None)
+    program = (
+        "from pathlib import Path; import sys; "
+        "assert Path(sys.argv[1]).exists(); Path(sys.argv[2]).write_text('once'); sys.exit(10)"
+    )
+    try:
+        assert (
+            launch.run_node([sys.executable, "-c", program, str(registered), str(executed)]) == 10
+        )
+        assert actions == ["owned"] and len(processes) == 1
+        assert executed.read_text() == "once"
+    finally:
+        for child in processes:
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=2)

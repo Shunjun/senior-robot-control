@@ -9,7 +9,6 @@ import hashlib
 import json
 import math
 import os
-import signal
 import stat
 import tempfile
 import uuid
@@ -24,6 +23,13 @@ from senior_mapping.references import decode_fixed_snapshot
 from senior_mapping.shared_scan import LatestScanSlot, decode_qualified_scan
 from vehicle_core.errors import DomainError, ErrorCode
 from vehicle_core.lifecycle_events import ResourceProcesses
+from vehicle_core.owned_processes import (
+    OwnedCleanupBlocked,
+    OwnedProcesses,
+    identity,
+    spawn_registered,
+)
+from vehicle_core.recovery_transport import SERVICE_RUN, RemoteResourceRegistrar
 from vehicle_core.ros_wiring import TOPICS
 
 
@@ -51,6 +57,11 @@ class RosMappingBackend:
             raise ValueError("mapping startup requires explicit frame identities")
         self._services: dict[str, tuple[Any, Any]] = {}
         self._child: asyncio.subprocess.Process | None = None
+        self._owned: OwnedProcesses | None = None
+        self._registrar = (
+            RemoteResourceRegistrar("adapter") if os.environ.get(SERVICE_RUN) else None
+        )
+        self._owner_watch: asyncio.Task[None] | None = None
         self._resources = ResourceProcesses("mapping")
         self._boot = ""
         self._input_deadline: float | None = None
@@ -173,6 +184,8 @@ class RosMappingBackend:
                             raise DomainError(ErrorCode.UNAVAILABLE, str(exc)) from exc
                     return await self._start(fields)
                 if method == "stop":
+                    if "boot_id" in fields and fields["boot_id"] != self._boot:
+                        raise DomainError(ErrorCode.CONFLICT, "SLAM stop boot changed")
                     await self._stop()
                     return {"ok": True}
                 if fields.get("boot_id") != self._boot or not self._boot:
@@ -330,9 +343,26 @@ class RosMappingBackend:
         for key, value in parameters.items():
             args.extend(["-p", f"{key}:={json.dumps(value)}"])
         environment = {**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
-        self._child = await asyncio.create_subprocess_exec(
-            *args, env=environment, start_new_session=True
+        if self._registrar is not None:
+            self._child = await spawn_registered(
+                args, environment, module="adapter", registrar=self._registrar
+            )
+        else:
+            # //Compatible: isolated standalone ROS has no service recovery capability.
+            self._child = await asyncio.create_subprocess_exec(
+                *args, env=environment, start_new_session=True
+            )
+        self._owned = OwnedProcesses(
+            identity(self._child.pid), run_id=expected_boot, lease="mapping_runtime"
         )
+        tree, child = self._owned, self._child
+
+        async def watch_owned() -> None:
+            while child.returncode is None:
+                await asyncio.to_thread(tree.discover)
+                await asyncio.sleep(0.1)
+
+        self._owner_watch = asyncio.create_task(watch_owned())
         self._resources.started(self._child.pid)
         self._root = root
         self._legacy_raster_used = False
@@ -470,21 +500,21 @@ class RosMappingBackend:
         if self._scan_slot is not None:
             await asyncio.to_thread(self._scan_slot.close)
             self._scan_slot = self._navigation.slot = None
-        for child in (self._child,):
-            if child is None:
-                continue
-            if child.returncode is None:
-                try:
-                    os.killpg(child.pid, signal.SIGINT)
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(child.wait(), 5)
-                except asyncio.TimeoutError:
-                    os.killpg(child.pid, signal.SIGKILL)
-                    await child.wait()
-            self._resources.exited(child.pid)
+        if self._owner_watch is not None:
+            self._owner_watch.cancel()
+            await asyncio.gather(self._owner_watch, return_exceptions=True)
+            self._owner_watch = None
+        if self._owned is not None:
+            await self._owned.stop()
+        if self._child is not None and self._owned is None:
+            raise OwnedCleanupBlocked("SLAM owner cleanup unproven")
+        if self._child is not None:
+            await self._child.wait()
+            self._resources.exited(self._child.pid)
+            if self._registrar is not None:
+                await asyncio.to_thread(self._registrar.release_resources, "adapter")
         self._child = None
+        self._owned = None
         self._input_deadline = None
 
     @staticmethod
@@ -544,6 +574,8 @@ class RosMappingBackend:
 
     async def close(self) -> None:
         await self._stop()
+        if self._registrar is not None:
+            self._registrar.close()
         self._transfer.cleanup()
         self._navigation.close()
         for client, _ in self._services.values():

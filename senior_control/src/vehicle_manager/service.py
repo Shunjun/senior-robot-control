@@ -12,12 +12,43 @@ import json
 import os
 import signal
 import sys
+import time
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from senior_contracts.wire import (
+    ModuleRecoverySnapshot,
+    ModuleRestartReceipt,
+    ModuleRestartResult,
+    RecoveryModuleId,
+)
+
 from vehicle_core.lifecycle_events import ResourceProcesses
+from vehicle_core.module_recovery import AttemptPermit, RecoveryLedger
+from vehicle_core.owned_processes import (
+    OwnedCleanupBlocked,
+    OwnedProcesses,
+    ProcessIdentity,
+    descendant,
+    identity,
+    spawn_registered,
+)
+from vehicle_core.recovery_transport import (
+    SERVICE_PATH,
+    SERVICE_RUN,
+    ModuleRestartRequest,
+    ModuleResultRequest,
+    ModuleStatusRequest,
+    ProviderReply,
+    ProviderRequest,
+    RecoveryIpcServer,
+    peer_identity,
+    provider_entry_allowed,
+)
 from vehicle_manager.deployment import private_directory
-from vehicle_manager.media.camera_demand import CameraDemand
+from vehicle_manager.media.camera_demand import MODULE_IDS, CameraDemand
 from vehicle_manager.platform_ports import ServicePorts
 from vehicle_manager.profile import VehicleProfile
 
@@ -54,6 +85,14 @@ def _runtime_profile(root: Path) -> "VehicleProfile":
             elif selected.is_relative_to(configured_root):
                 values[name] = root / selected.relative_to(configured_root)
     return VehicleProfile.model_validate(values)
+
+
+@dataclass
+class _ProviderAttempt:
+    provider: tuple[int, int, str]
+    sequence: int
+    epoch: int | None = None
+    settled: bool = False
 
 
 async def _wait_for_adapter(
@@ -166,10 +205,30 @@ async def supervise(
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         stopping = asyncio.Event()
         process: asyncio.subprocess.Process | None = None
+        agent_proof: ProcessIdentity | None = None
         adapter: asyncio.subprocess.Process | None = None
         motion_stack: asyncio.subprocess.Process | None = None
         camera_ready = asyncio.Event()
+        camera_ready.set()
+        recovery = RecoveryLedger(
+            root / "module-recovery.json", run_id=uuid.uuid4().hex, tolerate_corruption=True
+        )
+        recovery.begin_resource_tracking()
+        recovery_lock = asyncio.Lock()
+        provider_owners: dict[str, tuple[int, int, str, int]] = {}
+        # One high-water sequence per module prevents late/replayed undelivered
+        # requests from granting after their cancellation was acknowledged.
+        provider_attempts: dict[str, _ProviderAttempt] = {}
+        group_roots: dict[str, int] = {}
+        group_proofs: dict[str, ProcessIdentity] = {}
+        group_tasks: list[asyncio.Task[None]] = []
+        environment = {
+            **environment,
+            SERVICE_PATH: str(root / "service.sock"),
+            SERVICE_RUN: recovery.run_id,
+        }
         adapter_identity: list[int] | None = None
+        learning_cleaned = False
         robot_id = (
             ports.read_credentials(root / "device.json").robot_id if profile is not None else ""
         )
@@ -190,44 +249,463 @@ async def supervise(
             environment["ROS_DOMAIN_ID"] = str(profile.ros_domain)
         events = ports.events() if profile is not None else None
 
+        camera_trees: dict[int, OwnedProcesses] = {}
+        camera_watchers: dict[int, asyncio.Task[None]] = {}
+        camera_modules: dict[int, RecoveryModuleId] = {}
         video_resources = ResourceProcesses("video", events.writer if events else None)
 
         async def start_camera(component: str) -> asyncio.subprocess.Process:
             assert profile is not None and events is not None
             events.report("camera", "starting", component=component)
+            module = MODULE_IDS[component]
             arguments = {} if component == "capture" else {"component": component}
             try:
-                child = await asyncio.create_subprocess_exec(
-                    *ports.camera_command(profile, robot_id, **arguments),
-                    env=events.child_environment(environment),
-                    start_new_session=True,
+                child = await spawn_registered(
+                    ports.camera_command(profile, robot_id, **arguments),
+                    events.child_environment(
+                        {
+                            **environment,
+                            "SENIOR_RECOVERY_BOUNDARY": "camera",
+                            "SENIOR_RECOVERY_RESOURCE_MODULE": module,
+                        }
+                    ),
+                    module=module,
+                    registrar=recovery,
                     pass_fds=(events.writer,),
                 )
             except (OSError, ValueError) as exc:
                 events.report("camera", "unavailable", str(exc))
                 raise
+            camera_modules[child.pid] = module
             video_resources.started(child.pid)
+            if sys.platform == "linux":
+                try:
+                    tree = OwnedProcesses(
+                        identity(child.pid), run_id=recovery.run_id, lease=f"camera:{component}"
+                    )
+                except (OSError, ValueError, IndexError) as exc:
+                    raise OwnedCleanupBlocked("camera owner birth unproven") from exc
+                camera_trees[child.pid] = tree
+
+                async def observe_tree() -> None:
+                    known = {child.pid}
+                    while child.returncode is None:
+                        tree.discover()
+                        for proof in tree.members.values():
+                            if proof.pid not in known:
+                                await asyncio.to_thread(
+                                    recovery.register_resource,
+                                    module,
+                                    proof.pid,
+                                    proof.birth,
+                                    proof.uid,
+                                    os.getpgid(proof.pid),
+                                )
+                                known.add(proof.pid)
+                        await asyncio.sleep(0.05)
+
+                camera_watchers[child.pid] = asyncio.create_task(observe_tree())
             return child
 
         async def stop_camera(child: asyncio.subprocess.Process) -> None:
-            await ports.terminate_motion_stack(child, group_grace=6, budget=10)
+            tree = camera_trees.get(child.pid)
+            if tree is not None:
+                target = camera_modules.get(child.pid)
+                if target is not None:
+                    for resource in recovery.resources_for((target,)):
+                        tree.include(resource.pid, resource.birth, resource.uid)
+                await tree.stop()
+                await child.wait()
+            elif sys.platform == "linux":
+                raise OwnedCleanupBlocked("camera tree is not registered")
+            else:
+                # //Compatible: portable process fixtures do not model Linux birth IDs.
+                await ports.terminate_motion_stack(child, group_grace=6, budget=10)
+            watcher = camera_watchers.pop(child.pid, None)
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+            module = camera_modules.get(child.pid)
+            if module is not None:
+                await asyncio.to_thread(recovery.release_resources, module)
+            camera_trees.pop(child.pid, None)
+            camera_modules.pop(child.pid, None)
             video_resources.exited(child.pid)
 
-        camera = CameraDemand(start=start_camera, stop=stop_camera, ready=camera_ready)
+        camera = CameraDemand(
+            start=start_camera, stop=stop_camera, ready=camera_ready, recovery=recovery
+        )
 
         async def handle(request: dict[str, Any]) -> dict[str, Any]:
-            if request["type"].startswith("camera.") and profile is not None:
-                return camera.request(
-                    request["type"], request.get("token"), request.get("capabilities")
+            kind = request["type"]
+            if kind == "module.provider":
+                body = ProviderRequest.model_validate(request)
+                peer = peer_identity()
+                if body.service_run_id != recovery.run_id:
+                    raise ValueError("stale provider run")
+                if body.action in {"owned", "owned.release"}:
+
+                    def belongs(root: ProcessIdentity | None) -> bool:
+                        if root is None:
+                            return False
+                        try:
+                            current = identity(root.pid)
+                        except (OSError, ValueError, IndexError):
+                            return False
+                        return (
+                            current.birth == root.birth
+                            and current.uid == root.uid
+                            and descendant(peer.pid, root.pid)
+                        )
+
+                    allowed = any(
+                        body.module_id == name and belongs(group_proofs.get(name))
+                        for name in group_roots
+                    ) or any(
+                        body.module_id == target and belongs(camera_trees[root_pid].root)
+                        for root_pid, target in camera_modules.items()
+                        if root_pid in camera_trees
+                    )
+                    if not allowed or body.resource is None:
+                        raise ValueError("unapproved resource owner")
+                    if body.action == "owned.release":
+                        if not body.cleanup_proven:
+                            raise ValueError("cleanup proof missing")
+                        await asyncio.to_thread(
+                            recovery.release_resource,
+                            body.module_id,
+                            body.resource.pid,
+                            body.resource.birth,
+                        )
+                        return ProviderReply(ok=True).model_dump()
+                    proof = identity(body.resource.pid)
+                    if (
+                        proof.birth != body.resource.birth
+                        or proof.uid != peer.uid
+                        or not descendant(proof.pid, peer.pid)
+                        or os.getpgid(proof.pid) != body.resource.group
+                    ):
+                        raise ValueError("foreign resource proof")
+                    await asyncio.to_thread(
+                        recovery.register_resource,
+                        body.module_id,
+                        proof.pid,
+                        proof.birth,
+                        proof.uid,
+                        body.resource.group,
+                    )
+                    return ProviderReply(ok=True).model_dump()
+                role = (
+                    "adapter"
+                    if body.module_id == "motion_receiver"
+                    else "motion_stack"
+                    if body.module_id in {"chassis_driver", "lidar_driver", "sensor_receiver"}
+                    else "agent"
                 )
-            if request["type"] == "status":
+                if role != "agent" and sys.platform == "linux":
+                    registered = group_proofs.get(role)
+                    if registered is None or identity(registered.pid).birth != registered.birth:
+                        raise ValueError("provider root lifetime changed")
+                ancestor = process.pid if role == "agent" and process else group_roots.get(role)
+                if (
+                    ancestor is None
+                    or not descendant(peer.pid, ancestor)
+                    or (role == "agent" and peer.pid != ancestor)
+                ):
+                    raise ValueError("foreign recovery provider")
+                if role != "agent" and not provider_entry_allowed(body.module_id, peer):
+                    raise ValueError("unapproved recovery provider entry")
+                if role == "agent" and body.module_id != "mapping_runtime":
+                    raise ValueError("unapproved provider module")
+                owner = f"{peer.pid}:{peer.birth}:{body.claim}"
+                async with recovery_lock:
+                    prior = provider_owners.get(body.module_id)
+                    if prior is not None and prior[:3] != (peer.pid, peer.birth, body.claim):
+                        try:
+                            old = identity(prior[0])
+                        except FileNotFoundError:
+                            old = None
+                        if old is not None and old.birth == prior[1] and not old.zombie:
+                            raise ValueError("old provider remains alive")
+                    actor = (peer.pid, peer.birth, body.claim)
+                    last_attempt = provider_attempts.get(body.module_id)
+                    if body.action == "settle":
+                        if body.attempt_sequence == 0:
+                            raise ValueError("attempt sequence missing")
+                        if last_attempt is not None and last_attempt.provider != actor:
+                            raise ValueError("foreign attempt settlement")
+                        if (
+                            last_attempt is not None
+                            and body.attempt_sequence < last_attempt.sequence
+                        ):
+                            return ProviderReply(ok=True).model_dump()
+                        if last_attempt is None or body.attempt_sequence > last_attempt.sequence:
+                            if last_attempt is not None and not last_attempt.settled:
+                                raise ValueError("another attempt remains active")
+                            # The original RPC may not have reached its lock yet.
+                            # Tombstone its sequence before acknowledging settlement.
+                            last_attempt = _ProviderAttempt(
+                                actor, body.attempt_sequence, settled=True
+                            )
+                            provider_attempts[body.module_id] = last_attempt
+                        elif not last_attempt.settled:
+                            if prior != (*actor, last_attempt.epoch):
+                                raise ValueError("stale attempt settlement")
+                            if recovery.resources_for((body.module_id,)):
+                                raise ValueError("attempt already owns resources")
+                            state = recovery.state(body.module_id)
+                            if state.owner_epoch != last_attempt.epoch or state.phase != "starting":
+                                raise ValueError("attempt already in use")
+                            await asyncio.to_thread(
+                                recovery.failed,
+                                body.module_id,
+                                owner,
+                                "permit not delivered",
+                                now=time.monotonic(),
+                                cleanup_proven=True,
+                            )
+                            last_attempt.settled = True
+                        state = recovery.state(body.module_id)
+                        return ProviderReply(
+                            ok=True,
+                            permit=AttemptPermit(
+                                allowed=False,
+                                service_run_id=recovery.run_id,
+                                owner_epoch=state.owner_epoch,
+                                state_revision=state.state_revision,
+                            ),
+                        ).model_dump()
+                    if body.action == "claim":
+                        if prior is None or prior[:3] != (peer.pid, peer.birth, body.claim):
+                            return ProviderReply(
+                                ok=False, error="unknown provider claim"
+                            ).model_dump()
+                        state = recovery.state(body.module_id)
+                        return ProviderReply(
+                            ok=True,
+                            permit=AttemptPermit(
+                                allowed=False,
+                                service_run_id=recovery.run_id,
+                                owner_epoch=prior[3],
+                                state_revision=state.state_revision,
+                            ),
+                        ).model_dump()
+                    if body.action == "dependencies":
+                        if body.module_id != "mapping_runtime":
+                            raise ValueError("unapproved dependency query")
+                        return ProviderReply(
+                            ok=True,
+                            dependencies_ready=recovery.mapping_dependencies_ready(
+                                now=time.monotonic()
+                            ),
+                        ).model_dump()
+                    if body.action == "waiting" and body.module_id == "mapping_runtime":
+                        await asyncio.to_thread(recovery.waiting, body.module_id, body.reason)
+                        return ProviderReply(ok=True).model_dump()
+                    if body.action == "attempt":
+                        if body.attempt_sequence == 0:
+                            raise ValueError("attempt sequence missing")
+                        if (
+                            last_attempt is not None
+                            and last_attempt.provider == actor
+                            and (
+                                body.attempt_sequence <= last_attempt.sequence
+                                or not last_attempt.settled
+                            )
+                        ):
+                            state = recovery.state(body.module_id)
+                            return ProviderReply(
+                                ok=True,
+                                permit=AttemptPermit(
+                                    allowed=False,
+                                    service_run_id=recovery.run_id,
+                                    owner_epoch=state.owner_epoch,
+                                    state_revision=state.state_revision,
+                                ),
+                            ).model_dump()
+                        last_attempt = _ProviderAttempt(actor, body.attempt_sequence)
+                        provider_attempts[body.module_id] = last_attempt
+                        permit = await asyncio.to_thread(
+                            recovery.attempt, body.module_id, owner, now=time.monotonic()
+                        )
+                        last_attempt.epoch = permit.owner_epoch if permit.allowed else None
+                        last_attempt.settled = not permit.allowed
+                        if permit.allowed:
+                            provider_owners[body.module_id] = (
+                                peer.pid,
+                                peer.birth,
+                                body.claim,
+                                permit.owner_epoch,
+                            )
+                        return ProviderReply(ok=True, permit=permit).model_dump(mode="json")
+                    if prior != (peer.pid, peer.birth, body.claim, body.owner_epoch):
+                        raise ValueError("stale provider epoch")
+                    if body.action == "resource":
+                        if body.resource is None:
+                            raise ValueError("resource proof missing")
+                        proof = identity(body.resource.pid)
+                        if (
+                            proof.birth != body.resource.birth
+                            or proof.uid != peer.uid
+                            or not descendant(proof.pid, peer.pid)
+                            or os.getpgid(proof.pid) != body.resource.group
+                        ):
+                            raise ValueError("foreign resource proof")
+                        await asyncio.to_thread(
+                            recovery.register_resource,
+                            body.module_id,
+                            proof.pid,
+                            proof.birth,
+                            proof.uid,
+                            body.resource.group,
+                        )
+                    elif body.action == "release":
+                        if not body.cleanup_proven:
+                            raise ValueError("cleanup proof missing")
+                        await asyncio.to_thread(recovery.release_resources, body.module_id)
+                    elif body.action == "failed":
+                        await asyncio.to_thread(
+                            recovery.failed,
+                            body.module_id,
+                            owner,
+                            body.reason,
+                            now=time.monotonic(),
+                            cleanup_proven=body.cleanup_proven,
+                            permanent=body.permanent,
+                            automatic=body.automatic_replay,
+                        )
+                    elif body.action == "retire":
+                        await asyncio.to_thread(recovery.idle, body.module_id, owner, body.reason)
+                    elif body.action == "poll":
+                        exceeded = recovery.data_deadline_exceeded(
+                            body.module_id, owner, now=time.monotonic()
+                        )
+                        return ProviderReply(ok=True, data_deadline_exceeded=exceeded).model_dump()
+                    elif body.action == "observed":
+                        if body.module_id != "sensor_receiver" or body.observed_module is None:
+                            raise ValueError("unapproved sensor observation")
+                        await asyncio.to_thread(
+                            recovery.healthy,
+                            body.module_id,
+                            owner,
+                            now=time.monotonic(),
+                            sampled_at=body.sampled_at,
+                            sequence=body.sequence,
+                        )
+                        await asyncio.to_thread(
+                            recovery.observed,
+                            body.observed_module,
+                            now=time.monotonic(),
+                            sampled_at=body.sampled_at,
+                            sequence=body.sequence,
+                        )
+                        await asyncio.to_thread(
+                            recovery.observed,
+                            "motion_stack",
+                            now=time.monotonic(),
+                            sampled_at=body.sampled_at,
+                            sequence=body.sequence,
+                        )
+                    elif body.action == "health":
+                        await asyncio.to_thread(
+                            recovery.healthy,
+                            body.module_id,
+                            owner,
+                            now=time.monotonic(),
+                            sampled_at=body.sampled_at,
+                            sequence=body.sequence,
+                        )
+                        if body.module_id == "motion_receiver":
+                            await asyncio.to_thread(
+                                recovery.observed,
+                                "adapter",
+                                now=time.monotonic(),
+                                sampled_at=body.sampled_at,
+                                sequence=body.sequence,
+                            )
+                    else:
+                        await asyncio.to_thread(recovery.waiting, body.module_id, body.reason)
+                    if body.action in {"failed", "retire"} and last_attempt is not None:
+                        last_attempt.settled = True
+                return ProviderReply(ok=True).model_dump(mode="json")
+            if kind.startswith("module."):
+                peer = peer_identity()
+                if (
+                    process is None
+                    or peer.pid != process.pid
+                    or (
+                        sys.platform == "linux"
+                        and (
+                            agent_proof is None
+                            or peer.birth != agent_proof.birth
+                            or peer.uid != agent_proof.uid
+                        )
+                    )
+                ):
+                    raise ValueError("only current management Agent may restart modules")
+                async with recovery_lock:
+                    if kind == "module.camera.frame":
+                        frame = ProviderRequest.model_validate(
+                            {**request, "type": "module.provider"}
+                        )
+                        if (
+                            frame.module_id
+                            not in {"camera_capture", "camera_jpeg", "camera_depth_compressed"}
+                            or frame.service_run_id != recovery.run_id
+                        ):
+                            raise ValueError("stale camera frame")
+                        component = {
+                            "camera_capture": "capture",
+                            "camera_jpeg": "jpeg",
+                            "camera_depth_compressed": "depth_compressed",
+                        }[frame.module_id]
+                        camera.record_frame(frame.sampled_at, frame.sequence, component)
+                        return {"ok": True}
+                    result: ModuleRecoverySnapshot | ModuleRestartReceipt | ModuleRestartResult
+                    if kind == "module.status":
+                        ModuleStatusRequest.model_validate(request)
+                        result = recovery.snapshot()
+                    elif kind == "module.restart":
+                        result = await asyncio.to_thread(
+                            recovery.restart, ModuleRestartRequest.model_validate(request).body
+                        )
+                    elif kind == "module.restart.status":
+                        query = ModuleResultRequest.model_validate(request)
+                        result = recovery.result(query.restart_id)
+                    else:
+                        raise ValueError("unsupported recovery command")
+                return {"ok": True, "data": result.model_dump(mode="json")}
+            if kind.startswith("camera.") and profile is not None:
+                peer = peer_identity()
+                if (
+                    process is None
+                    or peer.pid != process.pid
+                    or (
+                        sys.platform == "linux"
+                        and (
+                            agent_proof is None
+                            or peer.birth != agent_proof.birth
+                            or peer.uid != agent_proof.uid
+                        )
+                    )
+                ):
+                    raise ValueError("camera demand belongs to the current Agent run")
+                return camera.request(kind, request.get("token"), request.get("capabilities"))
+            if kind == "status":
                 return {"ok": True, "running": process is not None and process.returncode is None}
-            if request["type"] == "stop":
+            if kind == "stop":
                 stopping.set()
                 return {"ok": True}
             return {"ok": False, "error": "unsupported"}
 
-        server = ports.server(root / "service.sock", handle, replace_existing=False)
+        # Real management providers require Linux peer birth proof. Keep the original
+        # injected transport for the profile-less single-child compatibility entry.
+        # //Compatible: profile=None retains the original service test/operator boundary.
+        server = (
+            RecoveryIpcServer(root / "service.sock", handle, replace_existing=False)
+            if profile is not None
+            else ports.server(root / "service.sock", handle, replace_existing=False)
+        )
         loop = asyncio.get_running_loop()
         signals = (signal.SIGINT, signal.SIGTERM)
         waiters: dict[asyncio.Task[Any], str] = {}
@@ -236,58 +714,168 @@ async def supervise(
         def watch(child: asyncio.subprocess.Process, name: str) -> None:
             waiters[asyncio.create_task(child.wait())] = name
 
-        async def start_local() -> None:
-            nonlocal adapter, motion_stack, adapter_identity
+        async def supervise_group(name: str) -> None:
+            nonlocal adapter, motion_stack, adapter_identity, learning_cleaned
             assert profile is not None and events is not None
-            child_env = events.child_environment(environment)
-            try:
-                events.report("motion", "starting")
-                await ports.prepare_socket(root / "agent.sock")
-                motion_stack = await asyncio.create_subprocess_exec(
-                    *ports.motion_command(profile, robot_id),
-                    env=child_env,
-                    start_new_session=True,
-                    pass_fds=(events.writer,),
-                )
-                adapter = await asyncio.create_subprocess_exec(
-                    *ports.adapter_command(profile, robot_id),
-                    env=environment,
-                    start_new_session=True,
-                )
-                adapter_identity = await ports.wait_for_adapter(
-                    root / "agent.sock", robot_id, profile.ros_domain, adapter, stopping
-                )
-                if adapter_identity is not None:
-                    ports.record(
-                        root / "agent.sock",
-                        adapter_identity,
-                        run_id=environment["SENIOR_VERIFIED_ADAPTER_RUN"],
+            module: RecoveryModuleId = "adapter" if name == "adapter" else "motion_stack"
+            scope: tuple[RecoveryModuleId, ...] = (
+                ("adapter", "motion_receiver", "mapping_runtime")
+                if name == "adapter"
+                else ("motion_stack", "chassis_driver", "lidar_driver", "sensor_receiver")
+            )
+            owner = f"service:{name}"
+            event_name = "motion" if name == "motion_stack" else name
+            while not stopping.is_set():
+                ready = await asyncio.to_thread(recovery.scope_ready, scope, now=time.monotonic())
+                if not ready:
+                    await asyncio.sleep(1)
+                    continue
+                async with recovery_lock:
+                    permit = await asyncio.to_thread(
+                        recovery.attempt, module, owner, now=time.monotonic()
                     )
-            except (OSError, ValueError, ports.error) as exc:
-                events.report("motion", "unavailable", str(exc))
-                await ports.terminate_motion_stack(adapter)
-                await ports.terminate_motion_stack(motion_stack)
-                adapter = motion_stack = None
-                return
-            if stopping.is_set():
-                return
-            assert adapter is not None and motion_stack is not None
-            watch(motion_stack, "motion")
-            watch(adapter, "adapter")
-            await asyncio.sleep(0)
-            if (
-                adapter_identity is not None
-                and process is not None
-                and all(child.returncode is None for child in (process, adapter, motion_stack))
-                and not stopping.is_set()
-            ):
-                ports.cleanup_learning(
-                    root,
-                    environment["SENIOR_STARTUP_LEARNING_CLAIM"],
-                    peer_lock_name=".senior-simulator.lock",
-                )
-            events.report("motion", "ready", "adapter verified; cloud status independent")
-            camera_ready.set()
+                if not permit.allowed:
+                    try:
+                        await asyncio.wait_for(stopping.wait(), 1)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                child = None
+                owned = None
+                reason = "process exited"
+                permanent = False
+                start_blocked = False
+                try:
+                    if name == "adapter":
+                        await ports.prepare_socket(root / "agent.sock")
+                    child = await spawn_registered(
+                        ports.adapter_command(profile, robot_id)
+                        if name == "adapter"
+                        else ports.motion_command(profile, robot_id),
+                        events.child_environment(
+                            {
+                                **environment,
+                                "SENIOR_RECOVERY_BOUNDARY": name,
+                                "SENIOR_RECOVERY_RESOURCE_MODULE": module,
+                            }
+                        ),
+                        module=module,
+                        registrar=recovery,
+                        pass_fds=(events.writer,),
+                    )
+                    group_roots[name] = child.pid
+                    if sys.platform == "linux":
+                        proof = identity(child.pid)
+                        group_proofs[name] = proof
+                        owned = OwnedProcesses(proof, run_id=recovery.run_id, lease=name)
+                    if name == "adapter":
+                        adapter = child
+                        adapter_identity = await ports.wait_for_adapter(
+                            root / "agent.sock", robot_id, profile.ros_domain, child, stopping
+                        )
+                        if adapter_identity is not None:
+                            ports.record(
+                                root / "agent.sock",
+                                adapter_identity,
+                                run_id=environment["SENIOR_VERIFIED_ADAPTER_RUN"],
+                            )
+                            if (
+                                not learning_cleaned
+                                and not stopping.is_set()
+                                and process is not None
+                                and process.returncode is None
+                                and child.returncode is None
+                            ):
+                                learning_cleaned = True
+                                # Keep cleanup inside the service lock and this
+                                # verified live run; no background thread outlives it.
+                                ports.cleanup_learning(
+                                    root,
+                                    environment["SENIOR_STARTUP_LEARNING_CLAIM"],
+                                    peer_lock_name=".senior-simulator.lock",
+                                )
+                        camera_ready.set()
+                    else:
+                        motion_stack = child
+                    known = {child.pid}
+                    while child.returncode is None and not stopping.is_set():
+                        if owned is not None:
+                            owned.discover()
+                            for proof in owned.members.values():
+                                if proof.pid not in known:
+                                    await asyncio.to_thread(
+                                        recovery.register_resource,
+                                        module,
+                                        proof.pid,
+                                        proof.birth,
+                                        proof.uid,
+                                        os.getpgid(proof.pid),
+                                    )
+                                    known.add(proof.pid)
+                        await asyncio.sleep(0.1)
+                    if not stopping.is_set():
+                        events.report(event_name, "exited", returncode=child.returncode)
+                except OwnedCleanupBlocked as exc:
+                    start_blocked = True
+                    reason = str(exc)
+                    events.report(event_name, "cleanup_blocked", reason)
+                except (OSError, ValueError, ports.error) as exc:
+                    reason = str(exc)
+                    permanent = isinstance(exc, ValueError) and "identity" in str(exc)
+                    events.report(event_name, "unavailable", reason)
+                finally:
+                    cleanup = False
+                    try:
+                        if start_blocked:
+                            raise OwnedCleanupBlocked("unproven bootstrap cleanup")
+                        if owned is not None:
+                            for resource in recovery.resources_for(scope):
+                                owned.include(resource.pid, resource.birth, resource.uid)
+                            await owned.stop()
+                            assert child is not None
+                            await child.wait()
+                        elif sys.platform == "linux" and child is not None:
+                            raise OwnedCleanupBlocked("group owner birth unproven")
+                        else:
+                            # //Compatible: portable fixtures retain their injected stop hook.
+                            await ports.terminate_motion_stack(child)
+                        cleanup = child is None or child.returncode is not None
+                        if cleanup:
+                            for target in scope:
+                                await asyncio.to_thread(recovery.release_resources, target)
+                    except (OSError, RuntimeError):
+                        events.report(event_name, "cleanup_blocked")
+                    async with recovery_lock:
+                        dependents: tuple[RecoveryModuleId, ...] = (
+                            ("motion_receiver", "mapping_runtime")
+                            if name == "adapter"
+                            else ("chassis_driver", "lidar_driver", "sensor_receiver")
+                        )
+                        for dependent in dependents:
+                            await asyncio.to_thread(
+                                recovery.provider_lost, dependent, cleanup_proven=cleanup
+                            )
+                    group_roots.pop(name, None)
+                    group_proofs.pop(name, None)
+                    if name == "adapter":
+                        adapter = None
+                    else:
+                        motion_stack = None
+                    if not stopping.is_set():
+                        async with recovery_lock:
+                            await asyncio.to_thread(
+                                recovery.failed,
+                                module,
+                                owner,
+                                reason,
+                                now=time.monotonic(),
+                                cleanup_proven=cleanup,
+                                permanent=permanent,
+                            )
+
+        async def start_local() -> None:
+            for name in ("motion_stack", "adapter"):
+                group_tasks.append(asyncio.create_task(supervise_group(name)))
 
         camera_task = asyncio.create_task(camera.run())
         try:
@@ -304,6 +892,8 @@ async def supervise(
             process = await asyncio.create_subprocess_exec(
                 *command, env=agent_env, pass_fds=(events.reader,) if events else ()
             )
+            if sys.platform == "linux":
+                agent_proof = identity(process.pid)
             if events:
                 events.close_reader()
             if process.returncode is not None:
@@ -335,6 +925,8 @@ async def supervise(
                         await ports.terminate_motion_stack(adapter)
                         adapter = None
         finally:
+            stopping.set()
+            await asyncio.gather(*group_tasks, return_exceptions=True)
             if startup is not None and not startup.done():
                 startup.cancel()
                 await asyncio.gather(startup, return_exceptions=True)

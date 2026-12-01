@@ -248,3 +248,174 @@ def test_preview_without_optional_ros_package_is_disabled(monkeypatch, tmp_path)
         )
     )
     assert binding.session() is None
+
+
+async def test_live_but_frameless_camera_exhausts_and_really_stops(tmp_path):
+    from vehicle_core.module_recovery import RecoveryLedger
+
+    children = []
+
+    async def start(component):
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import time; time.sleep(60)"
+        )
+        children.append(child)
+        return child
+
+    async def stop(child):
+        if child.returncode is None:
+            child.terminate()
+        await child.wait()
+
+    ledger = RecoveryLedger(tmp_path / "camera.json", run_id="a" * 32)
+    assert "recovery" in __import__("inspect").signature(CameraDemand).parameters
+    owner = CameraDemand(start=start, stop=stop, recovery=ledger, frame_timeout=0.03)
+    task = asyncio.create_task(owner.run())
+    try:
+        owner.request("camera.acquire", "viewer")
+        deadline = asyncio.get_running_loop().time() + 9
+        while ledger.state("camera_capture").phase != "exhausted":
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
+        assert len(children) == 4
+        assert all(child.returncode is not None for child in children)
+        assert ledger.state("camera_capture").retries_used == 3
+        owner.request("camera.release", "viewer")
+        from senior_contracts.wire import ModuleRestartBody
+
+        state = ledger.state("camera_capture")
+        receipt = ledger.restart(
+            ModuleRestartBody(
+                module_id="camera_capture",
+                restart_id="r1",
+                expected_service_run_id="a" * 32,
+                expected_owner_epoch=state.owner_epoch,
+                expected_state_revision=state.state_revision,
+            )
+        )
+        assert receipt.status == "accepted"
+        await asyncio.sleep(0.1)
+        assert len(children) == 4
+        assert ledger.result("r1").status == "pending"
+    finally:
+        await owner.close()
+        await task
+
+
+async def test_compression_waits_for_real_capture_evidence_without_spending_budget(tmp_path):
+    import time
+
+    from vehicle_core.module_recovery import RecoveryLedger
+
+    children = {}
+
+    async def start(component):
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import time;time.sleep(60)"
+        )
+        children[component] = child
+        return child
+
+    async def stop(child):
+        if child.returncode is None:
+            child.terminate()
+        await child.wait()
+
+    ledger = RecoveryLedger(tmp_path / "camera.json", run_id="a" * 32)
+    owner = CameraDemand(start=start, stop=stop, recovery=ledger)
+    running = asyncio.create_task(owner.run())
+    try:
+        owner.request("camera.acquire", "viewer", ["jpeg"])
+        await wait_until(lambda: "capture" in children)
+        await asyncio.sleep(0.05)
+        assert "jpeg" not in children
+        assert ledger.state("camera_jpeg").phase == "waiting"
+        assert ledger.state("camera_jpeg").retries_used == 0
+        owner.record_frame(time.monotonic(), 1)
+        await wait_until(lambda: "jpeg" in children)
+        capture = children["capture"]
+        owner.record_frame(time.monotonic(), 1, "jpeg")
+        assert ledger.state("camera_jpeg").owner_epoch == 1
+        assert capture.returncode is None
+    finally:
+        await owner.close()
+        await running
+
+
+async def test_unproven_component_cleanup_keeps_camera_owner_and_siblings_alive(tmp_path):
+    import time
+
+    from vehicle_core.module_recovery import RecoveryLedger
+    from vehicle_core.owned_processes import OwnedCleanupBlocked
+
+    children = {name: [] for name in ("capture", "jpeg", "depth_compressed")}
+    may_cleanup = asyncio.Event()
+    blocked = asyncio.Event()
+
+    async def start(component):
+        assert all(child.returncode is not None for child in children[component])
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import time;time.sleep(60)"
+        )
+        children[component].append(child)
+        return child
+
+    async def stop(child):
+        if children["jpeg"] and child is children["jpeg"][0] and not may_cleanup.is_set():
+            blocked.set()
+            raise OwnedCleanupBlocked("temporarily unproven")
+        if child.returncode is None:
+            child.terminate()
+        await child.wait()
+
+    ledger = RecoveryLedger(tmp_path / "camera.json", run_id="a" * 32)
+    owner = CameraDemand(start=start, stop=stop, recovery=ledger, frame_timeout=0.15)
+    running = asyncio.create_task(owner.run())
+    health = None
+    try:
+        owner.request("camera.acquire", "viewer", ["jpeg", "depth_compressed"])
+        await wait_until(lambda: children["capture"])
+
+        async def frames():
+            sequence = 0
+            while True:
+                sequence += 1
+                for component in children:
+                    if component != "jpeg" or len(children["jpeg"]) > 1:
+                        owner.record_frame(time.monotonic(), sequence, component)
+                await asyncio.sleep(0.02)
+
+        health = asyncio.create_task(frames())
+        await wait_until(lambda: children["jpeg"] and children["depth_compressed"])
+        first = children["jpeg"][0]
+        await asyncio.wait_for(blocked.wait(), 2)
+        await asyncio.sleep(0.05)
+        assert not running.done(), "cleanup failure ended the sole camera manager"
+        assert owner._children["jpeg"] is first
+        assert first.returncode is None
+        assert len(children["jpeg"]) == 1
+        assert children["capture"][0].returncode is None
+        assert children["depth_compressed"][0].returncode is None
+        assert ledger.state("camera_jpeg").phase == "cleanup_blocked"
+        assert ledger.state("camera_jpeg").retries_used == 0
+        may_cleanup.set()
+        owner._wake.set()
+        for _ in range(350):
+            if len(children["jpeg"]) == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert len(children["jpeg"]) == 2
+        assert ledger.state("camera_jpeg").retries_used == 1
+        assert len(children["capture"]) == len(children["depth_compressed"]) == 1
+    finally:
+        may_cleanup.set()
+        if health is not None:
+            health.cancel()
+            await asyncio.gather(health, return_exceptions=True)
+        await owner.close()
+        await asyncio.gather(running, return_exceptions=True)
+        for group in children.values():
+            for child in group:
+                if child.returncode is None:
+                    child.terminate()
+                await child.wait()

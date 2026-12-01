@@ -210,3 +210,38 @@ def test_learning_contract_keeps_start_identity_separate_from_status_query():
             type="learning.status",
             payload={"start_request_id": "start-1", "attempt_id": "a" * 32},
         )
+
+
+def test_module_recovery_contract_is_fixed_bounded_and_round_trips():
+    import senior_contracts.wire as wire
+
+    assert hasattr(wire, "ModuleRestartEnvelope")
+    body = dict(
+        module_id="camera_capture",
+        restart_id="restart-1",
+        expected_service_run_id="a" * 32,
+        expected_owner_epoch=1,
+        expected_state_revision=2,
+    )
+    envelope = validate_envelope(
+        message(type="module.restart", payload=body, controller_generation=7), "r1"
+    )
+    assert envelope.payload.module_id == "camera_capture"
+    with pytest.raises(ValueError):
+        validate_envelope(message(type="module.restart", payload={**body, "pid": 1}), "r1")
+    with pytest.raises(ValueError):
+        validate_envelope(
+            message(type="module.restart", payload={**body, "module_id": "shell"}), "r1"
+        )
+
+
+def test_managed_video_scope_is_optional_to_decode_and_omitted_from_legacy_bytes():
+    from senior_contracts.wire import serialize_envelope, validate_frame
+
+    old = validate_frame(video_message(), "r1")
+    assert old.payload.service_run_id is None
+    assert json.loads(serialize_envelope(old))["payload"] == {"sdp": "v=0\r\n"}
+    current = validate_frame(
+        video_message(payload={"sdp": "v=0\r\n", "service_run_id": "a" * 32}), "r1"
+    )
+    assert current.payload.service_run_id == "a" * 32
