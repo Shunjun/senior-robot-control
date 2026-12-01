@@ -408,6 +408,7 @@ def test_adapter_uses_native_channel_without_rechecking_diagnostic_gid():
     node = NS(get_publishers_info_by_topic=unexpected_graph_query)
     backend = RosMappingBackend.__new__(RosMappingBackend)
     backend.node, backend._scan_accepting, backend._boot = node, True, "backend"
+    backend._frames = {"odom_frame": "odom", "base_frame": "base_link", "lidar_frame": "laser"}
     backend._qualified_gid, backend._learning_client = None, None
     backend._scan_profile, backend._host_boot_id = DeviceProfile(), "host"
     backend._navigation = NativeNavigationBridge(node, reference(), None)
@@ -867,6 +868,8 @@ def test_real_bridge_authority_epochs_have_immutable_visible_identity(tmp_path, 
         bridge.observe_scan(decode(fresh), fresh.scan.capture)
         # First verified source after a source-less bootstrap basis; same R.
         install_synthetic_fixed(bridge, fields, fixed_revision=1)
+        assert not bridge._retired
+        assert visible[-1].lease_until_steady_ns == 0
         fresh = message(2)
         bridge.observe_scan(decode(fresh), fresh.scan.capture)
         assert visible[-1].lease_until_steady_ns == decode(fresh).valid_until_steady_ns
@@ -925,6 +928,10 @@ def test_initial_gate_waits_for_original_first_commit():
     async def scenario():
         backend = RosMappingBackend.__new__(RosMappingBackend)
         backend._lock = asyncio.Lock()
+        backend._last_request_rejection = None
+        rejections = []
+        backend.node = NS(get_logger=lambda: NS(error=rejections.append))
+        backend._frames = {"odom_frame": "odom", "base_frame": "base_link", "lidar_frame": "laser"}
         backend._boot = "owned-boot"
         backend._input_deadline = asyncio.get_running_loop().time() + 10
         backend._prepare_services = lambda: None
@@ -932,6 +939,8 @@ def test_initial_gate_waits_for_original_first_commit():
             (
                 NS(
                     boot_id="owned-boot",
+                    odom_frame="odom",
+                    map_frame="map",
                     status=2,
                     OK=1,
                     graph_commit_watermark_valid=True,
@@ -940,6 +949,8 @@ def test_initial_gate_waits_for_original_first_commit():
                 ),
                 NS(
                     boot_id="owned-boot",
+                    odom_frame="odom",
+                    map_frame="map",
                     status=1,
                     OK=1,
                     graph_commit_watermark_valid=True,
@@ -948,6 +959,8 @@ def test_initial_gate_waits_for_original_first_commit():
                 ),
                 NS(
                     boot_id="owned-boot",
+                    odom_frame="odom",
+                    map_frame="map",
                     status=1,
                     OK=1,
                     graph_commit_watermark_valid=True,
@@ -982,6 +995,10 @@ def test_initial_gate_does_not_reset_expired_start_budget():
     async def scenario():
         backend = RosMappingBackend.__new__(RosMappingBackend)
         backend._lock = asyncio.Lock()
+        backend._last_request_rejection = None
+        rejections = []
+        backend.node = NS(get_logger=lambda: NS(error=rejections.append))
+        backend._frames = {"odom_frame": "odom", "base_frame": "base_link", "lidar_frame": "laser"}
         backend._boot = "owned-boot"
         backend._input_deadline = asyncio.get_running_loop().time() - 1
         deadline = backend._input_deadline
@@ -1010,6 +1027,10 @@ def test_initial_gate_rejects_a_different_native_boot():
     async def scenario():
         backend = RosMappingBackend.__new__(RosMappingBackend)
         backend._lock = asyncio.Lock()
+        backend._last_request_rejection = None
+        rejections = []
+        backend.node = NS(get_logger=lambda: NS(error=rejections.append))
+        backend._frames = {"odom_frame": "odom", "base_frame": "base_link", "lidar_frame": "laser"}
         backend._boot = "owned-boot"
         backend._input_deadline = asyncio.get_running_loop().time() + 10
         backend._prepare_services = lambda: None
@@ -1020,6 +1041,8 @@ def test_initial_gate_rejects_a_different_native_boot():
             assert method == "graph"
             return NS(
                 boot_id="another-boot",
+                odom_frame="odom",
+                map_frame="map",
                 status=1,
                 OK=1,
                 graph_commit_watermark_valid=True,
@@ -1032,3 +1055,42 @@ def test_initial_gate_rejects_a_different_native_boot():
         assert reply == {"ok": False, "error": "conflict"}
 
     asyncio.run(scenario())
+
+
+def test_known_fixed_source_replacement_still_retires_bridge():
+    from senior_mapping.navigation_bridge import NativeNavigationBridge
+
+    bridge = NativeNavigationBridge(NS(), reference(), None)
+    bridge._publish_current = lambda *args: None
+    bridge._publish_transform = lambda *args: None
+    bridge.begin("backend")
+    bridge._grid = (1, reference().grid(), object())
+    bridge.observe_cut(
+        dict(
+            boot_id="backend",
+            sequence=1,
+            keyframe_id="0",
+            anchors=[dict(id="0", x=10.0, y=0.0, yaw=0.0)],
+            odom=[0.0, 0.0, 0.0],
+        )
+    )
+    fields = dict(sequence=1, map_id="map", reference_revision=1, generation="R1")
+    first = message(1)
+    bridge.observe_scan(decode(first), first.scan.capture)
+    install_synthetic_fixed(bridge, fields)
+    bridge.authorize_navigation(dict(**fields, selection_token="selection", selection_generation=1))
+    live = message(2)
+    bridge.observe_scan(decode(live), live.scan.capture)
+    assert bridge.export_authorization().lease_until_steady_ns == decode(live).valid_until_steady_ns
+    changed = message(3)
+    changed.scan.capture.capture_generation = 2
+    bridge.observe_scan(decode(changed), changed.scan.capture)
+    assert bridge._last_key.source == decode(changed).key.source
+    install_synthetic_fixed(bridge, fields, fixed_revision=1)
+    assert bridge._retired and bridge._scan is None
+    assert bridge.export_authorization().lease_until_steady_ns == 0
+    later = message(4)
+    later.scan.capture.capture_generation = 2
+    bridge.observe_scan(decode(later), later.scan.capture)
+    assert bridge._retired and bridge._scan is None
+    assert bridge.export_authorization().lease_until_steady_ns == 0

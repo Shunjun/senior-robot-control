@@ -228,6 +228,7 @@ async def supervise(
             SERVICE_RUN: recovery.run_id,
         }
         adapter_identity: list[int] | None = None
+        learning_cleaned = False
         robot_id = (
             ports.read_credentials(root / "device.json").robot_id if profile is not None else ""
         )
@@ -714,7 +715,7 @@ async def supervise(
             waiters[asyncio.create_task(child.wait())] = name
 
         async def supervise_group(name: str) -> None:
-            nonlocal adapter, motion_stack, adapter_identity
+            nonlocal adapter, motion_stack, adapter_identity, learning_cleaned
             assert profile is not None and events is not None
             module: RecoveryModuleId = "adapter" if name == "adapter" else "motion_stack"
             scope: tuple[RecoveryModuleId, ...] = (
@@ -778,6 +779,21 @@ async def supervise(
                                 adapter_identity,
                                 run_id=environment["SENIOR_VERIFIED_ADAPTER_RUN"],
                             )
+                            if (
+                                not learning_cleaned
+                                and not stopping.is_set()
+                                and process is not None
+                                and process.returncode is None
+                                and child.returncode is None
+                            ):
+                                learning_cleaned = True
+                                # Keep cleanup inside the service lock and this
+                                # verified live run; no background thread outlives it.
+                                ports.cleanup_learning(
+                                    root,
+                                    environment["SENIOR_STARTUP_LEARNING_CLAIM"],
+                                    peer_lock_name=".senior-simulator.lock",
+                                )
                         camera_ready.set()
                     else:
                         motion_stack = child

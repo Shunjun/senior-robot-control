@@ -818,7 +818,14 @@ async def test_service_private_provider_rejects_foreign_run_and_epoch(
     try:
         await until(lambda: children and "handle" in captured)
         child = children[0]
-        peer = ProcessIdentity(child.pid, 123, os.getpid(), os.getuid())
+        from vehicle_core.owned_processes import identity
+
+        agent_peer = (
+            identity(child.pid)
+            if sys.platform == "linux"
+            else ProcessIdentity(child.pid, 123, os.getpid(), os.getuid())
+        )
+        peer = agent_peer
         monkeypatch.setattr(service, "peer_identity", lambda: peer)
         handle = captured["handle"]
         snapshot = (await handle({"v": 1, "type": "module.status"}))["data"]
@@ -875,10 +882,10 @@ async def test_service_private_provider_rejects_foreign_run_and_epoch(
                         await handle({**settlement, "claim": "f" * 32})
                     with pytest.raises(ValueError, match="stale provider run"):
                         await handle({**settlement, "service_run_id": "old"})
-                    peer = ProcessIdentity(child.pid, 124, os.getpid(), os.getuid())
+                    peer = replace(agent_peer, birth=agent_peer.birth + 1)
                     with pytest.raises(ValueError, match="foreign"):
                         await handle(settlement)
-                    peer = ProcessIdentity(child.pid, 123, os.getpid(), os.getuid())
+                    peer = agent_peer
                     assert (await handle(settlement))["ok"]
                     assert (await handle(settlement))["permit"]["state_revision"] == state[
                         "state_revision"
