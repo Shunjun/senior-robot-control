@@ -826,6 +826,8 @@ async def test_service_private_provider_rejects_foreign_run_and_epoch(
             else ProcessIdentity(child.pid, 123, os.getpid(), os.getuid())
         )
         peer = agent_peer
+        # The client socket runs in pytest; this captured-handler fixture supplies
+        # the Agent helper proof at the OS boundary, not a SO_PEERCRED E2E claim.
         monkeypatch.setattr(service, "peer_identity", lambda: peer)
         handle = captured["handle"]
         snapshot = (await handle({"v": 1, "type": "module.status"}))["data"]
@@ -867,6 +869,30 @@ async def test_service_private_provider_rejects_foreign_run_and_epoch(
                         return await asyncio.wrap_future(future)
                     return await provider.request(action, **kwargs)
 
+                async def module_state():
+                    data = (await handle({"v": 1, "type": "module.status"}))["data"]
+                    row = next(
+                        row for row in data["modules"] if row["module_id"] == "mapping_runtime"
+                    )
+                    return data["service_run_id"], row
+
+                def assert_live_owner():
+                    assert child.returncode is None
+                    os.kill(child.pid, 0)
+                    if sys.platform == "linux":
+                        proof = identity(child.pid)
+                        assert proof.pid == agent_peer.pid == child.pid
+                        assert proof.birth == agent_peer.birth
+                        assert proof.uid == agent_peer.uid == os.getuid()
+                        assert not proof.zombie
+
+                # Linux can prove the prior owner still lives, so this earlier
+                # guard rejects identity replacement before settlement's actor check.
+                rejection = (
+                    "^old provider remains alive$"
+                    if sys.platform == "linux"
+                    else "^foreign attempt settlement$"
+                )
                 try:
                     missed = await exchange("attempt")
                     assert not missed.ok
@@ -878,14 +904,22 @@ async def test_service_private_provider_rejects_foreign_run_and_epoch(
                     replay = attempts[0]
                     assert not (await handle(replay))["permit"]["allowed"]
                     settlement = {**replay, "action": "settle"}
-                    with pytest.raises(ValueError, match="foreign"):
+                    before_claim = await module_state()
+                    assert_live_owner()
+                    with pytest.raises(ValueError, match=rejection):
                         await handle({**settlement, "claim": "f" * 32})
+                    assert await module_state() == before_claim
                     with pytest.raises(ValueError, match="stale provider run"):
                         await handle({**settlement, "service_run_id": "old"})
+                    before_birth = await module_state()
+                    assert_live_owner()
                     peer = replace(agent_peer, birth=agent_peer.birth + 1)
-                    with pytest.raises(ValueError, match="foreign"):
-                        await handle(settlement)
-                    peer = agent_peer
+                    try:
+                        with pytest.raises(ValueError, match=rejection):
+                            await handle(settlement)
+                    finally:
+                        peer = agent_peer  # Management reads require the correct proof.
+                    assert await module_state() == before_birth
                     assert (await handle(settlement))["ok"]
                     assert (await handle(settlement))["permit"]["state_revision"] == state[
                         "state_revision"
