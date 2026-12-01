@@ -36,14 +36,27 @@ class LogSocket:
 
 
 class Child:
-    def __init__(self, name, runner=None, shutdown=None):
-        self.name, self.runner, self.shutdown = name, runner, shutdown
+    def __init__(self, name, runner=None):
+        self.name, self.runner = name, runner
+        self.agent = None
         self.returncode = None
         self.done = asyncio.Event()
         self.pid = 900001
         self.stopped = False
         if runner:
-            runner.add_done_callback(lambda task: self.exit(task.result()))
+            runner.add_done_callback(self._finished)
+
+    def _finished(self, task):
+        if task.cancelled():
+            self.exit(0)
+        else:
+            self.exit(1 if task.exception() is not None else task.result())
+
+    def install_agent(self, agent):
+        assert self.agent is None
+        self.agent = agent
+        if self.stopped:
+            agent.request_shutdown()
 
     async def wait(self):
         await self.done.wait()
@@ -55,16 +68,119 @@ class Child:
 
     def terminate(self):
         self.stopped = True
-        if self.shutdown:
-            self.shutdown()
-        else:
+        if self.agent is not None:
+            self.agent.request_shutdown()
+        elif self.runner is None:
             self.exit(0)
+        # A running bootstrap remembers stopped; install_agent consumes it.
 
     def send_signal(self, _signum):
         self.terminate()
 
     def kill(self):
         self.terminate()
+
+
+class FixtureProcesses:
+    """One simulated OS boundary, never a claim of Linux kernel validation.
+
+    Fake children, birth proofs, bootstrap release, owned stop and the service
+    peer all refer to this registry. The real ledger/Agent/IPC remain in use.
+    """
+
+    def __init__(self):
+        self.children = {}
+        self.proofs = {}
+        self.resources = {}
+
+    def add(self, child):
+        from vehicle_core.owned_processes import ProcessIdentity
+
+        child.pid = 900001 + len(self.children)
+        child.released = False
+        self.children[child.pid] = child
+        self.proofs[child.pid] = ProcessIdentity(
+            child.pid, child.pid + 1000000, os.getpid(), os.getuid(), group=child.pid
+        )
+        return child
+
+    def identity(self, pid):
+        if pid not in self.children or self.children[pid].returncode is not None:
+            raise FileNotFoundError(pid)
+        return self.proofs[pid]
+
+    def group_active(self, group):
+        assert group in self.children, "unknown fixture group"
+        return self.children[group].returncode is None
+
+    async def registered_spawn(self, command, environment, *, module, registrar, pass_fds=()):
+        child = await asyncio.create_subprocess_exec(
+            *command, env=environment, start_new_session=True, pass_fds=pass_fds
+        )
+        proof = self.identity(child.pid)
+        assert not child.released
+        await asyncio.to_thread(
+            registrar.register_resource, module, proof.pid, proof.birth, proof.uid, proof.group
+        )
+        assert any(
+            row.pid == proof.pid
+            and row.birth == proof.birth
+            and row.service_run_id == registrar.run_id
+            for row in registrar.resources_for((module,))
+        )
+        self.resources[child.pid] = (module, registrar.run_id)
+        child.released = True  # Simulated exec can start only after durable registration.
+        return child
+
+    def owned(self, root, *, run_id, lease):
+        assert self.proofs[root.pid] == root
+        assert self.resources[root.pid][1] == run_id
+        registry = self
+
+        class Tree:
+            def __init__(self):
+                self.members = {root.pid: root}
+
+            def discover(self):
+                assert registry.proofs[root.pid] == root
+
+            def include(self, pid, birth, uid):
+                proof = registry.proofs[pid]
+                assert (proof.birth, proof.uid) == (birth, uid)
+                assert registry.resources[pid][1] == run_id
+                self.members[pid] = proof
+
+            async def stop(self):
+                for proof in self.members.values():
+                    assert registry.proofs[proof.pid] == proof
+                    child = registry.children[proof.pid]
+                    child.terminate()
+                    await child.wait()
+
+        return Tree()
+
+
+async def test_agent_child_early_stop_is_consumed_on_install_and_joined():
+    installed = asyncio.Event()
+    stop = asyncio.Event()
+    calls = []
+
+    async def bootstrap():
+        await installed.wait()
+        child.install_agent(
+            SimpleNamespace(request_shutdown=lambda: (calls.append("stop"), stop.set()))
+        )
+        await stop.wait()
+        return 0
+
+    startup = asyncio.create_task(bootstrap())
+    child = Child("agent", startup)
+    child.terminate()  # Before the Agent installation hook, with no agents[0].
+    assert child.stopped and not startup.done()
+    installed.set()
+    assert await startup == 0
+    await child.wait()
+    assert calls == ["stop"] and child.returncode == 0
 
 
 @pytest.mark.parametrize(
@@ -81,16 +197,23 @@ async def test_supervise_local_fault_keeps_actual_agent_and_log_transport(
 ):
     import senior_robot.service_runtime as helper
     import vehicle_manager.simulation_runtime as simulation_cli
+    from vehicle_manager import service
+
+    import vehicle_core.owned_processes as owned
 
     with tempfile.TemporaryDirectory(prefix="isolation-") as directory:
         root = Path(directory).resolve()
         link, log_socket = FakeLink(1), LogSocket()
         agents, children = [], {}
         local_ready = asyncio.Event()
+        agent_installed = asyncio.Event()
         spawn_calls = []
+        processes = FixtureProcesses()
 
         def installed(agent):
             agents.append(agent)
+            children["agent"].install_agent(agent)
+            agent_installed.set()
 
         async def logs_run(self, url, token):
             await self.serve(log_socket)
@@ -143,13 +266,22 @@ async def test_supervise_local_fault_keeps_actual_agent_and_log_transport(
                     root / "agent.sock",
                 )
                 runner = asyncio.create_task(composition.run_agent(config))
-                child = Child(name, runner, lambda: agents[0].request_shutdown())
+                child = Child(name, runner)
             else:
                 assert options["start_new_session"] is True
                 child = Child(name)
+            processes.add(child)
             children[name] = child
             return child
 
+        monkeypatch.setattr(service, "spawn_registered", processes.registered_spawn)
+        monkeypatch.setattr(service, "identity", processes.identity)
+        monkeypatch.setattr(service, "OwnedProcesses", processes.owned)
+        monkeypatch.setattr(
+            service, "peer_identity", lambda: processes.identity(children["agent"].pid)
+        )
+        monkeypatch.setattr(owned, "identity", processes.identity)
+        monkeypatch.setattr(owned, "group_active", processes.group_active)
         monkeypatch.setattr(helper.asyncio, "create_subprocess_exec", spawn)
         env = dict(os.environ)
         if kind == "real":
@@ -167,10 +299,18 @@ async def test_supervise_local_fault_keeps_actual_agent_and_log_transport(
             )
             runner = asyncio.create_task(simulation_cli.supervise(profile, credentials))
         try:
-            await until(lambda: runner.done() or (agents and link.snapshots))
-            if runner.done():
-                await runner
-                pytest.fail("supervisor ended before reporting")
+            # Await actual installation rather than racing cold imports/DB setup
+            # against the fault assertions' two-second observation window.
+            readiness = asyncio.create_task(agent_installed.wait())
+            try:
+                await asyncio.wait({runner, readiness}, return_when=asyncio.FIRST_COMPLETED)
+                if runner.done():
+                    await runner
+                    pytest.fail("supervisor ended before reporting")
+            finally:
+                readiness.cancel()
+                await asyncio.gather(readiness, return_exceptions=True)
+            await until(lambda: link.snapshots)
             agent = agents[0]
             if failure == "agent_exit":
                 children["agent"].exit(78)
@@ -184,7 +324,8 @@ async def test_supervise_local_fault_keeps_actual_agent_and_log_transport(
                     if failure == "adapter_exit"
                     else ("motion" if kind == "real" else "ros")
                 )
-                children[name].exit(9)
+                failed_child = children[name]
+                failed_child.exit(9)
                 module, phase = name, "exited"
             else:
                 module, phase = (
@@ -209,7 +350,7 @@ async def test_supervise_local_fault_keeps_actual_agent_and_log_transport(
             await until(lambda: link.heartbeats > beats)
             assert agent.connection_epoch == 1 and not link.closed and not runner.done()
             if failure in {"exit", "adapter_exit"}:
-                assert children[module].stopped
+                assert failed_child.stopped
             # Query through the real log wire/grant/service/store, not a logger mock.
             found = False
             for _ in range(100):
@@ -229,7 +370,20 @@ async def test_supervise_local_fault_keeps_actual_agent_and_log_transport(
                 await asyncio.sleep(0.01)
             assert found
             assert spawn_calls.count("agent") == 1
-            assert spawn_calls.count("motion" if kind == "real" else "ros") == 1
+            if kind == "real":
+                # At this observation point the fault may have crossed a 2s
+                # backoff. Every motion attempt must match the same ledger;
+                # reporting must not acquire another free initial attempt.
+                durable = json.loads((root / "module-recovery.json").read_text())
+                budget = next(
+                    row for row in durable["modules"] if row["state"]["module_id"] == "motion_stack"
+                )
+                attempts = spawn_calls.count("motion")
+                assert attempts == budget["state"]["retries_used"] + 1
+                assert attempts == budget["state"]["owner_epoch"]
+                assert 1 <= attempts <= 4
+            else:
+                assert spawn_calls.count("ros") == 1
             if kind == "real":
                 client = IpcClient(root / "service.sock")
                 try:
@@ -244,13 +398,17 @@ async def test_supervise_local_fault_keeps_actual_agent_and_log_transport(
             assert children["agent"].stopped
             assert not (root / "service.sock").exists()
         finally:
+            # Stop initialized and still-bootstrapping Agent tasks before joining.
+            # Registry retains prior children even when a retry replaces a name.
+            for child in processes.children.values():
+                child.terminate()
+                if child.runner is not None and child.agent is None and not child.runner.done():
+                    child.runner.cancel()
             if not runner.done():
                 runner.cancel()
             await asyncio.gather(runner, return_exceptions=True)
-            for agent in agents:
-                agent.request_shutdown()
             await asyncio.gather(
-                *(c.runner for c in children.values() if c.runner), return_exceptions=True
+                *(c.runner for c in processes.children.values() if c.runner), return_exceptions=True
             )
 
 

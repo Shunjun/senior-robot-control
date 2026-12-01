@@ -71,6 +71,10 @@ def local_resources(monkeypatch):
     monkeypatch.setattr(reports, "RuntimeReports", RecordingReports)
 
 
+class _OfflineMailboxOwner:
+    """Active deterministic producer marker; no OS PID or recovery health claim."""
+
+
 class Reception:
     def __init__(self, core):
         self.core = core
@@ -78,6 +82,10 @@ class Reception:
         self.channel = ControlInputs.__new__(ControlInputs)
         self.channel.slot = LatestSnapshot(mp.get_context("spawn"))
         self.channel.version = 0
+        self.channel.process = _OfflineMailboxOwner()
+        self.channel._closed = False
+        self.channel._health_sequence = 0
+        self.channel._recovery = None
         self.core.node._scans = deque(getattr(core.node, "_scans", ()))
 
     def capture(self, packet):
@@ -132,14 +140,18 @@ class Reception:
         reference = self.sensors.estimate(ros, steady)
         state = self.sensors.decision_snapshot()
         view = ({key: reference[0][key] for key in ("average", "mode")}, None, None)
+        previous_version = self.channel.version
         assert self.channel.slot.put((state, tuple(self.core.node._scans)[-1:], True, 1, view))
         self.channel.update(self.core.node, self.core.sensors)
+        assert self.channel.version > previous_version  # The real consumer must take the mailbox.
         return reference
 
     def close(self):
         # Release this test-only mailbox deterministically. No reception process
         # exists here; ProcessWorker lifecycle is exercised in its real-spawn tests.
         if self.channel is not None:
+            self.channel._closed = True
+            self.channel.process = None
             self.channel.slot = None
         self.channel = self.sensors = self.core = None
 
