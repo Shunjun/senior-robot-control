@@ -1,6 +1,7 @@
 """One serial mapping lifecycle. Loading is a barrier, never a second live session."""
 
 import asyncio
+import logging
 import os
 import time
 from typing import Literal, Protocol, overload, runtime_checkable
@@ -17,6 +18,7 @@ from senior_mapping.catalog import CatalogEntry, MapCatalog, MapSelection
 from senior_mapping.catalog_api import MapCommand
 from senior_mapping.workspace import WorkspaceGrid
 from vehicle_core.errors import DomainError, ErrorCode
+from vehicle_core.ipc import IpcError
 from vehicle_core.owned_processes import OwnedCleanupBlocked
 from vehicle_core.recovery_transport import SERVICE_RUN, RecoveryProviderClient
 from vehicle_core.values import Pose2D
@@ -73,6 +75,7 @@ class MappingRuntime:
         self._restore_task: asyncio.Task[bool] | None = None
         self._selection_intent = 0
         self._dependency_check_at = float("-inf")
+        self._health_timeout_logged_at = float("-inf")
 
     @property
     def owns_reference(self) -> bool:
@@ -110,7 +113,18 @@ class MappingRuntime:
             ):
                 sample = self._session.recovery_sample
                 if sample is not None:
-                    await self._recovery.request("health", sampled_at=sample[0], sequence=sample[1])
+                    try:
+                        await self._recovery.request(
+                            "health", sampled_at=sample[0], sequence=sample[1]
+                        )
+                    except IpcError as exc:
+                        # //Compatible: Python 3.10 has a distinct asyncio.TimeoutError.
+                        if not isinstance(exc.__cause__, (TimeoutError, asyncio.TimeoutError)):
+                            raise
+                        now = time.monotonic()
+                        if now - self._health_timeout_logged_at >= 5:
+                            logging.getLogger(__name__).warning("mapping health delivery timeout")
+                            self._health_timeout_logged_at = now
             return True
 
     @overload
