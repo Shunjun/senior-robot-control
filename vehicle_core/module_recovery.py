@@ -371,11 +371,14 @@ class RecoveryLedger:
     ) -> bool:
         with self._lock:
             self._require(module, owner)
-            if sampled_at > now or now - sampled_at > 0.1:
+            if sampled_at > now:
                 self._health.pop(module, None)
                 return False
             previous = self._health.get(module)
             if previous and (sequence <= previous[2] or sampled_at <= previous[1]):
+                return False
+            if now - sampled_at > 0.1:
+                self._health.pop(module, None)
                 return False
             start = previous[0] if previous and sampled_at - previous[1] <= 0.25 else now
             self._health[module] = (start, sampled_at, sequence)

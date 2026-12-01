@@ -45,6 +45,70 @@ def test_five_seconds_of_advancing_fresh_data_not_pid_clears_budget(tmp_path):
     assert ledger.state("adapter").retries_used == 0
 
 
+@pytest.fixture
+def recovering_mapping_ledger(tmp_path):
+    from vehicle_core.module_recovery import RecoveryLedger
+
+    ledger = RecoveryLedger(tmp_path / "recovery.json", run_id="a" * 32)
+    assert ledger.attempt("mapping_runtime", "owner", now=0).allowed
+    ledger.failed("mapping_runtime", "owner", "input lost", now=0)
+    assert ledger.attempt("mapping_runtime", "owner", now=2).allowed
+    assert ledger.state("mapping_runtime").retries_used == 1
+    return ledger
+
+
+def test_expired_duplicate_keeps_advancing_health_window(recovering_mapping_ledger):
+    ledger = recovering_mapping_ledger
+    for n in range(40):
+        sampled_at = 3 + n * 0.125
+        assert not ledger.healthy(
+            "mapping_runtime", "owner", now=sampled_at, sampled_at=sampled_at, sequence=n + 1
+        )
+        assert not ledger.healthy(
+            "mapping_runtime",
+            "owner",
+            now=sampled_at + 0.110,
+            sampled_at=sampled_at,
+            sequence=n + 1,
+        )
+        assert ledger._last_data["mapping_runtime"] == sampled_at
+    assert ledger.state("mapping_runtime").retries_used == 1
+    assert ledger.healthy("mapping_runtime", "owner", now=8, sampled_at=8, sequence=41)
+    assert ledger.state("mapping_runtime").phase == "healthy"
+    assert ledger.state("mapping_runtime").retries_used == 0
+
+
+@pytest.mark.parametrize(
+    "sampled_at,sequence",
+    [(7.875, 40), (8.25, 39)],
+    ids=["advancing-stale", "duplicate-sequence-future"],
+)
+def test_invalid_new_sample_restarts_full_health_window(
+    recovering_mapping_ledger, sampled_at, sequence
+):
+    ledger = recovering_mapping_ledger
+    for n in range(39):
+        fresh_at = 3 + n * 0.125
+        assert not ledger.healthy(
+            "mapping_runtime", "owner", now=fresh_at, sampled_at=fresh_at, sequence=n + 1
+        )
+    assert not ledger.healthy(
+        "mapping_runtime", "owner", now=7.99, sampled_at=sampled_at, sequence=sequence
+    )
+    assert ledger._last_data["mapping_runtime"] == 7.75
+    # The next fresh sample is only 250ms after the last accepted one. It must
+    # start over because the invalid report interrupted the five-second window.
+    for n in range(40):
+        fresh_at = 8 + n * 0.125
+        assert not ledger.healthy(
+            "mapping_runtime", "owner", now=fresh_at, sampled_at=fresh_at, sequence=n + 41
+        )
+        assert ledger.state("mapping_runtime").retries_used == 1
+    assert ledger.healthy("mapping_runtime", "owner", now=13, sampled_at=13, sequence=81)
+    assert ledger.state("mapping_runtime").phase == "healthy"
+    assert ledger.state("mapping_runtime").retries_used == 0
+
+
 def test_manual_restart_idempotent_and_no_new_free_initial(tmp_path):
     from senior_contracts.wire import ModuleRestartBody
 
