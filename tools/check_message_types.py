@@ -133,6 +133,8 @@ ROS_INITIAL_OWNER_TARGETS = (
     "vehicle_core/service_messages.py",
 )
 ROS_CALLEE_TARGETS = (
+    "vehicle_core/pose_history.py",
+    "ros2/src/senior_perception/senior_perception/geometry_contracts.py",
     "ros2/src/senior_perception/senior_perception/scan_decode.py",
     "ros2/src/senior_perception/senior_perception/startup_learning.py",
     "ros2/src/senior_mapping/senior_mapping/active.py",

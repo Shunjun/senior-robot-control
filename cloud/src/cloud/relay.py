@@ -666,6 +666,7 @@ class Hub:
                     robot_id=request.robot_id,
                     session_id=request.session_id,
                     connection_epoch=request.connection_epoch,
+                    controller_generation=request.controller_generation,
                     request_id=request.request_id,
                     seq=request.seq,
                     expires_at=request.expires_at,

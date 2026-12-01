@@ -10,12 +10,14 @@ import multiprocessing as mp
 from collections import deque
 from concurrent.futures import Future
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from senior_motion_control.control_inputs import ControlInputs
 from senior_motion_estimation.motion_sensor_runtime import MotionSensorRuntime
 
 from vehicle_core.process_resources import LatestSnapshot
+from vehicle_core.runtime_state import MotionRuntimeState
 
 if TYPE_CHECKING:
     from senior_motion_control.hardware_profile import HardwareMotionProfile
@@ -55,8 +57,9 @@ class RecordingReports:
         self.publisher = node.create_publisher(object, "/motion/runtime", 1)
         self.statuses = []
 
-    def publish(self, message):
-        self.publisher.publish(message)
+    def publish(self, message: MotionRuntimeState) -> None:
+        # //Compatible: mirror the real reporter's typed-to-ROS JSON transport.
+        self.publisher.publish(SimpleNamespace(data=message.model_dump_json()))
 
     def status(self, value):
         self.statuses.append(value)

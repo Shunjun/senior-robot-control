@@ -21,6 +21,7 @@ from vehicle_manager.tasks.models import TaskDefinition
 from vehicle_manager.tasks.schedule import Schedule
 
 from vehicle_core.ipc import IpcClient, IpcError
+from vehicle_core.ipc_models import IpcRequest
 from vehicle_core.values import MapRef, Pose2D
 
 
@@ -82,8 +83,10 @@ async def test_task_port_waits_do_not_starve_fresh_manual_intents(
     monkeypatch.setattr(composition, "WebSocketConnector", lambda *a, **k: FakeConnector(link))
     monkeypatch.setattr(Agent, "install_signal_handlers", lambda self: agents.append(self))
 
-    async def ipc(self: IpcClient, kind: str, **fields: Any) -> dict[str, Any]:
+    async def ipc(self: IpcClient, request: IpcRequest) -> dict[str, Any]:
         nonlocal delayed, manual_active, sample_reads
+        fields = request.model_dump(mode="json")
+        kind = request.type
         if kind == "state.get":
             now = time.monotonic()
             reply = {
@@ -130,7 +133,7 @@ async def test_task_port_waits_do_not_starve_fresh_manual_intents(
             await asyncio.sleep(0.01)  # Explicit controlled physical IPC latency.
             if json.loads(fields["envelope"])["type"] == "control.acquire":
                 manual_active = True
-            return {"ok": True, "authority_id": "test-authority", "state": "prepared"}
+            return {"v": 1, "ok": True, "authority_id": "test-authority", "state": "prepared"}
         if kind.startswith("navigation."):
             if delayed and kind in {"navigation.task_cancel", "navigation.task_status"}:
                 port_started.set()
@@ -152,15 +155,19 @@ async def test_task_port_waits_do_not_starve_fresh_manual_intents(
                 "progress": None,
             }
         if kind == "learning_capability":
-            return {"ok": True, "learning_protocol_version": None}
+            return {"v": 1, "ok": False, "error": "unsupported"}
         if kind == "map.backend.status":
             # This controlled motion peer deliberately provides no optional SLAM backend.
             return {"ok": False, "error": "unavailable"}
         assert kind in {"identity", "disable_motion", "exit"}
-        return {"ok": True}
+        return {"v": 1, "ok": True}
 
-    monkeypatch.setattr(IpcClient, "request", ipc)
-    monkeypatch.setattr(IpcClient, "send", ipc)
+    monkeypatch.setattr(IpcClient, "exchange", ipc)
+
+    async def notify(self: IpcClient, request: IpcRequest) -> None:
+        await ipc(self, request)
+
+    monkeypatch.setattr(IpcClient, "notify", notify)
     config = composition.AgentConfig(
         "robot",
         "wss://cloud.test/ws/agent",
@@ -273,7 +280,7 @@ async def test_task_port_waits_do_not_starve_fresh_manual_intents(
             if path == "older-resumed-snapshot":
                 live = await agent._state.collect()
                 assert live.vehicle_ui is not None
-                frame_task = live.vehicle_ui["task"]
+                frame_task = live.vehicle_ui.task.model_dump(mode="json")
                 state_a = await service.store.load("execution")
                 assert frame_task == {
                     "task_id": "execution",
@@ -304,14 +311,14 @@ async def test_task_port_waits_do_not_starve_fresh_manual_intents(
                 response = next(r for r in link.responses if r.request_id == "frame-pause")
                 assert response.payload.ok
                 receipt = response.payload.data
-                assert receipt is not None and receipt["accepted"] is True
-                assert receipt["request_id"] == "frame-pause"
-                assert receipt["task_id"] == frame_task["task_id"]
-                assert isinstance(receipt["version"], int)
+                assert receipt is not None and receipt.accepted is True
+                assert receipt.request_id == "frame-pause"
+                assert receipt.task_id == frame_task["task_id"]
+                assert isinstance(receipt.version, int)
                 assert (await service.store.load("execution")).phase == "paused"
                 fallback = await agent._state.collect()
                 assert fallback.vehicle_ui is not None
-                assert fallback.vehicle_ui["task"] == {
+                assert fallback.vehicle_ui.task.model_dump(mode="json") == {
                     "task_id": "execution-B",
                     "name": "definition-B",
                     "definition_task_id": "definition-B",

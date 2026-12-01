@@ -1670,9 +1670,9 @@ def test_real_reference_provider_decodes_current_coverage_reason():
 
     ref = LiveMappingReference(SimpleNamespace(task_motion_allowed=lambda **_: False))
     raw = ref.state("idle")
-    assert raw["current_coverage_reason"] == "current_scan_unavailable"
+    assert raw.current_coverage_reason == "current_scan_unavailable"
     decoded = StateReply.model_validate(raw)
-    assert decoded.current_coverage_reason == raw["current_coverage_reason"]
+    assert decoded.current_coverage_reason == raw.current_coverage_reason
 
 
 def test_real_q_replaces_preview_and_invalid_preserves_fixed():
@@ -1695,19 +1695,19 @@ def test_real_q_replaces_preview_and_invalid_preserves_fixed():
     a, b = message(1, ranges=(2.0,)), message(2, ranges=(3.0,))
     bridge.observe_scan(decode(a), a.scan.capture)
     first = ref.state("idle")
-    assert first["scan_layer"]["valid"]
+    assert first.scan_layer.valid
     assert (
-        first["scan_layer"]["source_id"]
+        first.scan_layer.source_id
         == "7d81dca4df98bff1b11b47a59f81b7f3918384f59a1ee56a5ad601d5dde7d942"
     )
     bridge.observe_scan(decode(b), b.scan.capture)
     second = ref.state("idle")
-    assert second["scan_points"] != first["scan_points"]
-    assert second["scan_layer"]["sequence"] == 2
-    assert not second["navigation_ready"]
+    assert second.scan_points != first.scan_points
+    assert second.scan_layer.sequence == 2
+    assert not second.navigation_ready
     assert len(outputs[-1][2]) == 1
     bridge.invalidate_current("invalid")
-    assert ref.state("idle")["scan_points"] == []
+    assert ref.state("idle").scan_points == []
     assert ref.grid() is wall and list(wall.cells[:3]) == [100, 0, 255]
 
 
@@ -1745,16 +1745,16 @@ async def test_2048_full_q_96_angle_preview_and_final_provider_encoding(monkeypa
     ref, bridge, scan, outputs = current_q_provider()
     assert bridge._scan is scan and len(outputs[-1][2]) == 2048
     preview = ref.state("idle")
-    assert preview["scan_layer"]["hit_count"] == 2048
-    assert preview["scan_layer"]["preview_count"] == len(preview["scan_points"]) == 96
-    assert outputs[-1][2][-1] == tuple(preview["scan_points"][-1].values())
-    selected_indices = [outputs[-1][2].index((p["x"], p["y"])) for p in preview["scan_points"]]
+    assert preview.scan_layer.hit_count == 2048
+    assert preview.scan_layer.preview_count == len(preview.scan_points) == 96
+    assert outputs[-1][2][-1] == (preview.scan_points[-1].x, preview.scan_points[-1].y)
+    selected_indices = [outputs[-1][2].index((p.x, p.y)) for p in preview.scan_points]
     assert [index * 96 // 2048 for index in selected_indices] == list(range(96))
     # Tail is the nearest raw hit in its bucket; all other raw ranges are 3m.
-    assert outputs[-1][2][2027] != tuple(preview["scan_points"][-1].values())
+    assert outputs[-1][2][2027] != (preview.scan_points[-1].x, preview.scan_points[-1].y)
 
     def provider():
-        result = ref.state("idle")
+        result = ref.state("idle").model_dump(mode="json")
         result.update(
             runtime_observation={"status": "missing", "last_sampled_steady": None},
             motion_runtime=runtime(time.monotonic()).model_dump(),
@@ -1769,7 +1769,7 @@ async def test_2048_full_q_96_angle_preview_and_final_provider_encoding(monkeypa
                 "status": "starting",
             },
         )
-        return result
+        return StateReply.model_validate(result)
 
     core = AdapterCore(
         robot_id=ROBOT,
@@ -1781,8 +1781,9 @@ async def test_2048_full_q_96_angle_preview_and_final_provider_encoding(monkeypa
         routes=object(),
         manual=lambda m: {},
     )
-    reply = await core.handle({"type": "state.get"})
+    reply = await core.handle({"v": 1, "type": "state.get"})
     StateReply.model_validate(reply)
+    reply = reply.model_dump(mode="json")
     packet = _encode(reply)
     assert (
         len(packet) - 4
@@ -1803,20 +1804,28 @@ async def test_2048_full_q_96_angle_preview_and_final_provider_encoding(monkeypa
     from vehicle_manager.agent.local_adapters import IpcState
     from vehicle_manager.agent.snapshot_bindings import SnapshotState
 
+    from vehicle_core.control_messages import ManualIntentRequest
     from vehicle_core.ipc import IpcServer, _read
+    from vehicle_core.ipc_models import IpcRequest
 
     # Actual final answer and frame decoder in memory; no socket or service is started.
-    server = IpcServer(Path("/tmp/t6-not-started.sock"), core.handle)
+    server = IpcServer(Path("/tmp/t6-not-started.sock"), typed_handler=core.handle)
 
     class Client:
-        async def request(self, kind):
-            answer = await server._answer({"v": 1, "type": kind})
+        async def exchange(self, request: IpcRequest) -> object:
+            answer = await server._answer(request.model_dump(mode="json"))
             reader = asyncio.StreamReader()
             reader.feed_data(_encode(answer))
             reader.feed_eof()
             return await _read(reader)
 
-    ipc = IpcState(LocalClient(FixtureTransport(Client())), clock=lambda: 100.0)
+        async def notify(self, request: ManualIntentRequest) -> None:
+            raise AssertionError("this state fixture only supplies request replies")
+
+        async def close(self) -> None:
+            pass
+
+    ipc = IpcState(LocalClient(Client()), clock=lambda: 100.0)
     state = await ipc.read()
     assert state.scan_layer.sequence == scan.key.sequence
     assert state.current_coverage_reason == ref.coverage_reason
@@ -1856,6 +1865,7 @@ async def test_2048_full_q_96_angle_preview_and_final_provider_encoding(monkeypa
 async def test_near_budget_final_reply_rebuckets_only_preview_and_preserves_safety(monkeypatch):
     import json
 
+    from senior_contracts.navigation import RouteProgress
     from senior_robot.agent_adapter import AdapterCore
     from test_manual_wire import runtime
     from vehicle_manager.agent.local_state import StateReply
@@ -1872,16 +1882,16 @@ async def test_near_budget_final_reply_rebuckets_only_preview_and_preserves_safe
         manual_authority={"state": "prepared", "authority_id": "车" * 550},
         task_evidence_ready=False,
         navigation_block_reason="planner unavailable",
-        route_progress={
-            "execution_id": "route",
-            "task_id": "task",
-            "map_generation": "R1",
-            "status": "starting",
-        },
+        route_progress=RouteProgress(
+            execution_id="route",
+            task_id="task",
+            map_generation="R1",
+            status="starting",
+        ).model_dump(mode="json"),
     )
 
     def provider():
-        return {**ref.state("idle"), **safety}
+        return StateReply.model_validate({**ref.state("idle").model_dump(mode="json"), **safety})
 
     core = AdapterCore(
         robot_id=ROBOT,
@@ -1893,13 +1903,18 @@ async def test_near_budget_final_reply_rebuckets_only_preview_and_preserves_safe
         routes=object(),
         manual=lambda m: {},
     )
-    unbounded = {**provider(), "task_lifecycle_version": 2, "manual_protocol_version": 1}
+    unbounded = {
+        **provider().model_dump(mode="json"),
+        "task_lifecycle_version": 2,
+        "manual_protocol_version": 1,
+    }
     before = len(
         json.dumps(unbounded, separators=(",", ":"), allow_nan=False, ensure_ascii=True).encode()
     )
     assert before > 8192
-    reply = await core.handle({"type": "state.get"})
+    reply = await core.handle({"v": 1, "type": "state.get"})
     StateReply.model_validate(reply)
+    reply = reply.model_dump(mode="json")
     packet = _encode(reply)
     count = reply["scan_layer"]["preview_count"]
     assert 0 < count < 96
@@ -1931,7 +1946,7 @@ def test_legal_ros_u64_only_disqualifies_display_not_full_q():
     scan = decode(msg)
     bridge.observe_scan(scan, msg.scan.capture)
     assert bridge._scan is scan and len(outputs[-1][2]) == 3
-    assert ref.state("idle")["scan_layer"] is None
+    assert ref.state("idle").scan_layer is None
     assert ref.display_reason == "display_integer_out_of_range"
 
 

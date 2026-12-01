@@ -20,8 +20,14 @@ from senior_contracts.settings import (
 )
 from senior_contracts.snapshot import SnapshotEnvelope, SnapshotPayload, VehicleUI
 from senior_contracts.wire import serialize_envelope, validate_frame
+from senior_motion_control.hardware_profile import HardwareMotionProfile
 from senior_motion_control.runtime_reports import RuntimeReports
+from senior_motion_estimation.motion_observation_adapter import NativeObservations
+from senior_perception.collision import CollisionPrediction
+from senior_perception.scan_access import SensorAccess, SensorAccessPorts
+from senior_perception.scan_gap_compensation import ScanGapCompensator
 
+from vehicle_core.pose_history import ReferencePose
 from vehicle_core.process_resources import LatestSnapshot
 from vehicle_core.runtime_state import MotionRuntimeState
 
@@ -138,3 +144,16 @@ snapshot = SnapshotEnvelope(
     ),
 )
 snapshot_frame = validate_frame(serialize_envelope(snapshot), "r")
+
+
+def perception_consumers(
+    profile: HardwareMotionProfile, producer: NativeObservations, pose: ReferencePose
+) -> tuple[CollisionPrediction, ScanGapCompensator, SensorAccess]:
+    producer.poses.append(pose)
+    geometry = CollisionPrediction(profile)
+    compensator = ScanGapCompensator(profile)
+    ports = SensorAccessPorts(
+        get_body_frame=lambda: "base_link",
+        get_dimensions=lambda: (profile.length, profile.width),
+    )
+    return geometry, compensator, SensorAccess(ports)

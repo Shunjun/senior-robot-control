@@ -8,7 +8,20 @@ from pathlib import Path
 
 from pydantic import TypeAdapter
 from senior_contracts.base import ContractSpec, EnvelopeMetadata
-from senior_contracts.responses import SettingsGetSuccess
+from senior_contracts.recovery import (
+    ModuleRecoverySnapshot,
+    ModuleRestartEnvelope,
+    ModuleRestartReceipt,
+    ModuleRestartResult,
+    ModuleRestartStatusEnvelope,
+    ModuleStatusEnvelope,
+)
+from senior_contracts.responses import (
+    ModuleRestartStatusSuccess,
+    ModuleRestartSuccess,
+    ModuleStatusSuccess,
+    SettingsGetSuccess,
+)
 from senior_contracts.snapshot import ModuleFault, SnapshotPayload, VehicleUI
 from senior_contracts.wire import Frame, ResponsePayload, contract_specs
 
@@ -30,11 +43,11 @@ def test_real_shared_constructors_are_statically_checked():
 def test_registry_covers_exact_existing_frame_types_and_all_schemas():
     specs = contract_specs()
     assert isinstance(specs, tuple)
-    assert len(specs) == 57
+    assert len(specs) == 60
     assert all(isinstance(spec, ContractSpec) for spec in specs)
     frame_names = set(TypeAdapter(Frame).json_schema()["discriminator"]["mapping"])
     assert {spec.name for spec in specs if spec.channel == "frame"} == frame_names
-    assert len(frame_names) == 41
+    assert len(frame_names) == 44
     assert len({spec.name for spec in specs}) == len(specs)
     for spec in specs:
         for model in (spec.input_model, spec.output_model, spec.success_model, spec.failure_model):
@@ -42,6 +55,15 @@ def test_registry_covers_exact_existing_frame_types_and_all_schemas():
                 assert model.model_json_schema(mode="validation")
                 assert model.model_json_schema(mode="serialization")
     by_name = {spec.name: spec for spec in specs}
+    assert by_name["module.status"].input_model is ModuleStatusEnvelope
+    assert by_name["module.status"].success_model is ModuleStatusSuccess
+    assert ModuleStatusSuccess.model_fields["data"].annotation is ModuleRecoverySnapshot
+    assert by_name["module.restart"].input_model is ModuleRestartEnvelope
+    assert by_name["module.restart"].success_model is ModuleRestartSuccess
+    assert ModuleRestartSuccess.model_fields["data"].annotation is ModuleRestartReceipt
+    assert by_name["module.restart.status"].input_model is ModuleRestartStatusEnvelope
+    assert by_name["module.restart.status"].success_model is ModuleRestartStatusSuccess
+    assert ModuleRestartStatusSuccess.model_fields["data"].annotation is ModuleRestartResult
     assert by_name["settings.get"].success_model is SettingsGetSuccess
     assert by_name["drive.intent"].success_model is None
     assert by_name["drive.intent"].failure_model is None

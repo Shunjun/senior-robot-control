@@ -3,7 +3,7 @@ on: [push, pull_request]
 
 jobs:
   ros-message-types:
-    name: strict 64 owners (Humble SDK)
+    name: strict 66 owners (Humble SDK)
     runs-on: ubuntu-22.04
     container: ros:humble-ros-base-jammy
     defaults:
@@ -32,7 +32,7 @@ jobs:
           /usr/bin/python3 -m venv --system-site-packages .venv
           uv sync --frozen --group dev --extra safety --extra cloud --extra agent --extra video --extra ros --python .venv/bin/python
           mkdir -p artifacts/message-types
-          git rev-parse HEAD > artifacts/message-types/source-sha.txt
+          git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD > artifacts/message-types/source-sha.txt
           .venv/bin/python --version > artifacts/message-types/python.txt
           .venv/bin/python -m mypy --version > artifacts/message-types/mypy.txt
           dpkg-query -W 'ros-humble-*' > artifacts/message-types/ros-packages.txt
@@ -56,7 +56,7 @@ jobs:
           .venv/bin/python tools/check_message_types.py --mode ros-sdk \
             --ros-install /tmp/contracts-ros-install \
             2>&1 | tee artifacts/message-types/sdk-provenance.log
-      - name: Run all 64 explicit owners and preserve the strict exit status
+      - name: Run all 66 explicit owners and preserve the strict exit status
         if: ${{ !cancelled() }}
         run: |
           set -eo pipefail
@@ -67,7 +67,7 @@ jobs:
             source /tmp/contracts-ros-install/local_setup.bash
           fi
           .venv/bin/python tools/check_message_types.py --mode ros-owners \
-            2>&1 | tee artifacts/message-types/strict-64.log
+            2>&1 | tee artifacts/message-types/strict-66.log
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:

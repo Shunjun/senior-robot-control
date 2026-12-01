@@ -7,6 +7,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from senior_motion_control.final_command_frame import CommandFrame
 
 
 @pytest.fixture
@@ -205,7 +206,12 @@ def test_gate_retires_generation_only_after_brake_owner_handoff(handoff, close_r
     callback = next(
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_on_command"
     )
-    namespace = {"time": time, "Velocity": Velocity, "DriveFeedbackMessage": SimpleNamespace}
+    namespace = {
+        "time": time,
+        "Velocity": Velocity,
+        "DriveFeedbackMessage": SimpleNamespace,
+        "CommandFrame": CommandFrame,
+    }
     exec(
         compile(ast.Module(body=[callback], type_ignores=[]), "actual_safety_callback", "exec"),
         namespace,

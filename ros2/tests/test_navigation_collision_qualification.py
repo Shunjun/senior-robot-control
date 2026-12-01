@@ -12,7 +12,10 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from vehicle_core.ipc_models import IpcFailure
 from vehicle_core.route_plan import RoutePlan
+from vehicle_core.runtime_state import RuntimeObservation
+from vehicle_core.state_messages import StateReply
 from vehicle_core.values import OperationResult, OperationStatus
 
 
@@ -31,12 +34,20 @@ def navigation_evidence(monkeypatch):
         safety_reason="local authority unavailable",
         safety_ages="",
         pose=lambda: None,
-        pose_reply=lambda: {"ok": False},
-        state=lambda *_args, **kwargs: {
-            "safety_clear": authority.allowed,
-            "navigation_ready": kwargs.get("navigation_ready", False),
-            "map_generation": "gen",
-        },
+        pose_reply=lambda: IpcFailure(v=1, error="unavailable"),
+        state=lambda *_args, **kwargs: StateReply(
+            v=1,
+            ok=True,
+            sampled_at=0.0,
+            localized=False,
+            safety_clear=authority.allowed,
+            manual_driving=False,
+            map_id=None,
+            reference_revision=None,
+            execution_status="running",
+            navigation_ready=kwargs.get("navigation_ready", False),
+            map_generation="gen",
+        ),
     )
     return SimpleNamespace(ref=ref, adapter=adapter, authority=authority)
 
@@ -115,9 +126,9 @@ def test_state_polling_does_not_log_running_route_qualification_loss(
         navigation_qualified=lambda: True,
         task_motion_allowed=lambda *, continuing: runtime.authority.allowed,
         motion_runtime=lambda: None,
-        runtime_observation=lambda: {"status": "missing", "last_sampled_steady": None},
+        runtime_observation=lambda: RuntimeObservation(status="missing", last_sampled_steady=None),
         manual_view=lambda: None,
-        manual_request=lambda message: {"ok": False, "error": "unavailable"},
+        manual=lambda message: IpcFailure(v=1, error="unavailable"),
         motion_mode=lambda: "autonomous",
         submit=lambda *a, **k: None,
         disconnect=lambda *a: None,
@@ -182,15 +193,15 @@ def test_state_polling_does_not_log_running_route_qualification_loss(
             runtime.authority.allowed = True
             assert captured.qualified(MapRef("map", 1), "gen") is True
             state = captured.state()
-            assert state["navigation_ready"] is True and state["safety_clear"] is True
+            assert state.navigation_ready is True and state.safety_clear is True
             assert logs == []
             assert captured.qualified(MapRef("map", 1), "gen") is True
             assert logs == []
             runtime.authority.allowed = False
-            assert captured.state()["navigation_ready"] is False and logs == []
+            assert captured.state().navigation_ready is False and logs == []
             assert captured.qualified(MapRef("map", 1), "gen") is False
             assert len(logs) == 1 and "Route qualification lost" in logs[0]
-            assert captured.state()["navigation_ready"] is False
+            assert captured.state().navigation_ready is False
             assert captured.qualified(MapRef("map", 1), "gen") is False
             assert len(logs) == 1
 

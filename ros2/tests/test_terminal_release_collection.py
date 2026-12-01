@@ -7,6 +7,7 @@ from types import SimpleNamespace as N
 
 import pytest
 from senior_motion_control.arbiter import FinalCommandFence
+from senior_motion_control.final_command_frame import CommandFrame
 from test_motion_core_exit_deadline import start
 from test_task_terminal_release import intent
 from test_task_terminal_release import rig as core_fixture
@@ -40,7 +41,10 @@ def gate_for(rig, wire):
         type_ignores=[],
     )
     scope = dict(
-        time=N(monotonic=lambda: rig.clock.steady), Velocity=Velocity, DriveFeedbackMessage=N
+        time=N(monotonic=lambda: rig.clock.steady),
+        Velocity=Velocity,
+        DriveFeedbackMessage=N,
+        CommandFrame=CommandFrame,
     )
     exec(compile(ast.fix_missing_locations(module), "<actual retirement gate>", "exec"), scope)
     gate = scope["Gate"]()

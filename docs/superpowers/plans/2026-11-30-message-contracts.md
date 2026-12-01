@@ -296,3 +296,22 @@
 | M | `web/src/features/mapping/mapping.test.tsx` |
 | M | `web/src/features/tasks/TaskList.tsx` |
 | M | `web/src/features/tasks/tasks.test.tsx` |
+
+
+## 2026-12-01 perception 依赖方向闭环（负责人已批准实施）
+
+在固定 feat/message-contracts、2c6a167 基线上整理接口，不改算法、包方向或运行时资格，不修改其他并行测试迁移。本闭环仅16路径：产品7（新增 vehicle_core/pose_history.py、perception/geometry_contracts.py，修改 collision.py、scan_access.py、scan_gap_compensation.py、reference_messages.py、motion_core_output.py）；测试3（native adapter 原链路、typing 正例与 wrong_field 负例）；工具3（check_message_types.py、check_message_boundaries.py、verify_batch_one_install.py）；文档3（本计划、协议、perception README）。不改 package.xml、leaf pyproject、uv.lock、安装布局或 workflow。
+
+- [x] 顺序迁移纯 ReferencePose/history 家族至 vehicle_core，旧 facade 显式同名 re-export，保留类、实例、SampleTime 身份与原字典校验；估计算法及投影留在原 owner。
+- [x] 几何输入改为三属性只读 Protocol；SensorAccess 改为两个具名延迟 getter，生产组装同步接线，缓存 key 和学习时序不变。
+- [x] 在既有 wheel producer 到 motion/scan 的原场景增强 canonical/facade 身份断言；静态正例引用真实 profile/producer/port，仅新增缺 sensor_error 和 getter 返回 int 两条精确负例。
+- [x] 在原工具添加独立安装无服务分支，核对 canonical core 与 perception 导入隔离，并另进程核对旧 facade 同类身份；不运行原 IPC/服务全量模式。
+- [x] 显式 strict owner 新增2目标（预期64→66，以实际 BuildSource 核对）；复用 ownership 两项、scan_gap 整文件、startup 缓存三个节点；执行负例、boundary、Ruff 和 diff 检查，保留首次失败与检查时源码版本。
+- [x] 更新协议/README，交实际 diff、源码 SHA、命令结果与限制；不 stage/commit/push/SSH/部署或启动开发服务。
+
+类型/组装先顺序完成，再执行互不依赖的定向检查；本任务由同一 worker 实施，不另派并行 Agent。SampleTime 非法值与非有限位姿仅复用原覆盖，不新增矩阵。现有 leaf wheel 依赖声明缺口是历史独立限制，本轮不扩为 packaging 改版；本机检查不代表真实 Humble 或实车验证。
+
+
+闭环检查记录（2026-12-01，HEAD 2c6a167 + 本节16路径未提交diff）：本机CPython3.10.22的66条实际BuildSource strict零错误（644模块）；五组静态负例8条精确诊断通过，其中本任务仅新增2条；boundary为46文件/42候选/0错误；13份Python文件Ruff及format通过，16路径diff检查通过。复用ownership两项、scan_gap六项、增强wheel链一项、startup缓存三项共12项通过；未重复运行相同回归。轮子从当前源码构建，在/tmp独立CPython3.10.22环境中从源码目录外运行 --perception-history-only 通过，确认安装模块来源、perception无上层/ROS导入以及旧facade同类身份。安装环境Pydantic2.14.4，源码定向检查环境Pydantic2.14.1，分别记录。
+
+首次Ruff失败为3处导入排序，format失败为新增模块末尾空行，已修正；首次离线build缺hatchling、离线安装缺NumPy/Shapely ABI轮子的环境失败日志均保留，随后使用已有构建缓存并解析安装验证依赖完成。全工作区diff检查还看到其他并行Agent的test_home.py CRLF空白，不在本任务范围，未覆盖；本任务16路径已通过。报告、完整actualdiff及源码哈希清单位于派单worker的chat-scratch/pr52-perception-implementation-*，原始命令与日志位于/tmp/pr52-perception-evidence。未改workflow标签，负责人须将64同步为66；未运行真实Humble/ROS/实车、原工具IPC/服务全量模式或stage/commit/push/SSH/部署。

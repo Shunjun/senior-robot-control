@@ -16,6 +16,7 @@ from vehicle_manager.agent.connection import HeartbeatFrame
 from vehicle_manager.agent.runtime_bindings import Agent
 
 from vehicle_core.ipc import IpcClient
+from vehicle_core.ipc_models import IpcRequest
 
 
 def frame(robot: str, kind: str, payload: dict[str, Any], seq: int) -> bytes:
@@ -96,7 +97,8 @@ async def test_directory_log_database_does_not_abort_composed_control(
     monkeypatch.setattr(composition, "WebSocketConnector", lambda *args, **kwargs: connector)
     monkeypatch.setattr(Agent, "install_signal_handlers", lambda self: agents.append(self))
 
-    async def ipc(self: IpcClient, kind: str, **fields: Any) -> dict[str, Any]:
+    async def ipc(self: IpcClient, request: IpcRequest) -> dict[str, Any]:
+        kind = request.type
         # Only the external ROS IPC peer is replaced. Real composition, Agent.run,
         # supervisor, SettingsService, SQLite and optional log open remain intact.
         if kind == "state.get":
@@ -116,13 +118,13 @@ async def test_directory_log_database_does_not_abort_composed_control(
                 "manual_protocol_version": 1,
             }
         if kind == "manual":
-            return {"ok": True, "authority_id": "test-authority", "state": "prepared"}
+            return {"v": 1, "ok": True, "authority_id": "test-authority", "state": "prepared"}
         if kind == "learning_capability":
-            return {"ok": True, "learning_protocol_version": None}
+            return {"v": 1, "ok": False, "error": "unsupported"}
         assert kind in {"identity", "disable_motion", "exit"}
-        return {"ok": True}
+        return {"v": 1, "ok": True}
 
-    monkeypatch.setattr(IpcClient, "request", ipc)
+    monkeypatch.setattr(IpcClient, "exchange", ipc)
     config = composition.AgentConfig(
         "robot",
         "wss://cloud.test/ws/agent",
@@ -142,8 +144,8 @@ async def test_directory_log_database_does_not_abort_composed_control(
         assert agents and agents[0].connected and link.snapshots
         snapshot = link.snapshots[-1]
         assert snapshot.vehicle_ui is not None
-        assert "settings.v1" in snapshot.vehicle_ui["capabilities"]
-        assert "logs.v1" not in snapshot.vehicle_ui["capabilities"]
+        assert "settings.v1" in snapshot.vehicle_ui.capabilities
+        assert "logs.v1" not in snapshot.vehicle_ui.capabilities
         await until(lambda: link.heartbeats > 0)
         settings = agents[0]._settings
         assert settings is not None and settings._timer is not None

@@ -2302,10 +2302,51 @@ for name in ('rclpy', 'torch', 'ultralytics', 'cv2', 'aiortc', 'av', 'vehicle_ma
     print("installed core resources and lazy imports: PASS")
 
 
+def verify_perception_pose_history() -> None:
+    """Check installed neutral history and perception imports without starting services."""
+    import subprocess
+
+    code = """
+import importlib.metadata
+import sys
+from pathlib import Path
+import vehicle_core.pose_history as canonical
+import senior_perception.scan_gap_compensation as compensation
+from senior_perception.scan_access import SensorAccessPorts
+for distribution, module in (
+    ('senior-control', canonical), ('senior-perception', compensation),
+):
+    owner = importlib.metadata.distribution(distribution)
+    source = Path(module.__file__).resolve()
+    assert 'site-packages' in source.parts, source
+    assert any(owner.locate_file(item).resolve() == source for item in owner.files or []), source
+assert compensation.history_pose is canonical.history_pose
+assert compensation.PoseHistory is canonical.PoseHistory
+assert SensorAccessPorts.__module__ == 'senior_perception.scan_access'
+for name in sys.modules:
+    assert name.split('.')[0] not in {
+        'senior_motion_control', 'senior_motion_estimation', 'rclpy',
+    }, name
+"""
+    subprocess.run([sys.executable, "-c", code], cwd="/tmp", check=True, timeout=15)
+    facade = """
+import vehicle_core.pose_history as canonical
+from senior_motion_estimation import reference_messages as legacy
+for name in (
+    'ReferencePose', 'PoseTimeFields', 'LegacyPoseHistory', 'HistoryPose',
+    'PoseHistory', 'history_pose', 'history_sequence',
+):
+    assert getattr(legacy, name) is getattr(canonical, name), name
+"""
+    subprocess.run([sys.executable, "-c", facade], cwd="/tmp", check=True, timeout=15)
+    print("installed neutral pose history, perception isolation and legacy identity: PASS")
+
+
 def main() -> None:
     import subprocess
 
     modes = {
+        "--perception-history-only": ("verify_perception_pose_history",),
         "--real-preflight-only": ("verify_real_preflight",),
         "--manager-entry-only": ("verify_production_entry",),
         "--manager-agent-only": ("verify_manager_agent", "verify_production_entry"),
@@ -2328,7 +2369,8 @@ def main() -> None:
     argument = sys.argv[1] if len(sys.argv) == 2 else "" if len(sys.argv) == 1 else None
     if argument not in modes:
         raise SystemExit("unsupported installed-package check")
-    verify_manager_core_distribution()
+    if argument != "--perception-history-only":
+        verify_manager_core_distribution()
     # Isolation checks must run before unrelated checks import optional libraries.
     for name in modes[argument]:
         code = (

@@ -5,6 +5,7 @@ from types import SimpleNamespace as N
 
 import pytest
 from motion_reference_test_support import final_command_message
+from senior_motion_control.final_command_frame import CommandFrame
 from test_navigation_command_clock import navigation as command_fixture
 
 
@@ -166,6 +167,7 @@ async def test_ipc_terminal_effect_is_explicit_exact_and_query_does_not_invent_u
         routes=Routes(),
     )
     common = dict(
+        v=1,
         execution_id="execution",
         task_epoch=2,
         effect_id="terminal",
@@ -175,9 +177,9 @@ async def test_ipc_terminal_effect_is_explicit_exact_and_query_does_not_invent_u
     unknown = await core.handle(
         dict(type="navigation.task_status", effect_kind="terminal_release", **common)
     )
-    assert unknown["identity_released"] is False and not calls
+    assert unknown.identity_released is False and not calls
     result = await core.handle(dict(type="navigation.task_terminal", **common))
-    assert result["identity_released"] and calls == [("execution", 2, "terminal", "canceled")]
+    assert result.identity_released and calls == [("execution", 2, "terminal", "canceled")]
     for field, value in [
         ("task_epoch", 3),
         ("execution_id", "other"),
@@ -186,17 +188,19 @@ async def test_ipc_terminal_effect_is_explicit_exact_and_query_does_not_invent_u
         changed = dict(common)
         changed[field] = value
         reply = await core.handle(dict(type="navigation.task_terminal", **changed))
-        assert reply["error"] == "conflict"
+        assert reply.error == "conflict"
     assert len(calls) == 1
     reply = await core.handle(
         dict(type="navigation.task_terminal", **{**common, "terminal_outcome": {}})
     )
-    assert reply["error"] == "bad_request"
+    assert reply.error == "bad_request"
 
 
 def test_ipc_port_never_accepts_mismatched_terminal_receipt():
     from vehicle_manager.agent.local_adapters import IpcNavigation
     from vehicle_manager.tasks.lifecycle import Effect
+
+    from vehicle_core.navigation_messages import NavigationReply
 
     effect = Effect("terminal_release", "effect", "execution", 2, terminal_outcome="canceled")
     reply = dict(
@@ -208,7 +212,7 @@ def test_ipc_port_never_accepts_mismatched_terminal_receipt():
         identity_released=True,
         accepted=True,
     )
-    assert IpcNavigation._effect_result(reply, effect) is True
+    assert IpcNavigation._effect_result(NavigationReply(v=1, **reply), effect) is True
     for key, value in [
         ("effect_id", "other"),
         ("execution_id", "other"),
@@ -217,7 +221,10 @@ def test_ipc_port_never_accepts_mismatched_terminal_receipt():
         ("identity_released", False),
         ("accepted", False),
     ]:
-        assert IpcNavigation._effect_result({**reply, key: value}, effect) is None
+        assert (
+            IpcNavigation._effect_result(NavigationReply(v=1, **{**reply, key: value}), effect)
+            is None
+        )
 
 
 def test_missing_local_receipt_handshake_learns_original_core_epoch(wire, monkeypatch):
@@ -254,6 +261,7 @@ def test_missing_local_receipt_handshake_learns_original_core_epoch(wire, monkey
             "time": N(monotonic=lambda: core_rig.clock.steady),
             "Velocity": Velocity,
             "DriveFeedbackMessage": N,
+            "CommandFrame": CommandFrame,
         }
         module = ast.Module(
             body=[

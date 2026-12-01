@@ -2,7 +2,6 @@
 
 import asyncio
 from pathlib import Path
-from typing import Any
 
 from agent_fakes import (
     ROBOT,
@@ -17,11 +16,12 @@ from agent_fakes import (
 from test_shutdown import ArbiterRig
 from test_shutdown import socket_path as socket_path
 from vehicle_manager.agent.local_adapters import IpcMotion
+from vehicle_manager.agent.local_clients import LocalClient
 from vehicle_manager.agent.production_bindings import AgentJournal
 from vehicle_manager.agent.runtime_bindings import Agent
 from vehicle_manager.storage.bindings import Database
 
-from vehicle_core.ipc import IpcClient, IpcServer
+from vehicle_core.ipc import IpcClient, IpcServer, VersionedReply
 
 
 async def test_received_estop_survives_epoch_invalidation(
@@ -35,8 +35,8 @@ async def test_received_estop_survives_epoch_invalidation(
     rig.arbiter = Arbiter(ROBOT, 300)
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def handle(message: dict[str, Any]) -> dict[str, Any]:
-        if message["type"] == "estop":
+    async def handle(message: object) -> VersionedReply:
+        if isinstance(message, dict) and message["type"] == "estop":
             entered.set()
             await release.wait()
         return await rig.core.handle(message)
@@ -45,7 +45,7 @@ async def test_received_estop_survives_epoch_invalidation(
         def monotonic(self) -> float:
             return rig.now
 
-    server = IpcServer(socket_path, handle)
+    server = IpcServer(socket_path, typed_handler=handle)
     await server.start()
     link = FakeLink(1)
     try:
@@ -53,9 +53,9 @@ async def test_received_estop_survives_epoch_invalidation(
             journal = AgentJournal(database, robot_id=ROBOT)
             await journal.prepare()
             motion = IpcMotion(
-                IpcClient(socket_path),
-                disable_client=IpcClient(socket_path),
-                intent_client=IpcClient(socket_path),
+                LocalClient(IpcClient(socket_path)),
+                disable_client=LocalClient(IpcClient(socket_path)),
+                intent_client=LocalClient(IpcClient(socket_path)),
             )
             agent = Agent(
                 ROBOT,

@@ -38,7 +38,12 @@ from senior_perception.learning_runtime import (
     LearningPorts,
     LearningRuntime,
 )
-from senior_perception.scan_access import ScanCacheEntry, ScanIdentity, SensorAccess
+from senior_perception.scan_access import (
+    ScanCacheEntry,
+    ScanIdentity,
+    SensorAccess,
+    SensorAccessPorts,
+)
 
 from senior_motion_control.report_projection import StatusReport
 from senior_motion_control.vehicle_arbitration import ArbitrationPorts, CommandArbitration
@@ -65,7 +70,12 @@ class MotionCoreOutput:
         self.capabilities = VehicleCapabilities()
         self.collision = CollisionPrediction(profile)
         self.speed = SpeedCalculation(profile)
-        self.sensor_access = SensorAccess(self)
+        self.sensor_access = SensorAccess(
+            SensorAccessPorts(
+                get_body_frame=lambda: self.node._body,
+                get_dimensions=lambda: (self.profile.length, self.profile.width),
+            )
+        )
         self.diagnostics_owner = CoreDiagnostics(self)
         self._resources = ExitStack()
         try:

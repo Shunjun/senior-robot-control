@@ -8,16 +8,28 @@ from typing import Any
 import pytest
 from cloud.limits import CloudLimits
 from cloud.runtime_relay import Hub
+from pydantic import ValidationError
+from senior_contracts.navigation import WaypointCreateBody
+from senior_contracts.responses import MapManifestSuccess, MapTileSuccess
+from senior_contracts.tasks import TaskEditBody
 from senior_contracts.wire import (
     MAX_MESSAGE_BYTES,
     ResponseEnvelope,
-    ResponsePayload,
-    WorkspaceEnvelope,
+    WorkspaceReadRequest,
     serialize_envelope,
     validate_envelope,
 )
+from senior_contracts.workspace import (
+    MapManifestData,
+    MapManifestRequest,
+    MapTileData,
+    MapTileRequest,
+    TaskGetRequest,
+    WaypointListRequest,
+)
 from senior_mapping.workspace import WorkspaceGrid, WorkspaceMap
 from vehicle_manager.agent.exported_workspace import WorkspaceReader
+from vehicle_manager.agent.local_clients import LocalClient
 from vehicle_manager.agent.request_bindings import StoreTaskPort
 from vehicle_manager.storage.bindings import Database
 from vehicle_manager.storage.domain_bindings import TaskStore, WaypointStore
@@ -26,6 +38,7 @@ from vehicle_manager.tasks.schedule import Schedule
 
 from vehicle_core.errors import DomainError, ErrorCode
 from vehicle_core.ipc import MAX_FRAME, _encode
+from vehicle_core.navigation_messages import NavigationStartRequest
 from vehicle_core.values import MapRef, Pose2D
 
 REF = MapRef("active", 2)
@@ -35,11 +48,17 @@ class LoopbackMap:
     def __init__(self, workspace: WorkspaceMap) -> None:
         self.workspace = workspace
 
-    async def request(self, kind: str, **fields: object) -> dict:
-        return {"v": 1, **self.workspace.read(kind, fields)}
+    async def manifest(self, request):
+        return self.workspace.manifest(request)
+
+    async def active(self, request):
+        return self.workspace.active(request)
+
+    async def tile(self, request):
+        return self.workspace.tile(request)
 
 
-def command(kind: str, **fields: object) -> WorkspaceEnvelope:
+def command(kind: str, **fields: object) -> WorkspaceReadRequest:
     envelope = validate_envelope(
         json.dumps(
             {
@@ -59,7 +78,9 @@ def command(kind: str, **fields: object) -> WorkspaceEnvelope:
         ).encode(),
         "r1",
     )
-    assert isinstance(envelope, WorkspaceEnvelope)
+    assert isinstance(
+        envelope, (TaskGetRequest, WaypointListRequest, MapManifestRequest, MapTileRequest)
+    )
     return envelope
 
 
@@ -85,7 +106,7 @@ async def test_workspace_read_is_reference_fenced(tmp_path: Path) -> None:
         )
         reader = WorkspaceReader("r1", tasks, waypoints, LoopbackMap(WorkspaceMap(lambda: grid)))
         result = await reader.read(command("waypoint.list"))
-        assert [point["waypoint_id"] for point in result["waypoints"]] == ["p1"]
+        assert [point.waypoint_id for point in result.waypoints] == ["p1"]
         created_at = datetime(2026, 11, 8, tzinfo=timezone.utc)
         schedule = Schedule.interval(created_at, 90)
         task = await tasks.create(
@@ -94,10 +115,10 @@ async def test_workspace_read_is_reference_fenced(tmp_path: Path) -> None:
             )
         )
         detail = await reader.read(command("task.get", task_id=task.task_id))
-        assert detail["waypoint_ids"] == ["p1"]
-        assert detail["schedule"] == {"kind": "interval", "every_seconds": 90}
-        assert detail["revision"] == task.revision
-        assert detail["created_at"] == created_at.isoformat()
+        assert detail.waypoint_ids == ["p1"]
+        assert detail.schedule.model_dump(mode="json") == {"kind": "interval", "every_seconds": 90}
+        assert detail.revision == task.revision
+        assert detail.created_at == created_at.isoformat()
 
         # The source changed while the store query was in progress.
         page = waypoints.page
@@ -136,9 +157,9 @@ async def test_workspace_read_is_reference_fenced(tmp_path: Path) -> None:
         )
         assert await fallback.active_map() == REF
         manifest = await fallback.read(command("map.manifest"))
-        assert manifest["display_only"] is True
+        assert manifest.display_only is True
         tile = await fallback.read(command("map.tile", grid_id="grid", tile_x=0, tile_y=0))
-        assert tile["cells"] == [100]
+        assert tile.cells == [100]
         with pytest.raises(DomainError) as read_only:
             await fallback.read(command("task.get", task_id=task.task_id))
         assert read_only.value.code is ErrorCode.UNAVAILABLE
@@ -173,11 +194,48 @@ def test_tile_fits_ipc_frame() -> None:
     assert tuple(combined) == cells
 
 
-def response(request: WorkspaceEnvelope, data: dict[str, Any]) -> ResponseEnvelope:
+def response(request: WorkspaceReadRequest, data: dict[str, Any]) -> ResponseEnvelope:
+    if request.type == "map.tile":
+        payload = MapTileSuccess(
+            request_type="map.tile",
+            ok=True,
+            data=MapTileData(
+                robot_id="r1",
+                map_ref=request.payload.map_ref,
+                **{
+                    key: data[key]
+                    for key in ("grid_id", "tile_x", "tile_y", "width", "height", "cells")
+                },
+            ),
+        )
+    else:
+        payload = MapManifestSuccess(
+            request_type="map.manifest",
+            ok=True,
+            data=MapManifestData(
+                robot_id=data["robot_id"],
+                map_ref=request.payload.map_ref,
+                grid_id=data["grid_id"],
+                width=1,
+                height=1,
+                resolution=0.1,
+                origin=dict(x=0.0, y=0.0, yaw=0.0),
+                tile_size=32,
+                display_only=False,
+                waypoint_writes=False,
+                navigation_ready=False,
+            ),
+        )
     return ResponseEnvelope(
-        **request.model_dump(exclude={"type", "payload"}),
+        v=request.v,
+        robot_id=request.robot_id,
+        session_id=request.session_id,
+        connection_epoch=request.connection_epoch,
+        request_id=request.request_id,
+        seq=request.seq,
+        expires_at=request.expires_at,
         type="response",
-        payload=ResponsePayload(request_type=request.type, ok=True, data=data),
+        payload=payload,
     )
 
 
@@ -235,10 +293,10 @@ async def test_workspace_edit_requires_current_grid_and_saved_waypoint(tmp_path:
         }
 
         with pytest.raises(DomainError) as old_grid:
-            await port.create({**body, "grid_id": "old"})
+            await port.create(TaskEditBody.model_validate({**body, "grid_id": "old"}))
         assert old_grid.value.code is ErrorCode.CONFLICT
         with pytest.raises(DomainError) as missing_point:
-            await port.create({**body, "grid_id": "fresh"})
+            await port.create(TaskEditBody.model_validate({**body, "grid_id": "fresh"}))
         assert missing_point.value.code is ErrorCode.CONFLICT
         assert await tasks.get("route") is None
 
@@ -253,13 +311,19 @@ async def test_workspace_edit_requires_current_grid_and_saved_waypoint(tmp_path:
             latitude=None,
             longitude=None,
         )
-        revision = await port.create({**body, "grid_id": "fresh"})
+        revision = await port.create(TaskEditBody.model_validate({**body, "grid_id": "fresh"}))
         grid = replace(grid, grid_id="new")
         with pytest.raises(DomainError) as stale_update:
-            await port.update({**body, "grid_id": "fresh", "enabled": False}, revision)
+            await port.update(
+                TaskEditBody.model_validate({**body, "grid_id": "fresh", "enabled": False}),
+                revision,
+            )
         assert stale_update.value.code is ErrorCode.CONFLICT
         # //Compatible: the original task edit body has no grid_id.
-        assert await port.update({**body, "enabled": False}, revision) == revision + 1
+        assert (
+            await port.update(TaskEditBody.model_validate({**body, "enabled": False}), revision)
+            == revision + 1
+        )
 
 
 async def test_simulation_waypoint_create_fences_grid_and_never_overwrites(tmp_path: Path) -> None:
@@ -280,14 +344,16 @@ async def test_simulation_waypoint_create_fences_grid_and_never_overwrites(tmp_p
             "yaw": 0.0,
         }
         with pytest.raises(DomainError) as stale:
-            await workspace.create_waypoint({**body, "grid_id": "old"})
+            await workspace.create_waypoint(
+                WaypointCreateBody.model_validate({**body, "grid_id": "old"})
+            )
         assert stale.value.code is ErrorCode.CONFLICT
         with pytest.raises(DomainError) as occupied:
-            await workspace.create_waypoint({**body, "x": 1.5})
+            await workspace.create_waypoint(WaypointCreateBody.model_validate({**body, "x": 1.5}))
         assert occupied.value.code is ErrorCode.CONFLICT
-        await workspace.create_waypoint(body)
+        await workspace.create_waypoint(WaypointCreateBody.model_validate(body))
         with pytest.raises(DomainError) as duplicate:
-            await workspace.create_waypoint({**body, "x": 0.5})
+            await workspace.create_waypoint(WaypointCreateBody.model_validate({**body, "x": 0.5}))
         assert duplicate.value.code is ErrorCode.CONFLICT
         saved = await waypoints.waypoint("new")
         assert saved is not None and saved.waypoint.pose.x == 0.25
@@ -314,11 +380,18 @@ async def test_task_names_persist_and_legacy_mutations_preserve_them(tmp_path: P
         tasks = TaskStore(database, robot_id="r1")
         await tasks.prepare()
         port = StoreTaskPort(tasks, robot_id="r1")
-        assert await port.create({**body, "name": "  东区巡检  "}) == 1
-        assert await port.create({**body, "task_id": "old-api"}) == 1
+        assert await port.create(TaskEditBody.model_validate({**body, "name": "  东区巡检  "})) == 1
+        assert await port.create(TaskEditBody.model_validate({**body, "task_id": "old-api"})) == 1
         assert (await tasks.get("old-api")).name == "old-api"
-        assert await port.update({**body, "task_id": "old-api", "name": "夜班巡检"}, 1) == 2
-        assert await port.update({**body, "task_id": "old-api"}, 2) == 3
+        assert (
+            await port.update(
+                TaskEditBody.model_validate({**body, "task_id": "old-api", "name": "夜班巡检"}), 1
+            )
+            == 2
+        )
+        assert (
+            await port.update(TaskEditBody.model_validate({**body, "task_id": "old-api"}), 2) == 3
+        )
         assert await port.set_enabled("old-api", False, 3) == 4
         assert (await tasks.get("old-api")).name == "夜班巡检"
     async with Database(path) as database:
@@ -329,14 +402,14 @@ async def test_task_names_persist_and_legacy_mutations_preserve_them(tmp_path: P
         grid = WorkspaceGrid(REF, "grid", 1, 1, 0.1, Pose2D(0, 0, 0), (0,))
         reader = WorkspaceReader("r1", tasks, waypoints, LoopbackMap(WorkspaceMap(lambda: grid)))
         detail = await reader.read(command("task.get", task_id="route-01"))
-        assert detail["name"] == "东区巡检"
-        assert detail["waypoint_ids"] == ["p1", "p2"]
-        assert detail["created_at"] == created.isoformat()
-        assert detail["schedule"] == body["schedule"]
-        assert detail["revision"] == 1 and detail["enabled"] is True
+        assert detail.name == "东区巡检"
+        assert detail.waypoint_ids == ["p1", "p2"]
+        assert detail.created_at == created.isoformat()
+        assert detail.schedule.model_dump(mode="json") == body["schedule"]
+        assert detail.revision == 1 and detail.enabled is True
 
         class Unavailable:
-            async def request(self, kind: str, **fields: object) -> dict:
+            async def state(self, request):
                 raise OSError("safe fixture")
 
         snapshot = await SnapshotState(IpcState(Unavailable()), tasks, waypoints).collect()
@@ -344,7 +417,7 @@ async def test_task_names_persist_and_legacy_mutations_preserve_them(tmp_path: P
             "route-01": "东区巡检",
             "old-api": "夜班巡检",
         }
-        assert "task.names.v1" in snapshot.vehicle_ui["capabilities"]
+        assert "task.names.v1" in snapshot.vehicle_ui.capabilities
 
 
 async def test_task_names_reject_explicit_null_or_blank_without_writing(tmp_path: Path) -> None:
@@ -355,12 +428,14 @@ async def test_task_names_reject_explicit_null_or_blank_without_writing(tmp_path
         await tasks.prepare()
         port = StoreTaskPort(tasks, robot_id="r1")
         for invalid in (None, "   "):
-            with pytest.raises(DomainError) as caught:
-                await port.create({**task_body(), "name": invalid})
-            assert caught.value.code is ErrorCode.VALIDATION
+            with pytest.raises(ValidationError):
+                TaskEditBody.model_validate({**task_body(), "name": invalid})
+            assert await tasks.list_tasks() == ()
         assert await tasks.list_tasks() == ()
-        await port.create({**task_body("one"), "name": "  夜班  巡检  "})
-        await port.create({**task_body("two"), "name": "夜班  巡检"})
+        await port.create(
+            TaskEditBody.model_validate({**task_body("one"), "name": "  夜班  巡检  "})
+        )
+        await port.create(TaskEditBody.model_validate({**task_body("two"), "name": "夜班  巡检"}))
         assert [item.name for item in await tasks.list_tasks()] == ["夜班  巡检"] * 2
 
 
@@ -402,13 +477,14 @@ async def test_in_map_unknown_navigation_uses_reference_generation_and_free_only
         def __init__(self) -> None:
             self.plans: list[dict[str, Any]] = []
 
-        async def request(self, kind: str, **fields: Any) -> dict[str, Any]:
-            assert kind == "navigation.task_start"
-            plan = fields["plan"]
+        async def exchange(self, request):
+            assert isinstance(request, NavigationStartRequest)
+            plan = request.plan.model_dump(mode="json")
             self.plans.append(plan)
             return {
+                "v": 1,
                 "ok": True,
-                "execution_id": fields["execution_id"],
+                "execution_id": request.execution_id,
                 "accepted": True,
                 "lifecycle_version": 2,
                 "effect_id": plan["effect_id"],
@@ -423,7 +499,10 @@ async def test_in_map_unknown_navigation_uses_reference_generation_and_free_only
         workspace = WorkspaceReader("r1", tasks, waypoints, LoopbackMap(WorkspaceMap(lambda: grid)))
         receiver = Receiver()
         _, executor = build_task_runtime(
-            database, tasks, IpcNavigation(receiver, tasks=tasks), boot_id="unknown-episode"
+            database,
+            tasks,
+            IpcNavigation(LocalClient(receiver), tasks=tasks),
+            boot_id="unknown-episode",
         )
         executor.context = live.for_tasks(True)
         navigation = LifecycleNavigationOperations(executor, State(), workspace, waypoints)
@@ -455,10 +534,14 @@ async def test_in_map_unknown_navigation_uses_reference_generation_and_free_only
         assert len(receiver.plans) == 1
 
         with pytest.raises(DomainError) as unknown_waypoint:
-            await workspace.create_waypoint({**body, "waypoint_id": "unknown"})
+            await workspace.create_waypoint(
+                WaypointCreateBody.model_validate({**body, "waypoint_id": "unknown"})
+            )
         assert unknown_waypoint.value.code is ErrorCode.CONFLICT
         assert await waypoints.waypoint("unknown") is None
-        await workspace.create_waypoint({**body, "waypoint_id": "free", "x": 0.25})
+        await workspace.create_waypoint(
+            WaypointCreateBody.model_validate({**body, "waypoint_id": "free", "x": 0.25})
+        )
         assert (await waypoints.waypoint("free")).waypoint.pose == Pose2D(0.25, 0.25, 0)
 
         for request_id, target, code in (

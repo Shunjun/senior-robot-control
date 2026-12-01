@@ -5,22 +5,19 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
-from senior_motion_estimation.reference_messages import PoseHistory, history_pose
 
+from senior_perception.geometry_contracts import PerceptionGeometry
 from senior_perception.raw_safety_observation import (
     PredictedReturn,
     RawSafetyObservation,
     SafetyScanView,
 )
 from senior_perception.vision.raw_capture import RawCaptureHeader, capture_from_message
+from vehicle_core.pose_history import PoseHistory, history_pose
 from vehicle_core.sensor_policy import default_policy
-
-if TYPE_CHECKING:
-    from senior_motion_control.hardware_profile import HardwareMotionProfile
 
 FloatArray = NDArray[np.float64]
 
@@ -106,7 +103,7 @@ class ScanGapCompensator:
     _seeds: list[_Seed]
     _result: RawSafetyObservation | None
 
-    def __init__(self, profile: HardwareMotionProfile) -> None:
+    def __init__(self, profile: PerceptionGeometry) -> None:
         self.half_length, self.half_width = profile.length / 2, profile.width / 2
         self.error = profile.sensor_error
         self.clear()

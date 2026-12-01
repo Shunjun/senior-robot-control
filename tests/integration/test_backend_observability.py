@@ -89,10 +89,16 @@ async def test_logs_redact_secrets_and_keep_operation_ids(
     agent_and_tasks: tuple[Agent, FakeTasks, FakeLink], log_output: io.StringIO
 ) -> None:
     agent, tasks, _ = agent_and_tasks
-    await agent.dispatch(operation("task.create", "op-ok-1", {"device_token": SECRET}))
+    await agent.dispatch(
+        operation("task.create", "op-ok-1", {"task_id": "fixture-task", "device_token": SECRET})
+    )
     tasks.fail = DomainError(ErrorCode.VALIDATION, f"bad token {SECRET}")
     with pytest.raises(DomainError):
-        await agent.dispatch(operation("task.create", "op-bad-2", {"device_token": SECRET}))
+        await agent.dispatch(
+            operation(
+                "task.create", "op-bad-2", {"task_id": "fixture-task", "device_token": SECRET}
+            )
+        )
 
     text = log_output.getvalue()
     assert SECRET not in text
@@ -108,10 +114,10 @@ async def test_metrics_counts_operations_by_type_and_result(
     agent_and_tasks: tuple[Agent, FakeTasks, FakeLink],
 ) -> None:
     agent, tasks, _ = agent_and_tasks
-    await agent.dispatch(operation("task.create", "op-m1", {}))
+    await agent.dispatch(operation("task.create", "op-m1", {"task_id": "fixture-task"}))
     tasks.fail = DomainError(ErrorCode.CONFLICT, "x")
     with pytest.raises(DomainError):
-        await agent.dispatch(operation("task.create", "op-m2", {}))
+        await agent.dispatch(operation("task.create", "op-m2", {"task_id": "fixture-task"}))
     series = agent.metrics.series()
     assert series[("agent_operations_total", "task.create", "succeeded")] == 1
     assert series[("agent_operations_total", "task.create", "conflict")] == 1

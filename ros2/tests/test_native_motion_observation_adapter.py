@@ -24,6 +24,8 @@ def test_actual_wheel_pose_history_reaches_motion_and_scan_consumers(monkeypatch
     from test_scan_gap_compensation import scan, wall
 
     from vehicle_core.diagnostics import RuntimeDiagnostics
+    from vehicle_core.pose_history import ReferencePose as CanonicalReferencePose
+    from vehicle_core.pose_history import history_pose
 
     raw = scan(1, wall())
     capture = raw.message.raw_capture
@@ -58,7 +60,11 @@ def test_actual_wheel_pose_history_reaches_motion_and_scan_consumers(monkeypatch
             sequence=25 + index,
         )
     history = tuple(producer.poses)
+    assert ReferencePose is CanonicalReferencePose
     assert len(history) == 2 and all(isinstance(row, ReferencePose) for row in history)
+    for row in history:
+        assert history_pose(row) is row
+        assert history_pose(row).time is row.time
     sensors = MotionSensorRuntime(generic_motion_profile(), RuntimeDiagnostics())
     seen = []
     ingest = sensors.pose_estimator.ingest

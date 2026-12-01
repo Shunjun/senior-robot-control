@@ -169,7 +169,7 @@ async def test_composition_starts_reporting_without_adapter_identity(
         runner = asyncio.create_task(composition.run_agent(config))
         try:
             await until(lambda: bool(link.snapshots))
-            assert link.snapshots[-1].vehicle_ui["observation"]["status"] == "ipc_unavailable"
+            assert link.snapshots[-1].vehicle_ui.observation.status == "ipc_unavailable"
             assert not runner.done() and not link.closed
             if not missing_adapter:
                 assert seen and set(seen) == {"identity"}

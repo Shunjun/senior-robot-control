@@ -5,6 +5,7 @@ import pytest
 from cloud.snapshots import SnapshotCache
 from senior_contracts.wire import RobotPosePayload, ScanPointPayload, SnapshotPayload
 from vehicle_manager.agent.local_adapters import IpcState
+from vehicle_manager.agent.local_clients import LocalClient
 from vehicle_manager.agent.snapshot_decode import snapshot_from_envelope
 from vehicle_manager.agent.snapshots import RobotSnapshot, snapshot_envelope
 
@@ -61,7 +62,7 @@ def test_live_geometry_round_trips_and_stale_or_offline_copies_clear_it():
 
 async def test_ipc_geometry_is_hidden_on_reference_generation_mismatch():
     class Client:
-        async def request(self, kind):
+        async def exchange(self, request):
             return {
                 "v": 1,
                 "ok": True,
@@ -79,7 +80,7 @@ async def test_ipc_geometry_is_hidden_on_reference_generation_mismatch():
                 "navigation_block_reason": "map or localization generation changed",
             }
 
-    state = await IpcState(Client(), clock=lambda: 10.1).read()
+    state = await IpcState(LocalClient(Client()), clock=lambda: 10.1).read()
     assert state.robot_pose is None
     assert state.scan_points == ()
     assert state.navigation_block_reason == "map or localization generation changed"

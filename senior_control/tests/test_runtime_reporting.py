@@ -16,6 +16,7 @@ from vehicle_manager.agent.production import SnapshotState
 from vehicle_manager.agent.snapshots import RobotSnapshot, snapshot_envelope
 
 from vehicle_core.errors import DomainError
+from vehicle_core.state_messages import StateReply
 
 
 async def test_reporting_without_motion_evidence(node, cloud, monkeypatch):  # noqa: F811
@@ -29,21 +30,21 @@ async def test_reporting_without_motion_evidence(node, cloud, monkeypatch):  # n
     waypoints = SimpleNamespace(home=AsyncMock(return_value=None))
 
     async def state(_request):
-        return {
-            "v": 1,
-            "ok": True,
-            "sampled_at": node.clock.now,
-            "localized": False,
-            "safety_clear": False,
-            "manual_driving": False,
-            "map_id": None,
-            "reference_revision": None,
-            "execution_status": "idle",
-            "motion_runtime": node.value.motion_runtime(),
-            "runtime_observation": node.value.runtime_observation(),
-            "motion_runtime_version": 1,
-            "manual_protocol_version": 1,
-        }
+        return StateReply(
+            v=1,
+            ok=True,
+            sampled_at=node.clock.now,
+            localized=False,
+            safety_clear=False,
+            manual_driving=False,
+            map_id=None,
+            reference_revision=None,
+            execution_status="idle",
+            motion_runtime=node.value.motion_runtime(),
+            runtime_observation=node.value.runtime_observation(),
+            motion_runtime_version=1,
+            manual_protocol_version=1,
+        )
 
     async with ipc_pair(state, monkeypatch) as client:
         snapshots = SnapshotState(
