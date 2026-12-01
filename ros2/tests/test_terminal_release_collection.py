@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace as N
 
 import pytest
+from pydantic import TypeAdapter
+from senior_contracts.navigation import RouteProgress
 from senior_motion_control.arbiter import FinalCommandFence
 from senior_motion_control.final_command_frame import CommandFrame
 from test_motion_core_exit_deadline import start
@@ -13,7 +15,15 @@ from test_task_terminal_release import intent
 from test_task_terminal_release import rig as core_fixture
 from test_terminal_release_wire import wire as command_fixture
 
+from vehicle_core.navigation_messages import NavigationEffectRequest, NavigationStartRequest
 from vehicle_core.values import Velocity
+
+
+async def adapter_request(adapter, message):
+    request = TypeAdapter(NavigationStartRequest | NavigationEffectRequest).validate_python(
+        {"v": 1, **message}
+    )
+    return await adapter.handle(request.model_dump(mode="json"))
 
 
 @pytest.fixture
@@ -168,9 +178,10 @@ async def test_adapter_269_durable_collections_compact_and_reject_old_dispatch()
             effect_id=f"release-{i}",
             effect_sequence=i * 2,
         )
-        reply = await adapter.handle(dict(type="navigation.task_terminal", **fields))
-        assert reply["identity_released"]
-        reply = await adapter.handle(
+        reply = await adapter_request(adapter, dict(type="navigation.task_terminal", **fields))
+        assert reply.identity_released
+        reply = await adapter_request(
+            adapter,
             dict(
                 type="navigation.task_settled",
                 **{
@@ -179,12 +190,13 @@ async def test_adapter_269_durable_collections_compact_and_reject_old_dispatch()
                     "effect_sequence": i * 2 + 1,
                     "settled_through": i * 2,
                 },
-            )
+            ),
         )
-        assert reply["collected"] and len(adapter._task_effects) == 1
+        assert reply.collected and len(adapter._task_effects) == 1
         assert len(adapter._task_effect_sequences) == 1
     count = len(calls)
-    reply = await adapter.handle(
+    reply = await adapter_request(
+        adapter,
         dict(
             type="navigation.task_terminal",
             execution_id="route-1",
@@ -192,9 +204,9 @@ async def test_adapter_269_durable_collections_compact_and_reject_old_dispatch()
             task_epoch=1,
             terminal_outcome="succeeded",
             effect_sequence=2,
-        )
+        ),
     )
-    assert reply["error"] == "retired_scope" and len(calls) == count
+    assert reply.error == "retired_scope" and len(calls) == count
 
 
 @pytest.mark.asyncio
@@ -216,7 +228,8 @@ async def test_full_inflight_adapter_book_refuses_plan_before_reserving_route():
         routes=Routes(),
     )
     adapter._task_effects = {str(i): ("revoke", f"other-{i}", 1) for i in range(256)}
-    reply = await adapter.handle(
+    reply = await adapter_request(
+        adapter,
         dict(
             type="navigation.task_start",
             execution_id="new",
@@ -231,9 +244,9 @@ async def test_full_inflight_adapter_book_refuses_plan_before_reserving_route():
                 action_ids=["a"],
                 effect_id="plan-new",
             ),
-        )
+        ),
     )
-    assert reply.get("error") == "unavailable" and not started
+    assert reply.error == "unavailable" and not started
     assert len(adapter._task_effects) == 256
 
 
@@ -289,25 +302,29 @@ async def test_adapter_sparse_settlement_preserves_unresolved_gap_until_frontier
         effect_id="release",
         effect_sequence=10,
     )
-    assert (await adapter.handle(dict(type="navigation.task_terminal", **fields)))["accepted"]
     assert (
-        await adapter.handle(
+        await adapter_request(adapter, dict(type="navigation.task_terminal", **fields))
+    ).accepted
+    assert (
+        await adapter_request(
+            adapter,
             dict(
                 type="navigation.task_settled",
                 **{**fields, "effect_id": "collect", "effect_sequence": 11, "settled_through": 0},
-            )
+            ),
         )
-    )["collected"]
+    ).collected
     assert adapter._task_effects["gap"] == ("revoke", "pending", 1)
     assert len(adapter._task_effects) == 2 and adapter._settled_sequence == 0
     count = len(releases)
-    assert (await adapter.handle(dict(type="navigation.task_terminal", **fields)))[
-        "error"
-    ] == "retired_scope"
+    assert (
+        await adapter_request(adapter, dict(type="navigation.task_terminal", **fields))
+    ).error == "retired_scope"
     assert len(releases) == count
     # A later live effect carries the committed collection frontier. This must
     # compact before admission, without skipping an outstanding cleanup itself.
-    reply = await adapter.handle(
+    reply = await adapter_request(
+        adapter,
         dict(
             type="navigation.task_terminal",
             execution_id="next",
@@ -316,9 +333,9 @@ async def test_adapter_sparse_settlement_preserves_unresolved_gap_until_frontier
             terminal_outcome="succeeded",
             effect_sequence=20,
             settled_through=19,
-        )
+        ),
     )
-    assert reply["accepted"]
+    assert reply.accepted
     assert list(adapter._task_effects) == ["next-release"]
 
 
@@ -336,7 +353,8 @@ async def test_old_collection_ack_cannot_advance_newer_pending_frontier():
     adapter._settled_sequence = 20
     adapter._task_effects["live"] = ("revoke", "live", 2)
     adapter._task_effect_sequences["live"] = 21
-    reply = await adapter.handle(
+    reply = await adapter_request(
+        adapter,
         dict(
             type="navigation.task_settled",
             execution_id="live",
@@ -344,9 +362,9 @@ async def test_old_collection_ack_cannot_advance_newer_pending_frontier():
             task_epoch=100,
             effect_sequence=10,
             settled_through=100,
-        )
+        ),
     )
-    assert reply["collected"]
+    assert reply.collected
     assert adapter._settled_sequence == 20
     assert adapter._task_effect_sequences == {"live": 21}
     assert adapter._task_effects == {"live": ("revoke", "live", 2)}
@@ -383,7 +401,8 @@ async def test_new_plan_frontier_compacts_settled_markers_before_admission_at_ca
     )
     adapter._task_effects = {str(i): ("terminal_settled", str(i), 1) for i in range(1, 257)}
     adapter._task_effect_sequences = {str(i): i for i in range(1, 257)}
-    reply = await adapter.handle(
+    reply = await adapter_request(
+        adapter,
         dict(
             type="navigation.task_start",
             execution_id="new",
@@ -399,9 +418,9 @@ async def test_new_plan_frontier_compacts_settled_markers_before_admission_at_ca
                 action_ids=["a"],
                 effect_id="plan-new",
             ),
-        )
+        ),
     )
-    assert reply.get("accepted") is True and len(started) == 1
+    assert reply.accepted is True and len(started) == 1
     assert len(adapter._task_effects) == 1
 
 
@@ -415,11 +434,11 @@ async def test_read_only_route_status_remains_available_after_collection_frontie
         disconnect=lambda _: None,
         request_exit=lambda: None,
         routes=N(
-            status=lambda execution: N(
-                model_dump=lambda: {"execution_id": execution, "status": "running"}
+            status=lambda execution: RouteProgress(
+                execution_id=execution, map_generation="map", status="running"
             )
         ),
     )
     adapter._settled_sequence = 20
-    reply = await adapter.handle(dict(type="navigation.task_status", execution_id="live"))
-    assert reply["ok"] and reply["progress"]["status"] == "running"
+    reply = await adapter_request(adapter, dict(type="navigation.task_status", execution_id="live"))
+    assert reply.ok and reply.progress.status == "running"

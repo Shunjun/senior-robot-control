@@ -318,7 +318,10 @@ def ros_sdk(install: Path) -> int:
         raise RuntimeError("senior_interfaces message inventory changed from 26")
     if sum(kind == "srv" for kind, _ in interfaces) != 8:
         raise RuntimeError("senior_interfaces service inventory changed from 8")
-    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    # //Compatible: trust only this checkout for the container's provenance command.
+    sha = subprocess.check_output(
+        ["git", "-c", f"safe.directory={ROOT}", "rev-parse", "HEAD"], cwd=ROOT, text=True
+    ).strip()
     print(f"source_sha={sha}; idl_source={cmake}; install={prefix}", flush=True)
     distributions = importlib.metadata.packages_distributions()
     for name in SDK_UNTYPED_MODULES:

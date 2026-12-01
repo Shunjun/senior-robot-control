@@ -230,6 +230,7 @@ def test_state_polling_does_not_log_running_route_qualification_loss(
         SimpleNamespace(add_node=lambda _: None),
         lambda: False,
     )
+    monkeypatch.setattr(runtime.adapter, "RouteService", Routes)
     monkeypatch.setattr(runtime.adapter, "AdapterCore", Core)
     monkeypatch.setattr(ipc, "IpcServer", Server)
     monkeypatch.setenv("SENIOR_AGENT_SOCKET", str(tmp_path / "unused.sock"))
