@@ -993,7 +993,12 @@ def hardware_actions(monkeypatch, tmp_path):
         (vendor / f"config/{name}.yaml").write_text("{}")
     (Path(shares["wheeltec_robot_urdf"]) / "urdf").mkdir()
     urdf = Path(shares["wheeltec_robot_urdf"]) / "urdf/senior_4wd_dl_robot.urdf"
-    urdf.write_text('<robot name="fixture"/>')
+    urdf.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<robot name="fixture"><link name="base_link"><visual><geometry>'
+        '<mesh filename="package://wheeltec_robot_urdf/meshes/camera.STL"/>'
+        "</geometry></visual></link></robot>\n"
+    )
     (Path(shares["lslidar_driver"]) / "config/lslidar_x10.yaml").write_text(
         yaml.safe_dump(
             {
@@ -1127,7 +1132,8 @@ def test_current_vehicle_motion_actions(hardware_actions, monkeypatch):
         assert args[-4:] == ["--frame-id", "base_footprint", "--child-frame-id", child]
         assert [float(args[i]) for i in (1, 3, 5, 7, 9, 11)] == fixture.transforms[name]
     description = by_name["robot_state_publisher"]["parameters"][0]["robot_description"]
-    assert description.args[0].args[0] == ["xacro ", str(fixture.urdf)]
+    assert description.kwargs["value_type"] is str
+    assert description.args[0] == fixture.urdf.read_text(encoding="utf-8")
 
     # Old independent YAML paths and explicit selection/boolean overrides still take precedence.
     fixture.settings.update(

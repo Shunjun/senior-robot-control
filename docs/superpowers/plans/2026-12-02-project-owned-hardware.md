@@ -52,7 +52,7 @@
 - [ ] **2. 运行红测并记录真正失败原因。** 用下文既有venv/当前源码环境执行 `"$MOTION_PY" -m pytest ros2/tests/test_launch_recovery.py -k 'current_vehicle_motion_actions or current_vehicle_configuration_error' -q`。应因尚无新装配入口/未移除vendor include失败；不能把收集错误或缺依赖当症状复现。
 - [ ] **3. 实现helper与safety接线。** 用ament share定位安装数据；必要配置先解码验证再返回actions，原launch覆盖按下表处理，读取数据不启动Node。移除原vendor GroupAction/两份厂家include，恢复真实 `vehicle_core.lifecycle_events.report_ros_exit` 的导入。原scan/safety节点的prefix、参数和导航参数不变。
 - [ ] **4. 退役未绿skip特例。** vendor_launch删除 `_duplicate_camera_transform`、main中的skip return0和未绿 `report_motion_exit`；保留restart_prefix、run_node、module_id/chassis/lidar判定、_deleted_serial、原异常返回码。main执行真正命令，不新增常驻占位或日志识别分支。
-- [ ] **5. 只补本任务实际runtime依赖并重跑任务1测试。** package.xml声明launch/launch_ros、标准robot_localization/robot_state_publisher/joint_state_publisher/xacro与已安装turn_on_wheeltec_robot/lslidar_driver/wheeltec_robot_urdf依赖，已有声明不重复。该步骤不运行rosdep安装，不强行用系统包覆盖厂家underlay。定向回归PASS后保存actual diff交负责人阶段审阅，不commit。
+- [ ] **5. 只补本任务实际runtime依赖并重跑任务1测试。** package.xml声明launch/launch_ros、标准robot_localization/robot_state_publisher/joint_state_publisher与已安装turn_on_wheeltec_robot/lslidar_driver/wheeltec_robot_urdf依赖，已有声明不重复。该步骤不运行rosdep安装，不强行用系统包覆盖厂家underlay。定向回归PASS后保存actual diff交负责人阶段审阅，不commit。
 
 ### motion字段/动作的确定行为
 
@@ -62,7 +62,7 @@
 | state / EKF参数 | 保留`start_state_publisher`默认true；`carto_slam`/`robot_nav`默认false，按原lower()==true解释，carto优先nav；对应 `carto_ekf_filter_node`/`nav_ekf_filter_node`/`ekf_filter_node`与安装ekf_carto/ekf_nav/ekf.yaml。保留原参数声明/默认及CLI覆盖，不把同一文件路径替换成常量 |
 | 底盘 | package=turn_on_wheeltec_robot，executable=wheeltec_robot_node，output=screen；usart_port_name=/dev/wheeltec_controller、serial_baud_rate=115200、robot_frame_id=base_footprint、odom_frame_id=odom_combined、cmd_vel=cmd_vel、akm_cmd_vel=none、product_number=0、odom_x/y_scale与odom_z_scale_positive/negative均1.0；car_mode来自选择，ultrasonic_avoid=false。保持已安装实际base_serial中的对应有效覆盖，ranger_avoid_flag是installed base_serial真实driver参数，保留非空launch bool覆盖优先，否则car_cfg值（当前false） |
 | STM32 / EKF | 底盘remappings=[]；不启动H30/N300pro/imu_container。标准robot_localization/ekf_node读取选定参数文件，remappings=[('/odometry/filtered','odom_combined')]；不改/odom输入或增加第二odom TF发布者 |
-| URDF | start_state_publisher=true时标准robot_state_publisher读取安装wheeltec_robot_urdf/urdf/senior_4wd_dl_robot.urdf；robot_description沿用 `ParameterValue(Command(['xacro ', urdf_path]), value_type=str)`，仅构造不perform；同启joint_state_publisher。false时不启动这两个节点，不创造camera替代TF；URDF存在性明确校验 |
+| URDF | start_state_publisher=true时标准robot_state_publisher读取安装wheeltec_robot_urdf/urdf/senior_4wd_dl_robot.urdf；robot_description使用已安装plain URDF的原UTF-8文本，经 `ParameterValue(urdf.read_text(encoding='utf-8'), value_type=str)`传入，不执行外部展开进程；同启joint_state_publisher。false时不启动这两个节点，不创造camera替代TF；URDF存在性明确校验 |
 | 4个静态TF | parent=base_footprint，name/child依次base_to_link/base_link、base_to_gyro/gyro_link、base_to_laser/laser、base_to_radar/radar；六元组按x,y,z,yaw,pitch,roll分别为 `[0,0,0.0593,0,0,0]`、全0、`[0.15699,0.00201,0.14652,0,0,0]`、`[0,0,0.3,0,0,0]`，运行时读robot_model当前车型字段。不存在camera动作；URDF的camera_joint仍唯一拥有camera_link |
 | 雷达 | Node(package='lslidar_driver', executable='lslidar_driver_node', name='lslidar_driver_node', namespace='x10')；读安装lslidar_driver/config/lslidar_x10.yaml的('x10','lslidar_driver_node','ros__parameters')，保留原有效参数，覆盖lidar_model='N10Plus'、serial_port为x10.lidar_port、angle_disable_min/max为配置数组[0]。模板lidar_type=X10、frame_id=laser、laserscan_topic=/scan保持；460800由真实N10Plus驱动分支选择，不发明新baud参数。不能漏掉vendor include此前的覆盖 |
 
@@ -133,3 +133,7 @@ git diff --check
 ### 实施冻结检查点（用户最新验收顺序）
 
 任务1/2的产品装配和定向红绿已执行；任务3的退出保护断言与零执行真实SDK脚本已准备，现有已启动回归命令正常结束，未启动服务。用户要求先由负责人亲审冻结actual diff、提交feature并在既有车端正常启动验收，再另行运行受影响回归和提PR；因此不再开新一轮广泛测试。真实Humble检查/安装构建/实车启动本机均未执行，缺SDK和历史环境失败单列，不标绿；原计划中的这些步骤由负责人按新顺序安排。
+
+### 实车plain URDF最小修正（a50f0ee后）
+
+新启动失败为缺少xacro命令，已由负责人确认当前安装模型本来就是展开URDF，不能将既有零执行Action检查当成startup通过。原test_current_vehicle_motion_actions先改成assert机器人描述参数等于输入URDF原文本（含XML头与package资源URI），在旧Command对象上保存失败证据，再直接读取文本并移除xacro依赖。仅helper、既有测试、package.xml及本设计/计划5路径，仍在原10范围；只运行变化场景、Ruff/format/类型检查，不开全套，不修改预算/网页，由负责人亲审增量diff后提交推送并在实车部署。

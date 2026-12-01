@@ -56,7 +56,7 @@ manager 的 ROS-free 管理边界不变：仍通过已有 ports/命令接口调�
 | 同包 `robot_model.yaml` | 只取 senior_4wd_dl 的 link/gyro/laser/radar 六元组；camera记录只用于审阅说明，不创建对应TF动作。保留现有值，缺项明确报错，不写回安装文件 |
 | 同包 `ekf.yaml`（及已有选择时的 ekf_carto.yaml / ekf_nav.yaml） | 传给标准 robot_localization Node。保留原默认、carto_slam 优先于 robot_nav 的选择规则、对应节点名及输出 remap，不重新造一套滤波参数。只读取配置文件，不 include wheeltec_ekf.launch.py |
 | 安装 `lslidar_driver/config/lslidar_x10.yaml` | 读取 x10/lslidar_driver_node/ros__parameters，再按实际选择覆盖 lidar_model=N10Plus、串口和角度裁剪；保留其它有效驱动参数。不能直接用模板默认M10P，不把参数层级/namespace错配后回落到驱动默认 |
-| 安装 `wheeltec_robot_urdf/urdf/senior_4wd_dl_robot.urdf` | 与原装配等价地生成 robot_description，保留原资源引用与几何；mesh仍从安装包解析。xacro是既有标准工具，不是新硬件驱动 |
+| 安装 `wheeltec_robot_urdf/urdf/senior_4wd_dl_robot.urdf` | 该现车型安装文件已经是展开的普通URDF；直接按UTF-8读取原文本，以ParameterValue(..., value_type=str)传给robot_description，保留原资源URI与几何；不调用xacro或其它外部展开进程，mesh仍从安装包解析 |
 | 已有SDK内部校准与有效 CameraInfo URL | 原样由相机驱动消费；不把本地示例 camera_info.yaml 当成车端标定，不写假内参或重新标定 |
 | 建议新增项目 `senior_robot/config/astra_capture.yaml` | 仅保存当前显式 Astra Node 所需的有限启动参数，替代原XML的装配默认值；不复制XML或整套厂家配置。安装到项目share，由现有capture分支使用 |
 
@@ -140,3 +140,7 @@ manager 的 ROS-free 管理边界不变：仍通过已有 ports/命令接口调�
 继续依赖厂家已安装数据是有意保留的边界：安装配置被外部更新会影响下一次启动，当前窄支持需明确验证选择；缺失配置不回落到别的型号。相机SDK与驱动原有崩溃、真实帧率、URDF/相机内部TF实际一致性仍需现场证据，本轮不宣称修复这些问题。
 
 负责人已亲审设计/计划并授权实施；按用户最新顺序先冻结代码交负责人亲审并车端启动验收，正常后再做受影响回归及PR。本文与原运动设计冲突时，以用户最新“只重写launch”的明确范围为准，其余控制/恢复保护沿用既有设计。
+
+### 2026-12-02 实车启动纠正：直接使用plain URDF
+
+负责人实车确认当前模型为SolidWorks导出的完整senior_4wd_dl_robot URDF，无xacro标签；Humble/厂家underlay/venv中均无xacro可执行。先前沿本地资料引入的Command(xacro)在真实启动求值时于02:53:50/55发生file-not-found并消耗预算，这是新的启动依赖缺陷，不能与旧重复TF skip混同。零执行SDK构造通过没有覆盖Command.perform。现按原范围直接读取安装URDF原文本，不复制模型、不重写XML、不改geometry/URI/TF、不安装xacro；移除本轮新增xacro依赖，保留严格车型选择、start_state_publisher开关和原真实成员退出保护。预算持久锁定不在本修正中重置，由负责人按既有显式恢复路径安排。

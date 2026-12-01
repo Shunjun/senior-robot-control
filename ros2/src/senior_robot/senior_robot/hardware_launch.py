@@ -6,7 +6,7 @@ from pathlib import Path
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch.launch_context import LaunchContext
-from launch.substitutions import Command, LaunchConfiguration
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from pydantic import BaseModel, ConfigDict, StrictBool, TypeAdapter
@@ -116,8 +116,11 @@ def motion_hardware_nodes(context: LaunchContext) -> list[Node]:
     urdf = (
         Path(get_package_share_directory("wheeltec_robot_urdf")) / "urdf/senior_4wd_dl_robot.urdf"
     )
-    if state_publisher and not urdf.is_file():
-        raise ValueError(f"robot_description: missing {urdf}")
+    robot_description = ""
+    if state_publisher:
+        if not urdf.is_file():
+            raise ValueError(f"robot_description: missing {urdf}")
+        robot_description = urdf.read_text(encoding="utf-8")
     ekf = (
         "carto"
         if _boolean(_value(context, "carto_slam", "false"), "carto_slam")
@@ -184,9 +187,7 @@ def motion_hardware_nodes(context: LaunchContext) -> list[Node]:
                     prefix=prefix,
                     parameters=[
                         {
-                            "robot_description": ParameterValue(
-                                Command(["xacro ", str(urdf)]), value_type=str
-                            ),
+                            "robot_description": ParameterValue(robot_description, value_type=str),
                         }
                     ],
                 ),
