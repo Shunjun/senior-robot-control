@@ -37,12 +37,33 @@ Hub 仅在已有 manual/settings/learning 权限及 epoch/session 分支通过�
 
 原生观察生产订阅直接调用 `_typed_callback`，以 timed/laser 两种具名 handler binding 保留各自参数签名和 bool 决策，receipt callback 使用 `NativeReceiptInfo`。原 `_callback` 仅是标明 Compatible 的旧 SDK 注册 facade，生产构造不走它。原 SDK 消息对象的未知字段仍只在观察 adapter 内读取并转换成项目值；这不证明第三方字段或 setter 已获静态验证，也不把 handler、sample sink、快照和回报改成动态业务接口。
 
-配置与工具逐项记录 24 个准确外部模块：`action_msgs.msg`、`ament_index_python.packages`、`diagnostic_msgs.msg`、`geometry_msgs.msg`、`lifecycle_msgs.msg`、`lifecycle_msgs.srv`、`nav2_msgs.action`、`nav_msgs.msg`、`rclpy`、`rclpy.action`、`rclpy.clock`、`rclpy.executors`、`rclpy.node`、`rclpy.parameter`、`rclpy.qos`、`rclpy.serialization`、`rclpy.subscription`、`rclpy.time`、`rclpy.timer`、`senior_interfaces.msg`、`senior_interfaces.srv`、`sensor_msgs.msg`、`std_msgs.msg`、`tf2_ros`。原车端证据支持其中 23 个模块缺类型信息；新增的 `rclpy.serialization` 安装来源仍须在新 SHA 复核。仅这些模块使用 `ignore_missing_imports`，不扩大为 `rclpy.*` 或项目包；原 optional Launch override 保留。strict 与 `warn_unused_ignores` 保持启用，不设置 baseline 或 skip。
+配置与工具逐项记录 24 个准确外部模块：`action_msgs.msg`、`ament_index_python.packages`、`diagnostic_msgs.msg`、`geometry_msgs.msg`、`lifecycle_msgs.msg`、`lifecycle_msgs.srv`、`nav2_msgs.action`、`nav_msgs.msg`、`rclpy`、`rclpy.action`、`rclpy.clock`、`rclpy.executors`、`rclpy.node`、`rclpy.parameter`、`rclpy.qos`、`rclpy.serialization`、`rclpy.subscription`、`rclpy.time`、`rclpy.timer`、`senior_interfaces.msg`、`senior_interfaces.srv`、`sensor_msgs.msg`、`std_msgs.msg`、`tf2_ros`。PRE-MERGE `fe539194e309b696849e0bd7f885297fdf567d8f` 的真实车端探针已记录全部 24 个模块的实际来源、分发与 py.typed 状态（均无 py.typed），包含 `rclpy.serialization`；该证据不属于合并提交 `5c29de8`。仅这些模块使用 `ignore_missing_imports`，不扩大为 `rclpy.*` 或项目包；原 optional Launch override 保留。strict 与 `warn_unused_ignores` 保持启用，不设置 baseline 或 skip。
 
 仅三处真实 SDK Node 继承行允许 `type: ignore[misc]`：`command_node.CommandNode`、`safety_node.SafetyGate`、`navigation_adapter.create_navigation_node.NavigationNode`。每行说明 SDK Node 缺类型元数据。边界工具核对准确路径、qualified class、唯一直接 Node import、实际父节点、唯一 misc code 与说明；许可失效、重复、换父节点、多 code 或同文件其他 ignore 都失败。该例外不证明 SDK 内部类型正确；固定 DTO、回调、槽和项目值继续严格检查，不自造 SDK stub 或影子消息。
 
-原 mac 391→359、61pass1fail，以及原车端 360/14/42 与 309 非 import 的比较属于各自历史时点。旧完整车端 JSON/raw/哈希未能恢复，恢复目录仅有原回包与明确标为 partial 的 64 条片段，不能补造缺失条目。当前修改后本机检查独立记录；真实 Humble 新 SHA 复验仍待负责人审核提交后安排。`ros-sdk` 模式继续检查原 26msg/8srv 同源生成及 34 类 typesupport，另打印准确 SDK 路径/分发/py.typed 信息，并对真实生成的 `DriveExecutionFeedback` 做 serialize/deserialize 字段与类型往返，不启动 Node。CI required 与 PR Draft 状态不在本 worker 修改范围。
+原 mac 391→359、61pass1fail，以及原车端 360/14/42 与 309 非 import 的比较属于各自历史时点。旧完整车端 JSON/raw/哈希未能恢复，恢复目录仅有原回包与明确标为 partial 的 64 条片段，不能补造缺失条目。最新合并接缝的本机检查独立记录；PRE-MERGE `fe539194` 已通过真实 SDK 与 64 个显式 strict 目标检查，但不能替代合并 SHA 的 Humble CI 或实车功能验收。`ros-sdk` 模式继续检查原 26msg/8srv 同源生成及 34 类 typesupport，另打印准确 SDK 路径/分发/py.typed 信息，并对真实生成的 `DriveExecutionFeedback` 做 serialize/deserialize 字段与类型往返，不启动 Node。这些探针在 PRE-MERGE `fe539194` 已通过：26msg/8srv 源码与安装 share 同源逐字节一致、34 类真实 typesupport 全部加载、DriveExecutionFeedback 字段和类型序列化往返一致，64 个显式 strict 目标零诊断；没有启动 Node 或部署真实行为。当前新 CI 待观察，不声称合并 SHA 的 Humble CI 或全功能通过。
 
-## 范围与交付（原 Task6 检查点）
+## 当前合并检查点与证据（2026-12-01）
 
-功能主分支固定 feat/message-contracts，子分支正常merge，不cherry-pick。批准总预算192条去重路径；Task6最多21条（产品4、测试3、配置4、工具3、文档7），web/package.json现有脚本足够时不修改。未合入PR51的硬件恢复、雷达图层/body尺寸不纳入；不部署、不SSH、不启动开发服务。只补改动需要的验证，已有充分且代码未变的证据不重复运行。
+功能主分支仍为 `feat/message-contracts`，当前正常 merge 为 `5c29de865dbe9ad65e7e55bd0e7d2b4e38c38f73`，父提交为 `fe539194e309b696849e0bd7f885297fdf567d8f` 与含 PR51 的 `85ab4f93d0b3667ba704625669b8c5acccfb07a5`。PR51 已正常合入，首次 source=None 到已验证 source 的接缝回归已通过，不能再列作待合入依赖。
+
+canonical registry 为 60 条：原 57 条加 `module.status`、`module.restart`、`module.restart.status` 三个请求及其具体结果关联；继承 PR51 的 snapshot `module_recovery` 与 SDP `service_run_id`，None 时按各自序列化规则省略。协议版本仍为 v=1，但不应称完全没有新增字段。
+
+最新合并接缝证据：本机 64 个显式 strict 目标零错误、管理/契约相关 30 个 source files strict 零错误、web 定向 17 项通过、typecheck/build 和 canonical60 生成及漂移检查通过。最终辅助 boundary 审计为 43 个文件、42 个 operation candidates、0 错误；它不是全仓类型或数据流证明。这些验证在同一主工作区合并解析期间完成并形成报告，不冒称合并提交后的重新执行。
+
+证据位置：
+
+- Python：`/Users/zhangshunjun/Library/Application Support/orca/chat-scratch/4b2159b36339411f3eeadf32e02621b6/pr52-python-merge/report.md`；最终 boundary：同 scratch 下 `pr52-video-return-review/boundary.txt`。
+- ROS 合并：`/Users/zhangshunjun/Library/Application Support/orca/chat-scratch/e8868db6738acc94881e9095c15b89e4/pr52-merge-ros/report.md`。
+- Web：`/Users/zhangshunjun/Library/Application Support/orca/chat-scratch/bbe90c9a061c5aa90602bb4408bd09c3/pr52-merge-web/final-report.md`。
+- PRE-MERGE 真实车端：`/Users/zhangshunjun/Library/Application Support/orca/chat-scratch/934a62ed7002519486fecffc1bc37b38/pr52-fe539194-car-16e7ba8f/REPORT.md`。
+
+当前相对 `origin/main` 实际为 209 个文件，历史 192 条预算不是当前文件数或当前预算。保留 strict、准确 SDK 有限例外和无 baseline 策略；不部署、不启动真实行为，未完成实车功能验收。
+
+`5c29de8` 的真实 CI 已发现两处失败：Backend run `46596971648` 的完整 186 source 检查在 `launch_recovery.py` 静态导入可选 Launch SDK 顶层类时报两条 attr-defined；Humble run `46596971744` 在 Prepare 的 rosdep 缓存未初始化处失败，尚未创建 venv 或生成消息，后续缺失是派生结果。本次仅将这两个 SDK 类改为原运行边界内的 importlib 实际加载，并在 rosdep install 前按默认源列表是否存在决定 init、随后 update；未放宽 mypy 或改变生命周期、时序、重试逻辑。本次修复尚待新 CI，未在本机运行 Humble。
+
+## 历史范围与交付（原 Task6 检查点）
+
+以下仅为原 Task6 时点的范围记录，不代表当前合并状态或当前预算。
+
+功能主分支固定 feat/message-contracts，子分支正常merge，不cherry-pick。当时批准总预算192条去重路径；Task6最多21条（产品4、测试3、配置4、工具3、文档7），web/package.json现有脚本足够时不修改。当时尚未合入PR51，硬件恢复、雷达图层/body尺寸未纳入该检查点；当前PR51已合入；不部署、不SSH、不启动开发服务。只补改动需要的验证，已有充分且代码未变的证据不重复运行。

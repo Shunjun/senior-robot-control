@@ -6,6 +6,7 @@ Shutdown, never an outer leaf-prefix loop or an additional launch respawn.
 """
 
 import asyncio
+import importlib
 import json
 import logging
 import os
@@ -426,7 +427,11 @@ class _LifecycleGroup:
 
 
 async def _run_lifecycle_group(packet: LifecycleLaunch) -> int:
-    from launch import LaunchDescription, LaunchService
+    # //Compatible: load the optional SDK at runtime; checkout launch resource
+    # directories can otherwise look like a namespace package without ROS.
+    launch = importlib.import_module("launch")
+    LaunchDescription = launch.LaunchDescription
+    LaunchService = launch.LaunchService
     from launch.actions import IncludeLaunchDescription, OpaqueFunction, RegisterEventHandler
     from launch.event_handlers import OnProcessExit, OnProcessStart
     from launch.events import Shutdown
