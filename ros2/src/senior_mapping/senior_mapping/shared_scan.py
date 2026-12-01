@@ -16,9 +16,6 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeVar, overload
 
-from senior_perception.external_motion_features import external_feature_ranges
-from senior_perception.learning_view import LearningFilterView
-from senior_perception.self_filter import ScanObservation, filter_self
 from senior_perception.vision.raw_capture import RawCaptureHeader, capture_from_message
 
 from vehicle_core.config import DeviceProfile
@@ -26,6 +23,8 @@ from vehicle_core.sample_time import SampleTime
 from vehicle_core.values import Pose2D
 
 if TYPE_CHECKING:
+    from senior_perception.learning_view import LearningFilterView
+
     from senior_mapping.messages import SourceWire
     from senior_mapping.workspace import WorkspaceGrid
 
@@ -165,10 +164,13 @@ def decode_qualified_scan(
     message: object,
     profile: DeviceProfile,
     *,
-    learning_view: LearningFilterView | None,
+    learning_view: "LearningFilterView | None",
     host_boot_id: str,
 ) -> QualifiedScan:
+    # //Compatible: base imports do not load optional safety geometry until decoding.
+    from senior_perception.external_motion_features import external_feature_ranges
     from senior_perception.raw_safety_observation import SafetyScanView
+    from senior_perception.self_filter import ScanObservation, filter_self
 
     from senior_mapping.messages import sdk_field, sdk_float, sdk_int, sdk_text
 
