@@ -314,7 +314,7 @@ async def supervise(
                                     proof.pid,
                                     proof.birth,
                                     proof.uid,
-                                    os.getpgid(proof.pid),
+                                    proof.group,
                                 )
                                 known.add(proof.pid)
                         await asyncio.sleep(0.05)
@@ -852,7 +852,7 @@ async def supervise(
                                         proof.pid,
                                         proof.birth,
                                         proof.uid,
-                                        os.getpgid(proof.pid),
+                                        proof.group,
                                     )
                                     known.add(proof.pid)
                         await asyncio.sleep(0.1)

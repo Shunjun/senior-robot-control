@@ -58,6 +58,204 @@ async def test_control_stop_reaps_owned_child_and_preserves_data(service_root):
             await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires real Linux /proc birth proofs")
+@pytest.mark.parametrize("boundary", ["motion", "camera"])
+async def test_discovered_reaped_child_keeps_service_owner_and_observer(
+    service_root, monkeypatch, boundary
+):
+    """A second getpgid after discovery must not turn a completed helper into a fault."""
+    import socket
+
+    import senior_robot.service_runtime as helper
+
+    from vehicle_core.owned_processes import OwnedProcesses, identity
+
+    profile = real_profile(service_root)
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join(
+            str(Path(path).resolve()) for path in (".", "contracts/src", "senior_control/src")
+        ),
+    )
+    # The parent, not pytest, releases and reaps its helper. The socket reply
+    # places disappearance strictly between real discovery and registration.
+    owner_code = """
+import os, signal, socket, subprocess, sys, time
+from pathlib import Path
+root, name, target = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+children = []
+def stop(number, frame):
+    raise SystemExit(0)
+signal.signal(signal.SIGINT, stop)
+signal.signal(signal.SIGTERM, stop)
+with (root / (name + '-starts')).open('a') as output:
+    output.write(str(os.getpid()) + '\\n')
+try:
+    if name == target:
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(root / 'reap.sock'))
+            listener.listen(1)
+            child = subprocess.Popen(
+                [sys.executable, '-c', 'import sys; sys.stdin.buffer.read(1)'],
+                stdin=subprocess.PIPE,
+            )
+            children.append(child)
+            (root / 'short-pid.pending').write_text(str(child.pid))
+            (root / 'short-pid.pending').replace(root / 'short-pid')
+            connection, _ = listener.accept()
+            with connection:
+                assert connection.recv(1) == b'1'
+                child.stdin.write(b'1')
+                child.stdin.close()
+                assert child.wait(timeout=5) == 0
+                if name == 'camera':
+                    second = subprocess.Popen(
+                        [sys.executable, '-c', 'import time; time.sleep(60)']
+                    )
+                    children.append(second)
+                    (root / 'second-pid.pending').write_text(str(second.pid))
+                    (root / 'second-pid.pending').replace(root / 'second-pid')
+                connection.sendall(b'0')
+    while True:
+        time.sleep(1)
+finally:
+    for child in children:
+        if child.poll() is None:
+            child.terminate()
+        child.wait(timeout=5)
+"""
+    agent_code = """
+import asyncio, os, sys
+from pathlib import Path
+from vehicle_core.ipc import IpcClient
+root, target = Path(sys.argv[1]), sys.argv[2]
+with (root / 'agent-starts').open('a') as output:
+    output.write(str(os.getpid()) + '\\n')
+async def main():
+    client = IpcClient(root / 'service.sock')
+    try:
+        if target == 'camera':
+            assert (await client.request('camera.acquire', token='short-child'))['ok']
+        while True:
+            await asyncio.sleep(0.5)
+            if target == 'camera':
+                assert (await client.request('camera.renew', token='short-child'))['ok']
+    finally:
+        await client.close()
+asyncio.run(main())
+"""
+
+    def command(name):
+        return [sys.executable, "-c", owner_code, str(service_root), name, boundary]
+
+    discovered = []
+    real_discover = OwnedProcesses.discover
+
+    def discover_then_reap(tree):
+        real_discover(tree)
+        lease = "motion_stack" if boundary == "motion" else "camera:capture"
+        marker = service_root / "short-pid"
+        if tree.lease != lease or discovered or not marker.exists():
+            return
+        pid = int(marker.read_text())
+        proof = tree.members.get(pid)
+        if proof is None:
+            return
+        assert proof.parent == tree.root.pid
+        discovered.append(proof)
+        with socket.socket(socket.AF_UNIX) as channel:
+            channel.settimeout(5)
+            channel.connect(str(service_root / "reap.sock"))
+            channel.sendall(b"1")
+            assert channel.recv(1) == b"0"
+        with pytest.raises(FileNotFoundError):
+            identity(pid)
+
+    async def ready(*args):
+        return None
+
+    async def video_environment(profile, environment):
+        return environment
+
+    monkeypatch.setattr(OwnedProcesses, "discover", discover_then_reap)
+    monkeypatch.setattr(helper, "_motion_command", lambda *_: command("motion"))
+    monkeypatch.setattr(helper, "_adapter_command", lambda *_: command("adapter"))
+    monkeypatch.setattr(helper, "_ros_launch_command", lambda *_: command("camera"))
+    monkeypatch.setattr(helper, "_wait_for_adapter", ready)
+    monkeypatch.setattr(helper, "_video_environment", video_environment)
+    task = asyncio.create_task(
+        helper.supervise(
+            service_root,
+            [sys.executable, "-c", agent_code, str(service_root), boundary],
+            dict(os.environ),
+            profile=profile,
+        )
+    )
+    try:
+        await wait_for_socket(service_root, task)
+        module = "motion_stack" if boundary == "motion" else "camera_capture"
+        ledger_path = service_root / "module-recovery.json"
+        for _ in range(500):
+            assert not task.done()
+            ledger = json.loads(ledger_path.read_text())
+            rows = [row for row in ledger["resources"] if row["module_id"] == module]
+            short_registered = discovered and any(
+                (row["pid"], row["birth"], row["uid"], row["group"])
+                == (discovered[0].pid, discovered[0].birth, discovered[0].uid, discovered[0].group)
+                for row in rows
+            )
+            second = service_root / "second-pid"
+            if short_registered and (
+                boundary == "motion"
+                or (second.exists() and any(row["pid"] == int(second.read_text()) for row in rows))
+            ):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("observer did not register the reaped helper and subsequent descendant")
+        # Cross the existing retry backoff as well as multiple discovery cycles.
+        await asyncio.sleep(2.2)
+        names = ["agent", "motion", "adapter"] + (["camera"] if boundary == "camera" else [])
+        owners = []
+        for name in names:
+            starts = (service_root / (name + "-starts")).read_text().splitlines()
+            assert len(starts) == 1, f"{name} restarted after an auxiliary child completed"
+            owners.append(identity(int(starts[0])))
+        ledger = json.loads(ledger_path.read_text())
+        assert (
+            sum(
+                row["module_id"] == module
+                and row["pid"] == discovered[0].pid
+                and row["birth"] == discovered[0].birth
+                for row in ledger["resources"]
+            )
+            == 1
+        )
+        for target in ("motion_stack", "adapter", module):
+            state = next(
+                row["state"] for row in ledger["modules"] if row["state"]["module_id"] == target
+            )
+            assert state["owner_epoch"] == 1 and state["retries_used"] == 0
+        client = IpcClient(service_root / "service.sock")
+        try:
+            assert (await client.request("status"))["running"] is True
+            assert (await client.request("stop"))["ok"] is True
+        finally:
+            await client.close()
+        assert await asyncio.wait_for(task, 20) == 0
+        for proof in owners:
+            with pytest.raises(FileNotFoundError):
+                identity(proof.pid)
+        if boundary == "camera":
+            with pytest.raises(FileNotFoundError):
+                identity(int((service_root / "second-pid").read_text()))
+        assert json.loads(ledger_path.read_text())["resources"] == []
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_child_failure_propagates_and_socket_is_removed(service_root):
     from senior_robot.service_runtime import supervise
 
