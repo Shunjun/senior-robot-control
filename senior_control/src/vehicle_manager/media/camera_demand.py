@@ -1,6 +1,7 @@
 """Shared camera leases; capture stays whole while optional compression is independent."""
 
 import asyncio
+import importlib
 import logging
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -306,11 +307,13 @@ class CompressionHealthObserver:
             return list(self._samples.values())
 
     def _run(self) -> None:
-        import rclpy
-        from rclpy.context import Context
-        from rclpy.executors import SingleThreadedExecutor
-        from rclpy.qos import qos_profile_sensor_data
-        from sensor_msgs.msg import CompressedImage
+        # Optional ROS SDK APIs are dynamic at this adapter boundary only;
+        # callbacks and recovery samples retain their explicit typed contracts.
+        rclpy = importlib.import_module("rclpy")
+        Context = importlib.import_module("rclpy.context").Context
+        SingleThreadedExecutor = importlib.import_module("rclpy.executors").SingleThreadedExecutor
+        qos_profile_sensor_data = importlib.import_module("rclpy.qos").qos_profile_sensor_data
+        CompressedImage = importlib.import_module("sensor_msgs.msg").CompressedImage
 
         context = Context()
         rclpy.init(args=[], context=context)

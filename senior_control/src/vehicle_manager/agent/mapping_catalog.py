@@ -235,7 +235,7 @@ class ProductionMappingRequests:
         except (IpcError, OSError, DomainError) as exc:
             if self._stopping:
                 raise asyncio.CancelledError from exc
-            previous_phase = self._runtime.phase
+            previous_phase: MapPhase = self._runtime.phase
             self._runtime.last_error = exc
             self._runtime.phase = "failed"
             log_failure("restore", exc, previous_phase)
