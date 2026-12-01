@@ -2,6 +2,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, expect, it, vi } from 'vitest';
 import type { LogPage, VehicleLogPort } from '../../api/vehicleState';
 import { VehicleLogs } from './VehicleLogs';
+import { RobotClient, type SocketLike } from '../../api/client';
+import type { ModuleRecoverySnapshot } from '../../api/protocol';
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -160,4 +162,148 @@ it('clears a temporary management query error after the next successful status r
     expect(status).toHaveBeenCalledTimes(2);
     expect(screen.queryByText('模块状态查询失败，请检查管理连接')).toBeNull();
   } finally {cleanup();vi.useRealTimers();}
+});
+
+class RecoverySocket implements SocketLike {
+  readyState = 0;
+  bufferedAmount = 0;
+  sent: Record<string, unknown>[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((event: {data: unknown}) => void) | null = null;
+  onclose: ((event: {code: number}) => void) | null = null;
+  onerror: (() => void) | null = null;
+  send(data: string) { this.sent.push(JSON.parse(data) as Record<string, unknown>); }
+  close() { this.readyState = 3; }
+  receive(value: unknown) { this.onmessage?.({data: JSON.stringify(value)}); }
+  respond(snapshot: ModuleRecoverySnapshot) {
+    const request = this.sent.at(-1)!;
+    expect(request.type).toBe('module.status');
+    this.receive({...request, type: 'response', payload: {request_type: request.type, ok: true, data: snapshot}});
+  }
+}
+
+function recoverySnapshot(failureId: string, reason = 'camera missing', revision = 7): ModuleRecoverySnapshot {
+  return {service_run_id: 'run1', capability: 'module.recovery.v1', modules: [{
+    module_id: 'camera_capture', phase: 'exhausted', retries_used: 3, retry_limit: 3,
+    owner_epoch: 2, state_revision: revision, failure_id: failureId, root_cause_module: null,
+    last_error_at: 1000, reason, can_restart: true, restart_block_reason: null,
+  }]};
+}
+
+async function connectRecovery(client: RobotClient, socket: RecoverySocket, snapshot: ModuleRecoverySnapshot) {
+  const opening = client.connect('robot');
+  socket.readyState = 1;
+  socket.onopen?.();
+  await opening;
+  socket.receive({v: 1, type: 'control.connection', robot_id: 'robot', connection_epoch: 3});
+  const status = client.recovery.status();
+  socket.respond(snapshot);
+  await status;
+}
+
+function spyOnRecoveryScroll() {
+  const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView');
+  const scroll = vi.fn<(options?: boolean | ScrollIntoViewOptions) => void>();
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {configurable: true, value: scroll});
+  return {scroll, restore: () => {
+    if (descriptor) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', descriptor);
+    else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+  }};
+}
+
+it('scrolls once while real recovery polling refreshes the card and an equal target is recreated', async () => {
+  vi.useFakeTimers();
+  const {scroll, restore} = spyOnRecoveryScroll();
+  const socket = new RecoverySocket();
+  const client = new RobotClient({socketFactory: () => socket});
+  try {
+    await connectRecovery(client, socket, recoverySnapshot('f1'));
+    const scope = client.recovery.getSnapshot().scope;
+    const target = {scope, moduleId: 'camera_capture' as const, failureId: 'f1'};
+    const {rerender} = render(<VehicleLogs port={null} enabled={false} recovery={client.recovery} scopeKey={scope} target={target}/>);
+    expect(scroll).toHaveBeenCalledOnce();
+    expect(scroll).toHaveBeenCalledWith({block: 'nearest'});
+    expect(scroll.mock.contexts[0]).toBe(document.getElementById('recovery-camera_capture'));
+    await act(async () => socket.respond(recoverySnapshot('f1', 'first refresh', 8)));
+    expect(screen.getByText('first refresh')).toBeTruthy();
+    expect(scroll).toHaveBeenCalledOnce();
+    rerender(<VehicleLogs port={null} enabled={false} recovery={client.recovery} scopeKey={scope} target={{...target}}/>);
+    expect(scroll).toHaveBeenCalledOnce();
+    for (const revision of [9, 10]) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      await act(async () => socket.respond(recoverySnapshot('f1', `refresh ${revision}`, revision)));
+      expect(screen.getByText(`refresh ${revision}`)).toBeTruthy();
+      expect(scroll).toHaveBeenCalledOnce();
+    }
+    expect(socket.sent.filter(request => request.type === 'module.status')).toHaveLength(4);
+    expect(document.getElementById('recovery-camera_capture')?.dataset.target).toBe('true');
+  } finally {cleanup(); client.disconnect(); restore(); vi.useRealTimers();}
+});
+
+it('waits for the matching failure card before scrolling once across later status refreshes', async () => {
+  vi.useFakeTimers();
+  const {scroll, restore} = spyOnRecoveryScroll();
+  const socket = new RecoverySocket();
+  const client = new RobotClient({socketFactory: () => socket});
+  try {
+    await connectRecovery(client, socket, {...recoverySnapshot('f0'), modules: []});
+    const scope = client.recovery.getSnapshot().scope;
+    render(<VehicleLogs port={null} enabled={false} recovery={client.recovery} scopeKey={scope}
+      target={{scope, moduleId: 'camera_capture', failureId: 'f1'}}/>);
+    expect(scroll).not.toHaveBeenCalled();
+    expect(document.getElementById('recovery-camera_capture')).toBeNull();
+    await act(async () => socket.respond(recoverySnapshot('f0', 'old failure', 8)));
+    expect(scroll).not.toHaveBeenCalled();
+    expect(document.getElementById('recovery-camera_capture')?.dataset.target).toBeUndefined();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await act(async () => socket.respond(recoverySnapshot('f1', 'target arrived', 9)));
+    expect(screen.getByText('target arrived')).toBeTruthy();
+    expect(document.getElementById('recovery-camera_capture')?.dataset.target).toBe('true');
+    expect(scroll).toHaveBeenCalledOnce();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await act(async () => socket.respond(recoverySnapshot('f1', 'target refreshed', 10)));
+    expect(screen.getByText('target refreshed')).toBeTruthy();
+    expect(scroll).toHaveBeenCalledOnce();
+  } finally {cleanup(); client.disconnect(); restore(); vi.useRealTimers();}
+});
+
+it('scrolls for a changed failure intent and rejects a target from the previous connection scope', async () => {
+  vi.useFakeTimers();
+  const {scroll, restore} = spyOnRecoveryScroll();
+  const socket = new RecoverySocket();
+  const client = new RobotClient({socketFactory: () => socket});
+  try {
+    await connectRecovery(client, socket, recoverySnapshot('f1'));
+    const scope = client.recovery.getSnapshot().scope;
+    const target = {scope, moduleId: 'camera_capture' as const, failureId: 'f1'};
+    const {rerender} = render(<VehicleLogs port={null} enabled={false} recovery={client.recovery} scopeKey={scope} target={target}/>);
+    expect(scroll).toHaveBeenCalledOnce();
+    await act(async () => socket.respond(recoverySnapshot('f1')));
+    rerender(<VehicleLogs port={null} enabled={false} recovery={client.recovery} scopeKey={scope} target={{...target, failureId: 'f2'}}/>);
+    expect(document.getElementById('recovery-camera_capture')?.dataset.target).toBeUndefined();
+    expect(scroll).toHaveBeenCalledOnce();
+    rerender(<VehicleLogs port={null} enabled={false} recovery={client.recovery} scopeKey={scope} target={target}/>);
+    expect(scroll).toHaveBeenCalledTimes(2);
+    rerender(<VehicleLogs port={null} enabled={false} recovery={client.recovery} scopeKey={scope} target={{...target, failureId: 'f2'}}/>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await act(async () => socket.respond(recoverySnapshot('f2', 'new failure', 8)));
+    expect(document.getElementById('recovery-camera_capture')?.dataset.target).toBe('true');
+    expect(scroll).toHaveBeenCalledTimes(3);
+    rerender(<VehicleLogs port={null} enabled={false} recovery={client.recovery} scopeKey={scope} target={null}/>);
+    rerender(<VehicleLogs port={null} enabled={false} recovery={client.recovery} scopeKey={scope} target={{...target, failureId: 'f2'}}/>);
+    expect(scroll).toHaveBeenCalledTimes(4);
+    await act(async () => socket.receive({v: 1, type: 'control.connection', robot_id: 'robot', connection_epoch: 4}));
+    const status = client.recovery.status();
+    await act(async () => socket.respond(recoverySnapshot('f2', 'new connection', 9)));
+    await status;
+    const nextScope = client.recovery.getSnapshot().scope;
+    expect(nextScope).not.toBe(scope);
+    rerender(<VehicleLogs port={null} enabled={false} recovery={client.recovery} scopeKey={nextScope} target={{...target, failureId: 'f2'}}/>);
+    expect(screen.getByText('new connection')).toBeTruthy();
+    expect(document.getElementById('recovery-camera_capture')?.dataset.target).toBeUndefined();
+    expect(scroll).toHaveBeenCalledTimes(4);
+    rerender(<VehicleLogs port={null} enabled={false} recovery={client.recovery} scopeKey={nextScope} target={{...target, scope: nextScope, failureId: 'f2'}}/>);
+    expect(document.getElementById('recovery-camera_capture')?.dataset.target).toBe('true');
+    expect(scroll).toHaveBeenCalledTimes(5);
+  } finally {cleanup(); client.disconnect(); restore(); vi.useRealTimers();}
 });

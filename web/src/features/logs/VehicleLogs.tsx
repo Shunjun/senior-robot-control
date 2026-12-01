@@ -87,6 +87,7 @@ export interface VehicleLogsProps {
   onBack?: (() => void) | undefined;
 }
 interface RecoveryCardsProps { port: ModuleRecoveryPort; target?: RecoveryTarget | null | undefined }
+interface RecoveryScrollIntent extends RecoveryTarget { scrolled: boolean }
 interface RestartFlight { body: ModuleRestartBody; note: string; pending: boolean; state?: ModuleRecoveryState }
 const blockLabel = { not_failed: "模块没有故障", in_progress: "正在恢复，请等待", cleanup_unproven: "旧资源尚未确认清理", provider_unavailable: "模块管理器不可用", permanent_failure: "永久故障，需要检查配置", ledger_unavailable: "恢复账本不可用" };
 function RecoveryCards({ port, target }: RecoveryCardsProps): ReactElement {
@@ -97,6 +98,7 @@ function RecoveryCards({ port, target }: RecoveryCardsProps): ReactElement {
   current.current = view;
   const lifetime = useRef(0);
   const activeFlights = useRef(new Set<RecoveryModuleId>());
+  const scrollIntent = useRef<RecoveryScrollIntent | null>(null);
   useEffect(() => {
     const token = ++lifetime.current;
     let timer: ReturnType<typeof setTimeout>;
@@ -116,9 +118,18 @@ function RecoveryCards({ port, target }: RecoveryCardsProps): ReactElement {
     return () => { lifetime.current++; clearTimeout(timer); };
   }, [port]);
   useEffect(() => {
-    if (!target || target.scope !== view.scope || !view.snapshot?.modules.some(row => row.module_id === target.moduleId && row.failure_id === target.failureId)) return;
-    document.getElementById(`recovery-${target.moduleId}`)?.scrollIntoView?.({ block: "nearest" });
-  }, [target, view.scope, view.snapshot]);
+    if (!target) { scrollIntent.current = null; return; }
+    let intent = scrollIntent.current;
+    if (!intent || intent.scope !== target.scope || intent.moduleId !== target.moduleId || intent.failureId !== target.failureId) {
+      intent = { ...target, scrolled: false };
+      scrollIntent.current = intent;
+    }
+    if (intent.scrolled || !view.connected || target.scope !== view.scope || !view.snapshot?.modules.some(row => row.module_id === target.moduleId && row.failure_id === target.failureId)) return;
+    const card = document.getElementById(`recovery-${target.moduleId}`);
+    if (card?.dataset.target !== "true" || typeof card.scrollIntoView !== "function") return;
+    card.scrollIntoView({ block: "nearest" });
+    intent.scrolled = true;
+  }, [target?.scope, target?.moduleId, target?.failureId, view.scope, view.connected, view.snapshot, flights]);
   async function restart(state: ModuleRecoveryState) {
     if (!view.connected || !state.can_restart || activeFlights.current.has(state.module_id)) return;
     const token = lifetime.current, scope = view.scope;
