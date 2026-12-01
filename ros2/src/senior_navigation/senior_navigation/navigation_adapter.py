@@ -4,6 +4,8 @@ Controller and recovery output go to separate arbiter inputs. A rejected
 cancel leaves the current goal in place and does not start a replacement.
 """
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import math
@@ -11,7 +13,12 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+from senior_mapping.messages import sdk_bool, sdk_int, sdk_method
+
+if TYPE_CHECKING:
+    import rclpy
 
 from senior_navigation.route import QualifiedRoute, RouteProgress, RouteStatus
 from vehicle_core.ros_wiring import TOPICS
@@ -57,6 +64,11 @@ class GoalExecutor(Protocol):
         """Cancel that execution. A failed status rejects the cancel."""
 
 
+@runtime_checkable
+class ResultExecutor(Protocol):
+    async def result(self, execution_id: str) -> bool: ...
+
+
 class NavigationAdapter:
     def __init__(self, executor: GoalExecutor) -> None:
         self._executor = executor
@@ -83,8 +95,9 @@ class NavigationAdapter:
         action_completed: Callable[[int], None] | None = None,
     ) -> bool:
         get_result = getattr(self._executor, "result", None)
-        if not callable(get_result):
+        if not callable(get_result) or not isinstance(self._executor, ResultExecutor):
             return False
+        get_result = self._executor.result
 
         index = 0
 
@@ -483,7 +496,7 @@ def create_navigation_node() -> type:
     from geometry_msgs.msg import Twist
     from rclpy.node import Node
 
-    class NavigationNode(Node):
+    class NavigationNode(Node):  # type: ignore[misc]  # Humble SDK Node has no static type metadata.
         def __init__(self) -> None:
             super().__init__("navigation_adapter")
             self.declare_parameter("command_topic", SAFETY_COMMAND_TOPIC)
@@ -505,7 +518,7 @@ def _yaw_quaternion(yaw: float) -> tuple[float, float]:
     return math.sin(yaw * 0.5), math.cos(yaw * 0.5)
 
 
-def create_planner_readiness(node) -> Callable[[], bool]:
+def create_planner_readiness(node: rclpy.node.Node) -> Callable[[], bool]:
     """Maintain a fresh ACTIVE lifecycle observation throughout route setup."""
     from lifecycle_msgs.msg import State
     from lifecycle_msgs.srv import GetState
@@ -547,18 +560,17 @@ def create_planner_readiness(node) -> Callable[[], bool]:
     return lambda: client.service_is_ready() and time.monotonic() < active_until
 
 
-def create_nav2_adapter(node) -> NavigationAdapter:
-    import rclpy
+def create_nav2_adapter(node: rclpy.node.Node) -> NavigationAdapter:
     from action_msgs.msg import GoalStatus
     from geometry_msgs.msg import PoseStamped
     from nav2_msgs.action import NavigateToPose
     from rclpy.action import ActionClient
 
-    async def wait_for_result(future, timeout: float) -> bool:
+    async def wait_for_result(future: object, timeout: float) -> bool:
         deadline = asyncio.get_running_loop().time() + timeout
-        while not future.done() and asyncio.get_running_loop().time() < deadline:
+        while not sdk_method(future, "done") and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.01)
-        return bool(future.done())
+        return bool(sdk_method(future, "done"))
 
     class Nav2Executor:
         def __init__(self, node: rclpy.node.Node) -> None:
@@ -591,11 +603,11 @@ def create_nav2_adapter(node) -> NavigationAdapter:
                 # and cancel that specific handle if Nav2 eventually accepted it.
                 self._start_unconfirmed = True
 
-                def cancel_late_acceptance(future) -> None:
+                def cancel_late_acceptance(future: object) -> None:
                     try:
-                        late = future.result()
-                        if late is not None and late.accepted:
-                            late.cancel_goal_async()
+                        late = sdk_method(future, "result")
+                        if late is not None and sdk_bool(late, "accepted"):
+                            sdk_method(late, "cancel_goal_async")
                     except Exception:
                         self._node.get_logger().error("Late Nav2 acceptance could not be canceled")
 
@@ -611,11 +623,13 @@ def create_nav2_adapter(node) -> NavigationAdapter:
 
         async def result(self, execution_id: str) -> bool:
             handle = self._handles[execution_id]
-            result_future = handle.get_result_async()
-            while not result_future.done():
+            result_future = sdk_method(handle, "get_result_async")
+            while not sdk_method(result_future, "done"):
                 await asyncio.sleep(0.01)
-            response = result_future.result()
-            succeeded = response is not None and response.status == GoalStatus.STATUS_SUCCEEDED
+            response = sdk_method(result_future, "result")
+            succeeded = (
+                response is not None and sdk_int(response, "status") == GoalStatus.STATUS_SUCCEEDED
+            )
             self._handles.pop(execution_id, None)
             self._last_finished = execution_id
             return succeeded

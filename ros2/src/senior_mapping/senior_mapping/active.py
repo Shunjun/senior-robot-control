@@ -20,6 +20,7 @@ from senior_mapping.evidence import (
     FixedWatermark,
     ProfileProvenance,
     SourceIdentity,
+    StableSupport,
     VerifiedBasis,
 )
 from senior_mapping.references import (
@@ -293,7 +294,9 @@ class ActiveMap:
         self._require_source(source)
         getattr(self._store, "_fixed_issued", set()).difference_update(identities)
 
-    def local_support_candidates(self, source: object, bounds, *, limit=8):
+    def local_support_candidates(
+        self, source: object, bounds: tuple[float, float, float, float], *, limit: int = 8
+    ) -> tuple[StableSupport, ...] | None:
         return self._store.local_support_candidates(
             self._require_source(source), bounds, limit=limit
         )

@@ -1,14 +1,28 @@
 """Receiver-local, bounded real-surface support for short positive-infinity gaps."""
 
+from __future__ import annotations
+
 import math
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
+from numpy.typing import NDArray
+from senior_motion_estimation.reference_messages import PoseHistory, history_pose
 
-from senior_perception.raw_safety_observation import PredictedReturn
+from senior_perception.raw_safety_observation import (
+    PredictedReturn,
+    RawSafetyObservation,
+    SafetyScanView,
+)
 from senior_perception.vision.raw_capture import RawCaptureHeader, capture_from_message
-from vehicle_core.sample_time import SampleTime
 from vehicle_core.sensor_policy import default_policy
+
+if TYPE_CHECKING:
+    from senior_motion_control.hardware_profile import HardwareMotionProfile
+
+FloatArray = NDArray[np.float64]
 
 
 @dataclass(frozen=True)
@@ -20,42 +34,45 @@ class _Seed:
     missing: int = 0
 
 
-def _pose_at(rows, stamp_ns):
+def _pose_at(
+    rows: Iterable[PoseHistory], stamp_ns: int
+) -> tuple[tuple[float, float, float], str] | None:
     """Interpolate accepted native odometry only; never extrapolate motion."""
     previous = None
-    for row in rows:
-        timing = SampleTime(**row["time"])
-        pose = (row["x"], row["y"], row["yaw"])
+    for original in rows:
+        row = history_pose(original)
+        timing = row.time
+        pose = (row.x, row.y, row.yaw)
         if not all(math.isfinite(v) for v in pose):
             continue
         stamp = timing.stamp_ns
         if stamp == stamp_ns:
-            return pose, row["epoch"]
+            return pose, row.epoch
         if previous is not None:
             first, first_time = previous
             if (
                 first_time.stamp_ns < stamp_ns < stamp
-                and first["epoch"] == row["epoch"]
+                and first.epoch == row.epoch
                 and first_time.clock_generation == timing.clock_generation
                 and stamp - first_time.stamp_ns <= default_policy().hard_age_ms * 1_000_000
             ):
                 fraction = (stamp_ns - first_time.stamp_ns) / (stamp - first_time.stamp_ns)
-                yaw = first["yaw"] + fraction * math.remainder(row["yaw"] - first["yaw"], math.tau)
+                yaw = first.yaw + fraction * math.remainder(row.yaw - first.yaw, math.tau)
                 return (
-                    first["x"] + fraction * (row["x"] - first["x"]),
-                    first["y"] + fraction * (row["y"] - first["y"]),
+                    first.x + fraction * (row.x - first.x),
+                    first.y + fraction * (row.y - first.y),
                     yaw,
-                ), row["epoch"]
+                ), row.epoch
         previous = row, timing
     return None
 
 
-def _rotation(yaw):
+def _rotation(yaw: float) -> FloatArray:
     c, s = math.cos(yaw), math.sin(yaw)
     return np.array(((c, -s), (s, c)))
 
 
-def _line(points, error):
+def _line(points: FloatArray, error: float) -> tuple[FloatArray, FloatArray] | None:
     if len(points) < 3:
         return None
     center = points.mean(axis=0)
@@ -69,7 +86,7 @@ def _line(points, error):
     return center, normal
 
 
-def _index(angle, start, step, count):
+def _index(angle: float, start: float, step: float, count: int) -> int | None:
     relative = math.remainder(angle - start, math.tau)
     candidates = set()
     for turn in (-math.tau, 0.0, math.tau):
@@ -83,18 +100,26 @@ def _index(angle, start, step, count):
 class ScanGapCompensator:
     """Real seeds expire after three new acquisitions; snapshots never extend them."""
 
-    def __init__(self, profile):
+    _lineage: tuple[str, str, str, str, int, int, str, float, float, float] | None
+    _key: tuple[int, int] | None
+    _odom_epoch: str | None
+    _seeds: list[_Seed]
+    _result: RawSafetyObservation | None
+
+    def __init__(self, profile: HardwareMotionProfile) -> None:
         self.half_length, self.half_width = profile.length / 2, profile.width / 2
         self.error = profile.sensor_error
         self.clear()
 
-    def clear(self):
+    def clear(self) -> None:
         self._lineage = self._key = self._odom_epoch = None
         self._seeds = []
         self._result = None
         self._done = False
 
-    def update(self, raw, poses, *, now):
+    def update(
+        self, raw: RawSafetyObservation, poses: Iterable[PoseHistory], *, now: float
+    ) -> RawSafetyObservation:
         # Compensation is optional: malformed geometry/association never withdraws raw input.
         try:
             return self._update(raw, poses, now)
@@ -109,7 +134,9 @@ class ScanGapCompensator:
             self.clear()
             return raw
 
-    def _update(self, raw, poses, now):
+    def _update(
+        self, raw: RawSafetyObservation, poses: Iterable[PoseHistory], now: float
+    ) -> RawSafetyObservation:
         capture = capture_from_message(raw.message.raw_capture)
         scan = raw.message
         geometry = (scan.angle_min, scan.angle_increment, scan.range_min, scan.range_max)
@@ -142,7 +169,7 @@ class ScanGapCompensator:
                 self._seeds.clear()
             self._key, self._done, self._result = key, False, raw
             self._seeds = [replace(s, missing=s.missing + 1) for s in self._seeds if s.missing < 3]
-        if self._done:
+        if self._done and self._result is not None:
             return self._result
         age = default_policy().age(
             measured_steady=raw.measurement_steady, received_steady=raw.received, now_steady=now
@@ -171,12 +198,12 @@ class ScanGapCompensator:
         step = abs(scan.angle_increment)
         wrap = abs(count * step - math.tau) <= step / 2
 
-        def neighbor(index):
+        def neighbor(index: int) -> int | None:
             if wrap:
                 return index % count
             return index if 0 <= index < count else None
 
-        slots = {}
+        slots: dict[int, list[_Seed]] = {}
         # Historical projections can only supply positive-infinity cells.
         # Still establish this acquisition's real seeds below when there are no gaps.
         if np.any(ranges == math.inf):
@@ -187,7 +214,8 @@ class ScanGapCompensator:
                 )
                 if index is not None and ranges[index] == math.inf:
                     slots.setdefault(index, []).append(seed)
-        retained, predictions = [], []
+        retained: list[_Seed] = []
+        predictions: list[PredictedReturn] = []
         for index, seeds in slots.items():
             if len(seeds) != 1:
                 continue  # Never choose between different surfaces in one angular cell.
@@ -199,7 +227,7 @@ class ScanGapCompensator:
             if distance is not None:
                 predictions.append(PredictedReturn(index, distance, seed.missing, seed.capture))
 
-        world = tuple(map(tuple, points @ rotation.T + origin))
+        world = tuple((float(point[0]), float(point[1])) for point in points @ rotation.T + origin)
         # Establish adjacent real continuity once, instead of fitting every seed window.
         spacing = 2 * np.minimum(ranges, np.roll(ranges, 1)) * math.sin(step / 2)
         connected = valid & np.roll(valid, 1)
@@ -209,7 +237,8 @@ class ScanGapCompensator:
         if not wrap:
             connected[0] = False
         for index in np.flatnonzero(valid):
-            left, right = [], []
+            left: list[int] = []
+            right: list[int] = []
             for direction, found in ((-1, left), (1, right)):
                 for offset in range(1, 4):
                     adjacent = neighbor(int(index) + direction * offset)
@@ -229,13 +258,27 @@ class ScanGapCompensator:
         return self._result
 
     def _predict(
-        self, index, seed, points, valid, ranges, directions, neighbor, origin, rotation, scan
-    ):
+        self,
+        index: int,
+        seed: _Seed,
+        points: FloatArray,
+        valid: NDArray[np.bool_],
+        ranges: FloatArray,
+        directions: FloatArray,
+        neighbor: Callable[[int], int | None],
+        origin: FloatArray,
+        rotation: FloatArray,
+        scan: SafetyScanView,
+    ) -> float | None:
         # Find one short +Inf gap and its immediately adjacent real support.
-        sides, gap = [], {index}
+        sides: list[list[int]] = []
+        gap = {index}
         for direction in (-1, 1):
-            cursor, support = index, []
+            cursor: int | None = index
+            support: list[int] = []
             for _ in range(3):
+                if cursor is None:
+                    break
                 cursor = neighbor(cursor + direction)
                 if cursor is None or cursor in gap:
                     break

@@ -1,32 +1,89 @@
 """Structured control diagnostics and runtime report publication."""
 
+from __future__ import annotations
+
 import math
-from dataclasses import asdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
+
+from senior_contracts.json_types import JsonObject
+from senior_motion_estimation.reference_messages import ReferenceBrief
+from senior_perception.learning_runtime import _capture_fact
+from typing_extensions import NotRequired
+
+from senior_motion_control.final_command_frame import CommandFrame
+from senior_motion_control.motion_output import TraceCommand
+from vehicle_core.runtime_state import BodyAverageState, BodyReferenceState
+from vehicle_core.values import Velocity
 
 if TYPE_CHECKING:
     from senior_motion_control.motion_core_output import MotionCoreOutput
 
 from senior_perception.vision.raw_capture import capture_from_message
 
-from senior_motion_control.report_projection import StatusReport, reference_body, runtime_report
+from senior_motion_control.report_projection import StatusReport, runtime_report
 from vehicle_core.sensor_policy import default_policy
 
 _OUTPUT_BUDGET_S = 0.25
 
 
+class ClearanceFact(TypedDict):
+    front: float
+    rear: float
+    deadline: float
+
+
+class TickFacts(TypedDict):
+    previous: tuple[float, float]
+    state: str
+    target_expired: bool
+    expired_source: NotRequired[str]
+    expired_deadline: NotRequired[float]
+    zero_stage: NotRequired[str | None]
+    clearance: NotRequired[ClearanceFact | None]
+    requested: NotRequired[tuple[float, float]]
+    measured: NotRequired[float | None]
+    dt: NotRequired[float]
+    limited: NotRequired[tuple[float, float]]
+    learning_output: NotRequired[bool]
+    action_permitted: NotRequired[bool]
+
+
+class TickBounds(TypedDict):
+    budget: float
+    target: float | None
+    scan: float | None
+    startup: float | None
+
+
+def _reference_body(
+    reference: ReferenceBrief | None, *, computed_steady: float, valid_until_steady: float
+) -> BodyReferenceState | None:
+    if reference is None:
+        return None
+    average = reference["average"]
+    vy = average["vy"]
+    if vy is None or not all(math.isfinite(value) for value in (average["vx"], vy, average["wz"])):
+        return None
+    return BodyReferenceState(
+        average=BodyAverageState(vx=average["vx"], vy=vy, wz=average["wz"]),
+        source=reference["mode"],
+        computed_steady=computed_steady,
+        valid_until_steady=valid_until_steady,
+    )
+
+
 class CoreDiagnostics:
     """Owns diagnostics state; context supplies runtime ports."""
 
-    def __init__(self, context: "MotionCoreOutput") -> None:
+    def __init__(self, context: MotionCoreOutput) -> None:
         self.context = context
 
-    def _trace_mark(self, stage):
+    def _trace_mark(self, stage: str) -> None:
         trace = getattr(self.context.node, "_output_transport", None)
         if trace is not None:
             trace.mark(stage)
 
-    def _trace_target(self, event, msg, now):
+    def _trace_target(self, event: str, msg: CommandFrame, now: float) -> None:
         trace = getattr(self.context.node, "_output_transport", None)
         if trace is None or not trace.trace_active():
             return
@@ -36,31 +93,36 @@ class CoreDiagnostics:
                 boot=self.context.boot,
                 core_sequence=self.context.sequence,
                 now=now,
-                command={
-                    name: getattr(msg, name)
-                    for name in (
-                        "owner_boot_id",
-                        "session_id",
-                        "request_id",
-                        "generation",
-                        "connection_epoch",
-                        "sequence",
-                        "gesture",
-                        "source_kind",
-                        "source_id",
-                        "source_epoch",
-                        "received_steady",
-                        "steady_deadline",
-                        "close_reason",
-                        "vx",
-                        "wz",
-                    )
-                },
+                command=TraceCommand(
+                    owner_boot_id=msg.owner_boot_id,
+                    session_id=msg.session_id,
+                    request_id=msg.request_id,
+                    generation=msg.generation,
+                    connection_epoch=msg.connection_epoch,
+                    sequence=msg.sequence,
+                    gesture=msg.gesture,
+                    source_kind=msg.source_kind,
+                    source_id=msg.source_id,
+                    source_epoch=msg.source_epoch,
+                    received_steady=msg.received_steady,
+                    steady_deadline=msg.steady_deadline,
+                    close_reason=msg.close_reason,
+                    vx=msg.vx,
+                    wz=msg.wz,
+                ),
             )
         except Exception:
             pass  # Diagnostics never change target admission.
 
-    def _trace_tick(self, now, bounds, candidate, output, reason, facts):
+    def _trace_tick(
+        self,
+        now: float,
+        bounds: TickBounds,
+        candidate: Velocity,
+        output: Velocity,
+        reason: str,
+        facts: TickFacts,
+    ) -> None:
         trace = getattr(self.context.node, "_output_transport", None)
         if trace is None or not trace.trace_active():
             return
@@ -85,12 +147,12 @@ class CoreDiagnostics:
                         received_steady=raw.received,
                         now_steady=now,
                     )
-                    age_fact = dict(band=age.band, seconds=age.seconds)
+                    age_fact: JsonObject = dict(band=age.band, seconds=age.seconds)
                 except ValueError as exc:
                     age_fact = dict(error=type(exc).__name__, message=str(exc)[:128])
                 m = raw.message
                 selected = dict(
-                    capture=asdict(capture_from_message(m.raw_capture)),
+                    capture=_capture_fact(capture_from_message(m.raw_capture)),
                     source=m.source_epoch,
                     sequence=m.sequence,
                     measurement=raw.measurement_steady,
@@ -98,8 +160,14 @@ class CoreDiagnostics:
                     age=age_fact,
                     scan_deadline=raw.measurement_steady + default_policy().hard_age_s,
                 )
-            decision = facts
-            if facts.get("clearance") is not None:
+            decision: dict[str, object] = dict(facts)
+            clearance = facts.get("clearance")
+            if clearance is not None:
+                clearance_values: dict[str, float] = {
+                    "front": clearance["front"],
+                    "rear": clearance["rear"],
+                    "deadline": clearance["deadline"],
+                }
                 # Unobstructed distances may be infinite; encode only their diagnostic copy.
                 decision = {
                     **facts,
@@ -107,7 +175,7 @@ class CoreDiagnostics:
                         name: value
                         if math.isfinite(value)
                         else ("NaN" if math.isnan(value) else "Inf" if value > 0 else "-Inf")
-                        for name, value in facts["clearance"].items()
+                        for name, value in clearance_values.items()
                     },
                 }
             trace.trace_record(
@@ -173,12 +241,16 @@ class CoreDiagnostics:
     def _publish_runtime(self, now: float, reason: str) -> None:
         state = self.context.arbitration.machine.state
         independent = self.context.sensors.independent
-        packet = getattr(self.context.sensors, "input_reference", None)
+        packet = (
+            self.context.sensors.input_reference
+            if hasattr(self.context.sensors, "input_reference")
+            else None
+        )
         reference = None if packet is None else packet[0]
         body = (
             None
             if independent is None
-            else reference_body(
+            else _reference_body(
                 reference,
                 computed_steady=independent.stamp_steady,
                 valid_until_steady=independent.deadline_steady,

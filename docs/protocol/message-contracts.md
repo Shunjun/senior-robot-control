@@ -31,9 +31,15 @@ source /tmp/contracts-ros-install/local_setup.bash
 .venv/bin/python tools/check_message_types.py --mode ros-owners
 ```
 
-完整 42 个显式目标和 29 个便携目标保存在 `tools/check_message_types.py`，每次先验证所有显式目标解析到本 checkout，再记录实际 mypy argv 和 verbose BuildSource。`--follow-imports=silent` 不排除显式目标；导入闭包不等于全部导入模块都被严格检查。scanner 只辅助发现语法逃逸，不能代替这两个 mypy 检查。
+原 42 个显式 owner 和 29 个便携目标保留在 `tools/check_message_types.py`；本轮增加 22 个真实 callee，完整检查合计 64 个目标。每次先验证所有显式目标解析到本 checkout，再记录实际 mypy argv 和 verbose BuildSource。`--no-namespace-packages` 避免把 ROS launch 资源目录当成 Python 包；SDK Node 与新增 callee 都仍是显式文件目标。`--follow-imports=silent` 不排除显式目标；导入闭包不等于全部导入模块都被严格检查。scanner 只辅助发现语法逃逸。
 
-## 实际状态（2026-12-01）
+## 实际状态与历史证据（2026-12-01）
+
+剩余 ROS 类型修复的本机 64 个显式目标已零错误，原五组负例的六条诊断仍精确匹配。本机无 Humble SDK：24 个精确外部模块和三处 SDK Node 继承 misc 行例外见架构边界文档，项目 strict、固定 DTO 与真实 caller/callee 检查没有放宽。`rclpy.serialization` 属新增明确 SDK 适配依赖，其真实安装来源与同源生成消息往返尚待新 SHA 车端复验；本机静态通过不证明这些外部 SDK 内部静态正确。
+
+真实 wheel→ReferencePose→motion/scan consumers 已接通，历史 history 字典兼容不复制生产 DTO、不补 sequence/receipt。RuntimeReports 具体 DTO 槽、deadline/trace、SCF3 实际 native gate、地图 archive/CAS 等回归分别保留命令与结果。首次 source=None 绑定后新 scan 的授权租约仍有一项失败，属于独立 PR51 已提交、待负责人正常 merge 的接缝；不修改该断言，也不宣称全部回归通过。
+
+以下为较早 Task6/Task5 时点记录，不能当作本轮最终结果或允许错误 baseline。旧车端完整诊断/raw/哈希未恢复，仅原始回包和 64 条 partial 片段可复核；本轮没有重造旧 360 JSON，没有重跑旧 SHA 车端。
 
 Task6 本机定向验证：共享 fixture 六条诊断精确匹配，182 个 manager/core/cloud/contracts 文件通过，29 个 portable 目标通过；完整42目标在本轮初次实际执行仍失败，359条诊断/13文件。后续局部别名bug修复只补查受影响双文件及原精确fixture，不将这个计数冒称最终源码重跑结果；Task5 的同计数、391 诊断和 61pass1fail 是各自历史时点，不能混作当前证据。新增 CI 不忽略历史诊断、不设置 continue-on-error、不采用受控 baseline；完整功能保持 Draft。
 
@@ -41,6 +47,6 @@ Task6 本机定向验证：共享 fixture 六条诊断精确匹配，182 个 man
 
 manual全链路进一步暴露并修复真实产品问题：MotionRuntimeState.schema_version使用schema别名，继承的实例重校验不接受内部字段名，具名StateReply嵌入真实motion_runtime实例时报schema缺失/schema_version多余。负责人额外批准vehicle_core/runtime_state.py局部populate_by_name=True配置（兼容声明的Pydantic≥2.8）及既有report_projection.py唯一具名构造同步为schema_version=1，保持全局StrictModel与线上schema键。实际LocalClient/StateReply嵌套实例和序列化仅有schema的回归已通过；没有dump/字典重验证绕过、关闭重校验或宽构造。原失败及官方插件对schema=的call-arg证据保留。
 
-Ubuntu22.04/Humble job 使用系统 Python3.10 的 system-site-packages venv 和真实 ROS SDK，由本 checkout 的 `senior_interfaces` CMake/IDL 生成 26msg/8srv，导入每个生成类的真实 typesupport 并记录路径、源 SHA、IDL 哈希、SDK 包版本。缺 SDK、生成失败或 strict mypy 失败都保留 job 失败；诊断 artifact 总是上传。该 Linux job 尚未在本机执行，不声称 ROS 全绿或实车通过。
+Ubuntu22.04/Humble job 使用系统 Python3.10 的 system-site-packages venv 和真实 ROS SDK，由本 checkout 的 `senior_interfaces` CMake/IDL 生成 26msg/8srv，导入每个生成类的真实 typesupport 并记录路径、源 SHA、IDL 哈希、SDK 包版本。缺 SDK、生成失败或 strict mypy 失败都保留 job 失败；诊断 artifact 总是上传。旧 SHA 的真实车端结果是 360 条诊断，不代表当前修改后的源码；新 SHA 实际 Humble 检查仍未执行，不声称 ROS 全绿或实车通过。
 
 Backend 保留原 `checks (3.10)` 名称、原后端测试、11 个包构建、独立 manager base/agent 和 cloud 安装闭包。`verify_batch_one_install.py` 在原已安装包检查中核对 `senior_contracts` 的 site-packages 来源及发行包的 `py.typed` 文件，不靠源码 editable 导入证明轮子内容。

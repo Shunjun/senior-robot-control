@@ -93,6 +93,38 @@ module = ["launch", "launch.*"]
 # The optional ROS Launch SDK has no Python stubs in the portable CI environment.
 ignore_missing_imports = true
 
+[[tool.mypy.overrides]]
+# 23 real Humble modules lack py.typed; serialization is the explicit additional
+# adapter dependency whose installed provenance must be checked at the new SHA.
+# Project owners retain strict checking; no project-package exceptions.
+module = [
+    'action_msgs.msg',
+    'ament_index_python.packages',
+    'diagnostic_msgs.msg',
+    'geometry_msgs.msg',
+    'lifecycle_msgs.msg',
+    'lifecycle_msgs.srv',
+    'nav2_msgs.action',
+    'nav_msgs.msg',
+    'rclpy',
+    'rclpy.action',
+    'rclpy.clock',
+    'rclpy.executors',
+    'rclpy.node',
+    'rclpy.parameter',
+    'rclpy.qos',
+    'rclpy.serialization',
+    'rclpy.subscription',
+    'rclpy.time',
+    'rclpy.timer',
+    'senior_interfaces.msg',
+    'senior_interfaces.srv',
+    'sensor_msgs.msg',
+    'std_msgs.msg',
+    'tf2_ros',
+]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 pythonpath = ["senior_control/src", "senior_control/tests", "cloud/src", "cloud/tests", "tests/integration", "ros2/src/senior_mapping/scripts", "ros2/src/senior_mapping/test", "ros2/src/senior_localization", "ros2/src/senior_mapping", "ros2/src/senior_motion_estimation", "ros2/src/senior_motion_estimation/test", "ros2/src/senior_perception", "ros2/src/senior_perception/test", "ros2/tests", "tests/unit", "ros2/src/senior_sensor_ingress", ".", "contracts/src", "ros2/src/senior_robot", "ros2/src/senior_sim", "ros2/src/senior_navigation", "ros2/src/senior_motion_control"]
 asyncio_mode = "auto"

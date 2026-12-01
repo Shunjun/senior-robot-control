@@ -8,12 +8,15 @@ import json
 import math
 import time
 from collections import deque
+from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
 from senior_perception.vision.raw_capture import capture_from_message
+from senior_sensor_ingress.native_receipt import NativeReceiptInfo, ReceiptCallback
 
+from senior_motion_estimation.estimator import Origin
 from senior_motion_estimation.fusion import FusionConfig, NumericalFusion
 from senior_motion_estimation.observations import (
     AdmissionConfig,
@@ -38,12 +41,16 @@ from senior_motion_estimation.sample_types import (
 from senior_motion_estimation.source_admission import AdmissionOwner
 from senior_motion_estimation.source_modes import SourceMode
 from senior_motion_estimation.temporal import TemporalConfig, TemporalResolver
-from vehicle_core.ros_wiring import TOPICS, matching_publisher, publisher
+from vehicle_core.ros_wiring import TOPICS, publisher
 from vehicle_core.sample_time import SampleTime
 from vehicle_core.values import Pose2D
 
+if TYPE_CHECKING:
+    from rclpy.node import Node
+    from senior_motion_control.hardware_profile import HardwareMotionProfile
 
-def publisher_gid(info: Any) -> bytes:
+
+def publisher_gid(info: object) -> bytes:
     # //Compatible: the project's MotionExecutor retains Humble's metadata dict;
     # newer rclpy delivers a MessageInfo object instead.
     raw = (
@@ -62,9 +69,33 @@ class PublisherOrigin:
     receiver_boot: str = ""
 
 
+class TimedObservationHandler(Protocol):
+    def __call__(
+        self,
+        msg: object,
+        gid: bytes | PublisherOrigin,
+        now_ros: float,
+        received: float,
+        *,
+        timing: SampleTime,
+        generation: int,
+        sequence: int,
+    ) -> bool: ...
+
+
+@dataclass(frozen=True)
+class TimedHandlerBinding:
+    call: TimedObservationHandler
+
+
+@dataclass(frozen=True)
+class LaserHandlerBinding:
+    call: Callable[[object, bytes | PublisherOrigin, float, float], bool]
+
+
 def observation_origin(
-    info: Any,
-    endpoints: list[Any],
+    info: object,
+    endpoints: list[object],
     expected_name: str,
     *,
     expected_namespace: str = "/",
@@ -79,25 +110,50 @@ def observation_origin(
             "native_configured_writer",
             str(info.get("receipt_boot_id", "")),
         )
-    if matching_publisher(endpoints, expected_name, expected_namespace) is None:
+    if len(endpoints) != 1:
         return None
+    endpoint = endpoints[0]
+    if (
+        _sdk_field(endpoint, "node_name") != expected_name
+        or _sdk_field(endpoint, "node_namespace") != expected_namespace
+    ):
+        return None
+    gid_attribute = "endpoint_gid"
     return PublisherOrigin(
         publisher_gid(info) or None,
-        bytes(endpoints[0].endpoint_gid),
+        bytes(getattr(endpoints[0], gid_attribute)),
         "configured_writer_with_optional_message_gid",
     )
 
 
-def stamp_nanoseconds(stamp: Any) -> int:
-    if type(stamp.sec) is not int or stamp.sec < 0 or not 0 <= stamp.nanosec < 1_000_000_000:
-        raise ValueError("invalid native stamp")
-    return stamp.sec * 1_000_000_000 + stamp.nanosec
+def _sdk_field(message: object, name: str) -> object:
+    return getattr(message, name)
 
 
-def stamp_seconds(stamp: Any) -> float:
-    if not 0 <= stamp.nanosec < 1_000_000_000:
+def stamp_nanoseconds(stamp: object) -> int:
+    seconds = _sdk_field(stamp, "sec")
+    nanos = _sdk_field(stamp, "nanosec")
+    if (
+        not isinstance(seconds, int)
+        or isinstance(seconds, bool)
+        or seconds < 0
+        or not isinstance(nanos, int)
+        or not 0 <= nanos < 1_000_000_000
+    ):
         raise ValueError("invalid native stamp")
-    return float(stamp.sec) + float(stamp.nanosec) / 1e9
+    return seconds * 1_000_000_000 + nanos
+
+
+def stamp_seconds(stamp: object) -> float:
+    seconds, nanos = _sdk_field(stamp, "sec"), _sdk_field(stamp, "nanosec")
+    if not isinstance(nanos, (int, float)) or not isinstance(seconds, (str, int, float)):
+        raise TypeError("invalid native stamp")
+    if not 0 <= nanos < 1_000_000_000:
+        raise ValueError("invalid native stamp")
+    return float(seconds) + float(nanos) / 1e9
+
+
+SampleSink = Callable[[MotionSample, float, float, float | None, tuple[Origin, ...] | None], bool]
 
 
 class NativeObservations:
@@ -110,16 +166,16 @@ class NativeObservations:
         fusion: FusionConfig,
         *,
         wheel_frame: str = "odom",
-        sample_sink: Any = None,
-        source_invalidated: Any = None,
-    ):
+        sample_sink: SampleSink | None = None,
+        source_invalidated: Callable[[Source], None] | None = None,
+    ) -> None:
         # The configured odometry frame is explicit for each deployment.
         if not wheel_frame:
             raise ValueError("wheel_frame must be nonempty")
         self.wheel_frame = wheel_frame
         self.sample_sink = sample_sink
         self.source_invalidated = source_invalidated
-        self.receipt_ros = None
+        self.receipt_ros: float | None = None
         self.owner = AdmissionOwner(admission, event_capacity=4096) if sample_sink is None else None
         self.resolver = TemporalResolver(temporal) if sample_sink is None else None
         self.fusion = NumericalFusion(fusion) if sample_sink is None else None
@@ -166,7 +222,12 @@ class NativeObservations:
         )
 
     def ingest(
-        self, sample: MotionSample, now_ros: float, now_steady: float, *, origins=None
+        self,
+        sample: MotionSample,
+        now_ros: float,
+        now_steady: float,
+        *,
+        origins: tuple[Origin, ...] | None = None,
     ) -> bool:
         if self.sample_sink is not None:
             return self.sample_sink(sample, now_ros, now_steady, self.receipt_ros, origins)
@@ -419,13 +480,13 @@ class NativeObservationRosBridge:
 
     def __init__(
         self,
-        node: Any,
-        profile: Any,
+        node: "Node",
+        profile: "HardwareMotionProfile",
         *,
-        sample_sink: Any = None,
-        source_invalidated: Any = None,
+        sample_sink: SampleSink | None = None,
+        source_invalidated: Callable[[Source], None] | None = None,
         publish: bool = True,
-    ):
+    ) -> None:
         from nav_msgs.msg import Odometry
         from rclpy.clock import Clock, ClockType
         from senior_interfaces.msg import ScanMotion
@@ -455,35 +516,47 @@ class NativeObservationRosBridge:
                 Odometry,
                 profile.wheel_topic,
                 "/wheel/odom",
-                self._wheel,
+                TimedHandlerBinding(self._wheel),
                 Source.WHEEL,
                 profile.wheel_publisher,
             ),
-            (Imu, profile.imu_topic, "/imu/data", self._imu, Source.IMU, profile.imu_publisher),
+            (
+                Imu,
+                profile.imu_topic,
+                "/imu/data",
+                TimedHandlerBinding(self._imu),
+                Source.IMU,
+                profile.imu_publisher,
+            ),
             (
                 ScanMotion,
                 TOPICS.motion_scan,
                 TOPICS.motion_scan,
-                self._laser,
+                LaserHandlerBinding(self._laser),
                 Source.LASER,
                 publisher("scan_motion_node").name,
             ),
         ):
+
+            def invalidate(source: Source = source) -> None:
+                self.core.invalidate_source(source)
+
+            def expired(message: object, info: NativeReceiptInfo, source: Source = source) -> None:
+                self._record_rejected_receipt(message, info, source)
+
             self._subscriptions.append(
                 subscribe(
                     node,
                     cls,
                     topic,
-                    self._callback(handler, logical, topic),
+                    self._typed_callback(handler, logical, topic),
                     writer=writer,
                     namespace=profile.source_namespace
                     if source is not Source.LASER
                     else publisher("scan_motion_node").namespace,
                     qos="sensor" if source is not Source.LASER else "reliable",
-                    invalidate=lambda source=source: self.core.invalidate_source(source),
-                    expired=lambda message, info, source=source: self._record_rejected_receipt(
-                        message, info, source
-                    ),
+                    invalidate=invalidate,
+                    expired=expired,
                 )
             )
         self._timer = (
@@ -492,24 +565,34 @@ class NativeObservationRosBridge:
             else None
         )
 
-    def _record_rejected_receipt(self, message: Any, info: Any, source: Source) -> None:
+    def _record_rejected_receipt(
+        self, message: object, info: NativeReceiptInfo, source: Source
+    ) -> None:
         """Observe withdrawn transport input without parsing it into live state."""
         from senior_motion_estimation.estimator import Origin, origin_key, validate_origins
         from vehicle_core.diagnostics import process_diagnostics
         from vehicle_core.sensor_policy import default_policy
 
         d = process_diagnostics()
-        key = ("rejected_receipt", info.get("receipt_generation"), info.get("receipt_sequence"))
+        key: Hashable = (
+            "rejected_receipt",
+            info.get("receipt_generation"),
+            info.get("receipt_sequence"),
+        )
         try:
             if source is Source.LASER:
+                headers = (
+                    capture_from_message(_sdk_field(message, "first_capture")),
+                    capture_from_message(_sdk_field(message, "second_capture")),
+                )
                 roots = tuple(
                     Origin(
                         "laser",
-                        f"{h.bridge_boot_id}:{h.capture_generation}:{h.clock_generation}",
+                        f"{h.bridge_boot_id}:{h.capture_generation}:{h.time.clock_generation}",
                         int(h.sequence),
-                        capture_from_message(h).time,
+                        h.time,
                     )
-                    for h in (message.first_capture, message.second_capture)
+                    for h in headers
                 )
             else:
                 from senior_sensor_ingress.native_receipt import received_sample
@@ -549,8 +632,22 @@ class NativeObservationRosBridge:
         d.sensor_attempt(source.value, "raw", age, (outcome,), key=key)
         d.sensor_attempt(source.value, "use", age, (outcome,))
 
-    def _callback(self, handler: Any, topic: str, wire_topic: str) -> Any:
-        def receive(msg: Any, info: Any) -> None:
+    def _callback(
+        self, handler: Callable[..., bool], topic: str, wire_topic: str
+    ) -> ReceiptCallback:
+        # //Compatible: old SDK registration callers supply a callable before binding its arity.
+        # Production registrations above use concrete bindings and never enter this facade.
+        binding = (
+            LaserHandlerBinding(handler)
+            if topic == TOPICS.motion_scan
+            else TimedHandlerBinding(handler)
+        )
+        return self._typed_callback(binding, topic, wire_topic)
+
+    def _typed_callback(
+        self, handler: TimedHandlerBinding | LaserHandlerBinding, topic: str, wire_topic: str
+    ) -> ReceiptCallback:
+        def receive(msg: object, info: NativeReceiptInfo) -> None:
 
             from senior_sensor_ingress.native_receipt import received_sample, received_steady
             from tf2_ros import TransformException
@@ -595,12 +692,12 @@ class NativeObservationRosBridge:
                 return
             try:
                 ros_now = self.node.get_clock().now().nanoseconds / 1e9
-                if topic == TOPICS.motion_scan:
-                    accepted = handler(msg, origin, ros_now, now)
+                if isinstance(handler, LaserHandlerBinding):
+                    accepted = handler.call(msg, origin, ros_now, now)
                 else:
                     sample = received_sample(info)
                     self.core.receipt_ros = sample.received_ros_ns / 1e9
-                    accepted = handler(
+                    accepted = handler.call(
                         msg,
                         origin,
                         ros_now,
@@ -730,7 +827,9 @@ class NativeObservationRosBridge:
         )
 
     @staticmethod
-    def _wheel_covariance(matrix, cosine, sine, lateral_offset):
+    def _wheel_covariance(
+        matrix: Sequence[float], cosine: float, sine: float, lateral_offset: float
+    ) -> list[float]:
         """Project the same body-frame vx/wz Jacobian used for the measured twist."""
         rows = ((cosine, -sine, 0, 0, 0, lateral_offset), (0, 0, 0, 0, 0, 1))
         result = [0.0] * 36

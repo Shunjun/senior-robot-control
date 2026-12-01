@@ -720,7 +720,7 @@ def test_current_scan_keys_invalidate_for_identity_payload_geometry_and_filter_v
         return actual
 
     source = pickle.loads(pickle.dumps(raw))
-    source.message.source_epoch += "-replacement"
+    source.message.sdk_message.source_epoch += "-replacement"
     source.message.raw_capture.source_epoch += "-replacement"  # Same sequence, different source.
     check(source)
     payload = pickle.loads(pickle.dumps(source))
@@ -728,8 +728,8 @@ def test_current_scan_keys_invalidate_for_identity_payload_geometry_and_filter_v
     before_transform = check(payload)
     model = rig.core.self_returns
     transformed = pickle.loads(pickle.dumps(payload))
-    transformed.message.sensor_x += 0.01
-    transformed.message.transform_stamp += 0.01
+    transformed.message.sdk_message.sensor_x += 0.01
+    transformed.message.sdk_message.transform_stamp += 0.01
     after_transform = check(transformed)
     assert after_transform.rays[0].endpoint != before_transform.rays[0].endpoint
     assert rig.core.startup.provisional and rig.core.self_returns is model
@@ -738,7 +738,7 @@ def test_current_scan_keys_invalidate_for_identity_payload_geometry_and_filter_v
     assert not rig.core.startup.provisional
     check(transformed)
     layout = pickle.loads(pickle.dumps(transformed))
-    layout.message.angle_min += 0.01
+    layout.message.sdk_message.angle_min += 0.01
     check(layout)
     assert rig.core.startup.reason == "scan_or_body_geometry_changed"
 
@@ -752,7 +752,7 @@ def test_current_scan_keys_invalidate_for_identity_payload_geometry_and_filter_v
         check(transformed)
 
     incomplete = pickle.loads(pickle.dumps(transformed))
-    del incomplete.message.raw_source
+    del incomplete.message.sdk_message.raw_source
     before = len(calls)
     for _ in range(2):
         actual = rig.core._filtered_scan(incomplete)
@@ -1057,7 +1057,7 @@ def test_core_trace_preserves_velocities_deadlines_ties_and_scan_expiry(
 
         def production_identity(raw, offer=offer):
             # Original identity values from deadline-trace-1795060825; clocks stay controlled.
-            m, capture = raw.message, raw.message.raw_capture
+            m, capture = raw.message.sdk_message, raw.message.raw_capture
             m.source_epoch = "a27af8563d13499fa332b41651a1bc0a"
             capture.raw_gid = "010fb8ff7d38fc2201000000000013030000000000000000"
             capture.bridge_gid = "010fb8ff43387b4d01000000000012030000000000000000"

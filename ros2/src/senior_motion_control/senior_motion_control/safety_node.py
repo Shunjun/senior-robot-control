@@ -9,6 +9,8 @@ It does not read wheel odometry or /ground_truth/odom, and it does not use a
 wheel transform to relabel a scan into the body frame.
 """
 
+from __future__ import annotations
+
 import json
 import math
 import os
@@ -17,10 +19,12 @@ import subprocess
 import time
 from collections import deque
 from contextlib import ExitStack
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from rclpy.clock import Clock as RosClock
 from rclpy.clock import ClockType
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from senior_contracts.json_types import JsonObject
@@ -32,6 +36,7 @@ from senior_interfaces.msg import (
 from senior_interfaces.msg import (
     DriveExecutionFeedback as DriveFeedbackMessage,
 )
+from senior_motion_estimation.reference_messages import InputReference, ReferenceBrief
 from senior_perception.freshness import SafetyFreshness
 from senior_perception.raw_safety_observation import RawSafetyObservation
 from senior_perception.vision.egress_receipt import (
@@ -45,16 +50,41 @@ from senior_perception.vision.runtime_evidence import DepthAdmission, DepthHeade
 from senior_sensor_ingress.ros_lifecycle import MotionExecutor, run
 
 from senior_motion_control.arbiter import FinalCommandFence
+from senior_motion_control.control_inputs import ControlSnapshot
+from senior_motion_control.final_command_frame import CommandFrame
 from senior_motion_control.native import native_executable
 from senior_motion_control.report_projection import StatusReport
 from senior_motion_control.source_fences import ProducerTopology, SourceEpochFence
+from vehicle_core.process_resources import LatestSnapshot
 from vehicle_core.ros_wiring import TOPICS, publisher
 from vehicle_core.sensor_policy import default_policy
 from vehicle_core.values import Velocity
 
+if TYPE_CHECKING:
+    from senior_perception.scan_gap_compensation import ScanGapCompensator
 
-class SafetyGate(Node):
-    def __init__(self, *, parameter_overrides=None, input_channel=None) -> None:
+    from senior_motion_control.control_inputs import ControlInputs
+
+
+class Closeable(Protocol):
+    def close(self) -> None: ...
+
+
+ResourceT = TypeVar("ResourceT", bound=Closeable)
+
+
+class SafetyGate(Node):  # type: ignore[misc]  # Humble SDK Node has no static type metadata.
+    _input_process: ControlInputs | None
+    _guard_socket: socket.socket | None
+    _guard_process: subprocess.Popen[bytes] | None
+    _scan_compensator: ScanGapCompensator | None
+
+    def __init__(
+        self,
+        *,
+        parameter_overrides: list[Parameter] | None = None,
+        input_channel: LatestSnapshot[ControlSnapshot] | None = None,
+    ) -> None:
         self._resources = ExitStack()
         try:
             self._initialize(parameter_overrides=parameter_overrides, input_channel=input_channel)
@@ -62,11 +92,16 @@ class SafetyGate(Node):
             self._resources.close()
             raise
 
-    def _own(self, resource):
+    def _own(self, resource: ResourceT) -> ResourceT:
         self._resources.callback(resource.close)
         return resource
 
-    def _initialize(self, *, parameter_overrides, input_channel):
+    def _initialize(
+        self,
+        *,
+        parameter_overrides: list[Parameter] | None,
+        input_channel: LatestSnapshot[ControlSnapshot] | None,
+    ) -> None:
         super().__init__(
             publisher("safety_input" if input_channel is not None else "safety_gate").name,
             namespace=publisher(
@@ -142,7 +177,7 @@ class SafetyGate(Node):
         if self._depth_policy not in {"required", "laser_only"}:
             raise ValueError("depth policy must be required or laser_only")
         self._depth_admission = DepthAdmission(max_age_ms=hard_age_ms) if scan_age else None
-        self._depth_messages = {}
+        self._depth_messages: dict[tuple[str, int], BoundedDepthEvidence] = {}
         self._scan_egress = (
             EgressAdmission(max_age_ms=hard_age_ms, hard_limit_ms=5000)
             if scan_age and scan_age <= 5.0
@@ -256,7 +291,7 @@ class SafetyGate(Node):
                 clock=RosClock(clock_type=ClockType.STEADY_TIME),
             )
 
-    def _publish_inputs(self):
+    def _publish_inputs(self) -> None:
         sensors = self._input_sensors
         now = time.monotonic()
         ros_ns = self.get_clock().now().nanoseconds
@@ -264,7 +299,8 @@ class SafetyGate(Node):
         sensors.poses = list(self._input_bridge.core.poses)
         try:
             sensors.ingest_poses(sensors.poses)
-            reference = sensors.estimate(ros, now, now_ros_ns=ros_ns)
+            estimated = sensors.estimate(ros, now, now_ros_ns=ros_ns)
+            reference: InputReference | None = estimated
         except ValueError:
             # Optional motion estimation cannot suppress the independent scan snapshot.
             reference = None
@@ -272,7 +308,10 @@ class SafetyGate(Node):
         ready = self._scan_topology_ready()
         if self._scans:
             # Odometry may arrive after scan admission; retry only this current raw identity.
-            self._scans[-1] = self._scan_compensator.update(
+            compensator = self._scan_compensator
+            if compensator is None:
+                raise RuntimeError("reception role has no scan compensator")
+            self._scans[-1] = compensator.update(
                 self._scans[-1], self._input_bridge.core.poses, now=now
             )
         # The decision owner reads current values, not estimator/pose histories.
@@ -280,16 +319,21 @@ class SafetyGate(Node):
         state = sensors.decision_snapshot()
         if reference is not None:
             # Only the reporting average/mode is consumed; tracking stays with its owner.
-            reference = ({key: reference[0][key] for key in ("average", "mode")}, None, None)
-        self._input_channel.put(
-            (state, tuple(self._scans)[-1:], ready, self._scan_generation, reference)
-        )
+            reference = (
+                ReferenceBrief(average=reference[0]["average"], mode=reference[0]["mode"]),
+                None,
+                None,
+            )
+        channel = self._input_channel
+        if channel is None:
+            raise RuntimeError("input publication requires the reception role")
+        channel.put((state, tuple(self._scans)[-1:], ready, self._scan_generation, reference))
 
     def _clock_ok(self, now: float) -> bool:
         # Control clock anomalies are separate from the ROS/TF timestamp label.
         return math.isfinite(now)
 
-    def _on_command(self, msg, gid: bytes) -> None:
+    def _on_command(self, msg: CommandFrame, gid: bytes) -> None:
         now = time.monotonic()
         velocity = Velocity(float(msg.vx), float(msg.wz))
         if (
@@ -334,7 +378,10 @@ class SafetyGate(Node):
             receipt.connection_epoch = epoch
             receipt.sequence, receipt.status = msg.generation, "retired"
             receipt.reason = self._motion_core.boot
-            self._drive_feedback_publisher.publish(receipt)
+            feedback_publisher = self._drive_feedback_publisher
+            if feedback_publisher is None:
+                raise AttributeError("control feedback publisher is absent")
+            feedback_publisher.publish(receipt)
         return
 
     def _command_topology_ready(self) -> bool:
@@ -370,7 +417,7 @@ class SafetyGate(Node):
         except (OSError, LookupError):
             self.get_logger().error("final command guard unavailable; motion disabled")
 
-    def _on_task_terminal(self, msg) -> None:
+    def _on_task_terminal(self, msg: CommandFrame) -> None:
         if msg.robot_id != str(self.get_parameter("robot_id").value):
             return
         collected = msg.close_reason == "task_settled"
@@ -385,7 +432,10 @@ class SafetyGate(Node):
         receipt.connection_epoch, receipt.sequence = msg.source_epoch, msg.generation
         receipt.status = "task_collected" if collected else "task_retired"
         receipt.reason = self._motion_core.boot
-        self._drive_feedback_publisher.publish(receipt)
+        feedback_publisher = self._drive_feedback_publisher
+        if feedback_publisher is None:
+            raise AttributeError("control feedback publisher is absent")
+        feedback_publisher.publish(receipt)
 
     def _poll_command_guard(self) -> None:
         channel = self._guard_socket
@@ -533,9 +583,10 @@ class SafetyGate(Node):
                     self._learning_frames.offer(raw)
                 except (ValueError, TypeError, OverflowError):
                     pass  # Optional learning may skip a malformed recording.
-            self._scans.append(
-                self._scan_compensator.update(raw, self._input_bridge.core.poses, now=steady)
-            )
+            compensator = self._scan_compensator
+            if compensator is None:
+                raise AttributeError("reception scan compensator is absent")
+            self._scans.append(compensator.update(raw, self._input_bridge.core.poses, now=steady))
         except (ValueError, OverflowError):
             self._clear_scan()
 
@@ -708,13 +759,16 @@ class SafetyGate(Node):
     def _emit_motion_core(
         self, velocity: Velocity, reason: str, deadline: float = 0.0, *, computed_steady: float
     ) -> float:
-        self._output_transport.mark("send_begin")
-        self._output_transport.publish(velocity, deadline, computed_steady=computed_steady)
+        transport = self._output_transport
+        if transport is None:
+            raise AttributeError("control output transport is absent")
+        transport.mark("send_begin")
+        transport.publish(velocity, deadline, computed_steady=computed_steady)
         submitted = time.monotonic()
-        self._output_transport.mark("send_end_report_begin")
+        transport.mark("send_end_report_begin")
         self._report(reason)
-        self._output_transport.mark("report_end")
-        self._output_transport.flush_send_trace(
+        transport.mark("report_end")
+        transport.flush_send_trace(
             boot=self._motion_core.boot,
             core_sequence=self._motion_core.sequence,
             reason=reason,
@@ -731,9 +785,12 @@ class SafetyGate(Node):
         if steady - self._last_status < 0.5:
             return
         self._last_status = steady
+        transport = self._output_transport
+        if transport is None:
+            raise AttributeError("control reporting transport is absent")
         values: JsonObject = {
             "buffered_scans": str(len(self._scans)),
-            "motion_trace": json.dumps(self._output_transport.trace_status()),
+            "motion_trace": json.dumps(transport.trace_status()),
             **{f"count.{key}": str(value) for key, value in self._status_counts.items()},
             # Temporary stage timings describe the last completed control callback.
             **{f"timing.{key}": str(value) for key, value in self._control_timing.items()},
@@ -743,6 +800,9 @@ class SafetyGate(Node):
     def _on_timer(self) -> None:
         started = False
         timing = {}
+        transport = self._output_transport
+        if transport is None:
+            raise AttributeError("control timer transport is absent")
         try:
             entered = time.monotonic()
             if not self._cadence.due(entered):
@@ -752,9 +812,12 @@ class SafetyGate(Node):
             if self._last_control_tick is not None:
                 timing["tick_gap_ms"] = (entered - self._last_control_tick) * 1000
             self._last_control_tick = entered
-            self._output_transport.mark("callback_input_begin")
-            self._input_process.update(self, self._motion_core.sensors)
-            self._output_transport.mark("input_end_guard_begin")
+            transport.mark("callback_input_begin")
+            inputs = self._input_process
+            if inputs is None:
+                raise AttributeError("control reception process is absent")
+            inputs.update(self, self._motion_core.sensors)
+            transport.mark("input_end_guard_begin")
             updated = time.monotonic()
             timing["input_update_ms"] = (updated - entered) * 1000
             self._poll_command_guard()
@@ -762,7 +825,7 @@ class SafetyGate(Node):
                 self._motion_core.revoke("command_topology_unqualified")
             guarded = time.monotonic()
             timing["command_guard_ms"] = (guarded - updated) * 1000
-            self._output_transport.mark("guard_end")
+            transport.mark("guard_end")
             # Sample control time after command ingress has been drained.
             self._motion_core.tick()
             timing["tick_ms"] = (time.monotonic() - guarded) * 1000
@@ -773,18 +836,18 @@ class SafetyGate(Node):
             if started:
                 self._control_timing = timing
                 self._cadence.finished(time.monotonic())
-                if self._output_transport.trace_active():
-                    self._output_transport.trace_record(
+                if transport.trace_active():
+                    transport.trace_record(
                         "callback_end",
                         boot=self._motion_core.boot,
                         core_sequence=self._motion_core.sequence,
-                        clock=self._output_transport.trace_clock(),
+                        clock=transport.trace_clock(),
                         timing=timing,
-                        marks=tuple(self._output_transport._trace_marks),
+                        marks=tuple(transport._trace_marks),
                     )
-                self._output_transport._trace_marks.clear()
+                transport._trace_marks.clear()
 
-    def _stop_guard(self):
+    def _stop_guard(self) -> None:
         if self._guard_socket is not None:
             self._guard_socket.close()
             self._guard_socket = None
@@ -796,7 +859,7 @@ class SafetyGate(Node):
                 self._guard_process.kill()
                 self._guard_process.wait(timeout=1.0)
 
-    def destroy_node(self):
+    def destroy_node(self) -> None:
         try:
             if self._input_channel is None:
                 self._motion_core.revoke("shutdown")

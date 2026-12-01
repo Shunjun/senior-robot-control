@@ -4,11 +4,11 @@ import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from senior_motion_control.contracts import MotionEvent, MotionTarget
 from senior_motion_control.contracts import MotionEventKind as K
-from senior_motion_control.final_command_frame import PAYLOAD_FIELDS
+from senior_motion_control.final_command_frame import CommandFrame, FramePayload, command_payload
 from senior_motion_control.manual_target import ManualLinearTarget
 from senior_motion_control.state_machine import MotionStateMachine
 from vehicle_core.motion_state import MotionMode
@@ -26,7 +26,7 @@ class ArbitrationPorts:
     closed: Callable[[], bool]
     recovery_pending: Callable[[], bool]
     finish_recovery: Callable[[], None]
-    trace_target: Callable[..., None]
+    trace_target: Callable[[str, CommandFrame, float], None]
     interrupt_learning: Callable[[str, float], None]
     learning_started: Callable[[], bool]
     stop_output: Callable[[], None]
@@ -35,16 +35,27 @@ class ArbitrationPorts:
 class CommandArbitration:
     """Owns targets, state machine, generations and terminal retirement proofs."""
 
-    def __init__(self, ports: ArbitrationPorts):
+    event_sequence: int
+    output_generation: int
+    machine: MotionStateMachine
+    target: MotionTarget
+    _input_boot: str
+    _input_floor: int
+    _task_identity: tuple[str, int] | None
+    _barrier_key: tuple[str, int, int] | None
+    _barrier_payload: FramePayload | None
+    _barrier_complete: bool
+
+    def __init__(self, ports: ArbitrationPorts) -> None:
         self.ports = ports
 
-    def _event(self, kind, now, source="", revision=0):
+    def _event(self, kind: K, now: float, source: str = "", revision: int = 0) -> None:
         self.event_sequence += 1
         self.machine.reduce(
             MotionEvent(kind, source, revision, self.event_sequence), now_steady=now
         )
 
-    def command(self, msg: Any) -> bool:
+    def command(self, msg: CommandFrame) -> bool:
         """Called only AFTER the existing authenticated FinalCommand generation fence."""
         now = time.monotonic()
         self.ports.trace_target("target_received", msg, now)
@@ -120,7 +131,7 @@ class CommandArbitration:
             if msg.sequence != 0 or msg.steady_deadline != 0 or msg.vx != 0 or msg.wz != 0:
                 return False
             key = (msg.owner_boot_id, int(msg.generation), int(msg.sequence))
-            payload = tuple(getattr(msg, name) for name in PAYLOAD_FIELDS)
+            payload = command_payload(msg)
             if key == self._barrier_key:
                 if payload != self._barrier_payload:
                     return False
@@ -162,7 +173,11 @@ class CommandArbitration:
             self.revoke("state_rejected_target")
             return False
         self.target = MotionTarget(
-            velocity, msg.source_kind, source_id, float(msg.steady_deadline), manual_linear
+            velocity,
+            "manual" if expected is MotionMode.MANUAL else "navigation",
+            source_id,
+            float(msg.steady_deadline),
+            manual_linear,
         )
         self.ports.trace_target("target_installed", msg, now)
         if msg.source_kind == "navigation":
@@ -175,12 +190,12 @@ class CommandArbitration:
                 and proof[0] < msg.source_epoch
                 and key not in self._terminal_released
             ]
-            for key in obsolete:
-                self._task_retirements.pop(key)
-                self._terminal_released.discard(key)
+            for retired_key in obsolete:
+                self._task_retirements.pop(retired_key)
+                self._terminal_released.discard(retired_key)
         return True
 
-    def _apply_close(self, msg, reason, now):
+    def _apply_close(self, msg: CommandFrame, reason: str, now: float) -> bool:
         if reason == "task_done" and (
             msg.source_kind != "navigation"
             or self.machine.state.task_id not in {None, msg.source_id}
@@ -226,10 +241,10 @@ class CommandArbitration:
         return True
 
     @staticmethod
-    def _task_retirement_key(msg: Any) -> tuple[str, str, int, str]:
+    def _task_retirement_key(msg: CommandFrame) -> tuple[str, str, int, str]:
         return (msg.owner_boot_id, msg.source_id, int(msg.generation), msg.request_id)
 
-    def _remember_task_retirement(self, msg: Any) -> None:
+    def _remember_task_retirement(self, msg: CommandFrame) -> None:
         if (
             msg.source_kind != "navigation"
             or not msg.request_id
@@ -252,11 +267,11 @@ class CommandArbitration:
             epoch = self._task_identity[1]
         self._task_retirements[key] = (epoch, float(msg.received_steady), int(msg.connection_epoch))
 
-    def retirement_epoch(self, msg: Any) -> int | None:
+    def retirement_epoch(self, msg: CommandFrame) -> int | None:
         proof = self._task_retirements.get(self._task_retirement_key(msg))
         return proof[0] if proof is not None else None
 
-    def collect_terminal(self, msg: Any) -> bool:
+    def collect_terminal(self, msg: CommandFrame) -> bool:
         """Durable settlement only reclaims metadata; it never releases identity.
 
         Old barriers cannot recreate forgotten proofs: command generation is
@@ -299,7 +314,7 @@ class CommandArbitration:
             self._terminal_released.discard(key)
         return True
 
-    def release_terminal(self, msg: Any) -> bool:
+    def release_terminal(self, msg: CommandFrame) -> bool:
         """Consume only a proven identity event; never revoke a newer motion owner."""
         if (
             self.ports.closed()
@@ -395,12 +410,13 @@ class CommandArbitration:
         )
         return True
 
-    def initialize(self):
+    def initialize(self) -> None:
         self.machine = MotionStateMachine()
         self.target = MotionTarget(Velocity(0, 0), "idle", self.ports.boot, None)
-        self._task_identity: tuple[str, int] | None = None
+        self._task_identity = None
         self._task_retirements: dict[tuple[str, str, int, str], tuple[int, float, int]] = {}
         self._terminal_released: set[tuple[str, str, int, str]] = set()
         self._input_boot, self._input_floor = "", -1
-        self._barrier_key = self._barrier_payload = None
+        self._barrier_key = None
+        self._barrier_payload = None
         self._barrier_complete = False

@@ -1,17 +1,44 @@
 """Physical frame identity and independently cached raw/avoidance views."""
 
-from senior_perception.vision.raw_capture import capture_from_message
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, TypeAlias
+
+from senior_perception.learning_record import LearningGeometry
+from senior_perception.raw_safety_observation import PredictedReturn, RawSafetyObservation
+from senior_perception.self_filter import FilteredObservation
+from senior_perception.vision.raw_capture import RawCaptureHeader, capture_from_message
+
+if TYPE_CHECKING:
+    from senior_motion_control.motion_core_output import MotionCoreOutput
+
+ScanIdentity: TypeAlias = tuple[
+    RawCaptureHeader,
+    tuple[str, int, str],
+    tuple[float, float, float, float],
+    tuple[str, str],
+    tuple[float, float, float, float],
+    tuple[float, float, float, float],
+    tuple[float, float, int],
+    tuple[float, ...],
+]
+FilterIdentity: TypeAlias = tuple[
+    bool, LearningGeometry | None, tuple[int, str, LearningGeometry] | None
+]
+ScanCacheEntry: TypeAlias = tuple[
+    tuple[PredictedReturn, ...], FilteredObservation, FilterIdentity, FilteredObservation
+]
 
 
 class SensorAccess:
     """Owns sensor access state; context supplies runtime ports."""
 
-    def __init__(self, context):
+    def __init__(self, context: MotionCoreOutput) -> None:
         self.context = context
-        self._scan_result_key = None
-        self._scan_results = [None, None]
+        self._scan_result_key: ScanIdentity | None = None
+        self._scan_results: list[ScanCacheEntry | None] = [None, None]
 
-    def _scan_key(self, raw):
+    def _scan_key(self, raw: RawSafetyObservation) -> ScanIdentity | None:
         """Value identity survives snapshot unpickling; missing metadata only skips reuse."""
         try:
             m = raw.message
