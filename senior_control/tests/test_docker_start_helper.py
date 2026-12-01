@@ -95,6 +95,11 @@ try:
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(root / 'reap.sock'))
             listener.listen(1)
+            if name == 'camera':
+                deadline = time.monotonic() + 5
+                while not (root / 'lease-ready').exists():
+                    assert time.monotonic() < deadline, 'camera phase: waiting for lease-ready'
+                    time.sleep(0.01)
             child = subprocess.Popen(
                 [sys.executable, '-c', 'import sys; sys.stdin.buffer.read(1)'],
                 stdin=subprocess.PIPE,
@@ -135,7 +140,26 @@ async def main():
     client = IpcClient(root / 'service.sock')
     try:
         if target == 'camera':
+            print('camera phase: initial acquire', file=sys.stderr, flush=True)
             assert (await client.request('camera.acquire', token='short-child'))['ok']
+            print('camera phase: initial renew', file=sys.stderr, flush=True)
+            assert (await client.request('camera.renew', token='short-child'))['ok'], (
+                'camera phase: initial renew'
+            )
+            # No IPC is in flight when the owner may create the barrier child.
+            (root / 'lease-ready.pending').write_text('ready')
+            (root / 'lease-ready.pending').replace(root / 'lease-ready')
+            deadline = asyncio.get_running_loop().time() + 10
+            while not (root / 'resume-renew').exists():
+                assert asyncio.get_running_loop().time() < deadline, (
+                    'camera phase: waiting for resume-renew'
+                )
+                await asyncio.sleep(0.01)
+            print('camera phase: resume renew', file=sys.stderr, flush=True)
+            assert (await client.request('camera.renew', token='short-child'))['ok'], 'resume renew'
+            (root / 'renew-resumed.pending').write_text('renewed')
+            (root / 'renew-resumed.pending').replace(root / 'renew-resumed')
+            print('camera phase: periodic renew', file=sys.stderr, flush=True)
         while True:
             await asyncio.sleep(0.5)
             if target == 'camera':
@@ -213,6 +237,18 @@ asyncio.run(main())
             await asyncio.sleep(0.01)
         else:
             pytest.fail("observer did not register the reaped helper and subsequent descendant")
+        if boundary == "camera":
+            # Resume only after both real ledger registrations; keep the original
+            # lease and IPC deadlines, including the first post-barrier renew.
+            (service_root / "resume-renew.pending").write_text("resume")
+            (service_root / "resume-renew.pending").replace(service_root / "resume-renew")
+            deadline = asyncio.get_running_loop().time() + 5
+            while not (service_root / "renew-resumed").exists():
+                assert not task.done(), "camera phase: service exited before renew-resumed"
+                assert asyncio.get_running_loop().time() < deadline, (
+                    "camera phase: waiting for real post-barrier renew ACK"
+                )
+                await asyncio.sleep(0.01)
         # Cross the existing retry backoff as well as multiple discovery cycles.
         await asyncio.sleep(2.2)
         names = ["agent", "motion", "adapter"] + (["camera"] if boundary == "camera" else [])
