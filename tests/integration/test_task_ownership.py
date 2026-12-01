@@ -23,6 +23,89 @@ from vehicle_manager.tasks.runtime import TaskRuntime
 from vehicle_core.values import Pose2D
 
 
+async def test_task5_real_owner_plan_mismatch_preserves_navigation_failure():
+    from senior_navigation.navigation_adapter import NavigationAdapter, RouteService
+    from senior_robot.agent_adapter import AdapterCore
+    from vehicle_manager.agent.local_clients import LocalClient
+
+    from vehicle_core.navigation_messages import NavigationFailure, NavigationStartRequest
+    from vehicle_core.route_plan import RoutePlan
+
+    class Goals:
+        async def start(self, goal):
+            return "goal"
+
+        async def result(self, identity):
+            await asyncio.Future()
+
+        async def cancel(self, identity):
+            raise AssertionError("no downstream cancel is needed to reject a changed replay")
+
+    routes = RouteService(NavigationAdapter(Goals()), qualified=lambda *_: True)
+    core = AdapterCore(
+        robot_id="robot",
+        submit=lambda *_: None,
+        disconnect=lambda _: None,
+        request_exit=lambda: None,
+        routes=routes,
+    )
+
+    class Direct:
+        async def exchange(self, request):
+            return await core.handle(request.model_dump(mode="json"))
+
+        async def notify(self, request):
+            await core.handle(request.model_dump(mode="json"))
+
+        async def close(self):
+            pass
+
+    client = LocalClient(Direct())
+    original = RoutePlan(
+        execution_id="run",
+        map_id="map",
+        reference_revision=1,
+        task_epoch=3,
+        effect_id="effect",
+        action_ids=["a"],
+        map_generation="generation",
+        poses=[[0.0, 0.0, 0.0]],
+    )
+    changed = RoutePlan(
+        execution_id="run",
+        map_id="map",
+        reference_revision=1,
+        task_epoch=3,
+        effect_id="effect",
+        action_ids=["a"],
+        map_generation="generation",
+        poses=[[1.0, 0.0, 0.0]],
+    )
+    first = await client.navigation_start(
+        NavigationStartRequest(v=1, execution_id="run", plan=original, effect_sequence=1)
+    )
+    assert first.ok
+    reply = await client.navigation_start(
+        NavigationStartRequest(v=1, execution_id="run", plan=changed, effect_sequence=1)
+    )
+    assert isinstance(reply, NavigationFailure)
+    assert reply.model_dump(mode="json") == {
+        "v": 1,
+        "ok": False,
+        "execution_id": "run",
+        "task_epoch": 3,
+        "effect_id": "effect",
+        "lifecycle_version": 2,
+        "accepted": False,
+        "map_generation": "generation",
+    }
+    assert routes._current is not None and routes._current.plan == original
+    task = routes._current.task
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 class Navigation:
     def __init__(self) -> None:
         self.effects: list[Effect] = []
@@ -211,7 +294,10 @@ async def test_existing_ipc_receiver_records_actions_and_task_epoch(
 ) -> None:
     from senior_motion_control.arbiter import Arbiter
     from vehicle_manager.agent.local_adapters import IpcNavigation
+    from vehicle_manager.agent.local_clients import LocalClient
 
+    from vehicle_core.control_messages import ManualIntentRequest
+    from vehicle_core.ipc_models import IpcRequest
     from vehicle_core.values import MapRef, OperationResult, OperationStatus, Pose2D
 
     monkeypatch.syspath_prepend(str(Path("ros2/src/senior_robot").resolve()))
@@ -265,14 +351,19 @@ async def test_existing_ipc_receiver_records_actions_and_task_epoch(
         routes=routes,
     )
 
-    class Client:
-        async def request(self, kind: str, **fields: Any) -> dict[str, Any]:
-            reply: dict[str, Any] = await core.handle({"type": kind, **fields})
-            return reply
+    class Transport:
+        async def exchange(self, request: IpcRequest) -> object:
+            return await core.handle(request.model_dump(mode="python"))
+
+        async def notify(self, request: ManualIntentRequest) -> None:
+            raise AssertionError("navigation uses request replies")
+
+        async def close(self) -> None:
+            pass
 
     async with Database(tmp_path / "task.db") as database:
         durable, _ = await setup_store(database)
-        ipc = IpcNavigation(Client(), tasks=durable.tasks)
+        ipc = IpcNavigation(LocalClient(Transport()), tasks=durable.tasks)
         runtime, executor = build_task_runtime(database, durable.tasks, ipc, boot_id="ipc-test")
         executor.context = ExecutionContext(
             True,
@@ -427,7 +518,7 @@ async def test_dispatcher_acceptance_and_query_share_task_transaction(tmp_path: 
             isinstance(accepted, TaskOperationResult)
             and accepted.status is OperationStatus.ACCEPTED
         )
-        assert accepted.task_state["phase"] == "running"
+        assert accepted.task_state.phase == "running"
         entry = await journal.get("normal-goal")
         assert entry is not None and entry.fingerprint
         assert len(nav.effects) == 1
@@ -688,7 +779,7 @@ async def test_authenticated_task_commands_normal_lifecycle_and_receipt(
         command = request(stop_action, state.version, "explicit-stop")
         await agent._answer(cast(Link, link), command)
         receipt = link.responses[-1].payload.data
-        assert receipt == {
+        assert receipt.model_dump(mode="json") == {
             "request_id": "explicit-stop",
             "task_id": identity,
             "accepted": True,
@@ -709,7 +800,7 @@ async def test_authenticated_task_commands_normal_lifecycle_and_receipt(
         state = await service.store.load(identity)
         assert state.phase == "paused"
         view = await actions.execution_view(identity)
-        assert view == {
+        assert view.model_dump(mode="json") == {
             "task_id": identity,
             "version": state.version,
             "phase": "paused",
@@ -720,17 +811,17 @@ async def test_authenticated_task_commands_normal_lifecycle_and_receipt(
         }
         await agent._answer(cast(Link, link), request("resume", state.version, "explicit-resume"))
         assert link.responses[-1].payload.data is not None
-        assert link.responses[-1].payload.data["accepted"] is True
+        assert link.responses[-1].payload.data.accepted is True
         assert nav.effects[-1].kind == "plan"
         assert nav.effects[-1].pose_ref == '{"x":3.0,"y":4.0,"yaw":0.0}'
 
         state = await service.store.load(identity)
         await agent._answer(cast(Link, link), request("cancel", state.version, "explicit-cancel"))
         assert link.responses[-1].payload.data is not None
-        assert link.responses[-1].payload.data["accepted"] is True
+        assert link.responses[-1].payload.data.accepted is True
         await runtime.tick(NOW + timedelta(seconds=61), 1.5, live)
         assert (await service.store.load(identity)).phase == "canceled"
-        assert (await actions.execution_view(identity))["allowed_actions"] == []
+        assert (await actions.execution_view(identity)).allowed_actions == []
 
 
 @pytest.mark.parametrize(

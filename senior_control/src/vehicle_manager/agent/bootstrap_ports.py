@@ -1,28 +1,45 @@
 """Explicit production assembly inputs, without importing legacy or ROS implementations."""
 
+from __future__ import annotations
+
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
-from vehicle_manager.agent.connection import Link, MotionPort
-from vehicle_manager.agent.dispatcher import HomePort, LifecycleNavigationOperations, MapPort
-from vehicle_manager.agent.journal import AgentJournal
-from vehicle_manager.agent.logs_wire import AgentLogConnection
-from vehicle_manager.agent.main import Agent
-from vehicle_manager.agent.request_ports import Requester
-from vehicle_manager.agent.settings_wire import SettingsRuntime
-from vehicle_manager.agent.snapshot_state import SnapshotState
-from vehicle_manager.agent.state_ports import StatePort
+from senior_contracts.json_types import JsonObject
+
+from vehicle_core.errors import DomainError
+from vehicle_manager.agent.local_adapters import (
+    IpcHomePort,
+    IpcMapPort,
+    IpcNavigation,
+    IpcState,
+    TaskAwareMotion,
+)
+from vehicle_manager.agent.local_clients import LocalClient, MapReader
+from vehicle_manager.agent.mapping_catalog import MappingRequests, ProductionMappingRequests
+from vehicle_manager.agent.production_bindings import (
+    AgentJournal,
+    AgentLogConnection,
+    SettingsRuntime,
+    VehicleLogService,
+    WebSocketConnector,
+)
+from vehicle_manager.agent.request_bindings import LifecycleNavigationOperations, StoreTaskPort
+from vehicle_manager.agent.runtime_bindings import Agent
+from vehicle_manager.agent.snapshot_bindings import SnapshotState
 from vehicle_manager.agent.workspace import WorkspaceReader
-from vehicle_manager.settings.service import SettingsService
-from vehicle_manager.storage.database import Database
-from vehicle_manager.tasks.executor import TaskExecutor
+from vehicle_manager.media.stream import VideoSession
+from vehicle_manager.storage.bindings import Database
+from vehicle_manager.storage.domain_bindings import TaskStore, WaypointStore
+from vehicle_manager.tasks.execution_bindings import TaskExecutor
+from vehicle_manager.tasks.lifecycle_store import Admission
 from vehicle_manager.tasks.navigation_port import TaskNavigation
 from vehicle_manager.tasks.runtime import TaskRuntime
-from vehicle_manager.tasks.store import TaskStore
-from vehicle_manager.vehicle_logs.service import VehicleLogService
-from vehicle_manager.waypoints.store import WaypointStore
+
+if TYPE_CHECKING:
+    from senior_mapping.workspace import WorkspaceGrid
 
 
 class AgentConfiguration(Protocol):
@@ -42,49 +59,89 @@ class AgentConfiguration(Protocol):
     def workspace_map_sha256(self) -> str | None: ...
 
 
-class LocalClient(Protocol):
-    async def request(self, kind: str, **fields: Any) -> dict[str, Any]: ...
-    async def close(self) -> None: ...
+class IpcFactory(Protocol):
+    def __call__(
+        self,
+        path: Path,
+        *,
+        timeout_ms: float = 1000.0,
+        robot_id: str | None = None,
+        ros_domain: int | None = None,
+        owner_record: str | None = None,
+    ) -> LocalClient: ...
 
 
-class ManagedMotion(MotionPort, Protocol):
-    settings: SettingsService | None
+class WorkspaceFactory(Protocol):
+    def __call__(
+        self,
+        robot_id: str,
+        tasks: TaskStore,
+        waypoints: WaypointStore,
+        maps: MapReader,
+        *,
+        exported_grid: WorkspaceGrid | None = None,
+    ) -> WorkspaceReader: ...
 
-    def bind_tasks(self, tasks: Any) -> None: ...
+
+class TaskRuntimeFactory(Protocol):
+    def __call__(
+        self,
+        database: Database,
+        tasks: TaskStore,
+        navigation: TaskNavigation,
+        *,
+        boot_id: str,
+        connected: Callable[[], bool] | None = None,
+        admission: Admission | None = None,
+    ) -> tuple[TaskRuntime, TaskExecutor]: ...
+
+
+class MappingFactory(Protocol):
+    def __call__(
+        self,
+        database: Database,
+        reads: LocalClient,
+        writes: LocalClient,
+        *,
+        robot_id: str,
+        root: Path | None = None,
+        waypoints: WaypointStore | None = None,
+        checkpoint_delay_s: float = 10.0,
+    ) -> Awaitable[MappingRequests | ProductionMappingRequests | None]: ...
 
 
 @dataclass(frozen=True)
 class MediaBinding:
-    session: Callable[[], object | None]
+    session: Callable[[], VideoSession | None]
     close: Callable[[], Awaitable[None]]
 
 
 @dataclass(frozen=True)
 class AgentBootstrapPorts:
     configure_diagnostics: Callable[[], object]
-    database: Callable[[Path], Database]
-    tasks: Callable[..., TaskStore]
-    waypoints: Callable[..., WaypointStore[Any, Any, Any]]
-    journal: Callable[..., AgentJournal[Any, Any]]
-    ipc: Callable[..., LocalClient]
-    motion: Callable[..., ManagedMotion]
-    state: Callable[..., StatePort]
-    workspace: Callable[..., WorkspaceReader]
-    home: Callable[..., HomePort]
-    maps: Callable[..., MapPort[Any]]
-    navigation: Callable[..., TaskNavigation]
-    build_task_runtime: Callable[..., tuple[TaskRuntime, TaskExecutor]]
-    settings_runtime: Callable[..., SettingsRuntime]
-    log_service: Callable[..., VehicleLogService]
-    log_connection: Callable[..., AgentLogConnection]
-    navigation_actions: Callable[..., LifecycleNavigationOperations[Any]]
-    snapshot_state: Callable[..., SnapshotState]
-    connector: Callable[..., Callable[[], Awaitable[Link]]]
-    store_task_port: Callable[..., Any]
-    agent: Callable[..., Agent[Any]]
-    load_exported_grid: Callable[..., Any]
+    database: type[Database]
+    tasks: type[TaskStore]
+    waypoints: type[WaypointStore]
+    journal: type[AgentJournal]
+    ipc: IpcFactory
+    motion: type[TaskAwareMotion]
+    state: type[IpcState]
+    workspace: WorkspaceFactory
+    home: type[IpcHomePort]
+    maps: type[IpcMapPort]
+    navigation: type[IpcNavigation]
+    build_task_runtime: TaskRuntimeFactory
+    settings_runtime: type[SettingsRuntime]
+    log_service: type[VehicleLogService]
+    log_connection: type[AgentLogConnection]
+    navigation_actions: type[LifecycleNavigationOperations]
+    snapshot_state: type[SnapshotState]
+    connector: type[WebSocketConnector]
+    store_task_port: type[StoreTaskPort]
+    agent: type[Agent]
+    load_exported_grid: Callable[[Path, str, str], WorkspaceGrid]
     media: Callable[[], MediaBinding]
-    observe: Callable[[int, Callable[[dict[str, Any]], None]], Awaitable[None]]
+    observe: Callable[[int, Callable[[JsonObject], None]], Awaitable[None]]
     read_fd: str
-    error: type[Exception]
-    mapping_requests: Callable[..., Awaitable[Requester | None]] | None = None
+    error: type[DomainError]
+    mapping_requests: MappingFactory | None = None

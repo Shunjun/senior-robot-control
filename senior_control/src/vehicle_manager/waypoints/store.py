@@ -16,6 +16,7 @@ from vehicle_manager.tasks.ports import MapReference, PoseReading
 from vehicle_manager.waypoints.codec import _flag, _stored, _text
 from vehicle_manager.waypoints.ports import (
     BindingReading,
+    MapT,
     PoseT,
     StoredT,
     WaypointStorePorts,
@@ -52,13 +53,13 @@ WAYPOINT_STATEMENTS: tuple[str, ...] = (
 )
 
 
-class WaypointStore(Generic[WaypointT, StoredT, PoseT]):
+class WaypointStore(Generic[WaypointT, StoredT, PoseT, MapT]):
     def __init__(
         self,
         database: Database,
         *,
         robot_id: str,
-        ports: WaypointStorePorts[WaypointT, StoredT, PoseT],
+        ports: WaypointStorePorts[WaypointT, StoredT, PoseT, MapT],
     ) -> None:
         if not robot_id.strip():
             raise ValueError("robot id is required")
@@ -201,7 +202,7 @@ class WaypointStore(Generic[WaypointT, StoredT, PoseT]):
         *,
         waypoint_id: str | None,
         pose: PoseT,
-        map_ref: MapReference,
+        map_ref: MapT,
         anchor_id: str,
         anchor_pose: PoseT,
         source_robot_id: str,
@@ -231,7 +232,7 @@ class WaypointStore(Generic[WaypointT, StoredT, PoseT]):
         *,
         waypoint_id: str,
         pose: PoseT,
-        map_ref: MapReference,
+        map_ref: MapT,
         anchor_id: str,
         anchor_pose: PoseT,
         source_robot_id: str,
@@ -285,7 +286,7 @@ class WaypointStore(Generic[WaypointT, StoredT, PoseT]):
         waypoint_id: str | None,
         kind: str,
         pose: PoseT,
-        map_ref: MapReference,
+        map_ref: MapT,
         anchor_id: str,
         anchor_pose: PoseT,
         source_robot_id: str,

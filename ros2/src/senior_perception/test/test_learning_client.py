@@ -175,7 +175,7 @@ def test_raw_sender_reopens_when_attempt_changes(tmp_path, monkeypatch):
                 deadline_steady=time.monotonic() + 5,
                 admitted=True,
             )
-            identity = run.rpc(request).data["attempt_id"]
+            identity = run.rpc(request).data.attempt_id
         until(monitor, lambda: sender._attempt == identity and sender._recording)
         offer(3)
         until(monitor, lambda: run.service.accepted_frames == 1)
@@ -225,7 +225,7 @@ def test_live_motion_client_can_observe_next_attempt_after_its_catalog_is_durabl
                 deadline_steady=time.monotonic() + 5,
                 admitted=True,
             )
-            identity = run.rpc(request).data["attempt_id"]
+            identity = run.rpc(request).data.attempt_id
 
         until(client, lambda: client.record.attempt_id == identity)
         assert client.read_only and client._session is None and not client.ready
@@ -293,7 +293,7 @@ def test_raw_sender_stops_after_completion_and_reopens_only_for_new_attempt(tmp_
                     admitted=True,
                 )
             )
-            identity = reply.data["attempt_id"]
+            identity = reply.data.attempt_id
         until(monitor, lambda: sender._attempt == identity and sender._recording)
     finally:
         sender.close()

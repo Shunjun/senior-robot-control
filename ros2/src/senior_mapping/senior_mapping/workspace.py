@@ -3,18 +3,34 @@
 import hashlib
 import json
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Literal, TypeAlias, overload
+
+from pydantic import TypeAdapter, ValidationError
+from senior_contracts.json_types import JsonValue
+from senior_contracts.mapping import MapRefPayload
+from senior_contracts.workspace import MapOrigin
 
 from senior_mapping.evidence import (
     FIXED_PIXELS,
+    FreeTile,
     OccupancySnapshot,
+    StableSupport,
     fixed_pose,
     fixed_real,
     fixed_uint,
 )
-from senior_mapping.references import GridExtent
+from senior_mapping.references import AnchorPose, GridExtent, LegacyBase
+from vehicle_core.ipc_models import IpcFailure
+from vehicle_core.map_messages import (
+    ActiveMapRequest,
+    ManifestRequest,
+    TileRequest,
+    VersionedActiveMapReply,
+    VersionedManifestReply,
+    VersionedTileReply,
+)
 from vehicle_core.values import MapRef, Pose2D
 
 # //Compatible: all map consumers share the same original limit values.
@@ -103,42 +119,69 @@ class WorkspaceMap:
     def __init__(self, active_grid: Callable[[], WorkspaceGrid | None]) -> None:
         self._active_grid = active_grid
 
-    def read(self, kind: str, fields: Mapping[str, Any]) -> dict[str, Any]:
+    def active(self, request: ActiveMapRequest) -> VersionedActiveMapReply | IpcFailure:
+        return self._active()
+
+    def _active(self) -> VersionedActiveMapReply | IpcFailure:
         grid = self._active_grid()
         if grid is None:
-            return {"ok": False, "error": "unavailable"}
-        if kind == "map.active":
-            return {"ok": True, "map_ref": asdict(grid.map_ref), "grid_id": grid.grid_id}
+            return IpcFailure(v=1, error="unavailable")
+        return VersionedActiveMapReply(
+            v=1,
+            map_ref=MapRefPayload(
+                map_id=grid.map_ref.map_id, reference_revision=grid.map_ref.reference_revision
+            ),
+            grid_id=grid.grid_id,
+        )
+
+    def manifest(self, request: ManifestRequest) -> VersionedManifestReply | IpcFailure:
+        return self._manifest(request)
+
+    def _manifest(self, request: ManifestRequest) -> VersionedManifestReply | IpcFailure:
+        grid = self._active_grid()
+        if grid is None:
+            return IpcFailure(v=1, error="unavailable")
         if (
-            fields.get("map_id") != grid.map_ref.map_id
-            or type(fields.get("reference_revision")) is not int
-            or fields["reference_revision"] != grid.map_ref.reference_revision
+            request.map_id != grid.map_ref.map_id
+            or request.reference_revision != grid.map_ref.reference_revision
         ):
-            return {"ok": False, "error": "conflict"}
-        identity = {"ok": True, "map_ref": asdict(grid.map_ref), "grid_id": grid.grid_id}
-        if kind == "map.manifest":
-            return {
-                **identity,
-                "width": grid.width,
-                "height": grid.height,
-                "resolution": grid.resolution,
-                "origin": asdict(grid.origin),
-                "tile_size": TILE_SIZE,
-                **({"display_only": True} if grid.display_only else {}),
-                **({"waypoint_writes": True} if grid.waypoint_writes else {}),
-            }
-        if kind != "map.tile":
-            return {"ok": False, "error": "validation"}
-        if fields.get("grid_id") != grid.grid_id:
-            return {"ok": False, "error": "conflict"}
-        tx, ty = fields.get("tile_x"), fields.get("tile_y")
+            return IpcFailure(v=1, error="conflict")
+        return VersionedManifestReply(
+            v=1,
+            map_ref=MapRefPayload(
+                map_id=grid.map_ref.map_id, reference_revision=grid.map_ref.reference_revision
+            ),
+            grid_id=grid.grid_id,
+            width=grid.width,
+            height=grid.height,
+            resolution=grid.resolution,
+            origin=MapOrigin(x=grid.origin.x, y=grid.origin.y, yaw=grid.origin.yaw),
+            tile_size=32,
+            display_only=grid.display_only,
+            waypoint_writes=grid.waypoint_writes,
+        )
+
+    def tile(self, request: TileRequest) -> VersionedTileReply | IpcFailure:
+        return self._tile(request)
+
+    def _tile(self, request: TileRequest) -> VersionedTileReply | IpcFailure:
+        grid = self._active_grid()
+        if grid is None:
+            return IpcFailure(v=1, error="unavailable")
+        if (
+            request.map_id != grid.map_ref.map_id
+            or request.reference_revision != grid.map_ref.reference_revision
+            or request.grid_id != grid.grid_id
+        ):
+            return IpcFailure(v=1, error="conflict")
+        tx, ty = request.tile_x, request.tile_y
         if (
             type(tx) is not int
             or type(ty) is not int
             or not 0 <= tx < (grid.width + TILE_SIZE - 1) // TILE_SIZE
             or not 0 <= ty < (grid.height + TILE_SIZE - 1) // TILE_SIZE
         ):
-            return {"ok": False, "error": "validation"}
+            return IpcFailure(v=1, error="validation")
         x, y = tx * TILE_SIZE, ty * TILE_SIZE
         width, height = min(TILE_SIZE, grid.width - x), min(TILE_SIZE, grid.height - y)
         cells = [
@@ -146,20 +189,67 @@ class WorkspaceMap:
             for row in range(y, y + height)
             for cell in grid.cells[row * grid.width + x : row * grid.width + x + width]
         ]
-        return {
-            **identity,
-            "tile_x": tx,
-            "tile_y": ty,
-            "width": width,
-            "height": height,
-            "cells": cells,
-        }
+        return VersionedTileReply(
+            v=1,
+            map_ref=MapRefPayload(
+                map_id=grid.map_ref.map_id, reference_revision=grid.map_ref.reference_revision
+            ),
+            grid_id=grid.grid_id,
+            tile_x=tx,
+            tile_y=ty,
+            width=width,
+            height=height,
+            cells=cells,
+        )
+
+    def read(self, kind: str, fields: Mapping[str, JsonValue]) -> dict[str, object]:
+        # //Compatible: old direct JSON readers keep their unversioned business result.
+        # Production uses active/manifest/tile and always gets an explicit versioned DTO.
+        grid = self._active_grid()
+        if grid is None:
+            return IpcFailure(v=1, error="unavailable").model_dump(exclude={"v"})
+        if kind == "map.active":
+            return self._active().model_dump(mode="json", exclude={"v"})
+        if (
+            fields.get("map_id") != grid.map_ref.map_id
+            or type(fields.get("reference_revision")) is not int
+            or fields.get("reference_revision") != grid.map_ref.reference_revision
+        ):
+            return IpcFailure(v=1, error="conflict").model_dump(exclude={"v"})
+        if kind not in {"map.manifest", "map.tile"}:
+            return IpcFailure(v=1, error="validation").model_dump(exclude={"v"})
+        if kind == "map.tile" and fields.get("grid_id") != grid.grid_id:
+            return IpcFailure(v=1, error="conflict").model_dump(exclude={"v"})
+        model = ManifestRequest if kind == "map.manifest" else TileRequest
+        raw = {key: value for key, value in fields.items() if key in model.model_fields}
+        try:
+            request = TypeAdapter(ManifestRequest | TileRequest).validate_python(
+                {**raw, "v": 1, "type": kind}
+            )
+        except ValidationError:
+            return IpcFailure(v=1, error="validation").model_dump(exclude={"v"})
+        reply = (
+            self._manifest(request) if isinstance(request, ManifestRequest) else self._tile(request)
+        )
+        return reply.model_dump(mode="json", exclude={"v"})
 
 
 # C3 projection and incremental cache. The authoritative members remain in store.
 
 
-def fixed_grid_id(map_ref, width, height, resolution, origin, cells) -> str:
+Cell: TypeAlias = tuple[int, int]
+Point: TypeAlias = tuple[float, float]
+Extent: TypeAlias = tuple[int, int, int, int]
+TileKey: TypeAlias = tuple[str, float, int, int]
+RasterKey: TypeAlias = (
+    tuple[Literal["s"], str] | tuple[Literal["f"], TileKey] | tuple[Literal["l"], int]
+)
+LocalBit: TypeAlias = Cell | int
+
+
+def fixed_grid_id(
+    map_ref: MapRef, width: int, height: int, resolution: float, origin: Pose2D, cells: bytes
+) -> str:
     geometry = dict(
         map_ref=asdict(map_ref),
         width=width,
@@ -198,25 +288,25 @@ def validate_absolute_grid(grid: WorkspaceGrid) -> None:
         raise ValueError("invalid absolute OFU grid")
 
 
-def _transform(point, pose):
+def _transform(point: Point, pose: Pose2D) -> Point:
     x, y = point
     c, s = math.cos(pose.yaw), math.sin(pose.yaw)
     return pose.x + c * x - s * y, pose.y + s * x + c * y
 
 
-def _inverse(point, pose):
+def _inverse(point: Point, pose: Pose2D) -> Point:
     x, y = point[0] - pose.x, point[1] - pose.y
     c, s = math.cos(pose.yaw), math.sin(pose.yaw)
     return c * x + s * y, -s * x + c * y
 
 
-def _quad(cell, r, pose):
+def _quad(cell: Cell, r: float, pose: Pose2D) -> tuple[Point, ...]:
     x, y = cell[0] * r, cell[1] * r
     return tuple(_transform(p, pose) for p in ((x, y), (x + r, y), (x + r, y + r), (x, y + r)))
 
 
-def _clip(poly, axis, edge, lower):
-    result = []
+def _clip(poly: Sequence[Point], axis: int, edge: float, lower: bool) -> list[Point]:
+    result: list[Point] = []
     if not poly:
         return result
     previous = poly[-1]
@@ -225,14 +315,19 @@ def _clip(poly, axis, edge, lower):
         inside = current[axis] >= edge if lower else current[axis] <= edge
         if inside != before:
             f = (edge - previous[axis]) / (current[axis] - previous[axis])
-            result.append(tuple(previous[i] + f * (current[i] - previous[i]) for i in range(2)))
+            result.append(
+                (
+                    previous[0] + f * (current[0] - previous[0]),
+                    previous[1] + f * (current[1] - previous[1]),
+                )
+            )
         if inside:
             result.append(current)
         previous, before = current, inside
     return result
 
 
-def _area_in(poly, x, y, r):
+def _area_in(poly: Sequence[Point], x: float, y: float, r: float) -> float:
     for axis, edge, lower in ((0, x, True), (0, x + r, False), (1, y, True), (1, y + r, False)):
         poly = _clip(poly, axis, edge, lower)
     if not poly:
@@ -244,20 +339,20 @@ def _area_in(poly, x, y, r):
 
 @dataclass(frozen=True)
 class _Projection:
-    occupied: frozenset = frozenset()
-    free: frozenset = frozenset()
+    occupied: frozenset[Cell] = frozenset()
+    free: frozenset[Cell] = frozenset()
     # Broad-phase overlap retains partially covered free bits as well as rendered F.
-    free_bits: tuple = ()
+    free_bits: tuple[tuple[Cell, LocalBit], ...] = ()
 
 
 @dataclass
 class RasterPatch:
-    records: dict
-    reverse: dict
-    bit_reverse: dict
+    records: dict[RasterKey, _Projection | None]
+    reverse: dict[Cell, set[RasterKey]]
+    bit_reverse: dict[Cell, set[tuple[RasterKey, LocalBit]]]
     grid: WorkspaceGrid
-    extent: tuple
-    dirty_tiles: frozenset
+    extent: Extent
+    dirty_tiles: frozenset[Cell]
 
 
 class FixedRaster:
@@ -268,22 +363,33 @@ class FixedRaster:
     Evidence-only updates return the identical dense grid object.
     """
 
-    def __init__(self, map_ref, resolution, origin, width, height, display_only, waypoint_writes):
+    def __init__(
+        self,
+        map_ref: MapRef,
+        resolution: float,
+        origin: Pose2D,
+        width: int,
+        height: int,
+        display_only: bool,
+        waypoint_writes: bool,
+    ) -> None:
         self.map_ref, self.r = map_ref, resolution
         self.origin = origin  # persistent lattice origin; extent may grow negative
         self.extent = (0, 0, width, height)
         self.display_only, self.waypoint_writes = display_only, waypoint_writes
-        self.records, self.reverse, self.bit_reverse = {}, {}, {}
-        self._grid = None
-        self.legacy = None
-        self.legacy_bound = {}
-        self.last_dirty_tiles = frozenset()
+        self.records: dict[RasterKey, _Projection] = {}
+        self.reverse: dict[Cell, set[RasterKey]] = {}
+        self.bit_reverse: dict[Cell, set[tuple[RasterKey, LocalBit]]] = {}
+        self._grid: WorkspaceGrid | None = None
+        self.legacy: LegacyBase | None = None
+        self.legacy_bound: dict[int, tuple[str, tuple[float, ...]]] = {}
+        self.last_dirty_tiles: frozenset[Cell] = frozenset()
 
-    def _cell(self, point):
+    def _cell(self, point: Point) -> Cell:
         # Quantize in a translation-invariant lattice. Subtracting an expanded
         # dense origin before division changed boundary endpoints by one ulp,
         # making a saved cut render differently after natural extent growth.
-        def axis(value, origin):
+        def axis(value: float, origin: float) -> int:
             scaled_origin = origin / self.r
             integral = round(scaled_origin)
             fraction = scaled_origin - integral
@@ -291,7 +397,7 @@ class FixedRaster:
 
         return axis(point[0], self.origin.x), axis(point[1], self.origin.y)
 
-    def _candidates(self, quad):
+    def _candidates(self, quad: Sequence[Point]) -> Iterator[tuple[Cell, float]]:
         lo = self._cell((min(p[0] for p in quad), min(p[1] for p in quad)))
         hi = self._cell((max(p[0] for p in quad), max(p[1] for p in quad)))
         if (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) > FIXED_PIXELS:
@@ -304,8 +410,8 @@ class FixedRaster:
                 if area > self.r * self.r * 1e-12:
                     yield (x, y), area
 
-    def support_projection(self, support, pose):
-        cells = set()
+    def support_projection(self, support: StableSupport, pose: Pose2D) -> _Projection:
+        cells: set[Cell] = set()
         for cell in support.local_cells:
             cells.update(c for c, area in self._candidates(_quad(cell, support.resolution_m, pose)))
         cells.update(self._cell(_transform(p, pose)) for p in support.local_endpoints)
@@ -313,8 +419,9 @@ class FixedRaster:
             raise ValueError("fixed_capacity: occupied projection")
         return _Projection(occupied=frozenset(cells))
 
-    def free_projection(self, tile, pose):
-        areas, bits = {}, []
+    def free_projection(self, tile: FreeTile, pose: Pose2D) -> _Projection:
+        areas: dict[Cell, float] = {}
+        bits: list[tuple[Cell, LocalBit]] = []
         for local in tile.cells():
             for cell, area in self._candidates(_quad(local, tile.resolution_m, pose)):
                 areas[cell] = areas.get(cell, 0.0) + area
@@ -341,34 +448,90 @@ class FixedRaster:
                 free.add(cell)
         return _Projection(free=frozenset(free), free_bits=tuple(bits))
 
-    def occupied_cells(self, updates):
+    def occupied_cells(self, updates: Mapping[RasterKey, _Projection | None]) -> set[Cell]:
         return (
-            set().union(*(p.occupied for p in updates.values() if p is not None))
+            set[Cell]().union(*(p.occupied for p in updates.values() if p is not None))
             if updates
             else set()
         )
 
-    def overlapping_free(self, occupied, updates, *, kind="f"):
-        found = {}
+    @overload
+    def overlapping_free(
+        self,
+        occupied: Iterable[Cell],
+        updates: Mapping[RasterKey, _Projection | None],
+        *,
+        kind: Literal["f"] = "f",
+    ) -> dict[TileKey, set[Cell]]: ...
+
+    @overload
+    def overlapping_free(
+        self,
+        occupied: Iterable[Cell],
+        updates: Mapping[RasterKey, _Projection | None],
+        *,
+        kind: Literal["l"],
+    ) -> dict[int, set[int]]: ...
+
+    def overlapping_free(
+        self,
+        occupied: Iterable[Cell],
+        updates: Mapping[RasterKey, _Projection | None],
+        *,
+        kind: Literal["f", "l"] = "f",
+    ) -> dict[TileKey, set[Cell]] | dict[int, set[int]]:
+        tiles: dict[TileKey, set[Cell]] = {}
+        legacy: dict[int, set[int]] = {}
         changed = set(updates)
         for cell in occupied:
             for key, local in self.bit_reverse.get(cell, ()):
                 if key[0] == kind and key not in changed:
-                    found.setdefault(key[1], set()).add(local)
+                    if key[0] == "f":
+                        if isinstance(local, int):
+                            raise ValueError("free tile has a legacy bit index")
+                        tiles.setdefault(key[1], set()).add(local)
+                    elif key[0] == "l":
+                        if not isinstance(local, int):
+                            raise ValueError("legacy projection has a free tile coordinate")
+                        legacy.setdefault(key[1], set()).add(local)
         for key, projection in updates.items():
             if key[0] == kind and projection is not None:
                 for cell, local in projection.free_bits:
                     if cell in occupied:
-                        found.setdefault(key[1], set()).add(local)
-        return found
+                        if key[0] == "f":
+                            if isinstance(local, int):
+                                raise ValueError("free tile has a legacy bit index")
+                            tiles.setdefault(key[1], set()).add(local)
+                        elif key[0] == "l":
+                            if not isinstance(local, int):
+                                raise ValueError("legacy projection has a free tile coordinate")
+                            legacy.setdefault(key[1], set()).add(local)
+        return tiles if kind == "f" else legacy
 
-    def install(self, anchors, supports, tiles, legacy):
-        poses = {a.anchor_id: a.pose for a in anchors if a.available}
-        updates = {
+    def install(
+        self,
+        anchors: Iterable[AnchorPose],
+        supports: Iterable[StableSupport],
+        tiles: Iterable[FreeTile],
+        legacy: LegacyBase | None,
+    ) -> None:
+        poses: dict[str, Pose2D] = {}
+        for anchor in anchors:
+            if anchor.available:
+                pose = anchor.pose
+                if pose is None:
+                    raise ValueError("available anchor has no pose")
+                poses[anchor.anchor_id] = pose
+        updates: dict[RasterKey, _Projection | None] = {
             ("s", s.support_id): self.support_projection(s, poses[s.anchor_id]) for s in supports
         }
         updates.update(
-            {("f", t.tile_key): self.free_projection(t, poses[t.anchor_id]) for t in tiles}
+            {
+                ("f", (t.anchor_id, t.resolution_m, t.tile_x, t.tile_y)): self.free_projection(
+                    t, poses[t.anchor_id]
+                )
+                for t in tiles
+            }
         )
         self.legacy = legacy
         if legacy is not None:
@@ -378,10 +541,12 @@ class FixedRaster:
             updates.update(self.legacy_projections(legacy, poses, self.legacy_bound))
         self.publish(self.prepare(updates))
 
-    def legacy_projections(self, base, poses, indices):
-        result = {}
+    def legacy_projections(
+        self, base: LegacyBase, poses: Mapping[str, Pose2D], indices: Iterable[int]
+    ) -> dict[RasterKey, _Projection | None]:
+        result: dict[RasterKey, _Projection | None] = {}
         for index in indices:
-            key = ("l", index)
+            key: RasterKey = ("l", index)
             if not base.live_mask[index // 8] & (1 << (index % 8)):
                 result[key] = None
                 continue
@@ -398,10 +563,14 @@ class FixedRaster:
             )
         return result
 
-    def legacy_coverage(self, index, base, poses=None):
+    def legacy_coverage(
+        self, index: int, base: LegacyBase, poses: Mapping[str, Pose2D] | None = None
+    ) -> Iterator[tuple[Cell, float]]:
         """Positive-area target overlap for either bound or frozen base geometry."""
         if index in self.legacy_bound:
             anchor, quad = self.legacy_bound[index]
+            if poses is None:
+                raise TypeError("bound legacy geometry requires anchor poses")
             poly = tuple(_transform((quad[i], quad[i + 1]), poses[anchor]) for i in range(0, 8, 2))
         else:
             poly = _quad(
@@ -409,7 +578,7 @@ class FixedRaster:
             )
         return self._candidates(poly)
 
-    def legacy_indices(self, cell, legacy):
+    def legacy_indices(self, cell: Cell, legacy: LegacyBase) -> list[int]:
         # Frozen unbound base is axis aligned but need not share a lattice origin.
         x = self.origin.x + cell[0] * self.r
         y = self.origin.y + cell[1] * self.r
@@ -428,7 +597,7 @@ class FixedRaster:
                     result.append(iy * g.width + ix)
         return result
 
-    def _legacy_value(self, cell, legacy):
+    def _legacy_value(self, cell: Cell, legacy: LegacyBase | None) -> int:
         if legacy is None:
             return 255
         g = legacy.grid
@@ -449,13 +618,22 @@ class FixedRaster:
                 )
         return 0 if abs(area - self.r * self.r) <= self.r * self.r * 1e-12 else 255
 
-    def prepare(self, updates, *, extent=None, legacy=None, legacy_dirty=()):
+    def prepare(
+        self,
+        updates: dict[RasterKey, _Projection | None],
+        *,
+        extent: Extent | None = None,
+        legacy: LegacyBase | None = None,
+        legacy_dirty: Iterable[Cell] = (),
+    ) -> RasterPatch:
         extent = self.extent if extent is None else extent
         x0, y0, x1, y1 = extent
         w, h = x1 - x0, y1 - y0
         if not 0 < w <= 65536 or not 0 < h <= 65536 or w * h > FIXED_PIXELS:
             raise ValueError("coverage_limit: fixed extent")
-        reverse, bit_reverse, dirty = {}, {}, set(legacy_dirty)
+        reverse: dict[Cell, set[RasterKey]] = {}
+        bit_reverse: dict[Cell, set[tuple[RasterKey, LocalBit]]] = {}
+        dirty = set(legacy_dirty)
         for key, new in updates.items():
             old = self.records.get(key, _Projection())
             new_cells = frozenset() if new is None else new.occupied | new.free
@@ -498,7 +676,7 @@ class FixedRaster:
                         pixels[(y - y0) * w + x - x0] = self._legacy_value((x, y), base)
         else:
             pixels = None
-        changes = {}
+        changes: dict[int, int] = {}
         for cell in dirty:
             x, y = cell
             if not x0 <= x < x1 or not y0 <= y < y1:
@@ -513,12 +691,21 @@ class FixedRaster:
                     if cell in p.free and value != 100:
                         value = 0
             i = (y - y0) * w + x - x0
-            current = pixels[i] if pixels is not None else old_grid.cells[i]
+            if pixels is not None:
+                current = pixels[i]
+            else:
+                if old_grid is None:
+                    raise ValueError("fixed raster has no prior dense grid")
+                current = old_grid.cells[i]
             if value != current:
                 changes[i] = value
         if changes and pixels is None:
+            if old_grid is None:
+                raise ValueError("fixed raster has no prior dense grid")
             pixels = bytearray(old_grid.cells)
         if pixels is None:
+            if old_grid is None:
+                raise ValueError("fixed raster has no prior dense grid")
             grid = old_grid
         else:
             for i, v in changes.items():
@@ -546,20 +733,24 @@ class FixedRaster:
             frozenset((x // 32, y // 32) for x, y in dirty),
         )
 
-    def publish(self, patch):
+    def publish(self, patch: RasterPatch) -> None:
         for key, projection in patch.records.items():
             if projection is None:
                 self.records.pop(key, None)
             else:
                 self.records[key] = projection
-        for target, edits in ((self.reverse, patch.reverse), (self.bit_reverse, patch.bit_reverse)):
-            for key, value in edits.items():
-                if value:
-                    target[key] = value
-                else:
-                    target.pop(key, None)
+        for cell, keys in patch.reverse.items():
+            if keys:
+                self.reverse[cell] = keys
+            else:
+                self.reverse.pop(cell, None)
+        for cell, bits in patch.bit_reverse.items():
+            if bits:
+                self.bit_reverse[cell] = bits
+            else:
+                self.bit_reverse.pop(cell, None)
         self._grid, self.extent = patch.grid, patch.extent
         self.last_dirty_tiles = patch.dirty_tiles
 
-    def grid(self):
+    def grid(self) -> WorkspaceGrid | None:
         return self._grid

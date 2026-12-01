@@ -578,8 +578,8 @@ async def test_rename_keeps_accepted_execution_and_fingerprint(tmp_path: Path) -
         navigation = LifecycleNavigationOperations(executor, source, None, waypoints)
         projection = SnapshotState(source, store.tasks, waypoints, navigation=navigation)
         ui = (await projection.collect()).vehicle_ui
-        assert ui["task"]["task_id"] == "execution"
-        assert ui["task"]["definition_task_id"] == task.task_id
-        assert ui["task"]["name"] == "夜班巡检"
-        assert ui["task"]["version"] == before.version
-        assert "task.names.v1" in ui["capabilities"]
+        assert ui.task.task_id == "execution"
+        assert ui.task.definition_task_id == task.task_id
+        assert ui.task.name == "夜班巡检"
+        assert ui.task.version == before.version
+        assert "task.names.v1" in ui.capabilities

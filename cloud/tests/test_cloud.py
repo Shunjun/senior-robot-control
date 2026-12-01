@@ -373,6 +373,30 @@ async def test_two_sockets_old_epoch_dropped(cloud: Cloud) -> None:
     assert validate_envelope(command, robot_id).seq == 3
 
 
+async def test_current_agent_drops_response_with_stale_epoch(cloud: Cloud) -> None:
+    csrf = await cloud.login()
+    robot_id, token = await cloud.pair(csrf)
+    browser = await cloud.control(robot_id)
+    assert await browser.connect() is True
+    old = await cloud.agent(token)
+    assert await old.connect() is True
+    assert json.loads(await browser.receive())["connection_epoch"] == 1
+    current = await cloud.agent(token)
+    assert await current.connect() is True
+    assert json.loads(await browser.receive())["connection_epoch"] == 2
+
+    # The current authenticated socket must also reject a stale reply epoch.
+    await current.send(ok_frame(robot_id, seq=1, epoch=1))
+    await current.send(ok_frame(robot_id, seq=2, epoch=2))
+    relayed = await browser.receive()
+    assert relayed is not None
+    envelope = validate_envelope(relayed, robot_id)
+    assert isinstance(envelope, ResponseEnvelope)
+    assert envelope.connection_epoch == 2 and envelope.seq == 2
+    assert envelope.payload.ok is True
+    assert await browser.receive() is None
+
+
 async def test_wrong_robot_command_rejected(cloud: Cloud) -> None:
     csrf = await cloud.login()
     robot_a, token_a = await cloud.pair(csrf, "a")

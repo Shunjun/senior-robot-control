@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { RobotClient, type SocketLike } from './client';
 import { runtime } from './vehicleState.testUtils';
-import { parseControlConnection, parseInbound, parseVideoInbound, decodeModuleRecoverySnapshot, type ResponsePayload } from './protocol';
+import { parseControlConnection, parseInbound, parseVideoInbound, decodeModuleRecoverySnapshot } from './protocol';
 import { ManualController } from '../features/drive/ManualController';
 class Socket implements SocketLike {
   readyState = 0;
@@ -292,11 +292,15 @@ const taskState = {
   execution_id: 'execution-1', phase: 'running', epoch: 4,
   completed: ['action-1'], remaining: ['action-2']
 };
-it.each(['navigation.goal', 'navigation.return_home', 'operation.query'])(
+it.each(['navigation.goal', 'navigation.return_home', 'operation.query'] as const)(
   'accepts serialized %s lifecycle details without claiming completion', async type => {
     const { client, socket } = await connected();
     try {
-      const pending = client.request<ResponsePayload>(type, {});
+      const operation_id = 'lifecycle';
+      const body = { map_id: 'map', reference_revision: 1, grid_id: 'grid', x: 0, y: 0, yaw: 0 };
+      const pending = type === 'navigation.goal' ? client.request(type, { operation_id, body })
+        : type === 'navigation.return_home' ? client.request(type, { operation_id, body })
+        : client.request(type, { operation_id, body: {} });
       void pending.catch(() => {});
       const sent = socket.sent.at(-1)!;
       const raw = JSON.stringify({ ...sent, type: 'response', payload: {
@@ -317,7 +321,7 @@ it.each(['navigation.goal', 'navigation.return_home', 'operation.query'])(
 it('preserves legacy non-task operation query replies without data', async () => {
   const { client, socket } = await connected();
   try {
-    const pending = client.request<ResponsePayload>('operation.query', { operation_id: 'legacy' });
+    const pending = client.request('operation.query', { operation_id: 'legacy', body: {} });
     respond(socket, socket.sent.at(-1)!, undefined);
     expect((await pending).data).toBeUndefined();
   } finally {
@@ -354,7 +358,7 @@ it('sends every 100ms while a 400ms independent receipt is unresolved, with no i
     const preparing = controller.prepare();
     respond(socket, socket.sent.at(-1)!, { authority_id: 'a', state: 'prepared' });
     await preparing;
-    const receipt = client.request('operation.query', { operation_id: 'slow' });
+    const receipt = client.request('operation.query', { operation_id: 'slow', body: {} });
     void receipt.catch(() => {});
     const request = socket.sent.at(-1)!;
     controller.begin(0.1, 0, 'low');
@@ -478,12 +482,12 @@ it('exposes recovery independently of missing motion and fences old epochs', asy
 
 it('decodes canonical Python DTO output through the real control socket', async () => {
   const {execFileSync} = await import('node:child_process');
-  const canonical: unknown = JSON.parse(execFileSync('python3', ['-c', [
+  const canonical: unknown = JSON.parse(execFileSync(process.env.MESSAGE_CONTRACTS_PYTHON ?? 'python3', ['-c', [
     'import json',
-    'from senior_contracts.wire import ModuleRecoveryState,ModuleRecoverySnapshot,ModuleRestartReceipt,ModuleRestartResult',
+    'from senior_contracts.recovery import ModuleRecoveryState,ModuleRecoverySnapshot,ModuleRestartReceipt,ModuleRestartResult',
     's=ModuleRecoveryState(module_id="camera_capture",phase="exhausted",retries_used=3,owner_epoch=2,state_revision=7,failure_id="failure1",reason="camera missing",can_restart=True)',
     'receipt=ModuleRestartReceipt(restart_id="restart1",module_id="camera_capture",service_run_id="run1",state_revision=8)',
-    'result=ModuleRestartResult(receipt=receipt,status="recovered",state=ModuleRecoveryState.model_validate(dict(s.model_dump(),phase="healthy",state_revision=9,can_restart=False)))',
+    'result=ModuleRestartResult(receipt=receipt,status="recovered",state=ModuleRecoveryState(module_id="camera_capture",phase="healthy",retries_used=3,owner_epoch=2,state_revision=9,failure_id="failure1",reason="camera missing",can_restart=False))',
     'print(json.dumps({"snapshot":ModuleRecoverySnapshot(service_run_id="run1",modules=[s]).model_dump(),"receipt":receipt.model_dump(),"result":result.model_dump()}))',
   ].join('\n')], {cwd:'..', env:{...process.env,PYTHONPATH:'contracts/src'},encoding:'utf8'}));
   if (!canonical || typeof canonical !== 'object' || !('snapshot' in canonical) || !('receipt' in canonical) || !('result' in canonical)) throw new Error('canonical sample missing');

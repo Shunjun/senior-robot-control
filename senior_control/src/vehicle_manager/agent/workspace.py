@@ -1,19 +1,45 @@
 """Original management workspace reads and target checks; maps retain raster ownership."""
 
 import math
-from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, overload
 
+if TYPE_CHECKING:
+    from senior_mapping.workspace import WorkspaceGrid
 from pydantic import ValidationError
 from senior_contracts.errors import ErrorCode
+from senior_contracts.mapping import MapCatalogData
+from senior_contracts.navigation import WaypointCreateBody
+from senior_contracts.tasks import ExpressionSchedule, IntervalSchedule
 from senior_contracts.wire import (
     MapCatalogEnvelope,
-    MapCatalogReply,
     MapRefPayload,
-    WorkspaceEnvelope,
+    WorkspaceReadRequest,
+)
+from senior_contracts.workspace import (
+    MapManifestData,
+    MapManifestRequest,
+    MapTileData,
+    MapTileRequest,
+    TaskGetData,
+    TaskGetRequest,
+    WaypointData,
+    WaypointListData,
+    WaypointListRequest,
 )
 
-from vehicle_manager.agent.request_ports import Requester, WorkspacePorts
+from vehicle_core.ipc_models import IpcFailure
+from vehicle_core.map_messages import (
+    ActiveMapRequest,
+    CatalogRequest,
+    ManifestRequest,
+    TileRequest,
+    VersionedManifestReply,
+    VersionedTileReply,
+)
+from vehicle_core.values import MapRef, Pose2D
+from vehicle_manager.agent.local_clients import MapReader
+from vehicle_manager.agent.request_ports import WorkspacePorts
+from vehicle_manager.storage.domain_bindings import StoredWaypoint, Waypoint
 from vehicle_manager.tasks.models import TaskDefinition
 from vehicle_manager.tasks.ports import MapReference, PoseReading
 from vehicle_manager.tasks.store import TaskStore
@@ -27,11 +53,11 @@ class WorkspaceReader:
         self,
         robot_id: str,
         tasks: TaskStore,
-        waypoints: WaypointStore[Any, Any, Any],
-        maps: Requester,
+        waypoints: WaypointStore[Waypoint, StoredWaypoint, Pose2D, MapRef],
+        maps: MapReader,
         *,
         ports: WorkspacePorts,
-        exported_grid: Any | None = None,
+        exported_grid: "WorkspaceGrid | None" = None,
     ) -> None:
         self._ports = ports
         self._robot_id = robot_id
@@ -44,27 +70,22 @@ class WorkspaceReader:
 
     async def active_map(self) -> MapReference | None:
         try:
-            reply = self._ports.map_reply.model_validate(await self._maps.request("map.active"))
+            reply = await self._maps.active(ActiveMapRequest(v=1))
+            if isinstance(reply, IpcFailure):
+                raise self._ports.ipc_error("active map unavailable")
             return self._ports.map_reference(reply.map_ref.map_id, reply.map_ref.reference_revision)
         except (self._ports.ipc_error, OSError, ValidationError):
             return self._exported_grid.map_ref if self._exported_grid is not None else None
 
-    async def create_waypoint(self, body: Mapping[str, Any]) -> None:
-        try:
-            point = self._ports.waypoint_create.model_validate(body)
-            if not point.waypoint_id.strip():
-                raise ValueError("empty waypoint id")
-            pose = self._ports.pose(point.x, point.y, point.yaw)
-            ref = MapRefPayload(map_id=point.map_id, reference_revision=point.reference_revision)
-        except (ValidationError, ValueError) as exc:
-            raise self._ports.error(ErrorCode.VALIDATION, "invalid waypoint") from exc
-
+    async def create_waypoint(self, body: WaypointCreateBody) -> None:
+        pose = self._ports.pose(body.x, body.y, body.yaw)
+        ref = MapRefPayload(map_id=body.map_id, reference_revision=body.reference_revision)
         manifest = await self._manifest(ref)
         if not manifest.waypoint_writes:
             raise self._ports.error(ErrorCode.UNAVAILABLE, "this map cannot create waypoints")
-        await self._verify_target(ref, point.grid_id, pose, manifest)
+        await self._verify_target(ref, body.grid_id, pose, manifest)
         await self._waypoints.save_waypoint(
-            waypoint_id=point.waypoint_id,
+            waypoint_id=body.waypoint_id,
             pose=pose,
             map_ref=self._ports.map_reference(ref.map_id, ref.reference_revision),
             anchor_id="sim-world-origin",
@@ -93,7 +114,7 @@ class WorkspaceReader:
         ref: MapRefPayload,
         grid_id: str,
         pose: PoseReading,
-        manifest: Any,
+        manifest: VersionedManifestReply,
         *,
         allow_unknown: bool = False,
     ) -> None:
@@ -108,10 +129,7 @@ class WorkspaceReader:
         column, row = math.floor(gx), math.floor(gy)
         tx, ix = divmod(column, self._ports.tile_size)
         ty, iy = divmod(row, self._ports.tile_size)
-        tile = await self._map(
-            self._ports.tile, "map.tile", ref, grid_id=grid_id, tile_x=tx, tile_y=ty
-        )
-        assert isinstance(tile, self._ports.tile)
+        tile = await self._tile(ref, grid_id=grid_id, tile_x=tx, tile_y=ty)
         if (
             (tile.grid_id, tile.tile_x, tile.tile_y) != (grid_id, tx, ty)
             or len(tile.cells) != tile.width * tile.height
@@ -157,132 +175,211 @@ class WorkspaceReader:
         if (await self._manifest(ref)).grid_id != grid_id:
             raise self._ports.error(ErrorCode.CONFLICT, "map changed during task editing")
 
-    async def read(self, envelope: WorkspaceEnvelope | MapCatalogEnvelope) -> dict[str, Any]:
+    @overload
+    async def read(self, envelope: TaskGetRequest) -> TaskGetData: ...
+    @overload
+    async def read(self, envelope: WaypointListRequest) -> WaypointListData: ...
+    @overload
+    async def read(self, envelope: MapManifestRequest) -> MapManifestData: ...
+    @overload
+    async def read(self, envelope: MapTileRequest) -> MapTileData: ...
+    @overload
+    async def read(self, envelope: MapCatalogEnvelope) -> MapCatalogData: ...
+
+    async def read(
+        self, envelope: WorkspaceReadRequest | MapCatalogEnvelope
+    ) -> TaskGetData | WaypointListData | MapManifestData | MapTileData | MapCatalogData:
         if envelope.robot_id != self._robot_id:
             raise self._ports.error(ErrorCode.VALIDATION, "workspace belongs to another robot")
         if isinstance(envelope, MapCatalogEnvelope):
             try:
-                reply = MapCatalogReply.model_validate(await self._maps.request("map.catalog"))
+                reply = await self._maps.catalog(CatalogRequest(v=1))
             except (self._ports.ipc_error, OSError, ValidationError) as exc:
                 raise self._ports.error(ErrorCode.UNAVAILABLE, "map catalog unavailable") from exc
+            if isinstance(reply, IpcFailure):
+                raise self._ports.error(ErrorCode.UNAVAILABLE, "map catalog unavailable")
             if reply.robot_id != self._robot_id:
                 raise self._ports.error(ErrorCode.CONFLICT, "catalog belongs to another robot")
-            return reply.model_dump(exclude={"v", "ok"})
-        payload = envelope.payload
-        ref = payload.map_ref
-        base = {"robot_id": self._robot_id, "map_ref": ref.model_dump()}
-
+            return MapCatalogData(
+                robot_id=reply.robot_id,
+                entries=reply.entries,
+                selection=reply.selection,
+                runtime_available=reply.runtime_available,
+                phase=reply.phase,
+            )
+        ref = envelope.payload.map_ref
         if envelope.type == "map.tile":
-            tile = await self._map(
-                self._ports.tile,
-                envelope.type,
+            payload = envelope.payload
+            tile = await self._tile(
                 ref,
-                allow_export=True,
                 grid_id=payload.grid_id,
                 tile_x=payload.tile_x,
                 tile_y=payload.tile_y,
+                allow_export=True,
             )
-            assert isinstance(tile, self._ports.tile)
             if (tile.grid_id, tile.tile_x, tile.tile_y) != (
                 payload.grid_id,
                 payload.tile_x,
                 payload.tile_y,
             ) or len(tile.cells) != tile.width * tile.height:
                 raise self._ports.error(ErrorCode.CONFLICT, "map tile identity or size changed")
-            return {**base, **tile.model_dump(exclude={"v", "ok"})}
-
+            return MapTileData(
+                robot_id=self._robot_id,
+                map_ref=ref,
+                grid_id=tile.grid_id,
+                tile_x=tile.tile_x,
+                tile_y=tile.tile_y,
+                width=tile.width,
+                height=tile.height,
+                cells=tile.cells,
+            )
         if envelope.type == "map.manifest":
             manifest = await self._manifest(ref, allow_export=True)
-            return {**base, **manifest.model_dump(exclude={"v", "ok"}, exclude_defaults=True)}
+            return MapManifestData(
+                robot_id=self._robot_id,
+                map_ref=ref,
+                grid_id=manifest.grid_id,
+                width=manifest.width,
+                height=manifest.height,
+                resolution=manifest.resolution,
+                origin=manifest.origin,
+                tile_size=manifest.tile_size,
+                display_only=manifest.display_only,
+                waypoint_writes=manifest.waypoint_writes,
+                navigation_ready=manifest.navigation_ready,
+            )
         active = await self._manifest(ref)
-        data: dict[str, Any]
         if envelope.type == "task.get":
-            assert payload.task_id is not None
-            task = await self._tasks.get(payload.task_id)
+            task = await self._tasks.get(envelope.payload.task_id)
             if task is None or task.map_ref != self._ports.map_reference(
                 ref.map_id, ref.reference_revision
             ):
                 raise self._ports.error(
                     ErrorCode.CONFLICT, "task is missing or belongs to another map"
                 )
-            schedule = (
-                {"kind": "interval", "every_seconds": task.schedule.every_seconds}
-                if task.schedule.kind == "interval"
-                else {"kind": task.schedule.kind, "expression": task.schedule.expression}
+            if task.schedule.kind == "interval":
+                assert task.schedule.every_seconds is not None
+                schedule: IntervalSchedule | ExpressionSchedule = IntervalSchedule(
+                    kind="interval", every_seconds=task.schedule.every_seconds
+                )
+            else:
+                assert task.schedule.expression is not None
+                schedule = ExpressionSchedule(kind="cron", expression=task.schedule.expression)
+            result: TaskGetData | WaypointListData = TaskGetData(
+                robot_id=self._robot_id,
+                map_ref=ref,
+                grid_id=active.grid_id,
+                task_id=task.task_id,
+                name=task.name or task.task_id,
+                waypoint_ids=list(task.waypoint_ids),
+                schedule=schedule,
+                timezone=task.timezone,
+                enabled=task.enabled,
+                revision=task.revision,
+                created_at=task.created_at.isoformat(),
             )
-            data = {
-                "task_id": task.task_id,
-                "name": task.name,
-                "waypoint_ids": list(task.waypoint_ids),
-                "schedule": schedule,
-                "timezone": task.timezone,
-                "enabled": task.enabled,
-                "revision": task.revision,
-                "created_at": task.created_at.isoformat(),
-            }
         else:
             records = await self._waypoints.page(
                 self._ports.map_reference(ref.map_id, ref.reference_revision),
-                payload.cursor or "",
+                envelope.payload.cursor or "",
                 _PAGE_SIZE + 1,
             )
             points = [record.waypoint for record in records[:_PAGE_SIZE]]
-            data = {
-                "waypoints": [
-                    {
-                        "waypoint_id": point.id,
-                        "x": point.pose.x,
-                        "y": point.pose.y,
-                        "yaw": point.pose.yaw,
-                        "kind": point.kind,
-                        "status": point.status,
-                    }
+            result = WaypointListData(
+                robot_id=self._robot_id,
+                map_ref=ref,
+                grid_id=active.grid_id,
+                waypoints=[
+                    WaypointData(
+                        waypoint_id=point.id,
+                        x=point.pose.x,
+                        y=point.pose.y,
+                        yaw=point.pose.yaw,
+                        kind=point.kind,
+                        status=point.status,
+                    )
                     for point in points
                 ],
-                "next_cursor": points[-1].id if len(records) > _PAGE_SIZE else None,
-            }
+                next_cursor=points[-1].id if len(records) > _PAGE_SIZE else None,
+            )
         if active.grid_id != (await self._manifest(ref)).grid_id:
             raise self._ports.error(ErrorCode.CONFLICT, "map changed during workspace read")
-        return {**base, "grid_id": active.grid_id, **data}
+        return result
 
-    async def _manifest(self, ref: MapRefPayload, *, allow_export: bool = False) -> Any:
-        result = await self._map(
-            self._ports.manifest, "map.manifest", ref, allow_export=allow_export
-        )
-        assert isinstance(result, self._ports.manifest)
+    async def _manifest(
+        self, ref: MapRefPayload, *, allow_export: bool = False
+    ) -> VersionedManifestReply:
+        request = ManifestRequest(v=1, map_id=ref.map_id, reference_revision=ref.reference_revision)
+        try:
+            result = await self._maps.manifest(request)
+        except (self._ports.ipc_error, OSError) as exc:
+            if isinstance(exc, self._ports.ipc_error) and isinstance(
+                exc.__cause__, ValidationError
+            ):
+                raise self._ports.error(
+                    ErrorCode.UNAVAILABLE, "invalid map manifest reply"
+                ) from exc.__cause__
+            result = IpcFailure(v=1, error="unavailable")
+        if (
+            allow_export
+            and self._exported_grid is not None
+            and isinstance(result, IpcFailure)
+            and result.error in ("unknown_type", "unavailable")
+        ):
+            result = self._ports.exported_manifest(self._exported_grid, request)
+        if isinstance(result, IpcFailure):
+            self._map_failure(result)
+        assert isinstance(result, VersionedManifestReply)
+        if result.map_ref != ref:
+            raise self._ports.error(ErrorCode.CONFLICT, "map reference changed")
         if result.width * result.height > self._ports.max_grid_cells:
             raise self._ports.error(ErrorCode.UNAVAILABLE, "map raster is too large")
         if result.display_only and not allow_export:
             raise self._ports.error(ErrorCode.UNAVAILABLE, "exported maps are read-only")
         return result
 
-    async def _map(
+    async def _tile(
         self,
-        model: type[Any],
-        kind: str,
         ref: MapRefPayload,
         *,
+        grid_id: str,
+        tile_x: int,
+        tile_y: int,
         allow_export: bool = False,
-        **fields: Any,
-    ) -> Any:
-        request = {**ref.model_dump(), **fields}
+    ) -> VersionedTileReply:
+        request = TileRequest(
+            v=1,
+            map_id=ref.map_id,
+            reference_revision=ref.reference_revision,
+            grid_id=grid_id,
+            tile_x=tile_x,
+            tile_y=tile_y,
+        )
         try:
-            raw = await self._maps.request(kind, **request)
-        except (self._ports.ipc_error, OSError):
-            raw = {"ok": False, "error": "unavailable"}
+            result = await self._maps.tile(request)
+        except (self._ports.ipc_error, OSError) as exc:
+            if isinstance(exc, self._ports.ipc_error) and isinstance(
+                exc.__cause__, ValidationError
+            ):
+                raise self._ports.error(
+                    ErrorCode.UNAVAILABLE, "invalid map tile reply"
+                ) from exc.__cause__
+            result = IpcFailure(v=1, error="unavailable")
         if (
             allow_export
             and self._exported_grid is not None
-            and raw.get("ok") is False
-            and raw.get("error") in ("unknown_type", "unavailable")
+            and isinstance(result, IpcFailure)
+            and result.error in ("unknown_type", "unavailable")
         ):
-            raw = {"v": 1, **self._ports.exported_read(self._exported_grid, kind, request)}
-        if raw.get("ok") is False and raw.get("error") in ("conflict", "validation"):
-            raise self._ports.error(ErrorCode(raw["error"]), "map reference or tile changed")
-        try:
-            result = model.model_validate(raw)
-        except ValidationError as exc:
-            raise self._ports.error(ErrorCode.UNAVAILABLE, "qualified map is unavailable") from exc
+            result = self._ports.exported_tile(self._exported_grid, request)
+        if isinstance(result, IpcFailure):
+            self._map_failure(result)
+        assert isinstance(result, VersionedTileReply)
         if result.map_ref != ref:
             raise self._ports.error(ErrorCode.CONFLICT, "map reference changed")
         return result
+
+    def _map_failure(self, result: IpcFailure) -> None:
+        if result.error in ("conflict", "validation"):
+            raise self._ports.error(ErrorCode(result.error), "map reference or tile changed")
+        raise self._ports.error(ErrorCode.UNAVAILABLE, "qualified map is unavailable")

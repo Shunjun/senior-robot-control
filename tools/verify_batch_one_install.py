@@ -20,11 +20,20 @@ def verify_production_entry(*, compatible: bool = False) -> None:
     import time
     from unittest.mock import patch
 
+    from pydantic import TypeAdapter
     from vehicle_manager.agent import production
     from vehicle_manager.agent.__main__ import main
     from vehicle_manager.agent.config import AgentConfig
 
+    from vehicle_core.control_messages import (
+        DisableMotionRequest,
+        ExitRequest,
+        IdentityReply,
+        IdentityRequest,
+    )
     from vehicle_core.ipc import IpcClient, IpcServer
+    from vehicle_core.ipc_models import IpcSuccess
+    from vehicle_core.state_messages import StateReply, StateRequest
 
     assert production.run_agent.__module__ == "vehicle_manager.agent.production"
     assert callable(main)
@@ -121,12 +130,17 @@ def verify_production_entry(*, compatible: bool = False) -> None:
         link = Link()
         agents, clients, closed, requests = [], [], [], []
         database_exit = production.Database.__aexit__
+        requests_adapter = TypeAdapter(
+            IdentityRequest | StateRequest | DisableMotionRequest | ExitRequest
+        )
 
         async def peer(message):
-            kind = message["type"]
+            request = requests_adapter.validate_python(message)
+            kind = request.type
             requests.append(kind)
             if kind == "state.get":
-                return dict(
+                return StateReply(
+                    v=1,
                     ok=True,
                     sampled_at=time.monotonic(),
                     localized=False,
@@ -137,9 +151,9 @@ def verify_production_entry(*, compatible: bool = False) -> None:
                     execution_status="idle",
                 )
             assert kind in {"identity", "disable_motion", "exit"}, kind
-            return {"ok": True}
+            return IdentityReply(v=1) if kind == "identity" else IpcSuccess(v=1)
 
-        server = IpcServer(directory / "agent.sock", peer)
+        server = IpcServer(directory / "agent.sock", typed_handler=peer)
         await server.start()
 
         async def connect():
@@ -197,7 +211,9 @@ def verify_production_entry(*, compatible: bool = False) -> None:
                 assert agent._motion.tasks._database.write_lock is database.write_lock
                 assert agent.connected and "state.get" in requests
                 assert not runner.done() and not link.closed
-                assert link.snapshots[-1].vehicle_ui["observation"]["status"] != "ipc_unavailable"
+                ui = link.snapshots[-1].vehicle_ui
+                assert ui is not None and ui.observation is not None
+                assert ui.observation.status != "ipc_unavailable"
                 isolated()
             finally:
                 if agents:
@@ -434,6 +450,7 @@ def verify_workspace_domain(*, compatible: bool = False) -> None:
     from pydantic import ValidationError
     from senior_contracts.wire import MapRefPayload
     from vehicle_manager.agent import workspace_bindings
+    from vehicle_manager.agent.local_clients import LocalClient, LocalTransport
     from vehicle_manager.agent.workspace import WorkspaceReader as GenericWorkspace
     from vehicle_manager.storage import domain_bindings
     from vehicle_manager.storage.bindings import Database
@@ -448,13 +465,19 @@ def verify_workspace_domain(*, compatible: bool = False) -> None:
     from vehicle_core import workspace_limits
     from vehicle_core.errors import DomainError, ErrorCode
     from vehicle_core.ipc import IpcError
+    from vehicle_core.ipc_models import IpcFailure
     from vehicle_core.map_journal_schema import OPERATION_JOURNAL_STATEMENTS
+    from vehicle_core.map_messages import ManifestRequest
     from vehicle_core.values import MapRef, Pose2D
 
     for value, base, methods in (
         (domain_bindings.TaskStore, GenericTasks, ("prepare", "create", "get")),
         (domain_bindings.WaypointStore, GenericPoints, ("prepare", "save_waypoint", "save_home")),
-        (workspace_bindings.WorkspaceReader, GenericWorkspace, ("read", "_map", "active_map")),
+        (
+            workspace_bindings.WorkspaceReader,
+            GenericWorkspace,
+            ("read", "_manifest", "_tile", "active_map"),
+        ),
     ):
         assert "site-packages" in inspect.getfile(value), value
         assert value is not base and issubclass(value, base)
@@ -523,20 +546,27 @@ def verify_workspace_domain(*, compatible: bool = False) -> None:
                 "SELECT map_id FROM map_task_link WHERE task_id='task'"
             ) as cursor:
                 assert await cursor.fetchone() == ("yard",)
-            client = AsyncMock()
-            client.request.return_value = {"ok": False, "error": "unavailable"}
+            transport = AsyncMock(spec=LocalTransport)
+            client = LocalClient(transport)
+            transport.exchange.return_value = IpcFailure(v=1, error="unavailable")
             reader = workspace_bindings.WorkspaceReader("robot", tasks, points, client)
             assert reader._tasks is tasks and reader._waypoints is points and reader._maps is client
             assert await reader.active_map() is None
             exported = SimpleNamespace(display_only=True, map_ref=ref)
-            for grid, effect, text in (
-                (exported, None, "explicit read effect"),
-                (exported, False, "explicit read effect"),
-                (SimpleNamespace(display_only=False), None, "must be read-only"),
+            for grid, manifest_effect, tile_effect, text in (
+                (exported, None, None, "explicit read effect"),
+                (exported, workspace_bindings._missing_manifest, None, "explicit read effect"),
+                (SimpleNamespace(display_only=False), None, None, "must be read-only"),
             ):
                 try:
                     workspace_bindings.WorkspaceReader(
-                        "robot", tasks, points, client, exported_grid=grid, exported_read=effect
+                        "robot",
+                        tasks,
+                        points,
+                        client,
+                        exported_grid=grid,
+                        exported_manifest=manifest_effect,
+                        exported_tile=tile_effect,
                     )
                 except ValueError as exc:
                     assert text in str(exc)
@@ -604,12 +634,18 @@ def verify_workspace_domain(*, compatible: bool = False) -> None:
                 assert grid.display_only and not grid.waypoint_writes
                 effects = []
 
-                def read_export(value, kind, fields):
-                    effects.append(kind)
-                    return WorkspaceMap(lambda: value).read(kind, fields)
+                def read_export(value, request):
+                    effects.append(request.type)
+                    return WorkspaceMap(lambda: value).manifest(request)
 
                 reader = workspace_bindings.WorkspaceReader(
-                    "robot", tasks, points, client, exported_grid=grid, exported_read=read_export
+                    "robot",
+                    tasks,
+                    points,
+                    client,
+                    exported_grid=grid,
+                    exported_manifest=read_export,
+                    exported_tile=lambda value, request: WorkspaceMap(lambda: value).tile(request),
                 )
                 payload = MapRefPayload(
                     map_id=ref.map_id, reference_revision=ref.reference_revision
@@ -622,18 +658,19 @@ def verify_workspace_domain(*, compatible: bool = False) -> None:
                 )
                 assert effects == ["map.manifest"]
                 live = replace(grid, grid_id="live", display_only=False)
-                client.request.return_value = {
-                    "v": 1,
-                    **WorkspaceMap(lambda: live).read("map.manifest", payload.model_dump()),
-                }
+                transport.exchange.return_value = WorkspaceMap(lambda: live).manifest(
+                    ManifestRequest(
+                        v=1, map_id=ref.map_id, reference_revision=ref.reference_revision
+                    )
+                )
                 assert (await reader._manifest(payload, allow_export=True)).grid_id == "live"
                 assert effects == ["map.manifest"]
                 for response, code in (
-                    ({"ok": False, "error": "conflict"}, ErrorCode.CONFLICT),
-                    ({"ok": False, "error": "validation"}, ErrorCode.VALIDATION),
-                    ({"ok": True}, ErrorCode.UNAVAILABLE),
+                    ({"v": 1, "ok": False, "error": "conflict"}, ErrorCode.CONFLICT),
+                    ({"v": 1, "ok": False, "error": "validation"}, ErrorCode.VALIDATION),
+                    ({"v": 1, "ok": True}, ErrorCode.UNAVAILABLE),
                 ):
-                    client.request.return_value = response
+                    transport.exchange.return_value = response
                     try:
                         await reader._manifest(payload, allow_export=True)
                     except DomainError as exc:
@@ -643,7 +680,7 @@ def verify_workspace_domain(*, compatible: bool = False) -> None:
                     else:
                         raise AssertionError("map failure was hidden by the export")
                     assert effects == ["map.manifest"]
-                client.request.return_value = {"ok": False, "error": "unavailable"}
+                transport.exchange.return_value = IpcFailure(v=1, error="unavailable")
                 try:
                     await reader.verify_free_target(ref, digest, pose)
                 except DomainError as exc:
@@ -651,7 +688,7 @@ def verify_workspace_domain(*, compatible: bool = False) -> None:
                 else:
                     raise AssertionError("display export granted live target verification")
                 assert effects == ["map.manifest"]
-                client.request.side_effect = IpcError("local IPC unavailable")
+                transport.exchange.side_effect = IpcError("local IPC unavailable")
                 assert (await reader._manifest(payload, allow_export=True)).grid_id == digest
                 assert effects == ["map.manifest", "map.manifest"]
                 from vehicle_manager.agent import production
@@ -693,11 +730,12 @@ def verify_workspace_domain(*, compatible: bool = False) -> None:
             assert getattr(mapping_workspace, name) is getattr(workspace_limits, name)
         for name in ("_MapReply", "_Origin", "_Manifest", "_Tile", "_WaypointCreate"):
             assert getattr(legacy_workspace, name) is getattr(workspace_bindings, name)
-        assert old_tasks.TaskStore is composition.TaskStore is domain_bindings.TaskStore
+        assert old_tasks.TaskStore is GenericTasks
+        assert composition.TaskStore is domain_bindings.TaskStore
         for name in ("Waypoint", "StoredWaypoint", "WaypointStore", "adopted_home_blocks_foreign"):
             assert getattr(old_points, name) is getattr(domain_bindings, name)
         assert composition.WaypointStore is domain_bindings.WaypointStore
-        assert composition.WorkspaceReader is legacy_workspace.WorkspaceReader
+        assert composition.WorkspaceReader is workspace_bindings.WorkspaceReader
         assert legacy_workspace.WorkspaceReader is not workspace_bindings.WorkspaceReader
         assert legacy_workspace.WorkspaceReader.read is GenericWorkspace.read
     else:
@@ -819,8 +857,8 @@ for name in ('vehicle_manager.agent.frame_projection', 'vehicle_manager.agent.st
         now=10.1,
     )
     projected = vehicle_frame(sample, **arguments)
-    assert projected["mode"] == "idle" and projected["allowed_actions"] == ["acquire"]
-    assert projected["observation"]["status"] == "current"
+    assert projected.mode == "idle" and projected.allowed_actions == ["acquire"]
+    assert projected.observation is not None and projected.observation.status == "current"
     assert sample.model_dump() == before and sample.evidence_deadline_steady == 10.05
 
     async def verify(directory):
@@ -849,11 +887,12 @@ for name in ('vehicle_manager.agent.frame_projection', 'vehicle_manager.agent.st
             and snapshots._waypoints is points
         )
         first = await snapshots.collect()
-        assert first.vehicle_ui["mode"] == "idle"
+        assert first.vehicle_ui is not None and first.vehicle_ui.mode == "idle"
         state.read.side_effect = DomainError(ErrorCode.UNAVAILABLE, "lost")
         second = await snapshots.collect()
-        assert second.vehicle_ui["observation"]["status"] == "ipc_unavailable"
-        assert second.vehicle_ui["sequence"] > first.vehicle_ui["sequence"]
+        assert second.vehicle_ui is not None and second.vehicle_ui.observation is not None
+        assert second.vehicle_ui.observation.status == "ipc_unavailable"
+        assert second.vehicle_ui.sequence > first.vehicle_ui.sequence
         assert sample.model_dump() == before
         path = directory / "frame.rgb"
         assert rgb1.publish_image(path, 1, 1, 3, "rgb8", b"abc")
@@ -955,7 +994,8 @@ def verify_request_runtime(*, compatible: bool = False) -> None:
     import time
     from unittest.mock import AsyncMock, Mock
 
-    from senior_contracts.wire import HEARTBEAT_INTERVAL_MS, OperationEnvelope, OperationPayload
+    from senior_contracts.tasks import TaskCreatePayload, TaskCreateRequest, TaskEditBody
+    from senior_contracts.wire import HEARTBEAT_INTERVAL_MS, MapRefPayload
     from vehicle_manager.agent import dispatcher, main, request_bindings, runtime_bindings
     from vehicle_manager.agent.production_bindings import AgentJournal
     from vehicle_manager.media.signaling import VideoSignaling as GenericSignaling
@@ -999,7 +1039,7 @@ def verify_request_runtime(*, compatible: bool = False) -> None:
     assert request_bindings.TaskOperationResult.__bases__ == (OperationResult,)
     assert runtime_bindings.ManualOperationResult.__bases__ == (OperationResult,)
     assert issubclass(request_bindings.OperationNotCommitted, DomainError)
-    assert request_bindings._map_ref({"map_id": "yard", "reference_revision": 1}) == MapRef(
+    assert request_bindings._map_ref(MapRefPayload(map_id="yard", reference_revision=1)) == MapRef(
         "yard", 1
     )
     values = request_bindings._values()
@@ -1046,7 +1086,17 @@ def verify_request_runtime(*, compatible: bool = False) -> None:
             receiver = request_bindings._TaskRouteReceiver(executor, "fingerprint", state)
             assert receiver.executor is executor and receiver.state is state
             assert receiver.fingerprint == "fingerprint"
-            envelope = OperationEnvelope(
+            body = TaskEditBody(
+                map_id="yard",
+                reference_revision=1,
+                task_id="task",
+                waypoint_ids=["point"],
+                schedule={"kind": "interval", "every_seconds": 60},
+                timezone="UTC",
+                enabled=True,
+                created_at="2026-01-01T00:00:00+00:00",
+            )
+            envelope = TaskCreateRequest(
                 v=1,
                 robot_id="robot",
                 session_id="session",
@@ -1055,7 +1105,7 @@ def verify_request_runtime(*, compatible: bool = False) -> None:
                 seq=1,
                 expires_at=time.time() + 30,
                 type="task.create",
-                payload=OperationPayload(operation_id="installed-request", body={}),
+                payload=TaskCreatePayload(operation_id="installed-request", body=body),
             )
             result = await instance.run(envelope)
             assert type(result) is OperationResult and result.status is OperationStatus.SUCCEEDED
@@ -1067,9 +1117,9 @@ def verify_request_runtime(*, compatible: bool = False) -> None:
             tasks.create.assert_awaited_once()
             changed = envelope.model_copy(
                 update={
-                    "payload": OperationPayload(
+                    "payload": TaskCreatePayload(
                         operation_id="installed-request",
-                        body={"changed": True},
+                        body=body.model_copy(update={"name": "Changed task"}),
                     )
                 }
             )
@@ -1221,6 +1271,8 @@ def verify_route_execution(*, compatible: bool = False) -> None:
 
     from vehicle_core.errors import DomainError, ErrorCode
     from vehicle_core.ipc import IpcError
+    from vehicle_core.ipc_models import IpcFailure
+    from vehicle_core.navigation_messages import NavigationStartRequest
     from vehicle_core.route_plan import RoutePlan, RouteRejected
     from vehicle_core.values import MapRef, Pose2D
 
@@ -1336,13 +1388,13 @@ def verify_route_execution(*, compatible: bool = False) -> None:
             assert effects.store.database is database and effects.store.tasks is store
             await effects.store.prepare()
             assert database.connection is connection and database.write_lock is lock
-            client.request.return_value = {
-                "ok": False,
-                "error": "rejected",
-                "execution_id": "execution",
-            }
+            client.navigation_start.return_value = IpcFailure(
+                v=1, error="rejected", execution_id="execution"
+            )
             try:
-                await navigation._call("navigation.task_start", "execution")
+                await navigation._call(
+                    NavigationStartRequest(v=1, execution_id="execution", plan=plan)
+                )
             except RouteRejected as exc:
                 assert type(exc) is RouteRejected
             else:
@@ -1619,13 +1671,18 @@ def verify_local_ipc(*, compatible: bool = False) -> None:
     from pydantic import ValidationError
     from senior_contracts.wire import SimpleEnvelope
     from vehicle_manager.agent import ipc_motion, ipc_navigation, ipc_state, local_adapters
+    from vehicle_manager.agent.local_clients import LocalClient, LocalTransport
     from vehicle_manager.agent.local_state import RuntimeState, StateReply
     from vehicle_manager.agent.pose_reply import PoseReply
     from vehicle_manager.tasks.models import ExecutionContext
     from vehicle_manager.waypoints.home_capture import HomeCapture
 
+    from vehicle_core.control_messages import ManualRequest, SafetyRequest
     from vehicle_core.errors import DomainError, ErrorCode
     from vehicle_core.ipc import IpcError
+    from vehicle_core.state_messages import PoseReply as CanonicalPoseReply
+    from vehicle_core.state_messages import PoseRequest, StateRequest
+    from vehicle_core.state_messages import StateReply as CanonicalStateReply
     from vehicle_core.values import MapRef, Pose2D
 
     for name, base, methods in (
@@ -1648,7 +1705,8 @@ def verify_local_ipc(*, compatible: bool = False) -> None:
         object,
     )
     assert local_adapters.TaskAwareMotion.__init__ is local_adapters.IpcMotion.__init__
-    assert local_adapters.PoseReply is PoseReply
+    # //Compatible: old DTO modules re-export the canonical owner, not the bindings facade.
+    assert PoseReply is CanonicalPoseReply and StateReply is CanonicalStateReply
     assert issubclass(local_adapters.MotionRejected, IpcError)
     packet = {
         "v": 1,
@@ -1665,12 +1723,12 @@ def verify_local_ipc(*, compatible: bool = False) -> None:
     }
 
     async def verify() -> None:
-        client = AsyncMock()
-        client.request.return_value = packet
+        transport = AsyncMock(spec=LocalTransport)
+        client = LocalClient(transport)
+        transport.exchange.return_value = packet
         state = local_adapters.IpcState(client, clock=lambda: 10.5)
-        assert state._parse_state == StateReply.model_validate
-        assert state._state_factory is RuntimeState and state._map_reference is MapRef
         value = await state.read()
+        transport.exchange.assert_awaited_once_with(StateRequest(v=1))
         assert type(value) is RuntimeState and value.map_ref == MapRef("yard", 1)
         assert value.valid_until == 10.5 and value.scan_points == ()
         context = value.for_tasks(True)
@@ -1680,18 +1738,21 @@ def verify_local_ipc(*, compatible: bool = False) -> None:
             (10.500001, {}, ValueError),
             (9.9, {}, ValueError),
             (10.0, {"map_id": None}, ValueError),
-            (10.0, {"localized": "true"}, ValidationError),
-            (10.0, {"unknown": 1}, ValidationError),
+            (10.0, {"localized": "true"}, IpcError),
+            (10.0, {"unknown": 1}, IpcError),
         ):
-            client.request.return_value = {**packet, **change}
+            transport.exchange.return_value = {**packet, **change}
             try:
                 await local_adapters.IpcState(client, clock=lambda now=now: now).read()
             except DomainError as exc:
-                assert exc.code is ErrorCode.UNAVAILABLE and isinstance(exc.__cause__, cause)
+                assert exc.code is ErrorCode.UNAVAILABLE and type(exc.__cause__) is cause
+                if cause is IpcError:
+                    assert str(exc.__cause__) == "invalid local IPC reply"
+                    assert isinstance(exc.__cause__.__cause__, ValidationError)
             else:
                 raise AssertionError((now, change))
         failure = IpcError("installed local transport failure")
-        client.request.side_effect = failure
+        transport.exchange.side_effect = failure
         for operation in (
             local_adapters.IpcState(client).read(),
             local_adapters.IpcMapPort(client).clear("clear", MapRef("yard", 1)),
@@ -1702,15 +1763,37 @@ def verify_local_ipc(*, compatible: bool = False) -> None:
                 assert exc.code is ErrorCode.UNAVAILABLE and exc.__cause__ is failure
             else:
                 raise AssertionError("transport cause lost")
-        client.request.side_effect = None
+        transport.exchange.side_effect = None
         home = local_adapters.IpcHomePort(client, AsyncMock(), robot_id="robot")
         assert home._client is client and home._state._client is client
         assert type(home._state) is local_adapters.IpcState
-        assert home._parse_pose == PoseReply.model_validate
+        pose = PoseReply(
+            v=1,
+            ok=True,
+            sampled_at=10.0,
+            healthy=True,
+            map_id="yard",
+            reference_revision=1,
+            anchor_id="origin",
+            x=1.0,
+            y=2.0,
+            yaw=0.0,
+            anchor_x=0.0,
+            anchor_y=0.0,
+            anchor_yaw=0.0,
+        )
+        transport.exchange.return_value = pose.model_dump(mode="json")
+        assert type(await home._request_pose()) is CanonicalPoseReply
+        transport.exchange.assert_awaited_with(PoseRequest(v=1))
         assert home._transport_errors == (IpcError, OSError, ValueError, ValidationError)
         assert home._values.pose is Pose2D and home._values.map_reference is MapRef
         assert home._values.error is DomainError
-        intent, disable, safety = AsyncMock(), AsyncMock(), AsyncMock()
+        intent_transport, disable_transport, safety_transport = (
+            AsyncMock(spec=LocalTransport) for _ in range(3)
+        )
+        intent, disable, safety = (
+            LocalClient(lane) for lane in (intent_transport, disable_transport, safety_transport)
+        )
         motion = local_adapters.TaskAwareMotion(
             client,
             intent_client=intent,
@@ -1730,34 +1813,43 @@ def verify_local_ipc(*, compatible: bool = False) -> None:
             request_id="stop",
             payload={},
         )
-        safety.request.return_value = {"ok": True}
-        client.request.reset_mock()
+        safety_transport.exchange.return_value = {"v": 1, "ok": True}
+        transport.exchange.reset_mock()
         await motion.stop(stop)
-        client.request.assert_not_awaited()
-        safety.request.assert_awaited_once()
+        transport.exchange.assert_not_awaited()
+        safety_transport.exchange.assert_awaited_once()
+        assert type(safety_transport.exchange.await_args.args[0]) is SafetyRequest
         for reply, error, code in (
-            ({"ok": False, "error": "unsupported"}, DomainError, ErrorCode.UNAVAILABLE),
+            ({"v": 1, "ok": False, "error": "unsupported"}, DomainError, ErrorCode.UNAVAILABLE),
             (
-                {"ok": False, "accepted": False, "error": "conflict"},
+                {"v": 1, "ok": False, "accepted": False, "error": "conflict"},
                 local_adapters.MotionRejected,
                 ErrorCode.CONFLICT,
             ),
             (
-                {"ok": False, "accepted": False, "error": "unknown-code"},
+                {"v": 1, "ok": False, "accepted": False, "error": "unknown-code"},
                 local_adapters.MotionRejected,
                 None,
             ),
-            ({"ok": False}, IpcError, None),
+            ({"v": 1, "ok": False}, IpcError, None),
         ):
-            client.request.return_value = reply
+            transport.exchange.return_value = reply
             try:
-                await motion._ok("manual")
+                motion._ok(
+                    await client.manual(ManualRequest(v=1, envelope=stop.model_dump_json())),
+                    "manual",
+                )
             except error as exc:
                 assert getattr(exc, "code", None) is code
             else:
                 raise AssertionError(reply)
         release = SimpleEnvelope.model_validate({**stop.model_dump(), "type": "control.release"})
-        safety.request.return_value = {"ok": False, "accepted": False, "error": "conflict"}
+        safety_transport.exchange.return_value = {
+            "v": 1,
+            "ok": False,
+            "accepted": False,
+            "error": "conflict",
+        }
         try:
             await motion.manual(release)
         except DomainError as exc:
@@ -1766,7 +1858,7 @@ def verify_local_ipc(*, compatible: bool = False) -> None:
             assert exc.__cause__.code is ErrorCode.CONFLICT
         else:
             raise AssertionError("explicit rejection lost its cause")
-        safety.request.side_effect = failure
+        safety_transport.exchange.side_effect = failure
         try:
             await motion.manual(release)
         except DomainError as exc:
@@ -1774,41 +1866,39 @@ def verify_local_ipc(*, compatible: bool = False) -> None:
         else:
             raise AssertionError("transport failure lost its unknown outcome")
         await motion.close()
-        for lane in (client, intent, disable, safety):
+        for lane in (transport, intent_transport, disable_transport, safety_transport):
             lane.close.assert_awaited_once()
 
     asyncio.run(verify())
     if compatible:
         import vehicle_manager.agent.connection as connection
-        import vehicle_manager.agent.entry as main
         import vehicle_manager.agent.exported_workspace as workspace
         import vehicle_manager.agent.local_adapters as ports
-        import vehicle_manager.agent.local_adapters as settings_wire
+        import vehicle_manager.agent.main as main
+        import vehicle_manager.agent.outcomes as outcomes
         import vehicle_manager.agent.production as composition
         import vehicle_manager.agent.production_bindings as websocket
         import vehicle_manager.agent.request_bindings as direct_navigation
-        import vehicle_manager.agent.store_adapters as dispatcher
+        import vehicle_manager.agent.settings_wire as settings_wire
         from vehicle_manager.agent.connection import HeartbeatFrame, Link, MotionPort
-        from vehicle_manager.agent.request_ports import Requester
+        from vehicle_manager.agent.local_clients import MapReader
+        from vehicle_manager.agent.state_ports import StatePort
 
         for name in ("IpcState", "IpcHomePort", "IpcMapPort", "TaskAwareMotion", "IpcMotion"):
             assert getattr(ports, name) is getattr(local_adapters, name)
-        assert connection.IpcMotion is local_adapters.IpcMotion
-        assert connection.MotionRejected is local_adapters.MotionRejected
+        assert ports.IpcMotion.__bases__ == (ipc_motion.IpcMotion,)
+        assert outcomes.MotionRejected is local_adapters.MotionRejected
         assert connection.HeartbeatFrame is HeartbeatFrame
         assert connection.Link is Link and connection.MotionPort is MotionPort
-        assert ports.RuntimeState is RuntimeState and ports.StateReply is StateReply
-        assert ports.PoseReply is PoseReply
         for name in ("IpcState", "IpcHomePort", "IpcMapPort", "TaskAwareMotion"):
             assert getattr(composition, name) is getattr(local_adapters, name)
         assert composition.IpcNavigation is ports.IpcNavigation
         assert ports.IpcNavigation is not ipc_navigation.IpcNavigation
         assert ports.IpcNavigation._call is ipc_navigation.IpcNavigation._call
-        assert main.MotionRejected is local_adapters.MotionRejected
         assert main.Link is Link and main.MotionPort is MotionPort
-        assert direct_navigation.IpcState is dispatcher.IpcState is settings_wire.IpcState
-        assert settings_wire.IpcState is local_adapters.IpcState
-        assert websocket.HeartbeatFrame is HeartbeatFrame and workspace.Requester is Requester
+        assert direct_navigation.IpcState is local_adapters.IpcState
+        assert settings_wire.IpcState is StatePort
+        assert websocket.HeartbeatFrame is HeartbeatFrame and workspace.MapReader is MapReader
     else:
         assert not any(
             name == "senior_control"
@@ -2262,10 +2352,18 @@ def verify_manager_waypoints() -> None:
 
 
 def verify_manager_core_distribution() -> None:
+    import senior_contracts
+    import senior_contracts.wire
+
     import vehicle_core
 
     manager = importlib.metadata.distribution("vehicle-manager")
     core = importlib.metadata.distribution("senior-control")
+    contracts = importlib.metadata.distribution("senior-contracts")
+    assert "site-packages" in str(Path(senior_contracts.__file__).resolve())
+    assert "site-packages" in str(Path(senior_contracts.wire.__file__).resolve())
+    assert Path("senior_contracts/py.typed") in (contracts.files or [])
+    assert contracts.locate_file("senior_contracts/py.typed").is_file()
     assert "senior-control==0.1.0" in (manager.requires or [])
     assert "site-packages" in str(Path(vehicle_core.__file__).resolve())
     assert Path("vehicle_core/__init__.py") in (core.files or [])
@@ -2294,10 +2392,51 @@ for name in ('rclpy', 'torch', 'ultralytics', 'cv2', 'aiortc', 'av', 'vehicle_ma
     print("installed core resources and lazy imports: PASS")
 
 
+def verify_perception_pose_history() -> None:
+    """Check installed neutral history and perception imports without starting services."""
+    import subprocess
+
+    code = """
+import importlib.metadata
+import sys
+from pathlib import Path
+import vehicle_core.pose_history as canonical
+import senior_perception.scan_gap_compensation as compensation
+from senior_perception.scan_access import SensorAccessPorts
+for distribution, module in (
+    ('senior-control', canonical), ('senior-perception', compensation),
+):
+    owner = importlib.metadata.distribution(distribution)
+    source = Path(module.__file__).resolve()
+    assert 'site-packages' in source.parts, source
+    assert any(owner.locate_file(item).resolve() == source for item in owner.files or []), source
+assert compensation.history_pose is canonical.history_pose
+assert compensation.PoseHistory is canonical.PoseHistory
+assert SensorAccessPorts.__module__ == 'senior_perception.scan_access'
+for name in sys.modules:
+    assert name.split('.')[0] not in {
+        'senior_motion_control', 'senior_motion_estimation', 'rclpy',
+    }, name
+"""
+    subprocess.run([sys.executable, "-c", code], cwd="/tmp", check=True, timeout=15)
+    facade = """
+import vehicle_core.pose_history as canonical
+from senior_motion_estimation import reference_messages as legacy
+for name in (
+    'ReferencePose', 'PoseTimeFields', 'LegacyPoseHistory', 'HistoryPose',
+    'PoseHistory', 'history_pose', 'history_sequence',
+):
+    assert getattr(legacy, name) is getattr(canonical, name), name
+"""
+    subprocess.run([sys.executable, "-c", facade], cwd="/tmp", check=True, timeout=15)
+    print("installed neutral pose history, perception isolation and legacy identity: PASS")
+
+
 def main() -> None:
     import subprocess
 
     modes = {
+        "--perception-history-only": ("verify_perception_pose_history",),
         "--real-preflight-only": ("verify_real_preflight",),
         "--manager-entry-only": ("verify_production_entry",),
         "--manager-agent-only": ("verify_manager_agent", "verify_production_entry"),
@@ -2320,7 +2459,8 @@ def main() -> None:
     argument = sys.argv[1] if len(sys.argv) == 2 else "" if len(sys.argv) == 1 else None
     if argument not in modes:
         raise SystemExit("unsupported installed-package check")
-    verify_manager_core_distribution()
+    if argument != "--perception-history-only":
+        verify_manager_core_distribution()
     # Isolation checks must run before unrelated checks import optional libraries.
     for name in modes[argument]:
         code = (

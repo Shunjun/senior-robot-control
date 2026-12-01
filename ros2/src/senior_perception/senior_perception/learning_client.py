@@ -6,7 +6,11 @@ import socket
 import threading
 import time
 from collections import deque
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Literal, Protocol
+
+from pydantic import TypeAdapter
 
 from senior_perception.learning_record import (
     MAX_RECORD_BYTES,
@@ -22,6 +26,7 @@ from senior_perception.learning_wire import (
     ActionReady,
     ActionReport,
     Attach,
+    BeginAttempt,
     DeclineAttempt,
     FrameBatch,
     GeometryReport,
@@ -37,6 +42,9 @@ from senior_perception.learning_wire import (
 )
 from senior_perception.vision.raw_capture import capture_from_message
 
+_SDK_FLOAT = TypeAdapter(float)
+_SDK_TEXT = TypeAdapter(str)
+
 
 def request_once(run_id: str, request: Request) -> Reply:
     payload = request.model_dump_json().encode()
@@ -50,6 +58,107 @@ def request_once(run_id: str, request: Request) -> Reply:
         if len(raw) > MAX_RECORD_BYTES:
             raise ValueError("learning_reply_truncated")
         return Reply.model_validate_json(raw)
+
+
+def _with_record(
+    request: Reserve
+    | ActionReady
+    | ActionReport
+    | GeometryReport
+    | PhaseReport
+    | MotionObservedThrough
+    | AcceptAttempt,
+    *,
+    attempt_id: str | None,
+    revision: int,
+    active_revision: int,
+) -> Request:
+    if isinstance(request, Reserve):
+        return Reserve(
+            record_attempt_id=attempt_id,
+            active_revision=active_revision,
+            record_revision=revision,
+            session=request.session,
+        )
+    if isinstance(request, ActionReady):
+        return ActionReady(
+            record_attempt_id=attempt_id,
+            active_revision=active_revision,
+            record_revision=revision,
+            session=request.session,
+            revision=request.revision,
+        )
+    if isinstance(request, ActionReport):
+        return ActionReport(
+            record_attempt_id=attempt_id,
+            active_revision=active_revision,
+            record_revision=revision,
+            session=request.session,
+            start_ns=request.start_ns,
+            interval_ns=request.interval_ns,
+            finished=request.finished,
+        )
+    if isinstance(request, GeometryReport):
+        return GeometryReport(
+            record_attempt_id=attempt_id,
+            active_revision=active_revision,
+            record_revision=revision,
+            session=request.session,
+            geometry=request.geometry,
+        )
+    if isinstance(request, PhaseReport):
+        return PhaseReport(
+            record_attempt_id=attempt_id,
+            active_revision=active_revision,
+            record_revision=revision,
+            session=request.session,
+            phase=request.phase,
+            reason=request.reason,
+            segment_id=request.segment_id,
+        )
+    if isinstance(request, MotionObservedThrough):
+        return MotionObservedThrough(
+            record_attempt_id=attempt_id,
+            active_revision=active_revision,
+            record_revision=revision,
+            session=request.session,
+            stationary=request.stationary,
+            gap=request.gap,
+            attempt_id=request.attempt_id,
+            segment_id=request.segment_id,
+            through_steady_ns=request.through_steady_ns,
+            validation_after_steady_ns=request.validation_after_steady_ns,
+            first_takeover_ns=request.first_takeover_ns,
+            reason=request.reason,
+        )
+    if isinstance(request, AcceptAttempt):
+        return AcceptAttempt(
+            record_attempt_id=attempt_id,
+            active_revision=active_revision,
+            record_revision=revision,
+            session=request.session,
+            attempt_id=request.attempt_id,
+            accepted=request.accepted,
+            reason=request.reason,
+        )
+    raise TypeError("unsupported learning session request")
+
+
+def _with_gap(request: MotionObservedThrough, gap: bool) -> MotionObservedThrough:
+    return MotionObservedThrough(
+        record_attempt_id=request.record_attempt_id,
+        active_revision=request.active_revision,
+        record_revision=request.record_revision,
+        session=request.session,
+        stationary=request.stationary,
+        gap=gap,
+        attempt_id=request.attempt_id,
+        segment_id=request.segment_id,
+        through_steady_ns=request.through_steady_ns,
+        validation_after_steady_ns=request.validation_after_steady_ns,
+        first_takeover_ns=request.first_takeover_ns,
+        reason=request.reason,
+    )
 
 
 class LearningClient:
@@ -68,11 +177,11 @@ class LearningClient:
         self._attaching = not read_only
         self.view: LearningFilterView | None = None
         self.active_revision = 0
-        self.proposal = None
+        self.proposal: BeginAttempt | None = None
         self.accepted_frames = 0
         self.error: str | None = None
-        self._last_phase = None
-        self._last_geometry = None
+        self._last_phase: tuple[Phase, str, str | None] | None = None
+        self._last_geometry: LearningGeometry | None = None
         self._observed: MotionObservedThrough | None = None
         self._observed_lock = threading.Lock()
         self._takeover_sent = False
@@ -99,16 +208,18 @@ class LearningClient:
                     active_revision=self.active_revision,
                 )
             elif isinstance(pending, Attach):
-                pending = pending.model_copy(update={"active_revision": self.active_revision})
+                pending = Attach(
+                    attempt_id=pending.attempt_id,
+                    output_boot_id=pending.output_boot_id,
+                    generation=pending.generation,
+                    active_revision=self.active_revision,
+                )
             elif isinstance(pending, SessionRequest):
-                pending = pending.model_copy(
-                    update={
-                        "record_attempt_id": None
-                        if self._record is None
-                        else self._record.attempt_id,
-                        "record_revision": -1 if self._record is None else self._record.revision,
-                        "active_revision": self.active_revision,
-                    }
+                pending = _with_record(
+                    pending,
+                    attempt_id=None if self._record is None else self._record.attempt_id,
+                    revision=-1 if self._record is None else self._record.revision,
+                    active_revision=self.active_revision,
                 )
             try:
                 reply = request_once(self.run_id, pending)
@@ -338,7 +449,7 @@ class LearningClient:
                 previous, self._observed = self._observed, None
             if previous is not None:
                 self._offer_fact(previous)
-            value = value.model_copy(update={"gap": self._observed_gap})
+            value = _with_gap(value, self._observed_gap)
             if self._offer_fact(value):
                 self._last_stationary = stationary
                 self._takeover_sent |= first_takeover
@@ -365,10 +476,34 @@ class LearningClient:
         self._thread.join(timeout=2.1)
 
 
+class LearningFootprint(Protocol):
+    @property
+    def length(self) -> float: ...
+    @property
+    def width(self) -> float: ...
+
+
+def _sdk_float(message: object, name: str) -> float:
+    return _SDK_FLOAT.validate_python(getattr(message, name), strict=True)
+
+
+def _sdk_value(message: object, name: str) -> object:
+    return getattr(message, name)
+
+
+def _recorded_range(value: object) -> float | Literal["nan", "inf", "-inf"]:
+    number = _SDK_FLOAT.validate_python(value, strict=True)
+    if math.isfinite(number):
+        return number
+    if math.isnan(number):
+        return "nan"
+    return "inf" if number > 0 else "-inf"
+
+
 class LearningFrames:
     """Reception-side finite original-frame recorder with one ordered sender."""
 
-    def __init__(self, path: Path, profile, body_frame: str) -> None:
+    def __init__(self, path: Path, profile: LearningFootprint, body_frame: str) -> None:
         self.run_id = path.name.removeprefix(".startup-learning-")
         self.profile, self.body_frame = profile, body_frame
         self._attempt = attempt_identity(self.run_id)
@@ -379,28 +514,33 @@ class LearningFrames:
         self._thread = threading.Thread(target=self._run, name="learning-raw-frames", daemon=True)
         self._thread.start()
 
-    def offer(self, raw) -> None:
+    def offer(self, raw: object) -> None:
         with self._lock:
             if not self._recording:
                 return  # Do not decode/copy ranges after the capture has closed.
             attempt = self._attempt
-        m = raw.message
-        capture = capture_from_message(m.raw_capture)
+        # Native SDK data is decoded only after the original recorder gate.
+        m = _sdk_value(raw, "message")
+        capture = capture_from_message(_sdk_value(m, "raw_capture"))
+        raw_ranges = _sdk_value(m, "ranges")
+        if not isinstance(raw_ranges, Iterable):
+            raise ValueError("learning_ranges")
+        ranges = tuple(_recorded_range(value) for value in raw_ranges)
         x, y = self.profile.length / 2, self.profile.width / 2
         geometry = LearningGeometry(
             body_frame=self.body_frame,
-            sensor_frame=m.frame_id,
+            sensor_frame=_SDK_TEXT.validate_python(_sdk_value(m, "frame_id"), strict=True),
             physical_polygon=((-x, -y), (x, -y), (x, y), (-x, y)),
-            sensor_to_body=(m.sensor_x, m.sensor_y, m.sensor_yaw),
-            angle_min=m.angle_min,
-            angle_increment=m.angle_increment,
-            count=len(m.ranges),
-            range_min=m.range_min,
-            range_max=m.range_max,
-        )
-        ranges = tuple(
-            v if math.isfinite(v) else "nan" if math.isnan(v) else "inf" if v > 0 else "-inf"
-            for v in m.ranges
+            sensor_to_body=(
+                _sdk_float(m, "sensor_x"),
+                _sdk_float(m, "sensor_y"),
+                _sdk_float(m, "sensor_yaw"),
+            ),
+            angle_min=_sdk_float(m, "angle_min"),
+            angle_increment=_sdk_float(m, "angle_increment"),
+            count=len(ranges),
+            range_min=_sdk_float(m, "range_min"),
+            range_max=_sdk_float(m, "range_max"),
         )
         with self._lock:
             if not self._recording or attempt != self._attempt:
@@ -411,7 +551,7 @@ class LearningFrames:
                     recorded_steady_ns=time.monotonic_ns(),
                     geometry=geometry,
                     ranges=ranges,
-                    transform_stamp=m.transform_stamp,
+                    transform_stamp=_sdk_float(m, "transform_stamp"),
                 )
             )
 

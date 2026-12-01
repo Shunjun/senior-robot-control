@@ -2,9 +2,10 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Literal, Protocol
 
 from senior_contracts.navigation import RouteProgress
+from senior_contracts.snapshot import VehicleUI
 from senior_contracts.wire import (
     HomePayload,
     MapRefPayload,
@@ -52,7 +53,7 @@ class LiveState:
     navigation_block_reason: str | None = None
     scan_points: tuple[ScanPointPayload, ...] = ()
     scan_layer: ScanLayerPayload | None = None
-    vehicle_ui: dict[str, Any] | None = None
+    vehicle_ui: VehicleUI | None = None
     manual_controller_generation: int | None = None
     manual_agent_epoch: int | None = None
     # //Compatible: legacy producers omit an independent raster version.
@@ -91,7 +92,7 @@ class RobotSnapshot:
     navigation_block_reason: str | None = None
     scan_points: tuple[ScanPointPayload, ...] = ()
     scan_layer: ScanLayerPayload | None = None
-    vehicle_ui: dict[str, Any] | None = None
+    vehicle_ui: VehicleUI | None = None
     manual_controller_generation: int | None = None
     manual_agent_epoch: int | None = None
     # //Compatible: legacy producers omit an independent raster version.
@@ -107,6 +108,17 @@ def _map_payload(map_ref: MapRef | None) -> MapRefPayload | None:
     if map_ref is None:
         return None
     return MapRefPayload(map_id=map_ref.map_id, reference_revision=map_ref.reference_revision)
+
+
+def _task_summary_payload(item: TaskSummary) -> TaskSummaryPayload:
+    if item.name is None:
+        # //Compatible: legacy summaries omit name instead of explicitly supplying null.
+        return TaskSummaryPayload(
+            task_id=item.task_id, revision=item.revision, enabled=item.enabled
+        )
+    return TaskSummaryPayload(
+        task_id=item.task_id, revision=item.revision, enabled=item.enabled, name=item.name
+    )
 
 
 def snapshot_envelope(
@@ -161,18 +173,7 @@ def snapshot_envelope(
             manual_agent_epoch=snapshot.manual_agent_epoch,
             stale=stale,
             last_synced_at=last_synced_at,
-            tasks=[
-                TaskSummaryPayload.model_validate(
-                    {
-                        "task_id": item.task_id,
-                        "revision": item.revision,
-                        "enabled": item.enabled,
-                        # //Compatible: internal summaries may omit display metadata.
-                        **({"name": item.name} if item.name is not None else {}),
-                    }
-                )
-                for item in snapshot.tasks
-            ],
+            tasks=[_task_summary_payload(item) for item in snapshot.tasks],
             home_revision=snapshot.home_revision,
             map_generation=snapshot.map_generation,
             map_grid_id=snapshot.map_grid_id,

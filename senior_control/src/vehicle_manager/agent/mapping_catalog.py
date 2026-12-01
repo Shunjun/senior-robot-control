@@ -5,78 +5,196 @@ physical graph/localization effects stay with the registered mapping runtime.
 No directory-only edit is acknowledged as starting a SLAM session.
 """
 
+from __future__ import annotations
+
 import asyncio
 import json
-from typing import TYPE_CHECKING, Any, cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, overload
+
+from vehicle_core.errors import DomainError, ErrorCode
+from vehicle_core.ipc_models import IpcFailure
+from vehicle_core.map_messages import (
+    ActiveMapRequest,
+    BackendStopRequest,
+    CatalogRequest,
+    ManifestRequest,
+    MapCalibrationRequest,
+    MapClearRequest,
+    MapCreateRequest,
+    MapExportRequest,
+    MapHomeRequest,
+    MapImportRequest,
+    MapOperationReply,
+    MapStatusRequest,
+    MapTargetRequest,
+    MapWriteRequest,
+    TileRequest,
+    VersionedActiveMapReply,
+    VersionedManifestReply,
+    VersionedTileReply,
+)
+from vehicle_core.state_messages import PoseReply, PoseRequest, StateReply, StateRequest
+from vehicle_core.values import MapRef, Pose2D
+from vehicle_manager.agent.dispatcher import HomePort
+from vehicle_manager.agent.local_clients import LocalClient
+from vehicle_manager.storage.bindings import Database
+from vehicle_manager.storage.domain_bindings import WaypointStore
 
 if TYPE_CHECKING:
     from senior_mapping.active import ActiveMap
-    from senior_mapping.native_session import NativeMappingBackend, NativeSession
+    from senior_mapping.catalog_api import CatalogEndpoint, MapCommand
+    from senior_mapping.references import FixedSnapshot, SlamSnapshot
     from senior_mapping.runtime import MappingRuntime
 
     from vehicle_core.values import MapRef, Pose2D
 
 from pydantic import ValidationError
-from senior_contracts.wire import MapCreateBody, MapPhase, MapRuntimeStatus, MapTargetBody
+from senior_contracts.wire import (
+    MapCalibrationBody,
+    MapCatalogReply,
+    MapCreateBody,
+    MapHomeBody,
+    MapPhase,
+    MapRuntimeStatus,
+    MapTargetBody,
+)
 
 from vehicle_core.ipc import IpcError
-from vehicle_manager.agent.local_adapters import IpcMapPort
-from vehicle_manager.agent.request_ports import Requester
-from vehicle_manager.storage.home_database import HomeDatabase
 
 
 class RemoteMapRuntime:
-    def __init__(self, reads: Requester, writes: Requester) -> None:
-        self._reads, self._writes = reads, IpcMapPort(writes)
+    def __init__(self, reads: LocalClient, writes: LocalClient) -> None:
+        self._reads, self._writes = reads, writes
         self.phase: MapPhase = "unavailable"
 
     async def refresh(self) -> None:
-        # A missing producer never turns old persisted metadata into live capability.
         self.phase = "unavailable"
         try:
-            reply = MapRuntimeStatus.model_validate(await self._reads.request("map.status"))
+            reply = await self._reads.map_status(MapStatusRequest(v=1))
         except (IpcError, OSError, ValidationError):
             return
-        self.phase = reply.phase
+        if not isinstance(reply, IpcFailure):
+            self.phase = reply.phase
+
+    @overload
+    async def execute(
+        self, kind: Literal["map.create"], operation_id: str, body: MapCreateBody
+    ) -> None: ...
+
+    @overload
+    async def execute(
+        self, kind: Literal["map.activate", "map.delete"], operation_id: str, body: MapTargetBody
+    ) -> None: ...
+
+    @overload
+    async def execute(
+        self, kind: Literal["map.home"], operation_id: str, body: MapHomeBody
+    ) -> None: ...
+
+    @overload
+    async def execute(
+        self, kind: Literal["map.calibrate"], operation_id: str, body: MapCalibrationBody
+    ) -> None: ...
 
     async def execute(
-        self, kind: str, operation_id: str, body: MapCreateBody | MapTargetBody
+        self, kind: MapCommand, operation_id: str, body: MapCreateBody | MapTargetBody
     ) -> None:
-        await self._writes.manage(kind, operation_id, body.model_dump())
+        if kind == "map.create" and isinstance(body, MapCreateBody):
+            request: MapWriteRequest = MapCreateRequest(
+                v=1,
+                operation_id=operation_id,
+                name=body.name,
+                expected_generation=body.expected_generation,
+            )
+        elif kind == "map.home" and isinstance(body, MapHomeBody):
+            request = MapHomeRequest(
+                v=1,
+                operation_id=operation_id,
+                map_id=body.map_id,
+                reference_revision=body.reference_revision,
+                expected_generation=body.expected_generation,
+                x=body.x,
+                y=body.y,
+                yaw=body.yaw,
+                expected_home_revision=body.expected_home_revision,
+            )
+        elif kind == "map.calibrate" and isinstance(body, MapCalibrationBody):
+            request = MapCalibrationRequest(
+                v=1,
+                operation_id=operation_id,
+                map_id=body.map_id,
+                reference_revision=body.reference_revision,
+                expected_generation=body.expected_generation,
+                x=body.x,
+                y=body.y,
+                yaw=body.yaw,
+            )
+        elif (kind == "map.activate" or kind == "map.delete") and isinstance(body, MapTargetBody):
+            request = MapTargetRequest(
+                v=1,
+                type=kind,
+                operation_id=operation_id,
+                map_id=body.map_id,
+                reference_revision=body.reference_revision,
+                expected_generation=body.expected_generation,
+            )
+        else:
+            raise DomainError(ErrorCode.VALIDATION, "map command body mismatch")
+        reply = await self._writes.map_write(request)
+        if isinstance(reply, IpcFailure):
+            try:
+                code = ErrorCode(reply.error)
+            except ValueError:
+                code = ErrorCode.UNAVAILABLE
+            raise DomainError(code, "map operation rejected")
+        if reply.operation_id != operation_id:
+            raise DomainError(ErrorCode.OPERATION_UNKNOWN, "map acknowledgement identity changed")
 
 
 class MappingRequests:
     def __init__(
-        self, endpoint: Requester, runtime: RemoteMapRuntime, reads: Requester, writes: Requester
+        self,
+        endpoint: CatalogEndpoint,
+        runtime: RemoteMapRuntime,
+        reads: LocalClient,
+        writes: LocalClient,
     ) -> None:
-        self._endpoint, self._runtime = endpoint, runtime
-        self._reads, self._writes = reads, writes
+        self._endpoint, self._runtime, self._reads, self._writes = endpoint, runtime, reads, writes
 
-    async def request(self, kind: str, **fields: Any) -> dict[str, Any]:
-        if kind in {
-            "map.catalog",
-            "map.create",
-            "map.activate",
-            "map.delete",
-            "map.calibrate",
-            "map.home",
-        }:
-            await self._runtime.refresh()
-            return await self._endpoint.request(kind, **fields)
-        owner = self._writes if kind in {"map.import", "map.export", "map.clear"} else self._reads
-        return await owner.request(kind, **fields)
+    async def catalog(self, request: CatalogRequest) -> MapCatalogReply | IpcFailure:
+        await self._runtime.refresh()
+        return await self._endpoint.read_catalog(request)
+
+    async def map_status(self, request: MapStatusRequest) -> MapRuntimeStatus | IpcFailure:
+        return await self._reads.map_status(request)
+
+    async def map_write(self, request: MapWriteRequest) -> MapOperationReply | IpcFailure:
+        if isinstance(request, (MapExportRequest, MapImportRequest, MapClearRequest)):
+            return await self._writes.map_write(request)
+        await self._runtime.refresh()
+        return await self._endpoint.map_write(request)
+
+    async def active(self, request: ActiveMapRequest) -> VersionedActiveMapReply | IpcFailure:
+        return await self._reads.active(request)
+
+    async def manifest(self, request: ManifestRequest) -> VersionedManifestReply | IpcFailure:
+        return await self._reads.manifest(request)
+
+    async def tile(self, request: TileRequest) -> VersionedTileReply | IpcFailure:
+        return await self._reads.tile(request)
 
 
 async def mapping_requests(
-    database: HomeDatabase[Any],
-    reads: Requester,
-    writes: Requester,
+    database: Database,
+    reads: LocalClient,
+    writes: LocalClient,
     *,
     robot_id: str,
-    root: Any = None,
-    waypoints: Any = None,
+    root: Path | None = None,
+    waypoints: WaypointStore | None = None,
     checkpoint_delay_s: float = 10.0,
-) -> Requester | None:
+) -> MappingRequests | ProductionMappingRequests | None:
     try:
         from senior_mapping.catalog import MapCatalog
         from senior_mapping.catalog_api import CatalogEndpoint
@@ -104,7 +222,7 @@ async def mapping_requests(
             else uuid.uuid5(uuid.NAMESPACE_URL, "senior-home:" + robot_id).hex
         )
         native = NativeMappingBackend(
-            writes,
+            writes.transport,
             catalog,
             root,
             robot_id=robot_id,
@@ -129,11 +247,11 @@ class ProductionMappingRequests:
 
     def __init__(
         self,
-        endpoint: Requester,
-        runtime: "MappingRuntime",
-        reads: Requester,
-        writes: Requester,
-        home: "MappingHome",
+        endpoint: CatalogEndpoint,
+        runtime: MappingRuntime,
+        reads: LocalClient,
+        writes: LocalClient,
+        home: MappingHome,
     ) -> None:
         self._endpoint, self._runtime = endpoint, runtime
         self._reads, self._writes = reads, writes
@@ -141,16 +259,16 @@ class ProductionMappingRequests:
         self._runtime.phase = "unavailable"
         self._stopping = False
 
-    def coordinate_home(self, port: Any) -> Any:
+    def coordinate_home(self, port: HomePort) -> HomePort:
         coordinator = self._home
 
         class Home:
             async def home_revision(self) -> int:
-                return int(await port.home_revision())
+                return await port.home_revision()
 
             async def set_current(self, expected_revision: int) -> int:
                 async with coordinator.transaction():
-                    return int(await port.set_current(expected_revision))
+                    return await port.set_current(expected_revision)
 
         return Home()
 
@@ -219,8 +337,8 @@ class ProductionMappingRequests:
         while not self._stopping:
             try:
                 if await self._runtime.backend.stopped():
-                    reply = await self._writes.request("map.backend.stop")
-                    if reply.get("ok") is True:
+                    reply = await self._writes.backend_stop(BackendStopRequest(v=1))
+                    if not isinstance(reply, IpcFailure):
                         break
             except (IpcError, OSError, DomainError):
                 if self._stopping:
@@ -271,21 +389,26 @@ class ProductionMappingRequests:
         self._stopping = True
         await self._runtime.close()
 
-    async def request(self, kind: str, **fields: Any) -> dict[str, Any]:
-        if kind == "map.export":
-            from pathlib import Path
+    async def catalog(self, request: CatalogRequest) -> MapCatalogReply | IpcFailure:
+        return await self._endpoint.read_catalog(request)
 
-            from vehicle_core.errors import DomainError, ErrorCode
-            from vehicle_core.values import MapRef
+    async def map_status(self, request: MapStatusRequest) -> MapRuntimeStatus | IpcFailure:
+        return await self._endpoint.map_status(request)
+
+    async def map_write(self, request: MapWriteRequest) -> MapOperationReply | IpcFailure:
+        if isinstance(request, MapExportRequest):
+            from senior_mapping.native_session import NativeMappingBackend, NativeSession
 
             try:
-                session = self._runtime._session
-                ref = MapRef(fields["map_id"], fields["reference_revision"])
+                session, backend = self._runtime._session, self._runtime.backend
+                ref = MapRef(request.map_id, request.reference_revision)
                 if session is None or ref != session.entry.map_ref:
                     raise DomainError(ErrorCode.CONFLICT, "export needs the selected owner cut")
-                destination = Path(fields["path"])
-                # This adapter is constructed with the native backend by its factory.
-                backend = cast("NativeMappingBackend", self._runtime.backend)
+                if not isinstance(session, NativeSession) or not isinstance(
+                    backend, NativeMappingBackend
+                ):
+                    raise DomainError(ErrorCode.UNAVAILABLE, "native export owner unavailable")
+                destination = Path(request.path)
                 root = backend.root.parent / "map-transfer"
                 if (
                     not destination.is_absolute()
@@ -295,86 +418,95 @@ class ProductionMappingRequests:
                 ):
                     raise DomainError(ErrorCode.VALIDATION, "export path escapes map-transfer")
                 root.mkdir(mode=0o700, parents=True, exist_ok=True)
-                # Original task dispatcher validates the filename/operation ID;
-                # the mapping owner also enforces the local destination boundary.
-                await cast("NativeSession", session).export_bundle(destination)
-                return {"ok": True, "operation_id": fields.get("operation_id")}
+                await session.export_bundle(destination)
+                return MapOperationReply(v=1, operation_id=request.operation_id)
             except DomainError as exc:
-                return {"ok": False, "error": exc.code.value}
-            except (KeyError, ValueError, OSError):
-                return {"ok": False, "error": "validation"}
-        if kind in {
-            "map.catalog",
-            "map.status",
-            "map.create",
-            "map.activate",
-            "map.delete",
-            "map.calibrate",
-            "map.home",
-        }:
-            return await self._endpoint.request(kind, **fields)
-        if kind in {"map.active", "map.manifest", "map.tile"}:
-            from senior_mapping.workspace import WorkspaceMap
+                return IpcFailure(v=1, error=exc.code.value)
+            except (ValueError, OSError):
+                return IpcFailure(v=1, error="validation")
+        if isinstance(request, (MapImportRequest, MapClearRequest)):
+            return await self._writes.map_write(request)
+        return await self._endpoint.map_write(request)
 
-            if self._runtime.owns_reference:
-                return {"v": 1, **WorkspaceMap(self._runtime.grid).read(kind, fields)}
-        owner = self._writes if kind in {"map.import", "map.export", "map.clear"} else self._reads
-        return await owner.request(kind, **fields)
+    async def active(self, request: ActiveMapRequest) -> VersionedActiveMapReply | IpcFailure:
+        from senior_mapping.workspace import WorkspaceMap
 
-    def state_requests(self, client: Requester) -> Requester:
+        if self._runtime.owns_reference:
+            return WorkspaceMap(self._runtime.grid).active(request)
+        return await self._reads.active(request)
+
+    async def manifest(self, request: ManifestRequest) -> VersionedManifestReply | IpcFailure:
+        from senior_mapping.workspace import WorkspaceMap
+
+        if self._runtime.owns_reference:
+            return WorkspaceMap(self._runtime.grid).manifest(request)
+        return await self._reads.manifest(request)
+
+    async def tile(self, request: TileRequest) -> VersionedTileReply | IpcFailure:
+        from senior_mapping.workspace import WorkspaceMap
+
+        if self._runtime.owns_reference:
+            return WorkspaceMap(self._runtime.grid).tile(request)
+        return await self._reads.tile(request)
+
+    def state_requests(self, client: LocalClient) -> LocalClient:
         owner = self
 
-        class State:
-            async def request(self, kind: str, **fields: Any) -> dict[str, Any]:
-                raw = await client.request(kind, **fields)
-                if kind == "state.get" and owner._runtime.owns_reference:
-                    grid = owner._runtime.grid()
-                    ref, generation = (
-                        (None if grid is None else grid.map_ref),
-                        owner._runtime.map_generation,
-                    )
-                    if (
-                        grid is not None
-                        and ref is not None
-                        and generation is not None
-                        and raw.get("ok") is True
-                        and raw.get("map_id") == ref.map_id
-                        and raw.get("reference_revision") == ref.reference_revision
-                        and raw.get("map_generation") == generation
-                    ):
-                        raw["map_grid_id"] = grid.grid_id
-                        return raw
-                    raw.update(
-                        map_id=grid.map_ref.map_id if grid else None,
-                        reference_revision=grid.map_ref.reference_revision if grid else None,
-                        map_grid_id=grid.grid_id if grid else None,
-                        map_generation=None,
-                        localization_generation=None,
-                        localized=False,
-                        navigation_ready=False,
-                        robot_pose=None,
-                        route_progress=None,
-                        navigation_block_reason="active mapping has no qualified navigation raster",
-                    )
-                if kind == "pose.get" and owner._runtime.owns_reference:
+        class State(LocalClient):
+            async def state(self, request: StateRequest) -> StateReply | IpcFailure:
+                reply = await client.state(request)
+                if isinstance(reply, IpcFailure) or not owner._runtime.owns_reference:
+                    return reply
+                raw = reply.model_copy(deep=True)
+                grid = owner._runtime.grid()
+                ref, generation = (
+                    (None if grid is None else grid.map_ref),
+                    owner._runtime.map_generation,
+                )
+                if (
+                    grid is not None
+                    and ref is not None
+                    and generation is not None
+                    and raw.map_id == ref.map_id
+                    and raw.reference_revision == ref.reference_revision
+                    and raw.map_generation == generation
+                ):
+                    raw.map_grid_id = grid.grid_id
+                    return raw
+                raw.map_id = grid.map_ref.map_id if grid else None
+                raw.reference_revision = grid.map_ref.reference_revision if grid else None
+                raw.map_grid_id = grid.grid_id if grid else None
+                raw.map_generation, raw.localization_generation = None, None
+                raw.localized, raw.navigation_ready = False, False
+                raw.robot_pose, raw.route_progress = None, None
+                raw.navigation_block_reason = "active mapping has no qualified navigation raster"
+                return raw
+
+            async def pose(self, request: PoseRequest) -> PoseReply | IpcFailure:
+                raw = await client.pose(request)
+                if isinstance(raw, IpcFailure):
+                    return raw
+                if owner._runtime.owns_reference:
                     grid = owner._runtime.grid()
                     if (
                         grid is None
                         or owner._runtime.map_generation is None
-                        or raw.get("map_id") != grid.map_ref.map_id
-                        or raw.get("reference_revision") != grid.map_ref.reference_revision
-                        or raw.get("map_generation") != owner._runtime.map_generation
+                        or raw.map_id != grid.map_ref.map_id
+                        or raw.reference_revision != grid.map_ref.reference_revision
+                        or raw.map_generation != owner._runtime.map_generation
                     ):
-                        return {"ok": False, "error": "unavailable"}
+                        return IpcFailure(v=1, error="unavailable")
                 return raw
 
-        return State()
+        return State(client.transport)
 
 
 class MappingHome:
     """Keep one canonical live Home; each checkpoint retains its frozen map binding."""
 
-    def __init__(self, waypoints: Any, robot_id: str, *, lock: asyncio.Lock | None = None) -> None:
+    def __init__(
+        self, waypoints: WaypointStore, robot_id: str, *, lock: asyncio.Lock | None = None
+    ) -> None:
         self.points, self.robot_id = waypoints, robot_id
         self._revision: int | None = None
         self._capture_revision: int | None = None
@@ -383,11 +515,13 @@ class MappingHome:
     def transaction(self) -> asyncio.Lock:
         return self._lock
 
-    async def restore(self, snapshot: Any, home_id: str) -> None:
+    async def restore(self, snapshot: SlamSnapshot | FixedSnapshot, home_id: str) -> None:
         async with self.transaction():
             await self._restore(snapshot, home_id)
 
-    async def _restore(self, snapshot: Any, home_id: str) -> None:
+    async def _restore(self, snapshot: SlamSnapshot | FixedSnapshot, home_id: str) -> None:
+        from senior_mapping.references import SlamSnapshot
+
         binding = next(
             row for row in snapshot.waypoint_bindings if row.waypoint.waypoint_id == home_id
         )
@@ -395,7 +529,9 @@ class MappingHome:
         await self.points.save_home(
             waypoint_id=home_id,
             pose=point.pose,
-            map_ref=snapshot.map_ref,
+            map_ref=snapshot.map_ref
+            if isinstance(snapshot, SlamSnapshot)
+            else snapshot.watermark.map_ref,
             anchor_id=point.anchor_id,
             anchor_pose=binding.anchor_pose,
             source_robot_id=self.robot_id,
@@ -410,12 +546,12 @@ class MappingHome:
 
     async def edit(
         self,
-        map_ref: "MapRef",
+        map_ref: MapRef,
         home_id: str,
-        active: "ActiveMap",
+        active: ActiveMap,
         source: object,
-        poses: dict[str, "Pose2D"],
-        pose: "Pose2D",
+        poses: dict[str, Pose2D],
+        pose: Pose2D,
         expected_revision: int,
     ) -> None:
         from senior_mapping.references import AnchoredWaypoint, WaypointBinding
@@ -455,11 +591,11 @@ class MappingHome:
 
     async def __call__(
         self,
-        map_ref: "MapRef",
+        map_ref: MapRef,
         home_id: str,
-        active: "ActiveMap",
+        active: ActiveMap,
         source: object,
-        poses: dict[str, "Pose2D"],
+        poses: dict[str, Pose2D],
         *,
         before: bool,
     ) -> None:
@@ -501,13 +637,13 @@ class MappingHome:
         binding = next(
             row for row in active.waypoint_bindings(source) if row.waypoint.waypoint_id == home_id
         )
-        point = binding.waypoint
+        bound_point = binding.waypoint
         if (
             current is not None
             and current.waypoint.id == home_id
             and current.waypoint.map_ref == map_ref
-            and current.waypoint.pose == point.pose
-            and current.waypoint.anchor_id == point.anchor_id
+            and current.waypoint.pose == bound_point.pose
+            and current.waypoint.anchor_id == bound_point.anchor_id
             and current.anchor_pose == binding.anchor_pose
             and current.waypoint.status == "confirmed"
         ):
@@ -516,9 +652,9 @@ class MappingHome:
             return
         await self.points.save_home(
             waypoint_id=home_id,
-            pose=point.pose,
+            pose=bound_point.pose,
             map_ref=map_ref,
-            anchor_id=point.anchor_id,
+            anchor_id=bound_point.anchor_id,
             anchor_pose=binding.anchor_pose,
             source_robot_id=self.robot_id,
             status="confirmed",

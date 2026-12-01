@@ -248,10 +248,12 @@ async def test_canceled_late_permit_is_retired_before_caller_can_spawn(monkeypat
         def __init__(self, *args, **kwargs):
             pass
 
-        async def request(self, kind, **body):
-            actions.append((body["action"], body["owner_epoch"]))
-            assert body["attempt_sequence"] == 1
-            if body["action"] == "attempt":
+        async def exchange(self, request: transport.ProviderRequest) -> object:
+            assert request.type == "module.provider"
+            assert request.action in {"attempt", "settle"}
+            actions.append((request.action, request.owner_epoch))
+            assert request.attempt_sequence == 1
+            if request.action == "attempt":
                 entered.set()
                 await release.wait()
                 return transport.ProviderReply(

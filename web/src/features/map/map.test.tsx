@@ -1,3 +1,5 @@
+import type { RequestArgs } from "../../api/generated/messages";
+import type { RequestReplies } from "../../api/client";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { useState, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,7 +12,7 @@ import {
   type RobotSnapshot,
 } from "../../api/protocol";
 import { HomeControls } from "./HomeControls";
-import { runtime, testPort } from "../../api/vehicleState.testUtils";
+import { runtime, testPort, testRequest } from "../../api/vehicleState.testUtils";
 import {
   MapCanvas,
   fitView,
@@ -47,7 +49,7 @@ afterEach(cleanup);
 it("does not show a previous vehicle's late Home result", async () => {
   const link = new FakeLink();
   let finish!: (value: ResponsePayload) => void;
-  link.request = (() => new Promise<ResponsePayload>(resolve => { finish = resolve; })) as RobotLink["request"];
+  link.request = testRequest(() => new Promise<unknown>(resolve => { finish = resolve; }));
   const { rerender } = render(<HomeControls snapshot={snapshot({ home: null })} link={link} />);
   fireEvent.click(screen.getByRole("button", { name: "设为 Home" }));
   rerender(<HomeControls snapshot={snapshot({ robot_id: "robot-beta", home: null })} link={link} />);
@@ -100,9 +102,11 @@ class FakeLink implements RobotLink {
   });
   async connect(): Promise<void> {}
   disconnect(): void {}
-  request<T = ResponsePayload>(type: string, payload: unknown): Promise<T> {
+  request<A extends RequestArgs>(...args: A): Promise<RequestReplies[A[0]]>;
+  request(...args: RequestArgs): Promise<unknown> {
+    const [type, payload] = args;
     this.sent.push({ type, payload });
-    return this.requestImpl(type, payload) as Promise<T>;
+    return this.requestImpl(type, payload);
   }
   subscribe(): () => void {
     return () => undefined;

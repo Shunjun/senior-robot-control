@@ -16,15 +16,15 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
+from pydantic import TypeAdapter, ValidationError
+from senior_contracts.json_types import JsonObject
 from senior_contracts.wire import (
-    ModuleRecoverySnapshot,
-    ModuleRestartReceipt,
-    ModuleRestartResult,
     RecoveryModuleId,
 )
 
+from vehicle_core.control_messages import IdentityRequest
+from vehicle_core.ipc_models import IpcFailure, IpcSuccess
 from vehicle_core.lifecycle_events import ResourceProcesses
 from vehicle_core.module_recovery import AttemptPermit, RecoveryLedger
 from vehicle_core.owned_processes import (
@@ -46,11 +46,28 @@ from vehicle_core.recovery_transport import (
     RecoveryIpcServer,
     peer_identity,
     provider_entry_allowed,
+    recovery_codec,
 )
+from vehicle_core.service_messages import (
+    CameraAcquireRequest,
+    CameraReleaseRequest,
+    CameraRenewRequest,
+    ModuleRestartReply,
+    ModuleResultReply,
+    ModuleStatusReply,
+    ServiceClient,
+    ServiceStatusReply,
+    ServiceStatusRequest,
+    ServiceStopRequest,
+    decode_service_request,
+)
+from vehicle_manager.agent.local_clients import LocalClient
 from vehicle_manager.deployment import private_directory
 from vehicle_manager.media.camera_demand import MODULE_IDS, CameraDemand
 from vehicle_manager.platform_ports import ServicePorts
 from vehicle_manager.profile import VehicleProfile
+
+_JSON_OBJECT = TypeAdapter(JsonObject)
 
 
 def _runtime_profile(root: Path) -> "VehicleProfile":
@@ -112,7 +129,7 @@ async def _wait_for_adapter(
             )
         client = ports.client(path, timeout_ms=500)
         try:
-            reply = await client.request("identity", robot_id=robot_id)
+            reply = await LocalClient(client).identity(IdentityRequest(v=1, robot_id=robot_id))
         except (ports.error, OSError):
             if asyncio.get_running_loop().time() >= deadline:
                 raise ValueError(
@@ -120,11 +137,9 @@ async def _wait_for_adapter(
                 ) from None
             await asyncio.sleep(0.1)
         else:
-            if reply.get("ok") is not True:
+            if not reply.ok:
                 raise ValueError("ROS adapter robot identity mismatch")
-            if domain is not None and (
-                type(reply.get("ros_domain")) is not int or reply["ros_domain"] != domain
-            ):
+            if domain is not None and (reply.ros_domain is None or reply.ros_domain != domain):
                 raise ValueError("ROS adapter domain mismatch")
             identity = await ports.verify_adapter_peer(path, adapter.pid)
             ports.record(path, identity)
@@ -336,8 +351,40 @@ async def supervise(
             start=start_camera, stop=stop_camera, ready=camera_ready, recovery=recovery
         )
 
-        async def handle(request: dict[str, Any]) -> dict[str, Any]:
-            kind = request["type"]
+        async def handle_base(value: object) -> IpcSuccess | IpcFailure:
+            try:
+                raw = _JSON_OBJECT.validate_python(value)
+            except ValidationError:
+                return IpcFailure(v=1, error="unsupported")
+            kind = raw.get("type")
+            if isinstance(kind, str) and kind.startswith("camera.") and profile is None:
+                return IpcFailure(v=1, error="unsupported")
+            request = decode_service_request(raw)
+            if isinstance(request, IpcFailure):
+                return request
+            if isinstance(
+                request, (CameraAcquireRequest, CameraRenewRequest, CameraReleaseRequest)
+            ):
+                if profile is None:
+                    return IpcFailure(v=1, error="unsupported")
+                return camera.lease(request)
+            if isinstance(request, ServiceStatusRequest):
+                return ServiceStatusReply(
+                    v=1, running=process is not None and process.returncode is None
+                )
+            if isinstance(request, ServiceStopRequest):
+                stopping.set()
+                return IpcSuccess(v=1)
+            return IpcFailure(v=1, error="unsupported")
+
+        async def handle(value: object) -> IpcSuccess | IpcFailure | ProviderReply:
+            try:
+                request = _JSON_OBJECT.validate_python(value)
+            except ValidationError:
+                return IpcFailure(v=1, error="unsupported")
+            kind = request.get("type")
+            if not isinstance(kind, str):
+                return IpcFailure(v=1, error="unsupported")
             if kind == "module.provider":
                 body = ProviderRequest.model_validate(request)
                 peer = peer_identity()
@@ -377,7 +424,7 @@ async def supervise(
                             body.resource.pid,
                             body.resource.birth,
                         )
-                        return ProviderReply(ok=True).model_dump()
+                        return ProviderReply(ok=True)
                     proof = identity(body.resource.pid)
                     if (
                         proof.birth != body.resource.birth
@@ -394,7 +441,7 @@ async def supervise(
                         proof.uid,
                         body.resource.group,
                     )
-                    return ProviderReply(ok=True).model_dump()
+                    return ProviderReply(ok=True)
                 role = (
                     "adapter"
                     if body.module_id == "motion_receiver"
@@ -438,7 +485,7 @@ async def supervise(
                             last_attempt is not None
                             and body.attempt_sequence < last_attempt.sequence
                         ):
-                            return ProviderReply(ok=True).model_dump()
+                            return ProviderReply(ok=True)
                         if last_attempt is None or body.attempt_sequence > last_attempt.sequence:
                             if last_attempt is not None and not last_attempt.settled:
                                 raise ValueError("another attempt remains active")
@@ -474,12 +521,10 @@ async def supervise(
                                 owner_epoch=state.owner_epoch,
                                 state_revision=state.state_revision,
                             ),
-                        ).model_dump()
+                        )
                     if body.action == "claim":
                         if prior is None or prior[:3] != (peer.pid, peer.birth, body.claim):
-                            return ProviderReply(
-                                ok=False, error="unknown provider claim"
-                            ).model_dump()
+                            return ProviderReply(ok=False, error="unknown provider claim")
                         state = recovery.state(body.module_id)
                         return ProviderReply(
                             ok=True,
@@ -489,7 +534,7 @@ async def supervise(
                                 owner_epoch=prior[3],
                                 state_revision=state.state_revision,
                             ),
-                        ).model_dump()
+                        )
                     if body.action == "dependencies":
                         if body.module_id != "mapping_runtime":
                             raise ValueError("unapproved dependency query")
@@ -498,10 +543,10 @@ async def supervise(
                             dependencies_ready=recovery.mapping_dependencies_ready(
                                 now=time.monotonic()
                             ),
-                        ).model_dump()
+                        )
                     if body.action == "waiting" and body.module_id == "mapping_runtime":
                         await asyncio.to_thread(recovery.waiting, body.module_id, body.reason)
-                        return ProviderReply(ok=True).model_dump()
+                        return ProviderReply(ok=True)
                     if body.action == "attempt":
                         if body.attempt_sequence == 0:
                             raise ValueError("attempt sequence missing")
@@ -522,7 +567,7 @@ async def supervise(
                                     owner_epoch=state.owner_epoch,
                                     state_revision=state.state_revision,
                                 ),
-                            ).model_dump()
+                            )
                         last_attempt = _ProviderAttempt(actor, body.attempt_sequence)
                         provider_attempts[body.module_id] = last_attempt
                         permit = await asyncio.to_thread(
@@ -537,7 +582,7 @@ async def supervise(
                                 body.claim,
                                 permit.owner_epoch,
                             )
-                        return ProviderReply(ok=True, permit=permit).model_dump(mode="json")
+                        return ProviderReply(ok=True, permit=permit)
                     if prior != (peer.pid, peer.birth, body.claim, body.owner_epoch):
                         raise ValueError("stale provider epoch")
                     if body.action == "resource":
@@ -580,7 +625,7 @@ async def supervise(
                         exceeded = recovery.data_deadline_exceeded(
                             body.module_id, owner, now=time.monotonic()
                         )
-                        return ProviderReply(ok=True, data_deadline_exceeded=exceeded).model_dump()
+                        return ProviderReply(ok=True, data_deadline_exceeded=exceeded)
                     elif body.action == "observed":
                         if body.module_id != "sensor_receiver" or body.observed_module is None:
                             raise ValueError("unapproved sensor observation")
@@ -627,7 +672,7 @@ async def supervise(
                         await asyncio.to_thread(recovery.waiting, body.module_id, body.reason)
                     if body.action in {"failed", "retire"} and last_attempt is not None:
                         last_attempt.settled = True
-                return ProviderReply(ok=True).model_dump(mode="json")
+                return ProviderReply(ok=True)
             if kind.startswith("module."):
                 peer = peer_identity()
                 if (
@@ -645,9 +690,7 @@ async def supervise(
                     raise ValueError("only current management Agent may restart modules")
                 async with recovery_lock:
                     if kind == "module.camera.frame":
-                        frame = ProviderRequest.model_validate(
-                            {**request, "type": "module.provider"}
-                        )
+                        frame = ProviderRequest.model_validate(request)
                         if (
                             frame.module_id
                             not in {"camera_capture", "camera_jpeg", "camera_depth_compressed"}
@@ -660,21 +703,18 @@ async def supervise(
                             "camera_depth_compressed": "depth_compressed",
                         }[frame.module_id]
                         camera.record_frame(frame.sampled_at, frame.sequence, component)
-                        return {"ok": True}
-                    result: ModuleRecoverySnapshot | ModuleRestartReceipt | ModuleRestartResult
+                        return IpcSuccess(v=1)
                     if kind == "module.status":
                         ModuleStatusRequest.model_validate(request)
-                        result = recovery.snapshot()
-                    elif kind == "module.restart":
-                        result = await asyncio.to_thread(
-                            recovery.restart, ModuleRestartRequest.model_validate(request).body
-                        )
-                    elif kind == "module.restart.status":
+                        return ModuleStatusReply(v=1, data=recovery.snapshot())
+                    if kind == "module.restart":
+                        command = ModuleRestartRequest.model_validate(request)
+                        receipt = await asyncio.to_thread(recovery.restart, command.body)
+                        return ModuleRestartReply(v=1, data=receipt)
+                    if kind == "module.restart.status":
                         query = ModuleResultRequest.model_validate(request)
-                        result = recovery.result(query.restart_id)
-                    else:
-                        raise ValueError("unsupported recovery command")
-                return {"ok": True, "data": result.model_dump(mode="json")}
+                        return ModuleResultReply(v=1, data=recovery.result(query.restart_id))
+                    raise ValueError("unsupported recovery command")
             if kind.startswith("camera.") and profile is not None:
                 peer = peer_identity()
                 if (
@@ -690,25 +730,28 @@ async def supervise(
                     )
                 ):
                     raise ValueError("camera demand belongs to the current Agent run")
-                return camera.request(kind, request.get("token"), request.get("capabilities"))
+                return await handle_base(request)
             if kind == "status":
-                return {"ok": True, "running": process is not None and process.returncode is None}
+                return ServiceStatusReply(
+                    v=1, running=process is not None and process.returncode is None
+                )
             if kind == "stop":
                 stopping.set()
-                return {"ok": True}
-            return {"ok": False, "error": "unsupported"}
+                return IpcSuccess(v=1)
+            return IpcFailure(v=1, error="unsupported")
 
-        # Real management providers require Linux peer birth proof. Keep the original
-        # injected transport for the profile-less single-child compatibility entry.
-        # //Compatible: profile=None retains the original service test/operator boundary.
+        # The recovery codec binds actual Linux peer proof around the typed owner.
+        # //Compatible: profile=None keeps the injected basic service test boundary.
         server = (
-            RecoveryIpcServer(root / "service.sock", handle, replace_existing=False)
+            RecoveryIpcServer(
+                root / "service.sock", recovery_handler=handle, replace_existing=False
+            )
             if profile is not None
-            else ports.server(root / "service.sock", handle, replace_existing=False)
+            else ports.server(root / "service.sock", recovery_codec(handle), replace_existing=False)
         )
         loop = asyncio.get_running_loop()
         signals = (signal.SIGINT, signal.SIGTERM)
-        waiters: dict[asyncio.Task[Any], str] = {}
+        waiters: dict[asyncio.Task[int] | asyncio.Task[bool] | asyncio.Task[None], str] = {}
         startup: asyncio.Task[None] | None = None
 
         def watch(child: asyncio.subprocess.Process, name: str) -> None:
@@ -913,7 +956,7 @@ async def supervise(
                     name = waiters.pop(task)
                     result = task.result()
                     if name == "agent":
-                        return int(result)
+                        return await process.wait()
                     if name == "startup":
                         continue
                     assert events is not None
@@ -961,10 +1004,10 @@ async def supervise(
 
 async def stop(root: Path, *, ports: ServicePorts) -> int:
     private_directory(root)
-    client = ports.client(root / "service.sock", timeout_ms=3000)
+    client = ServiceClient(ports.client(root / "service.sock", timeout_ms=3000))
     try:
-        reply = await client.request("stop")
-        if reply.get("ok") is not True:
+        reply = await client.stop(ServiceStopRequest(v=1))
+        if not reply.ok:
             return 1
     finally:
         await client.close()

@@ -1,30 +1,50 @@
 """Serial C2→C3 assembly owned by NativeSession; no transport or archive authority."""
 
+from __future__ import annotations
+
 import copy
 import math
 from collections import Counter
-from dataclasses import asdict, replace
+from collections.abc import Callable
+from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from senior_mapping.evidence import (
     FixedDelta,
     FreeTile,
     LegacyMaskEdit,
+    OccupancyThresholds,
     ProfileProvenance,
     SourceIdentity,
     StableSupport,
     SupportCellRemoval,
     SupportRevocation,
+    VerifiedBasis,
 )
 from senior_mapping.occupancy import FreeSpaceAccumulator
-from senior_mapping.references import rebase_pose
-from senior_mapping.scan_geometry import GeometryTracker
-from senior_mapping.workspace import FixedRaster, _inverse, _transform
+from senior_mapping.references import FixedSnapshot, rebase_pose
+from senior_mapping.shared_scan import QualifiedScan
+from vehicle_core.values import MapRef
+
+if TYPE_CHECKING:
+    from senior_mapping.active import ActiveMap
+from senior_mapping.scan_geometry import GeometryEvidence, GeometryProfile, GeometryTracker
+from senior_mapping.workspace import Cell, FixedRaster, Point, _inverse, _transform
 from vehicle_core.errors import DomainError, ErrorCode
 from vehicle_core.values import Pose2D
 
 
 class FixedEvidenceConsumer:
-    def __init__(self, thresholds, *, profile, clock):
+    _pending_revocations: dict[str, int]
+    _pending_context: tuple[MapRef, str, str, str, SourceIdentity | None] | None
+
+    def __init__(
+        self,
+        thresholds: OccupancyThresholds,
+        *,
+        profile: GeometryProfile | None,
+        clock: Callable[[], int],
+    ) -> None:
         self.profile = profile
         self.clock = clock
         self.tracker = GeometryTracker(clock_ns=clock)
@@ -33,37 +53,72 @@ class FixedEvidenceConsumer:
         self._pending_context = None
         self.reason = "profile_missing" if profile is None else None
 
-    def reset(self):
+    def reset(self) -> None:
         self.tracker.reset()
         self.free = FreeSpaceAccumulator(self.thresholds)
         self._pending_revocations.clear()
         self._pending_context = None
 
     @property
-    def thresholds(self):
+    def thresholds(self) -> OccupancyThresholds:
         from senior_mapping.evidence import OccupancyThresholds
 
         limits = self.free.limits
         return (
-            OccupancyThresholds(**asdict(limits)) if limits is not None else OccupancyThresholds()
+            OccupancyThresholds(
+                cell_size_m=limits.cell_size_m,
+                confirm_hits=limits.confirm_hits,
+                confirm_span_s=limits.confirm_span_s,
+                clear_free=limits.clear_free,
+                clear_span_s=limits.clear_span_s,
+                distance_tolerance_m=limits.distance_tolerance_m,
+                hit_weight=limits.hit_weight,
+                free_weight=limits.free_weight,
+                occupied_belief=limits.occupied_belief,
+                free_belief=limits.free_belief,
+                belief_min=limits.belief_min,
+                belief_max=limits.belief_max,
+                max_age_s=limits.max_age_s,
+                min_quality=limits.min_quality,
+            )
+            if limits is not None
+            else OccupancyThresholds()
         )
 
-    def profiles(self):
+    def profiles(self) -> tuple[ProfileProvenance, ...]:
         if self.profile is None:
             return ()
-        values = asdict(self.profile)
-        values.pop("profile_id")
-        values.pop("evidence_digest")
+        values: dict[str, float | int] = {
+            "range_sigma_m": self.profile.range_sigma_m,
+            "odom_translation_error_m": self.profile.odom_translation_error_m,
+            "odom_yaw_error_rad": self.profile.odom_yaw_error_rad,
+            "max_scan_distortion_m": self.profile.max_scan_distortion_m,
+            "cluster_gap_m": self.profile.cluster_gap_m,
+            "cluster_gap_per_m": self.profile.cluster_gap_per_m,
+            "stable_residual_m": self.profile.stable_residual_m,
+            "motion_residual_m": self.profile.motion_residual_m,
+            "min_common_fraction": self.profile.min_common_fraction,
+            "min_independent_frames": self.profile.min_independent_frames,
+            "min_span_s": self.profile.min_span_s,
+            "max_gap_s": self.profile.max_gap_s,
+        }
         return (ProfileProvenance(self.profile.profile_id, self.profile.evidence_digest, values),)
 
-    def consume(self, active, source, scan, basis):
+    def consume(
+        self, active: ActiveMap, source: object, scan: QualifiedScan, basis: VerifiedBasis
+    ) -> FixedSnapshot:
         """Stage bounded transient windows too: failed capacity cannot lose bindings."""
         tracker = copy.deepcopy(self.tracker)
         free = copy.deepcopy(self.free)
         geometry = tracker.update(scan, profile=self.profile)
         cut = active.fixed_snapshot(source)
         revision = cut.watermark.evidence_revision + 1
-        poses = {a.anchor_id: a.pose for a in cut.anchors if a.available}
+        poses: dict[str, Pose2D] = {}
+        for anchor in cut.anchors:
+            if anchor.available:
+                if anchor.pose is None:
+                    raise TypeError("available anchor requires a pose")
+                poses[anchor.anchor_id] = anchor.pose
         alignment = rebase_pose(Pose2D(0, 0, 0), basis.odom_basis, basis.map_basis)
         supports = {s.support_id: s for s in cut.supports}
         w = cut.watermark
@@ -93,7 +148,9 @@ class FixedEvidenceConsumer:
             )
             for s in sorted(moved)
         )
-        upserts, bindings, issued = [], [], []
+        upserts: list[StableSupport] = []
+        bindings: list[tuple[int, tuple[str, ...]]] = []
+        issued: list[str] = []
         delta = None
         limited = bool(pending)
         association_unresolved = False
@@ -196,7 +253,7 @@ class FixedEvidenceConsumer:
         return result
 
     @staticmethod
-    def _capacity_error(exc):
+    def _capacity_error(exc: BaseException) -> bool:
         return (
             isinstance(exc, DomainError)
             and exc.code is ErrorCode.VALIDATION
@@ -204,7 +261,9 @@ class FixedEvidenceConsumer:
         )
 
     @staticmethod
-    def _same_surface(world, summary, tolerance):
+    def _same_surface(
+        world: tuple[Point, ...], summary: tuple[Point, ...], tolerance: float
+    ) -> bool:
         samples = world[:: max(1, math.ceil(len(world) / 32))]
         return (
             max(min(math.dist(p, q) for q in summary) for p in samples) <= tolerance
@@ -213,21 +272,24 @@ class FixedEvidenceConsumer:
 
     def _prepare_supports(
         self,
-        active,
-        source,
-        scan,
-        basis,
-        cut,
-        geometry,
-        poses,
-        alignment,
-        revision,
-        issued,
-        reserved,
-    ):
-        upserts, bindings = [], []
+        active: ActiveMap,
+        source: object,
+        scan: QualifiedScan,
+        basis: VerifiedBasis,
+        cut: FixedSnapshot,
+        geometry: GeometryEvidence,
+        poses: dict[str, Pose2D],
+        alignment: Pose2D,
+        revision: int,
+        issued: list[str],
+        reserved: frozenset[str],
+    ) -> tuple[list[StableSupport], list[tuple[int, tuple[str, ...]]], bool]:
+        upserts: list[StableSupport] = []
+        bindings: list[tuple[int, tuple[str, ...]]] = []
         unresolved = False
         for contour in geometry.stable:
+            if self.profile is None:
+                raise AttributeError("stable contour requires its geometry profile")
             if contour.support_ids:
                 continue
             world = tuple(_transform(p, alignment) for p in contour.odom_surface)
@@ -315,8 +377,15 @@ class FixedEvidenceConsumer:
         unresolved |= len(unique) != len(bindings)
         return upserts, unique, unresolved
 
-    def _prepare_free_tiles(self, scan, basis, cut, free, revision):
-        legacy_beliefs = {}
+    def _prepare_free_tiles(
+        self,
+        scan: QualifiedScan,
+        basis: VerifiedBasis,
+        cut: FixedSnapshot,
+        free: FreeSpaceAccumulator,
+        revision: int,
+    ) -> tuple[list[FreeTile], set[Cell], FixedRaster]:
+        legacy_beliefs: dict[int, float] = {}
         if cut.legacy_base is not None:
             for binding in cut.legacy_base.anchor_bindings:
                 legacy_beliefs.update(
@@ -326,7 +395,7 @@ class FixedEvidenceConsumer:
                     )
                 )
 
-        def initial_belief(cell):
+        def initial_belief(cell: Cell) -> float:
             r = cut.grid.resolution
             point = _transform(((cell[0] + 0.5) * r, (cell[1] + 0.5) * r), basis.map_basis)
             x = math.floor((point[0] - cut.grid.origin.x) / r)
@@ -347,11 +416,13 @@ class FixedEvidenceConsumer:
                         return prior
             # A restored geometric support has no transient belief window;
             # preserve the original strongest bounded occupied prior.
+            if free.limits is None:
+                raise AttributeError("free confidence requires limits")
             return free.limits.belief_max
 
         qualified = free.update(scan, basis, initial_belief=initial_belief)
         old_tiles = {t.tile_key: t for t in cut.free_tiles}
-        grouped = {}
+        grouped: dict[tuple[int, int], set[Cell]] = {}
         for x, y in qualified:
             tx, ty = x // 32, y // 32
             grouped.setdefault((tx, ty), set()).add((x, y))
@@ -385,7 +456,7 @@ class FixedEvidenceConsumer:
             cut.grid.display_only,
             cut.grid.waypoint_writes,
         )
-        free_world = set()
+        free_world: set[Cell] = set()
         for tile in tiles:
             mask = bytearray(128)
             for x, y in grouped[tile.tile_x, tile.tile_y]:
@@ -395,8 +466,17 @@ class FixedEvidenceConsumer:
             free_world.update(raster.free_projection(observed, basis.map_basis).free)
         return tiles, free_world, raster
 
-    def _free_removals(self, scan, basis, cut, geometry, poses, raster, free_world):
-        removals = []
+    def _free_removals(
+        self,
+        scan: QualifiedScan,
+        basis: VerifiedBasis,
+        cut: FixedSnapshot,
+        geometry: GeometryEvidence,
+        poses: dict[str, Pose2D],
+        raster: FixedRaster,
+        free_world: set[Cell],
+    ) -> list[SupportCellRemoval]:
+        removals: list[SupportCellRemoval] = []
         if not free_world:
             return removals
         for s in cut.supports:
@@ -430,8 +510,16 @@ class FixedEvidenceConsumer:
                 )
         return removals
 
-    def _legacy_edits(self, scan, basis, cut, poses, raster, free_world):
-        edits = []
+    def _legacy_edits(
+        self,
+        scan: QualifiedScan,
+        basis: VerifiedBasis,
+        cut: FixedSnapshot,
+        poses: dict[str, Pose2D],
+        raster: FixedRaster,
+        free_world: set[Cell],
+    ) -> list[LegacyMaskEdit]:
+        edits: list[LegacyMaskEdit] = []
         if free_world and cut.legacy_base is not None:
             base = cut.legacy_base
             raster.install(cut.anchors, (), (), base)

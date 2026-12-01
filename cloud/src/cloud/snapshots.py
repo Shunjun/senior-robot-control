@@ -4,9 +4,16 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from senior_contracts.snapshot import ScanLayerPayload
 from senior_contracts.wire import SnapshotEnvelope, SnapshotPayload
 
 _ScanScope = tuple[tuple[str, int, str], tuple[str, str]]
+
+
+def _invalid_scan(layer: ScanLayerPayload) -> ScanLayerPayload:
+    shown = layer.model_copy(deep=True)
+    shown.valid, shown.remaining_s, shown.preview_count = False, 0.0, 0
+    return shown
 
 
 def snapshot_envelope(
@@ -31,9 +38,7 @@ def snapshot_envelope(
         payload.robot_pose = None
         payload.scan_points = []
         if payload.scan_layer is not None:
-            payload.scan_layer = payload.scan_layer.model_copy(
-                update=dict(valid=False, remaining_s=0.0, preview_count=0)
-            )
+            payload.scan_layer = _invalid_scan(payload.scan_layer)
     if "navigation_ready" in snapshot.model_fields_set:
         payload.navigation_ready = snapshot.navigation_ready and snapshot.connected and not stale
     return SnapshotEnvelope(
@@ -91,9 +96,7 @@ class SnapshotCache:
             payload = payload.model_copy(deep=True)
             payload.scan_points = []
             if payload.scan_layer is not None:
-                payload.scan_layer = payload.scan_layer.model_copy(
-                    update=dict(valid=False, remaining_s=0.0, preview_count=0)
-                )
+                payload.scan_layer = _invalid_scan(payload.scan_layer)
             self._entries[robot_id] = payload, synced
 
     def store(self, envelope: SnapshotEnvelope) -> CloudSnapshot | None:
@@ -141,9 +144,7 @@ class SnapshotCache:
             rejected = True
         if rejected:
             payload.scan_points = []
-            payload.scan_layer = layer.model_copy(
-                update=dict(valid=False, remaining_s=0.0, preview_count=0)
-            )
+            payload.scan_layer = _invalid_scan(layer)
             return
         deadline = now + layer.remaining_s if layer.valid else now
         if previous == scope and layer.sequence == self._scan_sequence[robot_id]:
@@ -184,13 +185,9 @@ class SnapshotCache:
             )
             if not valid:
                 shown.scan_points = []
-            shown.scan_layer = layer.model_copy(
-                update=dict(
-                    remaining_s=remaining if valid else 0.0,
-                    valid=valid,
-                    preview_count=len(shown.scan_points),
-                )
-            )
+            layer.remaining_s = remaining if valid else 0.0
+            layer.valid = valid
+            layer.preview_count = len(shown.scan_points)
         if "navigation_ready" in snapshot.model_fields_set:
             shown.navigation_ready = snapshot.navigation_ready and not stale
         return CloudSnapshot(shown, synced, stale, self._snapshot_sequence.get(robot_id, 0))

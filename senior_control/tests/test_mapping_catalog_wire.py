@@ -12,10 +12,17 @@ import pytest
 from agent_fakes import FakeHome, FakeTasks
 from cloud.limits import CloudLimits
 from cloud.runtime_relay import Hub
+from senior_contracts import responses
+from senior_contracts.responses import (
+    MapActivateSuccess,
+    MapCatalogSuccess,
+    MapCreateSuccess,
+    MapDeleteSuccess,
+)
 from senior_contracts.wire import (
     MapCatalogEnvelope,
+    OperationRequest,
     ResponseEnvelope,
-    ResponsePayload,
     serialize_envelope,
     validate_envelope,
 )
@@ -26,6 +33,7 @@ from senior_robot.agent_adapter import AdapterCore
 from test_map_archive import archive_for, filled_store
 from vehicle_manager.agent.exported_workspace import WorkspaceReader
 from vehicle_manager.agent.local_adapters import IpcMapPort
+from vehicle_manager.agent.local_clients import LocalClient
 from vehicle_manager.agent.mapping_catalog import mapping_requests
 from vehicle_manager.agent.production_bindings import AgentJournal
 from vehicle_manager.agent.request_bindings import Deadlines, Dispatcher
@@ -34,6 +42,14 @@ from vehicle_manager.storage.bindings import Database
 from vehicle_manager.storage.domain_bindings import TaskStore, WaypointStore
 
 from vehicle_core.ipc import IpcClient, IpcServer
+from vehicle_core.ipc_models import IpcFailure
+from vehicle_core.map_messages import (
+    MapCreateRequest as LocalMapCreateRequest,
+)
+from vehicle_core.map_messages import (
+    MapOperationReply,
+    MapWriteRequest,
+)
 from vehicle_core.values import MapRef, OperationStatus
 
 
@@ -81,14 +97,16 @@ async def test_catalog_cloud_journal_ipc_create_switch_delete_and_replay(
             request_exit=lambda: None,
             mapping=endpoint,
         )
-        server = IpcServer(ipc_path, core.handle)
+        server = IpcServer(ipc_path, typed_handler=core.handle)
         client = IpcClient(ipc_path)
         tasks, points = TaskStore(database, robot_id="r1"), WaypointStore(database, robot_id="r1")
         await tasks.prepare()
         await points.prepare()
         journal = AgentJournal(database, robot_id="r1")
         await journal.prepare()
-        managed = await mapping_requests(database, client, client, robot_id="r1")
+        managed = await mapping_requests(
+            database, LocalClient(client), LocalClient(client), robot_id="r1"
+        )
         assert managed is not None
         reader = WorkspaceReader("r1", tasks, points, managed)
         dispatcher = Dispatcher(
@@ -133,38 +151,63 @@ async def test_catalog_cloud_journal_ipc_create_switch_delete_and_replay(
             hub.handle_control_frame(viewer, serialize_envelope(frame))
             received = validate_envelope(await agent.outbox.get(), "r1")
             if isinstance(received, MapCatalogEnvelope):
-                payload = ResponsePayload(
-                    request_type=kind, ok=True, data=await reader.read(received)
+                payload: responses.Response = MapCatalogSuccess(
+                    request_type="map.catalog", ok=True, data=await reader.read(received)
                 )
             else:
+                assert isinstance(received, OperationRequest)
                 result = await dispatcher.run(received)
-                payload = ResponsePayload(
-                    request_type=kind,
-                    ok=True,
-                    status=result.status.value,
-                    operation_id=operation_id,
-                )
+                if received.type == "map.create":
+                    payload = MapCreateSuccess(
+                        request_type="map.create",
+                        ok=True,
+                        status=result.status.value,
+                        operation_id=operation_id,
+                    )
+                elif received.type == "map.activate":
+                    payload = MapActivateSuccess(
+                        request_type="map.activate",
+                        ok=True,
+                        status=result.status.value,
+                        operation_id=operation_id,
+                    )
+                else:
+                    assert received.type == "map.delete"
+                    payload = MapDeleteSuccess(
+                        request_type="map.delete",
+                        ok=True,
+                        status=result.status.value,
+                        operation_id=operation_id,
+                    )
             reply = ResponseEnvelope(
-                **received.model_dump(exclude={"type", "payload"}), type="response", payload=payload
+                v=1,
+                robot_id=received.robot_id,
+                session_id=received.session_id,
+                connection_epoch=received.connection_epoch,
+                request_id=received.request_id,
+                seq=received.seq,
+                expires_at=received.expires_at,
+                type="response",
+                payload=payload,
             )
             hub.handle_agent_frame(agent, serialize_envelope(reply))
             return validate_envelope(await viewer.outbox.get(), "r1").payload
 
         await server.start()
         try:
-            assert (await request("map.catalog")).data["entries"] == []
+            assert (await request("map.catalog")).data.entries == []
             create = {"name": "仓库", "expected_generation": 0}
             assert (await request("map.create", create, "new-a")).status == "succeeded"
             await request("map.create", create, "new-a")
             assert runtime.calls == 1
-            first = (await request("map.catalog")).data
+            first = (await request("map.catalog")).data.model_dump(mode="json")
             a = first["entries"][0]["map_ref"]
             await request("map.create", {"name": "院子", "expected_generation": 1}, "new-b")
-            second = (await request("map.catalog")).data
+            second = (await request("map.catalog")).data.model_dump(mode="json")
             b = second["entries"][1]["map_ref"]
             await request("map.activate", {**a, "expected_generation": 2}, "activate-a")
             await request("map.delete", {**b, "expected_generation": 3}, "delete-b")
-            final = (await request("map.catalog")).data
+            final = (await request("map.catalog")).data.model_dump(mode="json")
             assert [row["name"] for row in final["entries"]] == ["仓库"]
             assert final["selection"]["map_ref"] == a
             assert (await journal.get("delete-b")).status is OperationStatus.SUCCEEDED
@@ -186,8 +229,9 @@ async def test_lost_map_ack_keeps_the_durable_operation_unknown(tmp_path):
         await journal.prepare()
 
         class LostReply:
-            async def request(self, kind, **fields):
-                await catalog.create(fields["operation_id"], fields["name"])
+            async def map_write(self, request: MapWriteRequest) -> MapOperationReply | IpcFailure:
+                assert isinstance(request, LocalMapCreateRequest)
+                await catalog.create(request.operation_id, request.name)
                 raise IpcError("acknowledgement lost after the request was applied")
 
         dispatcher = Dispatcher(
@@ -209,3 +253,49 @@ async def test_lost_map_ack_keeps_the_durable_operation_unknown(tmp_path):
         assert failed.value.code is ErrorCode.OPERATION_UNKNOWN
         assert len(await catalog.list()) == 1
         assert (await journal.get("lost")).status is OperationStatus.NEEDS_REVIEW
+
+
+async def test_catalog_wrong_data_is_rejected_by_real_decoder_and_hub():
+    from cloud.relay import CLOSE_BAD_FRAME
+    from senior_contracts.wire import CatalogReadPayload, validate_frame
+
+    hub = Hub(CloudLimits())
+    agent, viewer = hub.attach_agent("r1", epoch=2), hub.attach_controller("r1", "owner")
+    assert viewer is not None
+    while viewer.outbox.pending:
+        await viewer.outbox.get()
+    request = MapCatalogEnvelope(
+        v=1,
+        type="map.catalog",
+        robot_id="r1",
+        session_id="web",
+        connection_epoch=2,
+        request_id="catalog",
+        seq=1,
+        expires_at=time.time() + 30,
+        payload=CatalogReadPayload(),
+    )
+    hub.handle_control_frame(viewer, serialize_envelope(request))
+    assert validate_frame(await agent.outbox.get(), "r1") == request
+    bad = json.dumps(
+        {
+            "v": 1,
+            "type": "response",
+            "robot_id": "r1",
+            "session_id": "web",
+            "connection_epoch": 2,
+            "request_id": "catalog",
+            "seq": 1,
+            "expires_at": request.expires_at,
+            "payload": {
+                "request_type": "map.catalog",
+                "ok": True,
+                "data": {"grid_id": "wrong-shape"},
+            },
+        }
+    ).encode()
+    with pytest.raises(ValueError, match="invalid envelope"):
+        validate_frame(bad, "r1")
+    hub.handle_agent_frame(agent, bad)
+    assert await agent.outbox.get() == CLOSE_BAD_FRAME
+    assert viewer.outbox.pending == 0

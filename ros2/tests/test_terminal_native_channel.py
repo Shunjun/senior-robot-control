@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace as N
 
 from senior_motion_control.arbiter import FinalCommandFence
+from senior_motion_control.final_command_frame import CommandFrame
 from test_task_terminal_release import rig  # noqa: F401
 
 from vehicle_core.motion_state import MotionMode
@@ -79,7 +80,12 @@ def test_native_identity_channel_preserves_newer_manual_generation(rig):  # noqa
         for n in cls.body
         if isinstance(n, ast.FunctionDef) and n.name in {"_on_task_terminal", "_poll_command_guard"}
     ]
-    scope = {"time": time, "Velocity": Velocity, "DriveFeedbackMessage": N}
+    scope = {
+        "time": time,
+        "Velocity": Velocity,
+        "DriveFeedbackMessage": N,
+        "CommandFrame": CommandFrame,
+    }
     module = ast.Module(
         body=[ast.ClassDef(name="Gate", bases=[], keywords=[], body=methods, decorator_list=[])],
         type_ignores=[],

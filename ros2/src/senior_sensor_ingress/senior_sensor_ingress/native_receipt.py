@@ -5,6 +5,8 @@ socket, ROS relay publisher, or discovery-as-sample identity fallback. Native
 callback receipts and RMW timestamps survive serialization and Python scheduling.
 """
 
+from __future__ import annotations
+
 import os
 import socket
 import struct
@@ -13,12 +15,14 @@ import sys
 import threading
 import time
 import uuid
-from collections import deque
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, TypedDict, TypeVar
+
+if TYPE_CHECKING:
+    from rclpy.node import Node
 
 from vehicle_core.diagnostics import DiagnosticDeque, QueueSnapshot, process_diagnostics
 from vehicle_core.owned_processes import OwnedCleanupBlocked, ProcessIdentity, identity
@@ -27,11 +31,12 @@ from vehicle_core.runtime_state import MotionRuntimeState
 from vehicle_core.sample_time import SampleTime
 from vehicle_core.sensor_policy import default_policy
 
-_MetadataCallback = TypeVar("_MetadataCallback", bound=Callable)
+_MetadataCallback = TypeVar("_MetadataCallback", bound=Callable[..., object])
+_DDS_INFO_MARKER = "_senior_dds_info"
 
 
 def with_dds_info(callback: _MetadataCallback) -> _MetadataCallback:
-    callback._senior_dds_info = True
+    setattr(callback, _DDS_INFO_MARKER, True)
     return callback
 
 
@@ -66,14 +71,35 @@ def _child_exit_reason(returncode: int | None) -> str:
     return _CHILD_EXIT_REASONS.get(returncode, f"unknown_exit_{returncode}")
 
 
-def received_steady(info: Any) -> float:
+class NativeReceiptInfo(TypedDict):
+    publisher_gid: bytes
+    sample_time: SampleTime | None
+    native_receipt_authenticated: bool
+    native_writer_name: str
+    native_writer_namespace: str
+    native_received_steady: float
+    source_timestamp: int
+    received_timestamp: int
+    receipt_generation: int
+    receipt_boot_id: str
+    receipt_sequence: int
+    receipt_barrier: int
+
+
+ReceiptCallback = Callable[[object, NativeReceiptInfo], None]
+
+
+def received_steady(info: object) -> float:
     """Native callback transport time; never a Python delivery-time fallback."""
     if not isinstance(info, dict) or "native_received_steady" not in info:
         raise ValueError("missing native callback receipt")
-    return float(info["native_received_steady"])
+    value: object = info["native_received_steady"]
+    if not isinstance(value, (str, int, float)):
+        raise TypeError("native callback receipt is not numeric")
+    return float(value)
 
 
-def received_sample(info: dict[str, Any]) -> SampleTime:
+def received_sample(info: Mapping[str, object]) -> SampleTime:
     """Return the immutable original mapping decoded from SDR2 metadata."""
     value = info.get("sample_time")
     if not isinstance(value, SampleTime):
@@ -83,14 +109,14 @@ def received_sample(info: dict[str, Any]) -> SampleTime:
 
 @dataclass
 class _Input:
-    message_type: Any
+    message_type: type[object]
     topic: str
     writer: str
     namespace: str
     qos: str
-    callback: Callable[..., None]
+    callback: ReceiptCallback
     invalidate: Callable[[], None]
-    expired: Callable[..., None] | None = None
+    expired: ReceiptCallback | None = None
     generation: int = 0
     sequence: int = 0
     barrier: int = 0
@@ -107,7 +133,7 @@ def native_executable() -> Path:
 
 
 class NativeReceiptGroup:
-    def __init__(self, node: Any):
+    def __init__(self, node: Node) -> None:
         from rclpy.clock import Clock, ClockType
 
         self.node = node
@@ -128,7 +154,7 @@ class NativeReceiptGroup:
         )
         self.inputs: list[_Input] = []
         self._lock = threading.Lock()
-        self._pending: dict[int, deque[tuple[bytes, dict[str, Any]]]] = {}
+        self._pending: dict[int, DiagnosticDeque[tuple[bytes, NativeReceiptInfo]]] = {}
         self._queued_bytes = 0
         self._invalid: set[int] = set()
         self._last_receipt = float("-inf")
@@ -147,7 +173,7 @@ class NativeReceiptGroup:
         self._recovery_worker = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="native-rebuild"
         )
-        self._recovery_future = None
+        self._recovery_future: Future[bool] | None = None
         self._recovery_health_at = 0.0
         self._late_warning_at = float("-inf")
         self._process: subprocess.Popen[bytes] | None = None
@@ -159,7 +185,17 @@ class NativeReceiptGroup:
         )
         node.context.on_shutdown(self.close)
 
-    def add(self, message_type, topic, writer, namespace, qos, callback, invalidate, expired=None):
+    def add(
+        self,
+        message_type: type[object],
+        topic: str,
+        writer: str,
+        namespace: str,
+        qos: str,
+        callback: ReceiptCallback,
+        invalidate: Callable[[], None],
+        expired: ReceiptCallback | None = None,
+    ) -> _Input:
         if self._started_at is not None or len(self.inputs) >= 16:
             raise ValueError("native receipt inputs must be registered before spinning (max 16)")
         entry = _Input(
@@ -185,7 +221,7 @@ class NativeReceiptGroup:
         )
         return entry
 
-    def _start(self):
+    def _start(self) -> None:
         executable = native_executable()
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         arguments = [str(executable), str(child.fileno()), str(os.getpid())]
@@ -213,7 +249,7 @@ class NativeReceiptGroup:
         )
         self._thread.start()
 
-    def _read(self, size):
+    def _read(self, size: int) -> bytes:
         assert self._socket is not None
         result = bytearray(size)
         offset = 0
@@ -245,7 +281,7 @@ class NativeReceiptGroup:
             raise OSError("native receipt stopped")
         return bytes(result)
 
-    def _receive(self):
+    def _receive(self) -> None:
         try:
             while not self._closed:
                 (
@@ -358,12 +394,12 @@ class NativeReceiptGroup:
                 self._queued_bytes = 0
                 self._invalid.update(range(len(self.inputs)))
 
-    def _drain(self):
+    def _drain(self) -> None:
         process_diagnostics().pump(time.monotonic())
         if self._closed:
             return
         if self._started_at is None:
-            recovery = getattr(self, "_recovery", None)
+            recovery = self._recovery if hasattr(self, "_recovery") else None
             if recovery is not None:
                 if self._recovery_future is None:
                     self._recovery_future = self._recovery_worker.submit(self._permission)
@@ -397,7 +433,7 @@ class NativeReceiptGroup:
                 f"child_exit_reason={_child_exit_reason(returncode)}; "
                 f"topics={[entry.topic for entry in self.inputs]}"
             )
-            recovery = getattr(self, "_recovery", None)
+            recovery = self._recovery if hasattr(self, "_recovery") else None
             if recovery is not None:
                 if self._recovery_future is None:
                     self._recovery_future = self._recovery_worker.submit(self._recover)
@@ -426,10 +462,14 @@ class NativeReceiptGroup:
                     message = deserialize_message(payload, entry.message_type)
                     if revoked:
                         continue
-                    recovery = getattr(self, "_recovery", None)
-                    before = self.node._motion_runtime.value if recovery is not None else None
+                    recovery = self._recovery if hasattr(self, "_recovery") else None
+                    before: object = (
+                        self.node._motion_runtime.value if recovery is not None else None
+                    )
                     entry.callback(message, info)
-                    accepted = self.node._motion_runtime.value if recovery is not None else None
+                    accepted: object = (
+                        self.node._motion_runtime.value if recovery is not None else None
+                    )
                     now = time.monotonic()
                     if (
                         recovery is not None
@@ -459,9 +499,12 @@ class NativeReceiptGroup:
                         self._invalid.update(range(len(self.inputs)))
                     return
 
-    def _permission(self):
+    def _permission(self) -> bool:
+        recovery = self._recovery
+        if recovery is None:
+            raise RuntimeError("native recovery permission requires its registered provider")
         while not self._closed:
-            future = self._recovery.submit("attempt")
+            future = recovery.submit("attempt")
             if future is not None:
                 reply = future.result()
                 if reply.ok and reply.permit is not None and reply.permit.allowed:
@@ -469,14 +512,17 @@ class NativeReceiptGroup:
             time.sleep(0.2)
         return False
 
-    def _recover(self):
+    def _recover(self) -> bool:
+        recovery = self._recovery
+        if recovery is None:
+            raise RuntimeError("native attempt recovery requires its registered provider")
         reason = self._failure_reason
         try:
             self._cleanup_attempt()
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
-            self._recovery.failure("cleanup unproven", cleanup_proven=False)
+            recovery.failure("cleanup unproven", cleanup_proven=False)
             return False
-        if not self._recovery.failure(reason, cleanup_proven=True).ok:
+        if not recovery.failure(reason, cleanup_proven=True).ok:
             return False
         with self._lock:
             self._failed = False
@@ -484,7 +530,7 @@ class NativeReceiptGroup:
             self._started_at = None
         return self._permission()
 
-    def _cleanup_attempt(self):
+    def _cleanup_attempt(self) -> None:
         self._attempt_stopping = True
         if self._socket is not None:
             try:
@@ -527,34 +573,36 @@ class NativeReceiptGroup:
         self._process_identity = None
         self._attempt_stopping = False
 
-    def close(self):
+    def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        recovery = getattr(self, "_recovery", None)
+        recovery = self._recovery if hasattr(self, "_recovery") else None
         if recovery is not None:
             recovery.close()
-        worker = getattr(self, "_recovery_worker", None)
+        worker = self._recovery_worker if hasattr(self, "_recovery_worker") else None
         if worker is not None:
             worker.shutdown(wait=True, cancel_futures=True)
         self._cleanup_attempt()
 
 
 def subscribe(
-    node,
-    message_type,
-    topic,
-    callback,
+    node: Node,
+    message_type: type[object],
+    topic: str,
+    callback: ReceiptCallback,
     *,
-    writer,
-    namespace="/",
-    qos="sensor",
-    invalidate,
-    expired=None,
-):
+    writer: str,
+    namespace: str = "/",
+    qos: str = "sensor",
+    invalidate: Callable[[], None],
+    expired: ReceiptCallback | None = None,
+) -> _Input:
     """Subscribe with bounded ordered delivery; expired hooks preserve negative edges only."""
     group = getattr(node, "_native_receipt_group", None)
     if group is None:
         group = NativeReceiptGroup(node)
         node._native_receipt_group = group
+    if not isinstance(group, NativeReceiptGroup):
+        raise TypeError("native receipt group is not the registered owner")
     return group.add(message_type, topic, writer, namespace, qos, callback, invalidate, expired)

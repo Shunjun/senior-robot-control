@@ -8,6 +8,7 @@ import math
 from dataclasses import dataclass
 from typing import Literal
 
+from senior_contracts.snapshot import TaskExecutionView, VehicleUI
 from vehicle_manager.settings.models import DrivingSettings
 
 from senior_motion_control.contracts import (
@@ -19,12 +20,22 @@ from senior_motion_control.manual_authority import (
     ManualAuthorityManager,
     ManualAuthorityReceipt,
 )
+from vehicle_core.control_messages import ManualAuthority
+from vehicle_core.ipc_models import IpcSuccess
 
 # //Compatible: retain the original value names without loading management projection.
 from vehicle_core.motion_state import MotionMode as MotionMode
 from vehicle_core.motion_state import MotionState as MotionState
 from vehicle_core.runtime_state import MotionRuntimeState, RuntimeObservation
 from vehicle_core.values import Velocity
+
+
+class LearningAdmission(IpcSuccess):
+    owner_boot_id: str
+    output_boot_id: str | None
+    generation: int
+    deadline_steady: float
+    can_start: bool
 
 
 @dataclass(frozen=True)
@@ -185,15 +196,15 @@ def vehicle_frame(
     *,
     sequence: int,
     connected: bool,
-    task: dict[str, object] | None,
-    manual: dict[str, object] | None,
+    task: TaskExecutionView | None,
+    manual: ManualAuthority | None,
     manual_enabled: bool,
     tasks_enabled: bool,
     runtime_enabled: bool,
     safety_revisions: tuple[int, int],
     now: float,
     observation: RuntimeObservation | None = None,
-) -> dict[str, object]:
+) -> VehicleUI:
     # //Compatible: ROS ingress stays independent until display projection is requested.
     from vehicle_manager.agent.snapshot_bindings import vehicle_frame as _vehicle_frame
 

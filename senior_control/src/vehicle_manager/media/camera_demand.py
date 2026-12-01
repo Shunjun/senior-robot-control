@@ -6,12 +6,21 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Literal, Protocol
 
-from senior_contracts.wire import RecoveryModuleId
+from pydantic import ValidationError
+from senior_contracts.recovery import RecoveryModuleId
 
+from vehicle_core.ipc_models import IpcFailure, IpcSuccess
 from vehicle_core.module_recovery import RecoveryLedger
 from vehicle_core.owned_processes import OwnedCleanupBlocked
+from vehicle_core.service_messages import (
+    CAMERA_REQUEST,
+    CameraAcquireRequest,
+    CameraReleaseRequest,
+    CameraRenewRequest,
+    CameraRequest,
+)
 
 logger = logging.getLogger(__name__)
 CAPABILITIES = frozenset({"color", "depth", "ir", "point_cloud", "jpeg", "depth_compressed"})
@@ -56,32 +65,53 @@ class CameraDemand:
         self._closing = False
         self._finished = asyncio.Event()
 
-    def request(self, kind: str, token: Any, capabilities: Any = None) -> dict[str, Any]:
+    def lease(self, request: CameraRequest) -> IpcSuccess | IpcFailure:
+        token = request.token
         if self._closing or not isinstance(token, str) or not 1 <= len(token) <= 128:
-            return {"ok": False, "error": "invalid_camera_lease"}
-        if kind == "camera.acquire":
-            requested = ["color"] if capabilities is None else capabilities
+            return IpcFailure(v=1, error="invalid_camera_lease")
+        if isinstance(request, CameraAcquireRequest):
+            requested = ["color"] if request.capabilities is None else request.capabilities
             if (
                 not isinstance(requested, list)
                 or not requested
                 or any(not isinstance(item, str) or item not in CAPABILITIES for item in requested)
             ):
-                return {"ok": False, "error": "invalid_camera_capabilities"}
+                return IpcFailure(v=1, error="invalid_camera_capabilities")
             if token not in self._leases and len(self._leases) >= 64:
-                return {"ok": False, "error": "camera_consumers_full"}
+                return IpcFailure(v=1, error="camera_consumers_full")
             resources = frozenset({"capture", *(set(requested) & {"jpeg", "depth_compressed"})})
             self._leases[token] = (time.monotonic() + self._lease_seconds, resources)
-        elif kind == "camera.renew":
+        elif isinstance(request, CameraRenewRequest):
             existing = self._leases.get(token)
             if existing is None or existing[0] <= time.monotonic():
-                return {"ok": False, "error": "camera_lease_expired"}
+                return IpcFailure(v=1, error="camera_lease_expired")
             self._leases[token] = (time.monotonic() + self._lease_seconds, existing[1])
-        elif kind == "camera.release":
+        elif isinstance(request, CameraReleaseRequest):
             self._leases.pop(token, None)
         else:
-            return {"ok": False, "error": "unsupported"}
+            return IpcFailure(v=1, error="unsupported")
         self._wake.set()
-        return {"ok": True}
+        return IpcSuccess(v=1)
+
+    def request(self, kind: str, token: object, capabilities: object = None) -> dict[str, object]:
+        # //Compatible: old direct consumers keep their unversioned business result.
+        if self._closing or not isinstance(token, str) or not 1 <= len(token) <= 128:
+            return IpcFailure(v=1, error="invalid_camera_lease").model_dump(exclude={"v"})
+        if kind not in {"camera.acquire", "camera.renew", "camera.release"}:
+            return IpcFailure(v=1, error="unsupported").model_dump(exclude={"v"})
+        try:
+            raw = {"v": 1, "type": kind, "token": token}
+            if kind == "camera.acquire":
+                raw["capabilities"] = capabilities
+            request = CAMERA_REQUEST.validate_python(raw)
+        except ValidationError:
+            error = (
+                "invalid_camera_capabilities"
+                if kind == "camera.acquire"
+                else "invalid_camera_lease"
+            )
+            return IpcFailure(v=1, error=error).model_dump(exclude={"v"})
+        return self.lease(request).model_dump(exclude={"v"})
 
     def record_frame(self, sampled_at: float, sequence: int, component: str = "capture") -> None:
         now = time.monotonic()

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from agent_fakes import FakeConnector, FakeLink, until
+from senior_contracts.snapshot import ModuleFault
 from vehicle_manager.agent import production as composition
 from vehicle_manager.agent.pairing import Credentials
 from vehicle_manager.agent.production_bindings import AgentLogConnection
@@ -338,11 +339,14 @@ async def test_supervise_local_fault_keeps_actual_agent_and_log_transport(
                     ),
                     "unavailable",
                 )
-            await until(lambda: agent.module_faults.get(module, {}).get("phase") == phase)
+            await until(
+                lambda: module in agent.module_faults and agent.module_faults[module].phase == phase
+            )
             await until(
                 lambda: any(
-                    (s.vehicle_ui or {}).get("module_faults", {}).get(module, {}).get("phase")
-                    == phase
+                    s.vehicle_ui is not None
+                    and module in s.vehicle_ui.module_faults
+                    and s.vehicle_ui.module_faults[module].phase == phase
                     for s in link.snapshots
                 )
             )
@@ -748,9 +752,9 @@ async def test_reporting_ready_cannot_revive_failed_local_module(tmp_path):
             motion=FakeMotion(),
         )
         await agent._background_fault("logs", "log driver stopped")
-        agent.report_runtime_event({"module": "logs", "phase": "ready", "detail": "reported"})
+        agent.report_runtime_event(ModuleFault(module="logs", phase="ready", detail="reported"))
         assert "logs" in agent.failed_modules
-        assert agent.module_faults["logs"]["phase"] == "failed"
+        assert agent.module_faults["logs"].phase == "failed"
 
 
 @pytest.mark.parametrize("lost_reply", [None, "submit", "async"])
@@ -947,6 +951,7 @@ async def test_service_private_provider_rejects_foreign_run_and_epoch(
             assert await asyncio.wait_for(runner, 4) == 0
             return
         body = ProviderRequest(
+            v=1,
             action="attempt",
             module_id="mapping_runtime",
             claim="c" * 32,

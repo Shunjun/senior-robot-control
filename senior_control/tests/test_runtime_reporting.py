@@ -11,10 +11,12 @@ from senior_motion_control.manual_control import MotionRuntimeReceiver
 from test_cloud import cloud  # noqa: F401
 from test_manual_wire import ipc_pair, node, runtime  # noqa: F401
 from vehicle_manager.agent.local_adapters import IpcState
+from vehicle_manager.agent.local_clients import LocalClient
 from vehicle_manager.agent.production import SnapshotState
 from vehicle_manager.agent.snapshots import RobotSnapshot, snapshot_envelope
 
 from vehicle_core.errors import DomainError
+from vehicle_core.state_messages import StateReply
 
 
 async def test_reporting_without_motion_evidence(node, cloud, monkeypatch):  # noqa: F811
@@ -28,25 +30,25 @@ async def test_reporting_without_motion_evidence(node, cloud, monkeypatch):  # n
     waypoints = SimpleNamespace(home=AsyncMock(return_value=None))
 
     async def state(_request):
-        return {
-            "v": 1,
-            "ok": True,
-            "sampled_at": node.clock.now,
-            "localized": False,
-            "safety_clear": False,
-            "manual_driving": False,
-            "map_id": None,
-            "reference_revision": None,
-            "execution_status": "idle",
-            "motion_runtime": node.value.motion_runtime(),
-            "runtime_observation": node.value.runtime_observation(),
-            "motion_runtime_version": 1,
-            "manual_protocol_version": 1,
-        }
+        return StateReply(
+            v=1,
+            ok=True,
+            sampled_at=node.clock.now,
+            localized=False,
+            safety_clear=False,
+            manual_driving=False,
+            map_id=None,
+            reference_revision=None,
+            execution_status="idle",
+            motion_runtime=node.value.motion_runtime(),
+            runtime_observation=node.value.runtime_observation(),
+            motion_runtime_version=1,
+            manual_protocol_version=1,
+        )
 
     async with ipc_pair(state, monkeypatch) as client:
         snapshots = SnapshotState(
-            IpcState(client, clock=lambda: node.clock.now),
+            IpcState(LocalClient(client), clock=lambda: node.clock.now),
             tasks,
             waypoints,
             clock=lambda: node.clock.now,
@@ -57,7 +59,7 @@ async def test_reporting_without_motion_evidence(node, cloud, monkeypatch):  # n
         async def check(status, mode="unknown"):
             nonlocal sequence
             live = await snapshots.collect()
-            ui = live.vehicle_ui
+            ui = live.vehicle_ui.model_dump(mode="json")
             assert ui["sequence"] > sequence
             sequence = ui["sequence"]
             assert ui["observation"]["status"] == status
@@ -83,7 +85,7 @@ async def test_reporting_without_motion_evidence(node, cloud, monkeypatch):  # n
                 0,
                 "idle",
                 time.time(),
-                vehicle_ui=ui,
+                vehicle_ui=live.vehicle_ui,
             )
             await agent.send(
                 serialize_envelope(
@@ -140,8 +142,11 @@ async def test_ipc_failure_still_reports():
     state = SimpleNamespace(read=AsyncMock(side_effect=DomainError(ErrorCode.UNAVAILABLE, "lost")))
     snapshots = SnapshotState(state, tasks, waypoints)
     first, second = await snapshots.collect(), await snapshots.collect()
-    assert first.vehicle_ui["observation"]["status"] == "ipc_unavailable"
-    assert second.vehicle_ui["sequence"] > first.vehicle_ui["sequence"]
+    assert first.vehicle_ui.model_dump(mode="json")["observation"]["status"] == "ipc_unavailable"
+    assert (
+        second.vehicle_ui.model_dump(mode="json")["sequence"]
+        > first.vehicle_ui.model_dump(mode="json")["sequence"]
+    )
 
 
 def test_report_heartbeat_does_not_extend_motion_evidence():
@@ -160,6 +165,7 @@ def test_report_heartbeat_does_not_extend_motion_evidence():
         safety_revisions=(0, 0),
         now=10.1,
     )
+    frame = frame.model_dump(mode="json")
     assert frame["observation"]["status"] == "current"
     assert frame["mode"] == "idle"
     assert frame["allowed_actions"] == ["acquire"]

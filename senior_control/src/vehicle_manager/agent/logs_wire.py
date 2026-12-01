@@ -5,16 +5,25 @@ ROS /rosout is not wired here. This source records actual Python Agent events.
 """
 
 import asyncio
-import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Any
+from typing import Protocol
 from urllib.parse import urlsplit, urlunsplit
 
-from senior_contracts.logs import LOG_WIRE_BYTES, LogRequest
-from senior_contracts.wire import (
+from pydantic import TypeAdapter
+from senior_contracts.logs import (
+    LOG_WIRE_BYTES,
+    AgentLogClose,
+    AgentLogFailure,
+    AgentLogRequest,
+    AgentLogSuccess,
+    LogDownloadData,
+    LogPage,
+    LogRequest,
+)
+from senior_contracts.recovery import (
     ModuleRecoverySnapshot,
     ModuleRestartBody,
     ModuleRestartReceipt,
@@ -81,6 +90,11 @@ class AgentLogHandler(logging.Handler):
             return
 
 
+class LogSocket(Protocol):
+    def __aiter__(self) -> AsyncIterator[str | bytes]: ...
+    async def send(self, raw: str) -> None: ...
+
+
 class AgentLogConnection:
     def __init__(
         self,
@@ -94,7 +108,7 @@ class AgentLogConnection:
         self.service, self.grants = service, grants
         self.connected = False
 
-    async def serve(self, socket: Any) -> None:
+    async def serve(self, socket: LogSocket) -> None:
         pending: dict[str, asyncio.Task[None]] = {}
         send_lock = self._lock_factory("agent.logs_send_wait")
         counter = self._counter_factory("agent.logs_requests", 32)
@@ -102,12 +116,21 @@ class AgentLogConnection:
         async def run(client: str, request: LogRequest) -> None:
             subscription = None
 
-            query = LogQuery.model_validate(request.query.model_dump())
+            query = LogQuery(
+                after=request.query.after,
+                limit=request.query.limit,
+                levels=request.query.levels,
+                module=request.query.module,
+                request_id=request.query.request_id,
+                task_id=request.query.task_id,
+                since_utc=request.query.since_utc,
+                until_utc=request.query.until_utc,
+            )
 
-            async def send(data: dict[str, Any]) -> None:
+            async def send(data: LogPage | LogDownloadData) -> None:
                 async with send_lock:
                     raw = await asyncio.to_thread(
-                        json.dumps, {"client": client, "ok": True, "data": data}, ensure_ascii=False
+                        AgentLogSuccess(client=client, ok=True, data=data).model_dump_json
                     )
                     await asyncio.wait_for(socket.send(raw), 5)
 
@@ -115,23 +138,25 @@ class AgentLogConnection:
                 if request.action == "follow":
                     subscription = await self.service.follow(client, self.service.vehicle_id, query)
                     while True:
-                        await send((await subscription.next_page()).model_dump(mode="json"))
+                        await send(await subscription.next_page())
                 elif request.action == "download":
                     page = await self.service.download(client, self.service.vehicle_id, query)
                     await send(
-                        {
-                            "data": page.data.decode("utf-8"),
-                            "next_cursor": page.next_cursor,
-                            "has_more": page.has_more,
-                            "gaps": [g.model_dump() for g in page.gaps],
-                        }
+                        LogDownloadData(
+                            data=page.data.decode("utf-8"),
+                            next_cursor=page.next_cursor,
+                            has_more=page.has_more,
+                            gaps=list(page.gaps),
+                        )
                     )
                 else:
                     result = await self.service.query(client, self.service.vehicle_id, query)
-                    await send(result.model_dump(mode="json"))
+                    await send(result)
             except (ValueError, RuntimeError, PermissionError):
                 async with send_lock:
-                    await socket.send(json.dumps({"client": client, "ok": False, "data": None}))
+                    await socket.send(
+                        AgentLogFailure(client=client, ok=False, data=None).model_dump_json()
+                    )
             finally:
                 if subscription:
                     await subscription.close()
@@ -142,11 +167,11 @@ class AgentLogConnection:
             async for raw in socket:
                 if len(raw) > LOG_WIRE_BYTES:
                     raise ValueError("log request too large")
-                frame = json.loads(raw)
-                client = frame.pop("client")
+                frame = TypeAdapter(AgentLogRequest | AgentLogClose).validate_json(raw)
+                client = frame.client
                 if not isinstance(client, str) or len(client) != 32:
                     raise ValueError("invalid log grant")
-                if frame == {"action": "close"}:
+                if isinstance(frame, AgentLogClose):
                     self.grants.active.discard(client)
                     task = pending.pop(client, None)
                     if task:
@@ -159,7 +184,7 @@ class AgentLogConnection:
                         pending.pop(key)
                 if client in pending or len(pending) >= 32:
                     raise ValueError("log operation quota")
-                request = LogRequest.model_validate_json(json.dumps(frame))
+                request = frame
                 self.grants.active.add(client)
                 token = object()
                 counter.enqueue(token, time.monotonic())
@@ -208,35 +233,47 @@ class ServiceModuleRecovery:
     def __init__(self, path: "Path") -> None:
         self.path = path
 
-    async def _request(
-        self, kind: str, *, body: "ModuleRestartBody | None" = None, restart_id: str | None = None
-    ) -> object:
+    async def status(self) -> ModuleRecoverySnapshot:
         from vehicle_core.ipc import IpcClient, IpcError
+        from vehicle_core.ipc_models import IpcFailure
+        from vehicle_core.service_messages import ModuleStatusRequest, ServiceClient
 
-        client = IpcClient(self.path, timeout_ms=1500)
+        client = ServiceClient(IpcClient(self.path, timeout_ms=1500))
         try:
-            if body is not None:
-                reply = await client.request(kind, body=body.model_dump(mode="json"))
-            elif restart_id is not None:
-                reply = await client.request(kind, restart_id=restart_id)
-            else:
-                reply = await client.request(kind)
-            if reply.get("ok") is not True:
+            reply = await client.module_status(ModuleStatusRequest(v=1))
+            if isinstance(reply, IpcFailure):
                 raise IpcError("module management unavailable")
-            return reply.get("data")
+            return reply.data
         finally:
-            await client.close()
+            await client.transport.close()
 
-    async def status(self) -> "ModuleRecoverySnapshot":
-        return ModuleRecoverySnapshot.model_validate(await self._request("module.status"))
+    async def restart(self, body: ModuleRestartBody) -> ModuleRestartReceipt:
+        from vehicle_core.ipc import IpcClient, IpcError
+        from vehicle_core.ipc_models import IpcFailure
+        from vehicle_core.service_messages import ModuleRestartRequest, ServiceClient
 
-    async def restart(self, body: "ModuleRestartBody") -> "ModuleRestartReceipt":
-        return ModuleRestartReceipt.model_validate(await self._request("module.restart", body=body))
+        client = ServiceClient(IpcClient(self.path, timeout_ms=1500))
+        try:
+            reply = await client.module_restart(ModuleRestartRequest(v=1, body=body))
+            if isinstance(reply, IpcFailure):
+                raise IpcError("module management unavailable")
+            return reply.data
+        finally:
+            await client.transport.close()
 
-    async def result(self, restart_id: str) -> "ModuleRestartResult":
-        return ModuleRestartResult.model_validate(
-            await self._request("module.restart.status", restart_id=restart_id)
-        )
+    async def result(self, restart_id: str) -> ModuleRestartResult:
+        from vehicle_core.ipc import IpcClient, IpcError
+        from vehicle_core.ipc_models import IpcFailure
+        from vehicle_core.service_messages import ModuleResultRequest, ServiceClient
+
+        client = ServiceClient(IpcClient(self.path, timeout_ms=1500))
+        try:
+            reply = await client.module_result(ModuleResultRequest(v=1, restart_id=restart_id))
+            if isinstance(reply, IpcFailure):
+                raise IpcError("module management unavailable")
+            return reply.data
+        finally:
+            await client.transport.close()
 
 
 async def monitor_camera_recovery(port: ServiceModuleRecovery) -> None:
@@ -255,7 +292,7 @@ async def monitor_camera_recovery(port: ServiceModuleRecovery) -> None:
     async def report(request: ProviderRequest) -> None:
         client = IpcClient(port.path, timeout_ms=1000)
         try:
-            await client.request("module.camera.frame", **request.model_dump(exclude={"v", "type"}))
+            await client.exchange(request)
         finally:
             await client.close()
 
@@ -277,6 +314,8 @@ async def monitor_camera_recovery(port: ServiceModuleRecovery) -> None:
                     for sample in compression.take():
                         await report(
                             ProviderRequest(
+                                v=1,
+                                type="module.camera.frame",
                                 action="health",
                                 module_id=MODULE_IDS[sample.component],
                                 service_run_id=snapshot.service_run_id,
@@ -300,6 +339,8 @@ async def monitor_camera_recovery(port: ServiceModuleRecovery) -> None:
                 sequence += 1
                 await report(
                     ProviderRequest(
+                        v=1,
+                        type="module.camera.frame",
                         action="health",
                         module_id="camera_capture",
                         service_run_id=snapshot.service_run_id,

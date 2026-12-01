@@ -16,9 +16,15 @@ import struct
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
 
+from pydantic import BaseModel, TypeAdapter
+from senior_contracts.json_types import JsonObject
+from senior_contracts.mapping import MapCatalogReply, MapRuntimeStatus
+
+from vehicle_core.control_messages import ManualIntentRequest
 from vehicle_core.diagnostics import PendingCounter
+from vehicle_core.ipc_models import IpcFailure, IpcRequest, IpcSuccess
+from vehicle_core.state_messages import PoseReply, StateReply
 
 # //Compatible: preserve the existing IPC logger and its routing.
 logger = logging.getLogger("vehicle_core.ipc")
@@ -29,8 +35,14 @@ MAX_FRAME = 8192
 MAX_PATH = 100
 _HEADER = struct.Struct(">I")
 
-Message = dict[str, Any]
+# Raw JSON is confined to this codec and the explicit legacy adapter.
+Message = JsonObject
+_MESSAGE_ADAPTER = TypeAdapter(JsonObject)
 Handler = Callable[[Message], Awaitable[Message]]
+VersionedReply = (
+    IpcSuccess | IpcFailure | StateReply | PoseReply | MapCatalogReply | MapRuntimeStatus
+)
+TypedHandler = Callable[[object], Awaitable[VersionedReply]]
 
 
 class IpcError(Exception):
@@ -44,9 +56,15 @@ def _check_path(path: Path) -> str:
     return text
 
 
-def _encode(message: Message) -> bytes:
+def _encode(message: Message | BaseModel) -> bytes:
     try:
-        body = json.dumps(message, separators=(",", ":"), allow_nan=False).encode()
+        body = (
+            json.dumps(
+                message.model_dump(mode="json"), separators=(",", ":"), allow_nan=False
+            ).encode()
+            if isinstance(message, BaseModel)
+            else json.dumps(message, separators=(",", ":"), allow_nan=False).encode()
+        )
     except (TypeError, ValueError) as exc:
         raise IpcError("message is not encodable") from exc
     if len(body) > MAX_FRAME:
@@ -71,23 +89,33 @@ async def _read(reader: asyncio.StreamReader) -> Message:
     except asyncio.IncompleteReadError as exc:
         raise IpcError("connection closed") from exc
     try:
-        message = json.loads(body, parse_float=_finite_float, parse_constant=_finite_float)
+        message: object = json.loads(body, parse_float=_finite_float, parse_constant=_finite_float)
     except ValueError as exc:
         raise IpcError("frame is not json") from exc
     if not isinstance(message, dict):
         raise IpcError("frame is not an object")
-    return message
+    return _MESSAGE_ADAPTER.validate_python(message)
 
 
 class IpcServer:
     """ROS listener: request replies and a dedicated latest-intent notification stream."""
 
-    def __init__(self, path: Path, handler: Handler, *, replace_existing: bool = True) -> None:
+    def __init__(
+        self,
+        path: Path,
+        handler: Handler | None = None,
+        *,
+        typed_handler: TypedHandler | None = None,
+        replace_existing: bool = True,
+    ) -> None:
+        if (handler is None) == (typed_handler is None):
+            raise ValueError("provide exactly one IPC handler")
         if type(replace_existing) is not bool:
             raise ValueError("replace_existing must be a boolean")
         self._path = path
         self._text = _check_path(path)
         self._handler = handler
+        self._typed_handler = typed_handler
         self._handler_counter = PendingCounter("ipc.server.handlers")
         self._replace_existing = replace_existing
         self._server: asyncio.AbstractServer | None = None
@@ -227,7 +255,10 @@ class IpcServer:
                 intent_queue.start(id(sample), time.monotonic())
                 try:
                     reply = await self._answer(sample)
-                    if reply.get("ok") is not True:
+                    if isinstance(reply, BaseModel):
+                        if isinstance(reply, IpcFailure):
+                            logger.warning("manual intent delivery rejected: %s", reply.error)
+                    elif reply.get("ok") is not True:
                         logger.warning("manual intent delivery rejected: %s", reply.get("error"))
                 finally:
                     intent_queue.finish(id(sample), time.monotonic())
@@ -271,7 +302,7 @@ class IpcServer:
             self._connections.discard(task)
             writer.close()
 
-    async def _answer(self, request: Message) -> Message:
+    async def _answer(self, request: Message) -> Message | VersionedReply:
         if request.get("v") != PROTOCOL_VERSION or not isinstance(request.get("type"), str):
             return {"v": PROTOCOL_VERSION, "ok": False, "error": "bad_request"}
         try:
@@ -279,12 +310,24 @@ class IpcServer:
             self._handler_counter.enqueue(token, time.monotonic())
             self._handler_counter.start(token, time.monotonic())
             try:
+                if self._typed_handler is not None:
+                    return await self._typed_handler(request)
+                # //Compatible: old external handlers keep their original transport adapter.
+                assert self._handler is not None
                 reply = await self._handler(request)
             finally:
                 self._handler_counter.finish(token, time.monotonic())
         except Exception:
             return {"v": PROTOCOL_VERSION, "ok": False, "error": "internal"}
         return {"v": PROTOCOL_VERSION, **reply}
+
+
+def _legacy_message(kind: str, fields: dict[str, object]) -> Message:
+    # //Compatible: unknown JSON from old peers is narrowed only at this codec boundary.
+    try:
+        return _MESSAGE_ADAPTER.validate_python({"v": PROTOCOL_VERSION, "type": kind, **fields})
+    except ValueError as exc:
+        raise IpcError("message is not encodable") from exc
 
 
 class IpcClient:
@@ -310,11 +353,61 @@ class IpcClient:
         self._writer: asyncio.StreamWriter | None = None
         self._send_only: bool | None = None
 
-    async def request(self, kind: str, **fields: Any) -> Message:
+    async def exchange(self, request: IpcRequest) -> object:
+        """Exchange one typed request; business reply decoding belongs to the local client."""
         if self._send_only is True:
             raise IpcError("intent connection cannot carry requests")
         self._send_only = False
-        frame = _encode({"v": PROTOCOL_VERSION, "type": kind, **fields})
+        body = json.dumps(
+            request.model_dump(mode="json"), separators=(",", ":"), allow_nan=False
+        ).encode()
+        if len(body) > MAX_FRAME:
+            raise IpcError("frame too large")
+        frame = _HEADER.pack(len(body)) + body
+        token = object()
+        self._queue_diagnostic.enqueue(token, time.monotonic())
+        try:
+            async with self._lock:
+                self._queue_diagnostic.start(token, time.monotonic())
+                try:
+                    return await asyncio.wait_for(self._exchange(frame), timeout=self._timeout)
+                except (asyncio.TimeoutError, OSError, IpcError) as exc:
+                    self._drop()
+                    raise IpcError(f"ipc request failed: {type(request).__name__}") from exc
+                except asyncio.CancelledError:
+                    self._drop()
+                    raise
+        finally:
+            self._queue_diagnostic.finish(token, time.monotonic())
+
+    async def notify(self, request: ManualIntentRequest) -> None:
+        """The dedicated latest-intent stream has no execution receipt."""
+        if self._send_only is False:
+            raise IpcError("notifications require a dedicated intent connection")
+        self._send_only = True
+        body = json.dumps(
+            request.model_dump(mode="json"), separators=(",", ":"), allow_nan=False
+        ).encode()
+        if len(body) > MAX_FRAME:
+            raise IpcError("frame too large")
+        async with self._lock:
+            try:
+                await asyncio.wait_for(
+                    self._write(_HEADER.pack(len(body)) + body), timeout=self._timeout
+                )
+            except (asyncio.TimeoutError, OSError, IpcError) as exc:
+                self._drop()
+                raise IpcError("ipc intent transport failed") from exc
+            except asyncio.CancelledError:
+                self._drop()
+                raise
+
+    # //Compatible: legacy raw peers forward at the codec; fixed manager calls use LocalClient.
+    async def request(self, kind: str, **fields: object) -> Message:
+        if self._send_only is True:
+            raise IpcError("intent connection cannot carry requests")
+        self._send_only = False
+        frame = _encode(_legacy_message(kind, fields))
         token = object()
         self._queue_diagnostic.enqueue(token, time.monotonic())
         try:
@@ -331,7 +424,8 @@ class IpcClient:
         finally:
             self._queue_diagnostic.finish(token, time.monotonic())
 
-    async def send(self, kind: str, **fields: Any) -> None:
+    # //Compatible: old external stream callers retain their transport entry point.
+    async def send(self, kind: str, **fields: object) -> None:
         """Write one intent notification, without reading an execution receipt.
 
         The Agent owns a single latest-value slot while local transport is busy.
@@ -340,7 +434,7 @@ class IpcClient:
         if kind != "manual_intent" or self._send_only is False:
             raise IpcError("notifications require a dedicated intent connection")
         self._send_only = True
-        frame = _encode({"v": PROTOCOL_VERSION, "type": kind, **fields})
+        frame = _encode(_legacy_message(kind, fields))
         async with self._lock:
             try:
                 await asyncio.wait_for(self._write(frame), timeout=self._timeout)

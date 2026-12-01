@@ -1,6 +1,9 @@
 import { newId } from "../ids";
 import { BrowserVehicleLogs } from "./logs";
-import { IntentBackpressureError, VehicleTransport, VEHICLE_REQUEST_TYPES, type VehiclePort, type VehicleLogPort } from "./vehicleState";
+import { IntentBackpressureError, VehicleTransport, VEHICLE_REQUEST_TYPES, decodeLearningStart, decodeLearningStatus, settingsData, settingsReceipt, decodeAuthority, decodeTaskCommandReceipt, type VehiclePort, type VehicleLogPort } from "./vehicleState";
+import type { RequestArgs, RequestKind, RequestResults, RequestFailures, HttpContracts, InputFor } from "./generated/messages";
+import { decodeMapManifest, decodeMapTile, decodeTaskDetails, decodeWaypointPage, type TaskDetails } from "./workspace";
+import { decodeMappingCatalog } from "./mapping";
 import {
   RECOVERY_REQUEST_TYPES, decodeModuleRecoverySnapshot, decodeModuleRestartReceipt, decodeModuleRestartResult, recoveryId,
   type ModuleRecoverySnapshot, type ModuleRestartBody, type ModuleRestartReceipt, type ModuleRestartResult,
@@ -11,6 +14,7 @@ import {
   parseInbound,
   parseControlConnection,
   parseVideoInbound,
+  parseTaskNavigationState,
   type EnvelopeBase,
   type ErrorCode,
   type LinkStatus,
@@ -18,8 +22,8 @@ import {
   type RobotSnapshot,
   type RobotSummary,
   type SnapshotEnvelope,
-  type VideoSignalType,
   type VideoSignalEnvelope,
+  type VideoSignalArgs,
 } from "./protocol";
 
 // ---------------------------------------------------------------- errors
@@ -83,10 +87,7 @@ export function describeCommandError(code: ErrorCode): string {
 
 // ---------------------------------------------------------------- HTTP
 
-export interface PairingCode {
-  code: string;
-  expires_in: number;
-}
+export type PairingCode = HttpContracts["http.pairing_codes.create"]["output"];
 
 export interface ControlApi {
   login(password: string): Promise<void>;
@@ -115,24 +116,22 @@ async function detail(response: Response): Promise<string> {
 }
 
 function parseRobots(body: unknown): RobotSummary[] {
-  const list = typeof body === "object" && body !== null ? (body as {
-    robots?: unknown;
-  }).robots : null;
+  const list = typeof body === "object" && body !== null && "robots" in body ? body.robots : null;
   if (!Array.isArray(list)) throw new ApiError("unexpected robot list", 200);
   return list.map((row: unknown) => {
-    const item = row as Partial<RobotSummary> | null;
+    const item = row;
     if (
       item === null ||
       typeof item !== "object" ||
-      typeof item.id !== "string" ||
-      typeof item.name !== "string" ||
-      typeof item.online !== "boolean"
+      !("id" in item) || typeof item.id !== "string" ||
+      !("name" in item) || typeof item.name !== "string" ||
+      !("online" in item) || typeof item.online !== "boolean"
     ) {
       throw new ApiError("unexpected robot list", 200);
     }
     const robot = { id: item.id, name: item.name, online: item.online };
     //Compatible: Older relays omit reconnecting.
-    return typeof item.reconnecting === "boolean" ? { ...robot, reconnecting: item.reconnecting } : robot;
+    return "reconnecting" in item && typeof item.reconnecting === "boolean" ? { ...robot, reconnecting: item.reconnecting } : robot;
   });
 }
 
@@ -157,11 +156,12 @@ export class HttpControlApi implements ControlApi {
   }
 
   async login(password: string): Promise<void> {
+    const credentials: HttpContracts['http.session.create']['input'] = { password };
     const response = await this.fetchImpl("/api/session", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password }),
+      body: JSON.stringify(credentials),
     });
     if (response.status === 401) throw new InvalidCredentialsError("invalid credentials");
     if (response.status === 429) {
@@ -169,10 +169,8 @@ export class HttpControlApi implements ControlApi {
       throw new RateLimitedError("too many attempts", Number.isFinite(wait) && wait > 0 ? wait : null);
     }
     if (!response.ok) throw new ApiError(await detail(response), response.status);
-    const body = (await response.json()) as {
-      csrf_token?: unknown;
-    };
-    if (typeof body.csrf_token !== "string" || body.csrf_token === "") {
+    const body: unknown = await response.json();
+    if (typeof body !== 'object' || body === null || !('csrf_token' in body) || typeof body.csrf_token !== "string" || body.csrf_token === "") {
       throw new ApiError("login response has no csrf token", response.status);
     }
     this.setCsrf(body.csrf_token);
@@ -243,11 +241,11 @@ export class HttpControlApi implements ControlApi {
     } catch {
       throw new ApiError("unexpected pairing response", response.status);
     }
-    const item = body as Partial<PairingCode> | null;
+    const item = body;
     if (
       item === null || typeof item !== "object" ||
-      typeof item.code !== "string" || item.code.trim() === "" ||
-      typeof item.expires_in !== "number" || !Number.isSafeInteger(item.expires_in) ||
+      !("code" in item) || typeof item.code !== "string" || item.code.trim() === "" ||
+      !("expires_in" in item) || typeof item.expires_in !== "number" || !Number.isSafeInteger(item.expires_in) ||
       item.expires_in <= 0
     ) {
       throw new ApiError("unexpected pairing response", response.status);
@@ -284,15 +282,48 @@ export interface RobotLink {
   readonly recovery?: ModuleRecoveryPort;
   connect(robotId: string): Promise<void>;
   disconnect(): void;
-  request<T = ResponsePayload>(type: string, payload: unknown): Promise<T>;
-  sendVideoSignal?(type: VideoSignalType, payload: {
-    sdp: string;
-  } | {
-    candidate: string;
-  } | Record<string, never>): void;
+  request<A extends RequestArgs>(...args: A): Promise<RequestReplies[A[0]]>;
+  sendVideoSignal?(...args: VideoSignalArgs): void;
   subscribeVideo?(listener: (frame: VideoSignalEnvelope) => void): () => void;
   subscribe(listener: (snapshot: RobotSnapshot) => void): () => void;
   subscribeStatus(listener: (status: LinkStatus) => void): () => void;
+}
+//Compatible: the existing task decoder accepts legacy replies without a name.
+type NormalizedSuccess = Omit<RequestResults, "task.get"> & {
+  "task.get": Omit<RequestResults["task.get"], "data"> & { data: TaskDetails };
+};
+export type RequestReplies = {
+  [K in RequestKind]: NormalizedSuccess[K] | RequestFailures[K];
+};
+type DecodedReply = RequestReplies[RequestKind];
+
+/** Reuse the consumer decoders at the unknown network boundary. */
+function decodeReply(value: ResponsePayload): DecodedReply {
+  const base = { operation_id: value.operation_id ?? null, status: value.status ?? null, ok: true, error: null } as const;
+  const kind = value.request_type;
+  switch (kind) {
+    case "module.status": return { ...base, request_type: kind, data: decodeModuleRecoverySnapshot(value.data) };
+    case "module.restart": return { ...base, request_type: kind, data: decodeModuleRestartReceipt(value.data) };
+    case "module.restart.status": return { ...base, request_type: kind, data: decodeModuleRestartResult(value.data) };
+    case "map.manifest": return { ...base, request_type: kind, data: decodeMapManifest(value.data) };
+    case "map.tile": return { ...base, request_type: kind, data: decodeMapTile(value.data) };
+    case "task.get": return { ...base, request_type: kind, data: decodeTaskDetails(value.data) };
+    case "waypoint.list": return { ...base, request_type: kind, data: decodeWaypointPage(value.data) };
+    case "map.catalog": return { ...base, request_type: kind, data: decodeMappingCatalog(value.data) };
+    case "settings.get": return { ...base, request_type: kind, data: settingsData(value.data) };
+    case "settings.apply": return { ...base, request_type: kind, data: settingsReceipt(value.data) };
+    case "settings.result": return { ...base, request_type: kind, data: value.data == null ? null : settingsReceipt(value.data) };
+    case "learning.start": return { ...base, request_type: kind, data: decodeLearningStart(value.data) };
+    case "learning.status": return { ...base, request_type: kind, data: decodeLearningStatus(value.data) };
+    case "task.execution.command": return { ...base, request_type: kind, data: decodeTaskCommandReceipt(value.data) };
+    case "control.acquire": return { ...base, request_type: kind, ...(value.data == null ? {} : { data: decodeAuthority(value.data) }) };
+    case "navigation.goal": case "navigation.return_home": case "operation.query": {
+      const data = value.data == null ? undefined : parseTaskNavigationState(value.data);
+      if (data === null) throw new CommandError("validation", "invalid navigation reply");
+      return { ...base, request_type: kind, ...(data === undefined ? {} : { data }) };
+    }
+    default: return { ...base, request_type: kind };
+  }
 }
 export interface SocketLike {
   readyState: number;
@@ -316,7 +347,7 @@ export interface RobotClientOptions {
   logs?: VehicleLogPort;
 }
 interface Pending {
-  type: string;
+  type: RequestKind;
   sessionId: string;
   epoch: number;
   seq: number;
@@ -369,7 +400,7 @@ export class RobotClient implements RobotLink {
       subscribe: listener => { this.recoveryListeners.add(listener); return () => this.recoveryListeners.delete(listener); },
       status: async () => {
         const scope = this.recoveryView.scope;
-        const response = await this.request<ResponsePayload>("module.status", {});
+        const response = await this.request("module.status", {});
         const snapshot = decodeModuleRecoverySnapshot(response.data);
         if (scope !== this.recoveryView.scope) throw new CommandError("offline", "恢复状态代次已变化");
         this.publishRecovery(snapshot);
@@ -385,7 +416,7 @@ export class RobotClient implements RobotLink {
         if ([...this.recoveryFlights.values()].some(flight => flight.body.module_id === body.module_id && flight.scope === current.scope)) throw new CommandError("conflict", "模块重启结果尚未确认");
         this.recoveryFlights.set(body.restart_id, { body: { ...body }, scope: current.scope });
         try {
-          const response = await this.request<ResponsePayload>("module.restart", body);
+          const response = await this.request("module.restart", body);
           try {
             const receipt = decodeModuleRestartReceipt(response.data);
             this.checkRecoveryReceipt(receipt, body.restart_id);
@@ -403,7 +434,7 @@ export class RobotClient implements RobotLink {
         recoveryId(restartId);
         const known = this.recoveryFlights.get(restartId);
         if (!known || known.scope !== this.recoveryView.scope || !this.recoveryView.connected) throw new CommandError("offline", "重启请求不属于当前连接");
-        const response = await this.request<ResponsePayload>("module.restart.status", { restart_id: restartId });
+        const response = await this.request("module.restart.status", { restart_id: restartId });
         const result = decodeModuleRestartResult(response.data);
         this.checkRecoveryReceipt(result.receipt, restartId);
         const flight = this.recoveryFlights.get(restartId)!;
@@ -420,9 +451,9 @@ export class RobotClient implements RobotLink {
     this.staleAfterMs = options.staleAfterMs ?? 5000;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 5000;
     this.browserLogs = new BrowserVehicleLogs(() => this.robotId, this.socketFactory);
-    this.vehicle = new VehicleTransport(async (type, payload, requestId) => {
-      if (type === "drive.intent") return this.sendIntent(payload);
-      const response = await this.request(type, payload, requestId);
+    this.vehicle = new VehicleTransport(async (...args) => {
+      if (args[0] === "drive.intent") return this.sendIntent(args[1]);
+      const response = await this.request(...args);
       return response.data ?? null;
     }, options.logs ?? this.browserLogs);
   }
@@ -510,9 +541,10 @@ export class RobotClient implements RobotLink {
   }
 
 
-  request<T = ResponsePayload>(type: string, payload: unknown, requestId: string = newId()): Promise<T> {
+  request<A extends RequestArgs>(...args: A): Promise<RequestReplies[A[0]]>;
+  request(...args: RequestArgs): Promise<unknown> {
+    const [type, payload, requestId = newId()] = args;
     if (!isRequestType(type) && !VEHICLE_REQUEST_TYPES.includes(type)) return Promise.reject(new CommandError("validation", "unsupported request type"));
-    if (type === "drive.intent") return Promise.reject(new CommandError("validation", "intent uses the send-only stream"));
     const recovery = RECOVERY_REQUEST_TYPES.some(kind => kind === type);
     const manual = type === "control.acquire" || type === "control.release";
     const urgent = type === "safety.estop" || type === "drive.stop";
@@ -537,7 +569,7 @@ export class RobotClient implements RobotLink {
     };
     const text = JSON.stringify(envelope);
     if (new TextEncoder().encode(text).length > MAX_MESSAGE_BYTES) return Promise.reject(new CommandError("validation", "request is too large"));
-    return new Promise<T>((resolve, reject) => {
+    return new Promise<DecodedReply>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
         reject(new CommandError("timeout", "request result unconfirmed"));
@@ -548,7 +580,10 @@ export class RobotClient implements RobotLink {
         epoch: this.epoch,
         seq: envelope.seq,
         sentAt: performance.now(),
-        resolve: value => resolve(value as T),
+        resolve: value => {
+          try { resolve(decodeReply(value)); }
+          catch { reject(new CommandError("validation", "invalid response data")); }
+        },
         reject,
         timer
       });
@@ -563,7 +598,7 @@ export class RobotClient implements RobotLink {
       }
     });
   }
-  private sendIntent(payload: unknown): void {
+  private sendIntent(payload: InputFor<'drive.intent'>['payload']): void {
     const socket = this.socket, robotId = this.robotId;
     if (!socket || !robotId || socket.readyState !== SOCKET_OPEN || this.epoch < 1) {
       throw new CommandError("offline", "control stream is not connected");
@@ -578,36 +613,29 @@ export class RobotClient implements RobotLink {
     if (new TextEncoder().encode(frame).length > MAX_MESSAGE_BYTES) throw new CommandError("validation", "intent is too large");
     socket.send(frame);
   }
-  sendVideoSignal(
-    type: VideoSignalType,
-    payload: {
-      sdp: string;
-    } | {
-      candidate: string;
-    } | Record<string, never>,
-  ): void {
+  private videoOfferPayload(payload: InputFor<'video.offer'>['payload'], robotId: string): InputFor<'video.offer'>['payload'] {
+    if (!("sdp" in payload) || typeof payload.sdp !== "string") throw new CommandError("validation", "video offer requires SDP");
+    const recovery = this.recoveryView;
+    const snapshot = recovery.snapshot;
+    const run = snapshot && recovery.connected && recovery.scope === `${robotId}:${this.generation}:${this.epoch}:${snapshot.service_run_id}`
+      ? snapshot.service_run_id : null;
+    // Known managed vehicles cannot fall back to an unbound offer while their new scope is unconfirmed.
+    if (run === null && this.managedRecoveryRobots.has(robotId)) throw new CommandError("unavailable", "等待当前服务的视频标识");
+    //Compatible: vehicles without recovery capability retain the legacy SDP-only offer.
+    return run === null ? { sdp: payload.sdp } : { sdp: payload.sdp, service_run_id: run };
+  }
+  sendVideoSignal(...args: VideoSignalArgs): void {
     const socket = this.socket;
     const robotId = this.robotId;
     if (socket === null || robotId === null || socket.readyState !== SOCKET_OPEN || this.epoch < 1) {
       throw new CommandError("offline", "control socket is not open for video signaling");
     }
-    let signalPayload = payload;
-    if (type === "video.offer") {
-      if (!("sdp" in payload) || typeof payload.sdp !== "string") throw new CommandError("validation", "video offer requires SDP");
-      const recovery = this.recoveryView;
-      const snapshot = recovery.snapshot;
-      const run = snapshot && recovery.connected && recovery.scope === `${robotId}:${this.generation}:${this.epoch}:${snapshot.service_run_id}`
-        ? snapshot.service_run_id : null;
-      // Known managed vehicles cannot fall back to an unbound offer while their new scope is unconfirmed.
-      if (run === null && this.managedRecoveryRobots.has(robotId)) throw new CommandError("unavailable", "等待当前服务的视频标识");
-      //Compatible: vehicles without recovery capability retain the legacy SDP-only offer.
-      const offer = run === null ? { sdp: payload.sdp } : { sdp: payload.sdp, service_run_id: run };
-      signalPayload = offer;
-    }
-    const envelope: EnvelopeBase & {
-      type: VideoSignalType;
-      payload: typeof payload;
-    } = {
+    const [type, payload] = args;
+    const signal = type === 'video.offer' ? { type, payload: this.videoOfferPayload(payload, robotId) }
+      : type === 'video.answer' ? { type, payload }
+      : type === 'video.candidate' ? { type, payload }
+      : { type, payload };
+    const base: EnvelopeBase = {
       v: PROTOCOL_VERSION,
       robot_id: robotId,
       session_id: this.sessionId,
@@ -615,9 +643,8 @@ export class RobotClient implements RobotLink {
       request_id: newId(),
       seq: ++this.seq,
       expires_at: Date.now() / 1000 + COMMAND_TTL_SECONDS,
-      type,
-      payload: signalPayload,
     };
+    const envelope: VideoSignalEnvelope = { ...base, ...signal };
     const text = JSON.stringify(envelope);
     if (text.length > MAX_MESSAGE_BYTES) {
       throw new CommandError("validation", "video signaling frame is too large");

@@ -12,6 +12,8 @@ from test_terminal_release_collection import gate_for
 from test_terminal_release_collection import rig as core_fixture
 from test_terminal_release_collection import wire as command_fixture
 
+from vehicle_core.navigation_messages import NavigationEffectRequest
+
 
 @pytest.fixture
 def rig(monkeypatch):
@@ -57,6 +59,14 @@ def chain(rig, wire):
     )
 
 
+async def exchange(state, request):
+    return await state.adapter.handle(request.model_dump(mode="json"))
+
+
+def revised(request, **changes):
+    return NavigationEffectRequest.model_validate({**request.model_dump(), **changes})
+
+
 async def released(rig, state, number):
     node = state.node
     execution = "route" if number == 1 else f"route-{number}"
@@ -68,7 +78,8 @@ async def released(rig, state, number):
         state.template, execution_id=execution, task_epoch=1, received_steady=rig.clock.steady
     )
     node.clear_navigation_source(execution, reason="completed")
-    request = dict(
+    request = NavigationEffectRequest(
+        v=1,
         type="navigation.task_terminal",
         execution_id=execution,
         task_epoch=1,
@@ -78,11 +89,12 @@ async def released(rig, state, number):
         settled_through=0 if number == 1 else 3,
     )
     for _ in range(2):
-        reply = await state.adapter.handle(request)
-        if reply.get("identity_released"):
+        reply = await exchange(state, request)
+        if reply.identity_released:
             break
-    assert reply.get("identity_released") and rig.core.machine.state.task_id is None
-    return dict(
+    assert reply.identity_released and rig.core.machine.state.task_id is None
+    return NavigationEffectRequest(
+        v=1,
         type="navigation.task_settled",
         execution_id=execution,
         task_epoch=1,
@@ -96,16 +108,16 @@ async def released(rig, state, number):
 async def test_metadata_scope_is_reserved_before_first_unknown_result(rig, wire):
     state = chain(rig, wire)
     gc = await released(rig, state, 1)
-    reply = await state.adapter.handle(gc)
-    assert reply.get("accepted") is None and len(state.queued) == 1
+    reply = await exchange(state, gc)
+    assert reply.accepted is None and len(state.queued) == 1
     assert state.adapter._task_effects["gc-1"] == ("terminal_settled", "route", 1)
     assert state.adapter._task_effect_sequences["gc-1"] == 4
     assert state.routes._collection_scopes[4] == ("route", 1, "gc-1")
     assert not state.node._terminal_collections["gc-1"].acknowledged
     # An immutable known reservation cannot be repurposed on retry.
-    wrong = dict(gc, execution_id="different")
+    wrong = revised(gc, execution_id="different")
     before = len(wire.frames)
-    assert (await state.adapter.handle(wrong)).get("error") == "conflict"
+    assert (await exchange(state, wrong)).error == "conflict"
     assert len(wire.frames) == before
 
 
@@ -113,7 +125,7 @@ async def test_metadata_scope_is_reserved_before_first_unknown_result(rig, wire)
 async def test_full_r2_gap_queries_real_old_ack_then_compresses_without_new_slot(rig, wire):
     state = chain(rig, wire)
     first_gc = await released(rig, state, 1)
-    assert (await state.adapter.handle(first_gc)).get("accepted") is None
+    assert (await exchange(state, first_gc)).accepted is None
     old_identity = next(f for f in wire.frames if f.close_reason == "task_terminal")
     # Reconstruct the reviewed R2 legacy state: upper owners did not reserve E1's
     # pending GC, while CommandNode retains its actual issued frame and delayed ACK.
@@ -122,23 +134,23 @@ async def test_full_r2_gap_queries_real_old_ack_then_compresses_without_new_slot
     state.routes._collection_scopes.pop(4, None)
     for number in range(2, 257):
         gc = await released(rig, state, number)
-        assert not (await state.adapter.handle(gc)).get("collected")
-        assert (await state.adapter.handle(gc)).get("collected")
+        assert not (await exchange(state, gc)).collected
+        assert (await exchange(state, gc)).collected
         assert len(state.adapter._task_effects) <= 256
         assert len(state.routes._collection_scopes) <= 256
         assert len(state.node._terminal_collections) <= 256
     last_gc = await released(rig, state, 257)
-    assert last_gc["effect_sequence"] == 772
+    assert last_gc.effect_sequence == 772
     assert len(state.adapter._task_effects) == 256
     assert sum(v[0] == "terminal_settled" for v in state.adapter._task_effects.values()) == 255
     assert state.adapter._task_effects["release-257"][0] == "terminal_release"
     assert len(state.node._terminal_collections) == 256
-    assert not (await state.adapter.handle(last_gc)).get("collected")
+    assert not (await exchange(state, last_gc)).collected
     assert "gc-257" not in state.node._terminal_collections  # Receiver truly has no new slot.
     # Unrelated fresh metadata cannot consume a slot or fabricate an ACK at capacity.
     before = len(wire.frames)
-    unknown = dict(last_gc, execution_id="unknown", effect_id="unknown", effect_sequence=775)
-    assert (await state.adapter.handle(unknown)).get("error") == "unavailable"
+    unknown = revised(last_gc, execution_id="unknown", effect_id="unknown", effect_sequence=775)
+    assert (await exchange(state, unknown)).error == "unavailable"
     assert len(wire.frames) == before and len(state.node._terminal_collections) == 256
     # A newer real core manual target remains active while the old GC ACK is recovered.
     generation = state.node._generation + 1
@@ -152,23 +164,24 @@ async def test_full_r2_gap_queries_real_old_ack_then_compresses_without_new_slot
     # RouteService itself must also query an existing receiver obligation at
     # capacity if its R2-era local reservation is absent.
     assert state.routes.collect_terminal("route", 1, "gc-1", 4, 3) is True
-    assert (await state.adapter.handle(first_gc)).get("collected")
-    assert (await state.adapter.handle(first_gc)).get("collected")  # Lost upper response retries.
+    assert (await exchange(state, first_gc)).collected
+    assert (await exchange(state, first_gc)).collected  # Lost upper response retries.
     assert state.adapter._settled_sequence == 3  # ACK is not its durable persistence.
     assert len(state.adapter._task_effects) == 256
     assert len(state.routes._collection_scopes) == 256
     assert len(state.node._terminal_collections) == 256
     # Model the next committed outbox frontier after GC4 is durably acknowledged:
     # all intermediate GC rows are done and GC772 is the only outstanding row.
-    advanced = dict(last_gc, settled_through=771)
-    assert not (await state.adapter.handle(advanced)).get("collected")
-    assert (await state.adapter.handle(advanced)).get("collected")
+    advanced = revised(last_gc, settled_through=771)
+    assert not (await exchange(state, advanced)).collected
+    assert (await exchange(state, advanced)).collected
     assert len(state.adapter._task_effects) == 1
     assert len(state.routes._collection_scopes) == 1
     assert len(state.node._terminal_collections) == 1
     assert not rig.core._task_retirements
     assert not rig.core.release_terminal(old_identity)
-    old_live = dict(
+    old_live = NavigationEffectRequest(
+        v=1,
         type="navigation.task_terminal",
         execution_id="route",
         task_epoch=1,
@@ -176,8 +189,8 @@ async def test_full_r2_gap_queries_real_old_ack_then_compresses_without_new_slot
         terminal_outcome="succeeded",
         effect_sequence=3,
     )
-    assert (await state.adapter.handle(old_live)).get("error") == "retired_scope"
-    assert (await state.adapter.handle(dict(first_gc, settled_through=999))).get("collected")
+    assert (await exchange(state, old_live)).error == "retired_scope"
+    assert (await exchange(state, revised(first_gc, settled_through=999))).collected
     assert state.adapter._settled_sequence == 771
     assert (
         state.node._generation,

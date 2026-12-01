@@ -14,6 +14,7 @@ Interface assumed by these tests:
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
@@ -32,6 +33,7 @@ from agent_fakes import (
     FakeMotion,
     FakeState,
     FakeTasks,
+    FixtureTransport,
     operation,
     simple,
     stop,
@@ -39,14 +41,15 @@ from agent_fakes import (
 )
 from cloud.snapshots import SnapshotCache
 from pydantic import ValidationError
+from senior_contracts.tasks import TaskEditBody
 from senior_contracts.wire import SnapshotEnvelope, TaskSummaryPayload
 from vehicle_manager.agent.dispatcher import Deadlines
+from vehicle_manager.agent.local_clients import LocalClient
 from vehicle_manager.agent.production_bindings import AgentJournal
-from vehicle_manager.agent.request_bindings import Dispatcher, StoreTaskPort
+from vehicle_manager.agent.request_bindings import StoreTaskPort
 from vehicle_manager.agent.runtime_bindings import Agent
 from vehicle_manager.agent.snapshot_decode import snapshot_from_envelope
 from vehicle_manager.agent.snapshots import RobotSnapshot, TaskSummary, snapshot_envelope
-from vehicle_manager.observability import Metrics
 from vehicle_manager.storage.bindings import Database
 from vehicle_manager.storage.domain_bindings import TaskStore
 from vehicle_manager.tasks.models import TaskDefinition
@@ -150,16 +153,32 @@ async def test_edit_ack_only_after_device_commit(rig: Rig) -> None:
 
 
 async def test_failed_commit_is_never_reported_as_success(rig: Rig) -> None:
+    store = TaskStore(rig.journal._database, robot_id=ROBOT)
+    await store.prepare()
+    rig.agent._dispatcher._tasks = StoreTaskPort(store, robot_id=ROBOT)
     link = FakeLink(epoch=1)
     task = await start(rig, link)
-    rig.tasks.fail = DomainError(ErrorCode.VALIDATION, "bad schedule")
-    link.inbox.put_nowait(operation("task.create", "op-bad", {"task_id": "t1"}))
-    await until(lambda: len(link.responses) == 1)
-    reply = link.responses[0].payload
-    assert reply.ok is False and reply.error is ErrorCode.VALIDATION
-    stored = await rig.journal.get("op-bad")
-    assert stored is not None and stored.status is OperationStatus.FAILED
-    await finish(task, rig)
+    body = task_body("invalid-schedule")
+    body["schedule"] = {"kind": "cron", "expression": "not-a-cron"}
+    request = operation("task.create", "op-bad", body)
+    try:
+        link.inbox.put_nowait(request)
+        await until(lambda: len(link.responses) == 1)
+        reply = link.responses[0].payload
+        assert reply.ok is False and reply.error is ErrorCode.VALIDATION
+        stored = await rig.journal.get("op-bad")
+        assert stored is not None and stored.status is OperationStatus.FAILED
+        assert stored.error is ErrorCode.VALIDATION
+        assert await store.list_tasks() == ()
+        link.inbox.put_nowait(request)
+        await until(lambda: len(link.responses) == 2)
+        replayed = link.responses[-1].payload
+        assert replayed.ok is False and replayed.error is ErrorCode.VALIDATION
+        assert replayed.status == "failed"
+        assert await rig.journal.get("op-bad") == stored
+        assert await store.list_tasks() == ()
+    finally:
+        await finish(task, rig)
 
 
 async def test_offline_edit_fails_not_queued(rig: Rig) -> None:
@@ -686,7 +705,9 @@ async def test_snapshot_keeps_revision_and_tombstones_from_one_task_cut(
     await agent.dispatch(operation("task.create", "op-create", task_body()))
     waypoints = WaypointStore(store_rig.database, robot_id=ROBOT)
     await waypoints.prepare()
-    production = SnapshotState(IpcState(RuntimeClient()), store_rig.store, waypoints)
+    production = SnapshotState(
+        IpcState(LocalClient(FixtureTransport(RuntimeClient()))), store_rig.store, waypoints
+    )
     captured = asyncio.Event()
     resume = asyncio.Event()
 
@@ -1463,9 +1484,12 @@ async def test_learning_request_returns_only_original_start_receipt_without_jour
 ):
     from unittest.mock import AsyncMock
 
+    from senior_contracts.learning import LearningStartReceipt
     from senior_contracts.wire import LearningStartEnvelope
 
-    response = {"start_request_id": "calibration", "attempt_id": "a" * 32, "state": "accepted"}
+    response = LearningStartReceipt(
+        start_request_id="calibration", attempt_id="a" * 32, state="accepted"
+    )
     callback = AsyncMock(return_value=response)
     monkeypatch.setattr(rig.motion, "learning", callback, raising=False)
     link = FakeLink(epoch=1)
@@ -1584,12 +1608,11 @@ async def test_task_name_boundary_whitespace_store_to_wire(tmp_path: Path) -> No
         store = TaskStore(database, robot_id=ROBOT)
         await store.prepare()
         port = StoreTaskPort(store, robot_id=ROBOT)
-        with pytest.raises(DomainError) as rejected:
-            await port.create({**task_body("blank"), "name": "\ufeff"})
-        assert rejected.value.code is ErrorCode.VALIDATION
+        with pytest.raises(ValidationError):
+            TaskEditBody.model_validate({**task_body("blank"), "name": "\ufeff"})
         assert await store.get("blank") is None
 
-        await port.create({**task_body(), "name": "\u0085巡 检\u0085"})
+        await port.create(TaskEditBody.model_validate({**task_body(), "name": "\u0085巡 检\u0085"}))
         saved = await store.get("patrol")
         assert saved is not None and saved.name == "巡 检"
         summary = TaskSummaryPayload(
@@ -1609,39 +1632,34 @@ async def test_task_name_boundary_whitespace_store_to_wire(tmp_path: Path) -> No
 
 
 async def test_missing_update_task_id_is_failed_validation(tmp_path: Path) -> None:
-    """R2: an omitted name must not turn a deterministic rejection into unknown."""
+    """Malformed input is rejected before a concrete request or journal entry exists."""
+    from senior_contracts.wire import validate_envelope
+
     async with Database(tmp_path / "invalid-update.db") as database:
         store = TaskStore(database, robot_id=ROBOT)
         await store.prepare()
         journal = AgentJournal(database, robot_id=ROBOT)
         await journal.prepare()
-        dispatcher = Dispatcher(
-            ROBOT,
-            journal=journal,
-            tasks=StoreTaskPort(store, robot_id=ROBOT),
-            home=FakeHome(),
-            maps=FakeMaps(),
-            deadlines=Deadlines(),
-            metrics=Metrics(),
-            map_root=tmp_path,
-            admit=lambda _: None,
-        )
         body = task_body()
         del body["task_id"]
-        request = operation("task.update", "invalid-update", body, expected_revision=1)
-        with pytest.raises(DomainError) as rejected:
-            await dispatcher.run(request)
-        assert rejected.value.code is ErrorCode.VALIDATION
-        entry = await journal.get("invalid-update")
-        assert entry is not None and entry.status is OperationStatus.FAILED
-        assert entry.error is ErrorCode.VALIDATION
-        assert await store.list_tasks() == ()
-        with pytest.raises(DomainError) as replayed:
-            await dispatcher.run(request)
-        assert replayed.value.code is ErrorCode.VALIDATION
-        assert replayed.value.status is OperationStatus.FAILED
-        assert await journal.get("invalid-update") == entry
-        assert await store.list_tasks() == ()
+        raw = json.dumps(
+            {
+                "v": 1,
+                "type": "task.update",
+                "robot_id": ROBOT,
+                "session_id": "session",
+                "connection_epoch": 1,
+                "request_id": "invalid-update",
+                "seq": 1,
+                "expires_at": time.time() + 30,
+                "payload": {"operation_id": "invalid-update", "expected_revision": 1, "body": body},
+            }
+        ).encode()
+        for _ in range(2):
+            with pytest.raises(ValueError, match="invalid envelope"):
+                validate_envelope(raw, ROBOT)
+            assert await journal.get("invalid-update") is None
+            assert await store.list_tasks() == ()
 
 
 def test_real_reference_provider_decodes_current_coverage_reason():
@@ -1652,9 +1670,9 @@ def test_real_reference_provider_decodes_current_coverage_reason():
 
     ref = LiveMappingReference(SimpleNamespace(task_motion_allowed=lambda **_: False))
     raw = ref.state("idle")
-    assert raw["current_coverage_reason"] == "current_scan_unavailable"
+    assert raw.current_coverage_reason == "current_scan_unavailable"
     decoded = StateReply.model_validate(raw)
-    assert decoded.current_coverage_reason == raw["current_coverage_reason"]
+    assert decoded.current_coverage_reason == raw.current_coverage_reason
 
 
 def test_real_q_replaces_preview_and_invalid_preserves_fixed():
@@ -1677,19 +1695,19 @@ def test_real_q_replaces_preview_and_invalid_preserves_fixed():
     a, b = message(1, ranges=(2.0,)), message(2, ranges=(3.0,))
     bridge.observe_scan(decode(a), a.scan.capture)
     first = ref.state("idle")
-    assert first["scan_layer"]["valid"]
+    assert first.scan_layer.valid
     assert (
-        first["scan_layer"]["source_id"]
+        first.scan_layer.source_id
         == "7d81dca4df98bff1b11b47a59f81b7f3918384f59a1ee56a5ad601d5dde7d942"
     )
     bridge.observe_scan(decode(b), b.scan.capture)
     second = ref.state("idle")
-    assert second["scan_points"] != first["scan_points"]
-    assert second["scan_layer"]["sequence"] == 2
-    assert not second["navigation_ready"]
+    assert second.scan_points != first.scan_points
+    assert second.scan_layer.sequence == 2
+    assert not second.navigation_ready
     assert len(outputs[-1][2]) == 1
     bridge.invalidate_current("invalid")
-    assert ref.state("idle")["scan_points"] == []
+    assert ref.state("idle").scan_points == []
     assert ref.grid() is wall and list(wall.cells[:3]) == [100, 0, 255]
 
 
@@ -1727,16 +1745,16 @@ async def test_2048_full_q_96_angle_preview_and_final_provider_encoding(monkeypa
     ref, bridge, scan, outputs = current_q_provider()
     assert bridge._scan is scan and len(outputs[-1][2]) == 2048
     preview = ref.state("idle")
-    assert preview["scan_layer"]["hit_count"] == 2048
-    assert preview["scan_layer"]["preview_count"] == len(preview["scan_points"]) == 96
-    assert outputs[-1][2][-1] == tuple(preview["scan_points"][-1].values())
-    selected_indices = [outputs[-1][2].index((p["x"], p["y"])) for p in preview["scan_points"]]
+    assert preview.scan_layer.hit_count == 2048
+    assert preview.scan_layer.preview_count == len(preview.scan_points) == 96
+    assert outputs[-1][2][-1] == (preview.scan_points[-1].x, preview.scan_points[-1].y)
+    selected_indices = [outputs[-1][2].index((p.x, p.y)) for p in preview.scan_points]
     assert [index * 96 // 2048 for index in selected_indices] == list(range(96))
     # Tail is the nearest raw hit in its bucket; all other raw ranges are 3m.
-    assert outputs[-1][2][2027] != tuple(preview["scan_points"][-1].values())
+    assert outputs[-1][2][2027] != (preview.scan_points[-1].x, preview.scan_points[-1].y)
 
     def provider():
-        result = ref.state("idle")
+        result = ref.state("idle").model_dump(mode="json")
         result.update(
             runtime_observation={"status": "missing", "last_sampled_steady": None},
             motion_runtime=runtime(time.monotonic()).model_dump(),
@@ -1751,7 +1769,7 @@ async def test_2048_full_q_96_angle_preview_and_final_provider_encoding(monkeypa
                 "status": "starting",
             },
         )
-        return result
+        return StateReply.model_validate(result)
 
     core = AdapterCore(
         robot_id=ROBOT,
@@ -1763,8 +1781,9 @@ async def test_2048_full_q_96_angle_preview_and_final_provider_encoding(monkeypa
         routes=object(),
         manual=lambda m: {},
     )
-    reply = await core.handle({"type": "state.get"})
+    reply = await core.handle({"v": 1, "type": "state.get"})
     StateReply.model_validate(reply)
+    reply = reply.model_dump(mode="json")
     packet = _encode(reply)
     assert (
         len(packet) - 4
@@ -1785,20 +1804,28 @@ async def test_2048_full_q_96_angle_preview_and_final_provider_encoding(monkeypa
     from vehicle_manager.agent.local_adapters import IpcState
     from vehicle_manager.agent.snapshot_bindings import SnapshotState
 
+    from vehicle_core.control_messages import ManualIntentRequest
     from vehicle_core.ipc import IpcServer, _read
+    from vehicle_core.ipc_models import IpcRequest
 
     # Actual final answer and frame decoder in memory; no socket or service is started.
-    server = IpcServer(Path("/tmp/t6-not-started.sock"), core.handle)
+    server = IpcServer(Path("/tmp/t6-not-started.sock"), typed_handler=core.handle)
 
     class Client:
-        async def request(self, kind):
-            answer = await server._answer({"v": 1, "type": kind})
+        async def exchange(self, request: IpcRequest) -> object:
+            answer = await server._answer(request.model_dump(mode="json"))
             reader = asyncio.StreamReader()
             reader.feed_data(_encode(answer))
             reader.feed_eof()
             return await _read(reader)
 
-    ipc = IpcState(Client(), clock=lambda: 100.0)
+        async def notify(self, request: ManualIntentRequest) -> None:
+            raise AssertionError("this state fixture only supplies request replies")
+
+        async def close(self) -> None:
+            pass
+
+    ipc = IpcState(LocalClient(Client()), clock=lambda: 100.0)
     state = await ipc.read()
     assert state.scan_layer.sequence == scan.key.sequence
     assert state.current_coverage_reason == ref.coverage_reason
@@ -1838,6 +1865,7 @@ async def test_2048_full_q_96_angle_preview_and_final_provider_encoding(monkeypa
 async def test_near_budget_final_reply_rebuckets_only_preview_and_preserves_safety(monkeypatch):
     import json
 
+    from senior_contracts.navigation import RouteProgress
     from senior_robot.agent_adapter import AdapterCore
     from test_manual_wire import runtime
     from vehicle_manager.agent.local_state import StateReply
@@ -1854,16 +1882,16 @@ async def test_near_budget_final_reply_rebuckets_only_preview_and_preserves_safe
         manual_authority={"state": "prepared", "authority_id": "车" * 550},
         task_evidence_ready=False,
         navigation_block_reason="planner unavailable",
-        route_progress={
-            "execution_id": "route",
-            "task_id": "task",
-            "map_generation": "R1",
-            "status": "starting",
-        },
+        route_progress=RouteProgress(
+            execution_id="route",
+            task_id="task",
+            map_generation="R1",
+            status="starting",
+        ).model_dump(mode="json"),
     )
 
     def provider():
-        return {**ref.state("idle"), **safety}
+        return StateReply.model_validate({**ref.state("idle").model_dump(mode="json"), **safety})
 
     core = AdapterCore(
         robot_id=ROBOT,
@@ -1875,13 +1903,18 @@ async def test_near_budget_final_reply_rebuckets_only_preview_and_preserves_safe
         routes=object(),
         manual=lambda m: {},
     )
-    unbounded = {**provider(), "task_lifecycle_version": 2, "manual_protocol_version": 1}
+    unbounded = {
+        **provider().model_dump(mode="json"),
+        "task_lifecycle_version": 2,
+        "manual_protocol_version": 1,
+    }
     before = len(
         json.dumps(unbounded, separators=(",", ":"), allow_nan=False, ensure_ascii=True).encode()
     )
     assert before > 8192
-    reply = await core.handle({"type": "state.get"})
+    reply = await core.handle({"v": 1, "type": "state.get"})
     StateReply.model_validate(reply)
+    reply = reply.model_dump(mode="json")
     packet = _encode(reply)
     count = reply["scan_layer"]["preview_count"]
     assert 0 < count < 96
@@ -1913,7 +1946,7 @@ def test_legal_ros_u64_only_disqualifies_display_not_full_q():
     scan = decode(msg)
     bridge.observe_scan(scan, msg.scan.capture)
     assert bridge._scan is scan and len(outputs[-1][2]) == 3
-    assert ref.state("idle")["scan_layer"] is None
+    assert ref.state("idle").scan_layer is None
     assert ref.display_reason == "display_integer_out_of_range"
 
 

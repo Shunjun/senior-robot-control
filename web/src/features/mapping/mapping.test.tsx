@@ -1,3 +1,4 @@
+import { testRequest } from "../../api/vehicleState.testUtils";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -13,7 +14,7 @@ beforeEach(() => vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnV
 
 it("retains failures from distinct catalog actions even when their error code is the same", async () => {
   const { link } = fakeLink();
-  link.request = vi.fn(async (type: string) => type === "map.catalog" ? { ok: true, data: { robot_id: "robot-alpha", entries: [{ map_ref: { map_id: "saved", reference_revision: 1 }, name: "已保存地图", saved_at: 1000, checkpoint_id: null, home_id: null, version: 1 }], selection: { map_ref: null, generation: 0, state: "none" }, runtime_available: true, phase: "mapping" } } : { ok: false, error: "unavailable", status: null }) as RobotLink["request"];
+  link.request = testRequest(vi.fn(async (type: string) => type === "map.catalog" ? { ok: true, data: { robot_id: "robot-alpha", entries: [{ map_ref: { map_id: "saved", reference_revision: 1 }, name: "已保存地图", saved_at: 1000, checkpoint_id: null, home_id: null, version: 1 }], selection: { map_ref: null, generation: 0, state: "none" }, runtime_available: true, phase: "mapping" } } : { ok: false, error: "unavailable", status: null }));
   render(<MapCatalogController robotId="robot-alpha" link={link} live />);
   fireEvent.click(await screen.findByRole("button", { name: "＋ 新建地图" }));
   fireEvent.change(screen.getByLabelText("新地图名称"), { target: { value: "地图" } });
@@ -29,10 +30,10 @@ it("retains failures from distinct catalog actions even when their error code is
 it("keeps catalog-read failure separate from create failure and restores only catalog eligibility", async () => {
   const { link } = fakeLink();
   let readFails = false;
-  link.request = vi.fn(async (type: string) => {
+  link.request = testRequest(vi.fn(async (type: string) => {
     if (type === "map.catalog") return readFails ? { ok: false, error: "unavailable" } : { ok: true, data: { robot_id: "robot-alpha", entries: [], selection: { map_ref: null, generation: 0, state: "none" }, runtime_available: true, phase: "mapping" } };
     return { ok: false, error: "unavailable", status: null };
-  }) as RobotLink["request"];
+  }));
   render(<MapCatalogController robotId="robot-alpha" link={link} live />);
   fireEvent.click(await screen.findByRole("button", { name: "＋ 新建地图" }));
   fireEvent.change(screen.getByLabelText("新地图名称"), { target: { value: "地图" } });
@@ -73,7 +74,7 @@ it("keeps one failed-create outlet inside a short-screen native map dialog and r
     const { ControlSurface } = await import("../devices/ControlSurface");
     const { link } = fakeLink();
     const request = vi.fn(async (type: string) => type === "map.catalog" ? { ok: true, data: { robot_id: "robot-alpha", entries: [{ map_ref: { map_id: "saved", reference_revision: 1 }, name: "已保存地图", saved_at: 1000, checkpoint_id: null, home_id: null, version: 1 }], selection: { map_ref: null, generation: 0, state: "none" }, runtime_available: true, phase: "mapping" } } : { ok: false, error: "unavailable", status: null });
-    link.request = request as RobotLink["request"];
+    link.request = testRequest(request);
     render(<ControlSurface robotId="robot-alpha" link={link} snapshot={snapshot({ mapping_protocol_version: 1 })} />);
     fireEvent.click(screen.getByRole("button", { name: "地图管理" }));
     fireEvent.click(await screen.findByRole("button", { name: "切换" }));
@@ -101,7 +102,7 @@ it.each(["succeeded", "needs_review"])("keeps accepted/running distinct from %s 
     const { operation_id } = payload as { operation_id: string };
     return { ok: true, operation_id, status: type === "map.create" ? "accepted" : ++queries === 1 ? "running" : terminal };
   });
-  link.request = request as RobotLink["request"];
+  link.request = testRequest(request);
   render(<MapCatalogController robotId="robot-alpha" link={link} live />);
   fireEvent.click(await screen.findByRole("button", { name: "＋ 新建地图" }));
   fireEvent.change(screen.getByLabelText("新地图名称"), { target: { value: "地图" } });
@@ -128,7 +129,7 @@ it.each(["unavailable", "failed-query"])("reports new-map %s as a terminal failu
     if (type === "map.create") return outcome === "unavailable" ? { ok: false, error: "unavailable", status: null } : { ok: true, operation_id, status: "accepted" };
     return { ok: true, operation_id, status: "failed" };
   });
-  link.request = request as RobotLink["request"];
+  link.request = testRequest(request);
   render(<MapCatalogController robotId="robot-alpha" link={link} live />);
   fireEvent.click(await screen.findByRole("button", { name: "＋ 新建地图" }));
   fireEvent.change(screen.getByLabelText("新地图名称"), { target: { value: "保留地图名称" } });
@@ -167,7 +168,7 @@ function fakeLink() {
   const link: RobotLink = {
     connect: async () => undefined,
     disconnect: () => undefined,
-    request: requests as RobotLink["request"],
+    request: testRequest(requests),
     subscribe: () => () => undefined,
     subscribeStatus: (listener) => {
       status = listener;
@@ -256,7 +257,7 @@ it("uses the live catalog for lifecycle operations and discards replies from the
     return { request_type: type, ok: true, operation_id: body.operation_id, status: "succeeded" };
   });
   const { link } = fakeLink();
-  link.request = request as RobotLink["request"];
+  link.request = testRequest(request);
   const { rerender } = render(<ControlSurface robotId="robot-alpha" snapshot={snapshot({ mapping_protocol_version: 1 })} link={link} />);
   fireEvent.click(screen.getByRole("button", { name: "地图管理" }));
   await screen.findByText("仓库");
@@ -274,10 +275,10 @@ it("uses the live catalog for lifecycle operations and discards replies from the
   fireEvent.click(screen.getByRole("button", { name: "刷新地图目录" }));
   await waitFor(() => expect(delayed).toBeDefined());
   const { link: other } = fakeLink();
-  other.request = vi.fn(async () => ({ ok: true, request_type: "map.catalog", data: {
+  other.request = testRequest(vi.fn(async () => ({ ok: true, request_type: "map.catalog", data: {
     ...data, robot_id: "robot-beta", entries: [row("d", "乙车地图")],
     selection: { map_ref: ref("d"), generation: 1, state: "ready" },
-  } })) as RobotLink["request"];
+  } })));
   rerender(<ControlSurface robotId="robot-beta" snapshot={snapshot({ robot_id: "robot-beta", mapping_protocol_version: 1 })} link={other} />);
   await screen.findByText("乙车地图");
   await act(async () => { delayed!({ ok: true, request_type: "map.catalog", data }); });

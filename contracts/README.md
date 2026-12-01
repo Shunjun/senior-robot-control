@@ -1,4 +1,77 @@
-# senior-contracts：云车 WebSocket 契约
+# message-contracts 共享规范与构造边界
+
+功能主分支 `feat/message-contracts` 已正常合入共享 DTO/registry（c11d202）、TS 接线（3fb0315）、Python consumer（e71d3c5）和 ROS producer（be46120）。Task6 补充 CI 与最终边界检查；完整 ROS strict 检查仍未通过，功能保持 Draft，真实 Linux/Humble SDK job 尚待首次执行。下半部分保留历史迁移记录及失败证据，不代表当前全部验证。
+
+registry 为57条记录/41种Frame；官方 pydantic.mypy 插件已开启具名构造检查。默认 `python tools/check_message_types.py` 精确核对原五组负例和真实 RuntimeReports 错参，共六条诊断，正例使用实际 publish/slot。29 portable 与完整42 owner 是独立命令，不能互称通过；具体入口见 [消息契约](../docs/protocol/message-contracts.md)，逐位置动态/SDK许可见 [边界说明](../docs/architecture/message-contract-boundaries.md)。安装检查验证真实 wheel 内 senior_contracts/py.typed，不改变云端独立闭包。
+
+独立 Python ≥3.10/Pydantic 2 包，不导入 manager、vehicle_core 或 ROS。固定字段由 DTO 唯一定义；长度、数值范围、身份、代次、时效和业务资格仍由运行时 owner 校验。
+
+## 当前模型归属
+
+| 模块 | 职责 |
+| --- | --- |
+| base / json_types | StrictModel、EnvelopeMetadata、OperationParameters、ContractSpec；递归 JsonValue/JsonObject、第三方 serializer 输出收窄 |
+| transport / manual | EnvelopeBase、heartbeat.request/reply、control.connection；acquire/release/stop/estop/intent/recovery/authority |
+| settings / learning | driving/logging 固定 values、恢复默认、snapshot/capabilities/get/result；学习请求及结果 |
+| tasks / navigation | 任务操作、interval/cron、生命周期结果、导航与 waypoint body |
+| mapping / workspace | 地图生命周期、catalog；task/waypoint/manifest/tile 参数和 data |
+| snapshot / video | VehicleUI、module_faults、body/task/observation/performance；offer/answer/candidate/close |
+| responses | 38 个按 request_type 固定 data 的 Success 类、Failure、Response 联合、TypedResponseEnvelope |
+| logs / http | 独立日志通道与已有 HTTP 请求/返回 |
+
+wire 原公开名称通过标记 `//Compatible` 的显式别名保留。EnvelopeBase 使用具体继承而非基类别名，保证 Pydantic mypy 插件生成完整子类签名。MapCatalogData 是原 MapCatalogPayload 的业务别名；MapCatalogReply 与 MapRuntimeStatus 的 v 现在必填。
+
+固定 producer 必须直接构造具体 DTO，例如 MapCalibratePayload(body=MapCalibrationBody(...), ...)、MapCalibrateRequest(type="map.calibrate", ...)、SettingsGetSuccess(request_type="settings.get", ok=True, data=SettingsGetData(...))。未知网络输入才使用 model_validate/TypeAdapter；不能从手写字典、dump、宽 kwargs、Any/cast 或 model_copy(update=dict) 绕开生产构造检查。
+
+官方 pydantic.mypy 已开启 init_typed/init_forbid_extra/warn_required_dynamic_aliases。运行 `python tools/check_message_types.py`：一次检查真实共享符号及完整正例，五个反例匹配精确文件、行和错误类别，导入错误或其他额外错误都会失败。正例使用实际 serialize_envelope/validate_frame，不声称检查了 Agent/ROS Node。
+
+本阶段新单元测试仅保留三个场景：静态 runner、41type/registry 完整性，以及同一合法快照链中已确认的两次 Pydantic 嵌套重校验错误回归（内部 extras 泄漏、schema alias 丢失）。该回归不代表 producer/ROS 接线验证；原 test_protocol.py 的23项保护保持原样。
+
+## 唯一 exporter 接口
+
+`wire.contract_specs() -> tuple[base.ContractSpec, ...]` 按确定顺序返回 57 项：41 个原 Frame type、2 个 heartbeat、1 个 connection、7 个日志规范、6 个 HTTP 接口。禁止另建字段表。
+
+规范由不可变元组保存；普通 Frame 请求和 HTTP 接口分别通过两个 typed helper 复用公共信息，settings.result、snapshot 与独立日志形状仍显式声明。video.answer 的 agent_to_controller 描述当前实际方向，不是构造权限；后续生成器不得据此移除现有公开 sendVideo 可构造 answer 的类型。本轮不改变信令权限或行为。
+
+| ContractSpec 字段 | 精确类型及语义 |
+| --- | --- |
+| name | str；唯一规范名，Frame 上等于 type |
+| channel | Literal["frame", "heartbeat", "connection", "logs", "http"] |
+| direction | Literal["controller_to_agent", "agent_to_controller", "bidirectional", "agent_to_cloud", "cloud_to_agent", "cloud_to_controller", "client_to_cloud"] |
+| input_model / output_model | type[BaseModel] 或 None；HTTP/日志请求规范表示发起方向及回复模型，None 表示无 JSON body |
+| success_model / failure_model | type[BaseModel] 或 None；Frame 请求关联响应 payload，独立日志/HTTP 的 failure 为错误 body；intent 均为 None |
+| aliases | tuple[FieldAlias, ...]；FieldAlias(path: str, wire_name: str) |
+| conditional_omissions | tuple[ConditionalOmission, ...]，见下 |
+| http_method | Literal["GET", "POST", "DELETE"] 或 None |
+| http_path | str 或 None |
+| status_code | int 或 None |
+
+ConditionalOmission(path: str, when: Literal["none", "empty", "unset", "default"], root: Literal["output", "success", "failure"] = "output", unless_request_type: tuple[str, ...] = ())。path 相对 root 指定模型，点号表示嵌套、`*` 表示列表元素或动态字典值；unless_request_type 表示 settings.result 的 null 例外。FieldAlias.path 相对 output_model，VehicleUI.schema_version 上线为 schema，构造同时接受 Python 字段名和原 alias。
+
+生成器从模型的 model_fields 或 **validation** JSON Schema 读取固定字段，再应用 alias、默认和条件省略元数据。wrap serializer 的 serialization JSON Schema 因第三方返回签名而泛化成 dict，不能将它当作 DTO 的字段来源，更不能退化成 any/unknown。元数据明确补足 serializer 和 transport 的省略行为；不生成第二套运行时校验器。
+
+## 兼容行为与动态白名单
+
+- 旧 navigation.goal/navigation.return_home/operation.query/control.acquire 可省 data；settings.result=null 保留；intent 无 response。
+- Snapshot 原可选字段按 none/empty/unset 省略；tasks.name、VehicleUI.schema alias、manifest 三个 false 默认标志省略均有元数据。
+- 日志不新增 type/v/action；page/download/grant/close 有固定形状，fields_json 仍是原已编码字符串。
+- HTTP 原返回键不变，DELETE session/robot 的 204 没有 body；LoginBody/PairBody 保留原 coercing、extra-forbidden 规则。
+- base.OpenBody 用于原 dispatcher 未消费字段、schedule 和原开放 UI 嵌套的 JsonObject 扩展；已知字段仍静态受检，未知扩展只在解析边界接收。
+- snapshot.VehicleUI/ModuleFault 保留 JsonObject 扩展；module_faults 动态模块键的值为固定 ModuleFault。mode/reason/status 等原文本扩展不擅自封闭。
+- 普通 settings apply 的 driving/logging values 是固定结构；restore_defaults 的 RestoreValues 明确保留原忽略 values 扩展政策。
+- json_types.serialized_object 仅收窄第三方 wrap serializer 的 object 返回，供删/改键；不是 DTO producer。
+- wire.SettingsApplyPayload.values、OperationPayload.body、ResponsePayload.data 是三条有 //Compatible 注释的暂存固定泛 JSON 路径，必须由任务 2 移除，不作为长期兼容桥。
+
+## 后续迁移
+
+任务 2：把旧 OperationEnvelope/WorkspaceEnvelope/SettingsApplyEnvelope/ResponsePayload 的 Frame 分发接入具体联合，迁移真实 Agent/Hub producer/consumer，收敛本地 settings/logs DTO。SnapshotPayload.vehicle_ui 已是 VehicleUI，agent snapshots 与 cloud relay 仍用字典的接缝会静态失败，不能用 Any 桥解决。
+
+任务 3：仅通过 contract_specs 生成 TS，验证真实 Python 输出。任务 4：漏 v 反例迁至真实 VersionedManifestReply。任务 5：迁移 ROS/service producer，包括 catalog_api 的 MapCatalogReply/MapRuntimeStatus 显式传 v=1。任务 6：完成全量 CI、安装闭包与真实 ROS 验证。本阶段无服务启动、部署、实车或全仓类型安全结论。
+
+---
+
+
+# senior-contracts：云车 WebSocket 契约（历史记录）
 
 独立 Python 发行包，源码 `src/senior_contracts`，只依赖 Python ≥3.10/Pydantic。共享范围按真实 WebSocket 校验、编解码及必要嵌套引用确定，不导入 ROS、车辆执行或管理业务实现。内部值类、异常、驾驶配置和本地运行状态不因界面展示同形字段而成为共享类型。
 

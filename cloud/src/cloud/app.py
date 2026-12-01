@@ -1,13 +1,23 @@
 """Cloud ASGI application factory. Calling it starts nothing."""
 
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
+
+# //Compatible: the public body imports forward to the shared HTTP DTOs.
+from senior_contracts.http import LoginBody as LoginBody
+from senior_contracts.http import PairBody as PairBody
+from senior_contracts.http import (
+    PairedDeviceData,
+    PairingCodeData,
+    RobotsData,
+    RobotSummary,
+    SessionData,
+)
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from cloud.auth import (
     SESSION_STATEMENTS,
@@ -40,20 +50,6 @@ EPOCH_STATEMENTS = (
     "ALTER TABLE cloud_robot ADD COLUMN connection_epoch INTEGER NOT NULL DEFAULT 0",
 )
 
-_ASGIReceive = Callable[[], Awaitable[dict[str, Any]]]
-_ASGISend = Callable[[MutableMapping[str, Any]], Awaitable[None]]
-
-
-class LoginBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    password: str = Field(min_length=1, max_length=256)
-
-
-class PairBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    code: str = Field(min_length=1, max_length=64)
-    name: str = Field(min_length=1, max_length=64)
-
 
 class _BodyTooLarge(Exception):
     pass
@@ -62,11 +58,11 @@ class _BodyTooLarge(Exception):
 class BodyLimitMiddleware:
     """Reject HTTP bodies over the configured bound, declared or streamed."""
 
-    def __init__(self, app: Any, max_bytes: int) -> None:
+    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
         self.app = app
         self.max_bytes = max_bytes
 
-    async def __call__(self, scope: dict[str, Any], receive: _ASGIReceive, send: _ASGISend) -> None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -78,7 +74,7 @@ class BodyLimitMiddleware:
         total = 0
         started = False
 
-        async def limited() -> dict[str, Any]:
+        async def limited() -> Message:
             nonlocal total
             message = await receive()
             if message["type"] == "http.request":
@@ -87,7 +83,7 @@ class BodyLimitMiddleware:
                     raise _BodyTooLarge
             return message
 
-        async def tracking(message: MutableMapping[str, Any]) -> None:
+        async def tracking(message: Message) -> None:
             nonlocal started
             if message["type"] == "http.response.start":
                 started = True
@@ -198,7 +194,7 @@ def create_app(
             raise HTTPException(401, "invalid credentials")
         login_limiter.reset(client_key(request))
         token, csrf = await sessions.create()
-        response = JSONResponse({"csrf_token": csrf})
+        response = JSONResponse(SessionData(csrf_token=csrf).model_dump(mode="json"))
         response.set_cookie(
             SESSION_COOKIE,
             token,
@@ -222,38 +218,38 @@ def create_app(
         return response
 
     @app.post("/api/pairing-codes", status_code=201)
-    async def issue_code(request: Request) -> dict[str, Any]:
+    async def issue_code(request: Request) -> PairingCodeData:
         await authorize(request, write=True)
         try:
             code = await pairing.issue()
         except PairingBusy:
             raise HTTPException(429, "too many pending pairing codes") from None
-        return {"code": code, "expires_in": int(limits.pairing_code_ttl_seconds)}
+        return PairingCodeData(code=code, expires_in=int(limits.pairing_code_ttl_seconds))
 
     @app.post("/api/devices/pair")
-    async def pair_device(body: PairBody, request: Request) -> dict[str, str]:
+    async def pair_device(body: PairBody, request: Request) -> PairedDeviceData:
         blocked(pair_limiter, request)
         redeemed = await pairing.redeem(body.code, body.name)
         if redeemed is None:
             pair_limiter.record_failure(client_key(request))
             raise HTTPException(409, "pairing code is invalid, expired or already used")
-        return {"robot_id": redeemed[0], "device_token": redeemed[1]}
+        return PairedDeviceData(robot_id=redeemed[0], device_token=redeemed[1])
 
     @app.get("/api/robots")
-    async def list_robots(request: Request) -> dict[str, Any]:
+    async def list_robots(request: Request) -> RobotsData:
         await authorize(request, write=False)
         robots = await registry.list_active()
-        return {
-            "robots": [
-                {
-                    "id": r.robot_id,
-                    "name": r.name,
-                    "online": hub.is_online(r.robot_id),
-                    "reconnecting": hub.is_reconnecting(r.robot_id),
-                }
+        return RobotsData(
+            robots=[
+                RobotSummary(
+                    id=r.robot_id,
+                    name=r.name,
+                    online=hub.is_online(r.robot_id),
+                    reconnecting=hub.is_reconnecting(r.robot_id),
+                )
                 for r in robots
             ]
-        }
+        )
 
     @app.delete("/api/robots/{robot_id}")
     async def revoke_robot(robot_id: str, request: Request) -> Response:

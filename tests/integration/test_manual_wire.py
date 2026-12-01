@@ -6,35 +6,38 @@ import json
 import socket
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
+from senior_contracts.responses import TypedResponseEnvelope
 from senior_contracts.wire import ResponseEnvelope, serialize_envelope, validate_envelope
 from senior_motion_control.arbiter import Arbiter
 from senior_motion_control.manual_control import ManualIngress, MotionRuntimeReceiver
 from test_cloud import Cloud, cloud  # noqa: F401
+from vehicle_manager.agent.local_clients import LocalClient
 from vehicle_manager.settings.models import simulation_settings_profile
 
+from vehicle_core.ipc import IpcClient, IpcServer, TypedHandler, VersionedReply
+from vehicle_core.ipc_models import IpcRequest
 from vehicle_core.runtime_state import MotionRuntimeState
+from vehicle_core.state_messages import StateReply, StateRequest
 
 
 @asynccontextmanager
 async def ipc_pair(
-    handler: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
+    handler: TypedHandler,
     monkeypatch: pytest.MonkeyPatch,
-) -> AsyncIterator[Any]:
+) -> AsyncIterator[IpcClient]:
     """Real length-framed IPC over a connected local pair; no bind/listener."""
-    from vehicle_core.ipc import IpcClient, IpcServer
-
     left, right = socket.socketpair()
     client_reader, client_writer = await asyncio.open_connection(sock=left)
     server_reader, server_writer = await asyncio.open_connection(sock=right)
-    server = IpcServer(Path("/tmp/t2-unbound-test.sock"), handler)
+    server = IpcServer(Path("/tmp/t2-unbound-test.sock"), typed_handler=handler)
     client = IpcClient(Path("/tmp/t2-unbound-test.sock"))
     serving = asyncio.create_task(server._serve(server_reader, server_writer))
 
@@ -208,8 +211,8 @@ def test_prepared_waits_then_original_deadline_release_and_new_authority(node: A
     assert second["state"] == "prepared" and second["authority_id"] != identity
     # Releasing an earlier authority cannot close its successor.
     call(node, envelope("control.release", {"authority_id": identity}, seq=6))
-    assert node.value.manual_view()["authority_id"] == second["authority_id"]
-    assert node.value.manual_view()["state"] == "prepared"
+    assert node.value.manual_view().authority_id == second["authority_id"]
+    assert node.value.manual_view().state == "prepared"
 
 
 async def test_real_authenticated_relay_agent_ipc_and_native_owner(
@@ -218,13 +221,14 @@ async def test_real_authenticated_relay_agent_ipc_and_native_owner(
     node: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_fakes import FakeConnector, FakeHome, FakeMaps
+    from agent_fakes import FakeConnector, FakeHome, FakeLink, FakeMaps
     from vehicle_manager.agent.local_adapters import IpcNavigation, IpcState, TaskAwareMotion
+    from vehicle_manager.agent.local_clients import LocalClient
     from vehicle_manager.agent.production import SnapshotState, build_task_runtime
     from vehicle_manager.agent.production_bindings import AgentJournal
     from vehicle_manager.agent.request_bindings import StoreTaskPort
     from vehicle_manager.agent.runtime_bindings import Agent
-    from vehicle_manager.agent.snapshots import snapshot_envelope
+    from vehicle_manager.agent.snapshots import RobotSnapshot, snapshot_envelope
     from vehicle_manager.settings.service import RuntimeGate, SettingsService
     from vehicle_manager.settings.store import SettingsStore
     from vehicle_manager.storage.bindings import Database
@@ -248,20 +252,22 @@ async def test_real_authenticated_relay_agent_ipc_and_native_owner(
     node.value._motion_runtime = MotionRuntimeReceiver()
     node.value._motion_runtime.accept(runtime(10, robot_id=robot_id), b"t5", 10)
 
-    def state() -> dict[str, Any]:
-        return {
-            "v": 1,
-            "ok": True,
-            "sampled_at": node.clock.now,
-            "localized": False,
-            "safety_clear": True,
-            "manual_driving": False,
-            "map_id": None,
-            "reference_revision": None,
-            "execution_status": "idle",
-            "motion_runtime": node.value.motion_runtime(),
-            "manual_authority": node.value.manual_view(),
-        }
+    def state() -> StateReply:
+        reply = StateReply(
+            v=1,
+            ok=True,
+            sampled_at=node.clock.now,
+            localized=False,
+            safety_clear=True,
+            manual_driving=False,
+            map_id=None,
+            reference_revision=None,
+            execution_status="idle",
+            motion_runtime=node.value.motion_runtime(),
+            motion_runtime_version=1,
+            manual_authority=node.value.manual_view(),
+        )
+        return reply
 
     core = AdapterCore(
         robot_id=robot_id,
@@ -269,19 +275,17 @@ async def test_real_authenticated_relay_agent_ipc_and_native_owner(
         disconnect=node.value.disconnect,
         request_exit=lambda: None,
         state_provider=state,
-        manual=node.value.manual_request,
+        manual=node.value.manual,
     )
 
-    class Link:
-        epoch = 1
-
+    class Link(FakeLink):
         def command_clock_valid(self) -> bool:
             return False  # Native manual never uses the old challenge/RTT clock qualifier.
 
-        async def send_response(self, response: ResponseEnvelope) -> None:
+        async def send_response(self, response: TypedResponseEnvelope) -> None:
             await server_agent.send(serialize_envelope(response))
 
-        async def send_snapshot(self, snapshot: Any) -> None:
+        async def send_snapshot(self, snapshot: RobotSnapshot) -> None:
             await server_agent.send(
                 serialize_envelope(
                     snapshot_envelope(
@@ -307,9 +311,15 @@ async def test_real_authenticated_relay_agent_ipc_and_native_owner(
         await waypoints.prepare()
         journal = AgentJournal(database, robot_id=robot_id)
         await journal.prepare()
-        navigation = IpcNavigation(requester, waypoints, tasks=store)
+        client = LocalClient(requester)
+        initial_state = await client.state(StateRequest(v=1))
+        assert isinstance(initial_state, StateReply)
+        assert isinstance(initial_state.motion_runtime, MotionRuntimeState)
+        serialized_runtime = json.loads(initial_state.model_dump_json())["motion_runtime"]
+        assert serialized_runtime["schema"] == 1 and "schema_version" not in serialized_runtime
+        navigation = IpcNavigation(client, waypoints, tasks=store)
         _, executor = build_task_runtime(database, store, navigation, boot_id="wire")
-        motion = TaskAwareMotion(cast(Any, requester), intent_client=intent_client)
+        motion = TaskAwareMotion(client, intent_client=LocalClient(intent_client))
         motion.bind_tasks(executor)
         settings = SettingsService(
             SettingsStore(database), simulation_settings_profile(), RuntimeGate()
@@ -318,7 +328,7 @@ async def test_real_authenticated_relay_agent_ipc_and_native_owner(
         motion.settings = settings
         agent: Agent
         snapshots = SnapshotState(
-            IpcState(requester, clock=lambda: node.clock.now),
+            IpcState(client, clock=lambda: node.clock.now),
             store,
             waypoints,
             connected=lambda: agent.connected,
@@ -328,17 +338,17 @@ async def test_real_authenticated_relay_agent_ipc_and_native_owner(
         )
         agent = Agent(
             robot_id,
-            connector=cast(Any, FakeConnector()),
+            connector=FakeConnector(),
             journal=journal,
             tasks=StoreTaskPort(store, robot_id=robot_id),
             home=FakeHome(),
             maps=FakeMaps(),
             state=snapshots,
             motion=motion,
-            clock=cast(Any, SimpleNamespace(monotonic=lambda: node.clock.now)),
+            clock=node.value._monotonic_clock,
         )
-        link = Link()
-        agent._link, agent._epoch = cast(Any, link), 1
+        link = Link(1)
+        agent._link, agent._epoch = link, 1
         await agent.publish_snapshot(robot_id)
         assert await browser.receive() is not None
         assert await other.receive() is not None
@@ -360,7 +370,7 @@ async def test_real_authenticated_relay_agent_ipc_and_native_owner(
                 assert admitted.controller_generation == 1
             if received is not None:
                 admitted._received_steady = received
-            await agent._receive_command(cast(Any, link), admitted)
+            await agent._receive_command(link, admitted)
             if kind == "drive.intent":
                 from agent_fakes import until
 
@@ -375,7 +385,7 @@ async def test_real_authenticated_relay_agent_ipc_and_native_owner(
 
         prepared = await request("control.acquire", {}, 1)
         assert prepared.payload.ok and prepared.payload.data is not None
-        authority = prepared.payload.data["authority_id"]
+        authority = prepared.payload.data.authority_id
         assert (
             await other.receive() is None
         )  # Authority ACK is not broadcast to another controller.
@@ -387,8 +397,9 @@ async def test_real_authenticated_relay_agent_ipc_and_native_owner(
         peer = validate_envelope(peer_frame, robot_id)
         assert owned.type == "snapshot" and peer.type == "snapshot"
         assert owned.payload.vehicle_ui is not None and peer.payload.vehicle_ui is not None
-        assert owned.payload.vehicle_ui["manual_authority"]["authority_id"] == authority
-        assert peer.payload.vehicle_ui["manual_authority"] is None
+        assert owned.payload.vehicle_ui.manual_authority is not None
+        assert owned.payload.vehicle_ui.manual_authority.authority_id == authority
+        assert peer.payload.vehicle_ui.manual_authority is None
         assert b"manual_controller_generation" not in owned_frame
         assert b"manual_agent_epoch" not in owned_frame
         assert b"manual_controller_generation" not in peer_frame
@@ -441,7 +452,7 @@ async def test_real_authenticated_relay_agent_ipc_and_native_owner(
         assert stopped_frame is not None
         stopped_view = validate_envelope(stopped_frame, robot_id)
         assert stopped_view.type == "snapshot" and stopped_view.payload.vehicle_ui is not None
-        token = stopped_view.payload.vehicle_ui["estop_revision"]
+        token = stopped_view.payload.vehicle_ui.estop_revision
         assert token > 1  # Transport token, translated to the exact raw T5 revision.
         reset = await request("safety.estop.reset", {"revision": token}, 5)
         assert reset.payload.ok and node.output[-1].close_reason == "estop_reset"
@@ -455,10 +466,10 @@ async def test_real_authenticated_relay_agent_ipc_and_native_owner(
         assert await browser.receive() is not None
         again = await request("control.acquire", {}, 6)
         assert again.payload.ok and again.payload.data is not None
-        assert again.payload.data["authority_id"] != authority
+        assert again.payload.data.authority_id != authority
         replayed = await request("safety.estop", {}, 4, received=10)
         assert replayed.payload.ok
-        assert node.value.manual_view()["state"] == "prepared"
+        assert node.value.manual_view().state == "prepared"
         fresh = await request("safety.estop", {}, 7, received=10)
         assert fresh.payload.ok
         assert node.value._pending_estop_request is not None
@@ -480,8 +491,8 @@ async def test_real_authenticated_relay_agent_ipc_and_native_owner(
         retirement = validate_envelope(retired, robot_id)
         assert retirement.type == "control.release" and retirement.payload.authority_id is None
         assert retirement.controller_generation == 1
-        await agent._answer(cast(Any, link), retirement)
-        assert node.value.manual_view()["state"] == "closed"
+        await agent._answer(link, retirement)
+        assert node.value.manual_view().state == "closed"
         await settings.close()
 
 
@@ -551,8 +562,8 @@ def test_estop_ack_does_not_recover_until_real_t5_state_then_new_input(node: Any
         SimpleNamespace(data=recovered.model_dump_json(by_alias=True)), {"publisher_gid": b"t5"}
     )
     assert node.value.navigation_qualified()
-    assert node.value.manual_view()["authority_id"] == during_report["authority_id"]
-    assert node.value.manual_view()["state"] == "prepared"
+    assert node.value.manual_view().authority_id == during_report["authority_id"]
+    assert node.value.manual_view().state == "prepared"
     fresh = call(node, envelope("control.acquire", {}, request="fresh"))
     assert fresh["state"] == "prepared" and fresh["authority_id"] != identity
     first = node.value._estop_requests["request"][0]
@@ -561,7 +572,7 @@ def test_estop_ack_does_not_recover_until_real_t5_state_then_new_input(node: Any
     node.value.submit(envelope("safety.estop", {}, generation=None), received_at=node.clock.now)
     assert vars(node.output[-1]) == original_fields
     assert node.value._motion_runtime.value.confirmed_estop_status == "clear"
-    assert node.value.manual_view()["state"] == "prepared"
+    assert node.value.manual_view().state == "prepared"
     node.value.submit(
         envelope("safety.estop", {}, generation=None, request="new-estop", seq=10),
         received_at=node.clock.now,
@@ -603,8 +614,14 @@ async def test_native_acquire_consumes_durable_task_retirement_before_ipc(
     )
 
     class Requester:
-        async def request(self, kind: str, **fields: Any) -> dict[str, Any]:
-            return cast(dict[str, Any], await core.handle({"type": kind, **fields}))
+        async def exchange(self, request: IpcRequest) -> VersionedReply:
+            return await core.handle(request.model_dump(mode="json"))
+
+        async def notify(self, request: IpcRequest) -> None:
+            await self.exchange(request)
+
+        async def close(self) -> None:
+            pass
 
     async with Database(tmp_path / "takeover.db") as database:
         _, executor, navigation, _, identity = await start(database)
@@ -616,7 +633,7 @@ async def test_native_acquire_consumes_durable_task_retirement_before_ipc(
             SettingsStore(database), simulation_settings_profile(), RuntimeGate()
         )
         await settings.prepare()
-        motion = TaskAwareMotion(cast(Any, Requester()), intent_client=AsyncMock())
+        motion = TaskAwareMotion(LocalClient(Requester()), intent_client=LocalClient(Requester()))
         motion.bind_tasks(executor)
         motion.settings = settings
         request = envelope("control.acquire", {}, request="task-takeover")
@@ -628,10 +645,10 @@ async def test_native_acquire_consumes_durable_task_retirement_before_ipc(
         assert state.phase == "revoking" and state.stopped_for == "takeover"
         navigation.retired = True  # Controlled navigation port confirms its actual boundary.
         receipt = await motion.manual(request)
-        assert receipt["state"] == "prepared"
+        assert receipt.state == "prepared"
         state = await executor.lifecycle.store.load(identity)
         assert state.phase == "paused" and state.completed == ("0:a",)
-        await motion.manual(envelope("control.release", {"authority_id": receipt["authority_id"]}))
+        await motion.manual(envelope("control.release", {"authority_id": receipt.authority_id}))
         assert (await executor.lifecycle.store.load(identity)).phase == "paused"
         assert len([effect for effect in navigation.effects if effect.kind == "plan"]) == 1
         await settings.close()
@@ -640,7 +657,7 @@ async def test_native_acquire_consumes_durable_task_retirement_before_ipc(
 def test_missing_report_allows_prepare_without_fabricating_body_reference(node: Any) -> None:
     node.value._motion_runtime.value = None
     assert call(node, envelope("control.acquire", {}))["ok"] is True
-    assert node.value.manual_view()["state"] == "prepared"
+    assert node.value.manual_view().state == "prepared"
     assert node.value.motion_runtime() is None
 
 
@@ -1059,6 +1076,7 @@ async def test_heartbeat_window_keeps_manual_delivery_then_reconnect_retires_old
     from heartbeat_test_support import HeartbeatClock, RelaySocket, relay_hub
     from test_task_ownership import Navigation
     from vehicle_manager.agent.local_adapters import TaskAwareMotion
+    from vehicle_manager.agent.local_clients import LocalClient
     from vehicle_manager.agent.production import build_task_runtime
     from vehicle_manager.agent.production_bindings import AgentJournal, WebSocketLink
     from vehicle_manager.agent.runtime_bindings import Agent
@@ -1083,12 +1101,14 @@ async def test_heartbeat_window_keeps_manual_delivery_then_reconnect_retires_old
         submit=node.value.submit,
         disconnect=node.value.disconnect,
         request_exit=lambda: None,
-        manual=node.value.manual_request,
+        manual=node.value.manual,
     )
 
-    async def tracked_handle(message: dict[str, Any]) -> dict[str, Any]:
-        if message["type"] == "disable_motion":
-            disabled.append(message["connection_epoch"])
+    async def tracked_handle(message: object) -> VersionedReply:
+        if isinstance(message, dict) and message.get("type") == "disable_motion":
+            epoch = message["connection_epoch"]
+            assert isinstance(epoch, int)
+            disabled.append(epoch)
         return await core.handle(message)
 
     async with (
@@ -1104,7 +1124,7 @@ async def test_heartbeat_window_keeps_manual_delivery_then_reconnect_retires_old
             RuntimeGate(),
         )
         await settings.prepare()
-        motion = TaskAwareMotion(client, intent_client=intent_client)
+        motion = TaskAwareMotion(LocalClient(client), intent_client=LocalClient(intent_client))
         motion.settings = settings
         tasks = TaskStore(database, robot_id="robot")
         await tasks.prepare()
@@ -1176,7 +1196,7 @@ async def test_heartbeat_window_keeps_manual_delivery_then_reconnect_retires_old
             clock.advance(15.0)
             await until(lambda: first.closed and disabled == [1])
             assert not agent.connected
-            assert node.value.manual_view()["state"] == "closed"
+            assert node.value.manual_view().state == "closed"
             second = RelaySocket(hub, "robot")
             connections.put_nowait(
                 WebSocketLink(

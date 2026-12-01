@@ -168,3 +168,11 @@ MotionCore 组装 ports、采样输入并调用仲裁应用结果；学习不能
 实际 Linux 私有 IPC/peer credential/计算子进程全链未运行；已有 Linux 用例保留待目标环境执行。
 原终端/原生身份通道用例被基线夹具阻断，不宣称该全链已通过。
 没有启动开发/实车服务、部署或推送。后续算法与其他功能包须另批实施。
+
+## 2026-12-01 中立位姿与只读输入契约
+
+ScanGapCompensator 从 vehicle_core.pose_history 读取唯一 ReferencePose/PoseHistory 与原兼容读取函数，不导入 motion_estimation 的算法消息模块。旧 estimation.reference_messages 导入显式 Compatible re-export 同一类与函数；已有生产实例不复制、不重新解析，历史字典原 SampleTime 与 finite 消费规则不变。估计算法和投影未迁入中立包。
+
+CollisionPrediction 与 ScanGapCompensator 接受只读 PerceptionGeometry（length/width/sensor_error），保留原硬件 profile 实例。SensorAccess 通过具名 SensorAccessPorts 的 get_body_frame/get_dimensions 在计算 key 时读取当前值，不保存控制 owner 或冻结配置，原缓存身份、raw/avoid 槽与学习时序保持。
+
+包方向保护继续禁止本包引用 control/estimation，包括 TYPE_CHECKING。新增中立模块与契约进入66个显式 strict 目标，未扩大外部SDK例外。无服务安装核查入口为 python tools/verify_batch_one_install.py --perception-history-only；须先把本次 core、perception、estimation 轮子及其既有依赖安装到独立环境，再从源码目录外执行。该检查不启动原工具的IPC/服务模式；leaf依赖元数据历史缺口本轮未改，不宣称单leaf独立安装闭包完整。

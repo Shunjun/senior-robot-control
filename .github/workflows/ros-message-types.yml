@@ -1,0 +1,78 @@
+name: ROS message types
+on: [push, pull_request]
+
+jobs:
+  ros-message-types:
+    name: strict 66 owners (Humble SDK)
+    runs-on: ubuntu-22.04
+    container: ros:humble-ros-base-jammy
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.12.23'
+      - name: Prepare real Humble SDK and ABI-matched Python
+        run: |
+          set -eo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            python3-venv python3-colcon-common-extensions \
+            ros-humble-rosidl-default-generators ros-humble-rclpy \
+            ros-humble-ament-index-python ros-humble-diagnostic-msgs \
+            ros-humble-lifecycle-msgs ros-humble-nav2-msgs ros-humble-tf2-ros-py
+          source /opt/ros/humble/setup.bash
+          if ! test -f /etc/ros/rosdep/sources.list.d/20-default.list; then
+            rosdep init
+          fi
+          rosdep update --rosdistro humble
+          rosdep install --from-paths ros2/src/senior_interfaces --ignore-src -r -y --rosdistro humble
+          /usr/bin/python3 -m venv --system-site-packages .venv
+          uv sync --frozen --group dev --extra safety --extra cloud --extra agent --extra video --extra ros --python .venv/bin/python
+          mkdir -p artifacts/message-types
+          git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD > artifacts/message-types/source-sha.txt
+          .venv/bin/python --version > artifacts/message-types/python.txt
+          .venv/bin/python -m mypy --version > artifacts/message-types/mypy.txt
+          dpkg-query -W 'ros-humble-*' > artifacts/message-types/ros-packages.txt
+          sha256sum ros2/src/senior_interfaces/CMakeLists.txt ros2/src/senior_interfaces/msg/*.msg ros2/src/senior_interfaces/srv/*.srv > artifacts/message-types/idl-sha256.txt
+      - name: Generate the same-checkout 26 messages and 8 services
+        run: |
+          set -eo pipefail
+          source /opt/ros/humble/setup.bash
+          .venv/bin/python -m colcon --log-base /tmp/contracts-ros-log build \
+            --base-paths ros2/src/senior_interfaces --packages-select senior_interfaces \
+            --build-base /tmp/contracts-ros-build --install-base /tmp/contracts-ros-install \
+            --cmake-args -DPython3_EXECUTABLE="$GITHUB_WORKSPACE/.venv/bin/python" \
+            2>&1 | tee artifacts/message-types/idl-build.log
+      - name: Verify generated paths and actual SDK typesupport without starting Nodes
+        if: ${{ !cancelled() }}
+        run: |
+          set -eo pipefail
+          mkdir -p artifacts/message-types
+          source /opt/ros/humble/setup.bash
+          source /tmp/contracts-ros-install/local_setup.bash
+          .venv/bin/python tools/check_message_types.py --mode ros-sdk \
+            --ros-install /tmp/contracts-ros-install \
+            2>&1 | tee artifacts/message-types/sdk-provenance.log
+      - name: Run all 66 explicit owners and preserve the strict exit status
+        if: ${{ !cancelled() }}
+        run: |
+          set -eo pipefail
+          mkdir -p artifacts/message-types
+          source /opt/ros/humble/setup.bash
+          # Missing generation is a failure above; still collect real owner diagnostics.
+          if test -f /tmp/contracts-ros-install/local_setup.bash; then
+            source /tmp/contracts-ros-install/local_setup.bash
+          fi
+          .venv/bin/python tools/check_message_types.py --mode ros-owners \
+            2>&1 | tee artifacts/message-types/strict-66.log
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: message-types-humble-${{ github.sha }}
+          path: |
+            artifacts/message-types/
+            /tmp/contracts-ros-log/
+          if-no-files-found: warn

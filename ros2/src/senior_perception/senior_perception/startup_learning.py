@@ -5,10 +5,19 @@ from __future__ import annotations
 import math
 import time
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TypedDict
 from uuid import uuid4
 
 from senior_perception.learning_record import LearningRecord, Phase
+
+
+class StartupSummary(TypedDict):
+    state: str
+    reason: str
+    action_elapsed_s: float
+    action_consumed: bool
+    classification: str
+    learned_local_returns: int
 
 
 class LearningSession(Protocol):
@@ -296,8 +305,8 @@ class StartupLearning:
         self._observe(now)
         self._phase()
 
-    def summary(self, learned_count: int = 0) -> dict[str, object]:
-        return dict(
+    def summary(self, learned_count: int = 0) -> StartupSummary:
+        return StartupSummary(
             state=self.state,
             reason=self.reason,
             action_elapsed_s=0.0

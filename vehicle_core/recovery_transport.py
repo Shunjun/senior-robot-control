@@ -1,5 +1,7 @@
 """Narrow recovery protocol; Linux peer proof and bounded background provider work."""
 
+from __future__ import annotations
+
 import asyncio
 import contextvars
 import os
@@ -8,16 +10,22 @@ import struct
 import threading
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
-from senior_contracts.wire import ModuleRestartBody, RecoveryIdentity, RecoveryModuleId, StrictModel
+from pydantic import Field, TypeAdapter
+from senior_contracts.json_types import JsonObject
+from senior_contracts.wire import RecoveryModuleId, StrictModel
 
 from vehicle_core.ipc import IpcClient, IpcError, IpcServer
+from vehicle_core.ipc_models import IpcFailure, IpcRequest, IpcSuccess
 from vehicle_core.module_recovery import AttemptPermit
 from vehicle_core.owned_processes import ProcessIdentity, identity
+from vehicle_core.service_messages import ModuleRestartRequest as ModuleRestartRequest
+from vehicle_core.service_messages import ModuleResultRequest as ModuleResultRequest
+from vehicle_core.service_messages import ModuleStatusRequest as ModuleStatusRequest
 
 SERVICE_PATH = "SENIOR_RECOVERY_SOCKET"
 SERVICE_RUN = "SENIOR_RECOVERY_RUN"
@@ -28,6 +36,22 @@ _peer: contextvars.ContextVar[ProcessIdentity | None] = contextvars.ContextVar(
 
 class RecoveryIpcServer(IpcServer):
     """Preserve the 8192-byte IPC protocol while binding handlers to real peers."""
+
+    def __init__(
+        self,
+        path: Path,
+        handler: Callable[[JsonObject], Awaitable[JsonObject]] | None = None,
+        *,
+        recovery_handler: Callable[[object], Awaitable[IpcSuccess | IpcFailure | ProviderReply]]
+        | None = None,
+        replace_existing: bool = True,
+    ) -> None:
+        if recovery_handler is not None:
+            if handler is not None:
+                raise ValueError("choose one recovery handler")
+            handler = recovery_codec(recovery_handler)
+        # //Compatible: old injected recovery transports retain their handler signature.
+        super().__init__(path, handler, replace_existing=replace_existing)
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if len(self._connections) >= 128:
@@ -95,23 +119,6 @@ def provider_entry_allowed(module: RecoveryModuleId, peer: ProcessIdentity) -> b
     return False
 
 
-class ModuleStatusRequest(StrictModel):
-    v: Literal[1]
-    type: Literal["module.status"]
-
-
-class ModuleRestartRequest(StrictModel):
-    v: Literal[1]
-    type: Literal["module.restart"]
-    body: ModuleRestartBody
-
-
-class ModuleResultRequest(StrictModel):
-    v: Literal[1]
-    type: Literal["module.restart.status"]
-    restart_id: RecoveryIdentity
-
-
 ProviderAction = Literal[
     "attempt",
     "failed",
@@ -136,9 +143,8 @@ class ResourceProof(StrictModel):
     group: int = Field(ge=1, le=2**31 - 1)
 
 
-class ProviderRequest(StrictModel):
-    v: Literal[1] = 1
-    type: Literal["module.provider"] = "module.provider"
+class ProviderRequest(IpcRequest):
+    type: Literal["module.provider", "module.camera.frame"] = "module.provider"
     action: ProviderAction
     module_id: RecoveryModuleId
     service_run_id: str = Field(min_length=1, max_length=32)
@@ -162,6 +168,21 @@ class ProviderReply(StrictModel):
     dependencies_ready: bool = False
     data_deadline_exceeded: bool = False
     error: str | None = Field(default=None, max_length=64)
+
+
+_RECOVERY_JSON = TypeAdapter(JsonObject)
+
+
+def recovery_codec(
+    handler: Callable[[object], Awaitable[IpcSuccess | IpcFailure | ProviderReply]],
+) -> Callable[[JsonObject], Awaitable[JsonObject]]:
+    """Serialize fixed versioned results only at the legacy/injected codec boundary."""
+
+    async def encode_reply(message: JsonObject) -> JsonObject:
+        reply = await handler(message)
+        return _RECOVERY_JSON.validate_python(reply.model_dump(mode="json"))
+
+    return encode_reply
 
 
 class RecoveryProviderClient:
@@ -191,6 +212,7 @@ class RecoveryProviderClient:
         pending = self._unsettled
         assert pending is not None
         return ProviderRequest(
+            v=1,
             action="settle",
             module_id=self.module,
             claim=self.claim,
@@ -211,9 +233,7 @@ class RecoveryProviderClient:
         assert self.path is not None
         client = IpcClient(self.path, timeout_ms=1000)
         try:
-            return ProviderReply.model_validate(
-                await client.request("module.provider", **body.model_dump(exclude={"v", "type"}))
-            )
+            return ProviderReply.model_validate(await client.exchange(body))
         finally:
             await client.close()
 
@@ -275,6 +295,7 @@ class RecoveryProviderClient:
                 return ProviderReply(ok=False, error="attempt settlement unavailable")
             self._sequence += 1
         body = ProviderRequest(
+            v=1,
             action=action,
             module_id=self.module,
             claim=self.claim,
@@ -376,6 +397,7 @@ class RecoveryProviderClient:
                         return ProviderReply(ok=False, error="attempt settlement unavailable")
                     self._sequence += 1
                 request = ProviderRequest(
+                    v=1,
                     action=action,
                     module_id=self.module,
                     claim=self.claim,

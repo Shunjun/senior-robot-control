@@ -1,11 +1,11 @@
 """Concrete Agent construction and its original diagnostic/media bindings; no execution entry."""
 
+# //Compatible: public forwarding imports retain their original names.
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from senior_contracts.wire import HEARTBEAT_INTERVAL_MS, PerformancePayload, VideoEnvelope
 
@@ -23,6 +23,7 @@ from vehicle_core.values import OperationResult, OperationStatus
 from vehicle_manager.agent.connection import Link, MotionPort
 from vehicle_manager.agent.local_adapters import MotionRejected
 from vehicle_manager.agent.main import Agent as _Agent
+from vehicle_manager.agent.outcomes import ManualOperationResult as ManualOperationResult
 from vehicle_manager.agent.production_bindings import AgentJournal
 from vehicle_manager.agent.request_bindings import (
     Deadlines,
@@ -66,9 +67,7 @@ class VideoSignaling(_VideoSignaling):
         )
 
 
-@dataclass(frozen=True)
-class ManualOperationResult(OperationResult):
-    authority: dict[str, Any]
+# //Compatible: this business result has one canonical owner.
 
 
 def _report_queues(owner: object, inflight: int, stragglers: int) -> None:

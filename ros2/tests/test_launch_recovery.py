@@ -437,6 +437,7 @@ def production_command_owner(clock):
     )
     names = {
         "submit",
+        "manual",
         "manual_request",
         "_close_manual",
         "publish_command",

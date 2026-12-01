@@ -8,7 +8,6 @@ import {
 import { createPortal } from "react-dom";
 import { Button } from "../../components/ui/Button";
 import type {
-  ResponsePayload,
   ResponseStatus,
   RobotSnapshot,
 } from "../../api/protocol";
@@ -109,7 +108,7 @@ export function MapManager({
     const current = operationRef.current;
     if (!current || current.id !== id) return;
     try {
-      const response = await link.request<ResponsePayload>("operation.query", {
+      const response = await link.request("operation.query", {
         operation_id: id,
         body: {},
       });
@@ -158,19 +157,14 @@ export function MapManager({
   ): Promise<void> {
     if (!live || (snapshot.map_ref === null && type !== "map.import")) return;
     const operationId = newId();
-    const body =
-      type === "map.import"
-        ? { name }
-        : type === "map.export"
-          ? { ...snapshot.map_ref!, name }
-          : { ...snapshot.map_ref! };
     const owner = requestOwner.current;
     setOperation({ id: operationId, kind: type, status: "accepted" });
     try {
-      const response = await link.request<ResponsePayload>(type, {
-        operation_id: operationId,
-        body,
-      });
+      const response = type === "map.import"
+        ? await link.request(type, { operation_id: operationId, body: { name } })
+        : type === "map.export"
+          ? await link.request(type, { operation_id: operationId, body: { ...snapshot.map_ref!, name } })
+          : await link.request(type, { operation_id: operationId, body: { ...snapshot.map_ref! } });
       const id = response.operation_id ?? operationId;
       if (owner !== requestOwner.current) return;
       setOperation({ id, kind: type, status: response.ok ? response.status ?? null : "failed", ...(response.error ? { errorCode: response.error } : {}) });

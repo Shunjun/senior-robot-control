@@ -2,10 +2,11 @@
 
 import time
 from collections.abc import Callable
-from typing import Any
 
 from senior_contracts.errors import ErrorCode
+from senior_contracts.snapshot import VehicleUI
 
+from vehicle_core.values import MapRef, Pose2D
 from vehicle_manager.agent.snapshots import LiveState, TaskSummary
 from vehicle_manager.agent.state_ports import (
     RuntimeReading,
@@ -14,6 +15,7 @@ from vehicle_manager.agent.state_ports import (
     StatePort,
 )
 from vehicle_manager.agent.workspace import WorkspaceReader
+from vehicle_manager.storage.domain_bindings import StoredWaypoint, Waypoint
 from vehicle_manager.tasks.store import TaskStore
 from vehicle_manager.waypoints.store import WaypointStore
 
@@ -23,7 +25,7 @@ class SnapshotState:
         self,
         state: StatePort,
         tasks: TaskStore,
-        waypoints: WaypointStore[Any, Any, Any],
+        waypoints: WaypointStore[Waypoint, StoredWaypoint, Pose2D, MapRef],
         workspace: WorkspaceReader | None = None,
         *,
         ports: SnapshotPorts,
@@ -84,7 +86,7 @@ class SnapshotState:
             self._recovery_tokens.get("fault_recover", fallback)[0],
         )
 
-    def _unavailable_frame(self) -> dict[str, object]:
+    def _unavailable_frame(self) -> VehicleUI:
         self._sequence += 1
         ui = self._ports.frame(
             None,
@@ -101,8 +103,7 @@ class SnapshotState:
                 status="ipc_unavailable", last_sampled_steady=self._last_sampled_steady
             ),
         )
-        capabilities = ui["capabilities"]
-        assert isinstance(capabilities, list)
+        capabilities = ui.capabilities
         capabilities.append("task.names.v1")
         if self._settings_enabled:
             capabilities.append("settings.v1")
@@ -160,11 +161,8 @@ class SnapshotState:
                         None,
                     )
                     if definition is not None:
-                        task_view = {
-                            **task_view,
-                            "name": definition.name,
-                            "definition_task_id": definition.task_id,
-                        }
+                        task_view.name = definition.name
+                        task_view.definition_task_id = definition.task_id
                     # //Compatible: hidden direct-navigation tasks have no catalog metadata.
                 except KeyError:
                     pass  # //Compatible: unmigrated execution has no lifecycle projection.
@@ -181,8 +179,7 @@ class SnapshotState:
             observation=state.runtime_observation,
             now=self._clock(),
         )
-        capabilities = ui["capabilities"]
-        assert isinstance(capabilities, list)
+        capabilities = ui.capabilities
         capabilities.append("task.names.v1")
         if self._settings_enabled:
             capabilities.append("settings.v1")
@@ -206,8 +203,10 @@ class SnapshotState:
             scan_points=state.scan_points,
             scan_layer=state.scan_layer,
             vehicle_ui=ui,
-            manual_controller_generation=(state.manual_authority or {}).get(
-                "controller_generation"
-            ),
-            manual_agent_epoch=(state.manual_authority or {}).get("connection_epoch"),
+            manual_controller_generation=state.manual_authority.controller_generation
+            if state.manual_authority
+            else None,
+            manual_agent_epoch=state.manual_authority.connection_epoch
+            if state.manual_authority
+            else None,
         )

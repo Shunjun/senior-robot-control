@@ -23,5 +23,101 @@ class LogQuery(BaseModel):
 
 class LogRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    action: str = Field(pattern="^(query|download|follow)$")
+    action: Literal["query", "download", "follow"]
     query: LogQuery
+
+
+class LogEntry(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+    sequence: int = 0
+    kind: Literal["event", "gap"] = "event"
+    level: Level = "INFO"
+    module: str = "vehicle_logs"
+    summary: str
+    detail: str = ""
+    fields_json: str = "{}"
+    source_utc: float
+    received_utc: float
+    request_id: str | None = None
+    task_id: str | None = None
+    loss_reason: (
+        Literal["queue_full", "oversize", "invalid", "storage_error", "restart_unknown"] | None
+    ) = None
+    loss_count: int | None = 0
+
+
+class LogGap(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+    reason: str
+    count: int | None = None
+    after: int | None = None
+    through: int | None = None
+    durable: bool = False
+
+
+class LogPage(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+    entries: tuple[LogEntry, ...] = ()
+    gaps: tuple[LogGap, ...] = ()
+    next_cursor: int
+    high_water: int
+    has_more: bool
+    scanned: int = 0
+
+
+class LogDownloadData(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    data: str
+    next_cursor: int
+    has_more: bool
+    gaps: list[LogGap]
+
+
+class LogSuccess(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    ok: Literal[True]
+    data: LogPage | LogDownloadData
+
+
+class LogFailure(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    ok: Literal[False]
+    data: None
+
+
+class LogQueryRequest(LogRequest):
+    action: Literal["query"]
+
+
+class LogDownloadRequest(LogRequest):
+    action: Literal["download"]
+
+
+class LogFollowRequest(LogRequest):
+    action: Literal["follow"]
+
+
+class LogPageSuccess(LogSuccess):
+    data: LogPage
+
+
+class LogDownloadSuccess(LogSuccess):
+    data: LogDownloadData
+
+
+class AgentLogRequest(LogRequest):
+    client: str
+
+
+class AgentLogClose(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    client: str
+    action: Literal["close"]
+
+
+class AgentLogSuccess(LogSuccess):
+    client: str
+
+
+class AgentLogFailure(LogFailure):
+    client: str

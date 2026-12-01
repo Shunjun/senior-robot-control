@@ -16,6 +16,152 @@ def adapter():
     return NativeObservations(p.admission(), p.temporal(), p.fusion())
 
 
+def test_actual_wheel_pose_history_reaches_motion_and_scan_consumers(monkeypatch):
+    import pytest
+    from senior_motion_estimation.motion_sensor_runtime import MotionSensorRuntime
+    from senior_motion_estimation.reference_messages import ReferencePose
+    from senior_perception.scan_gap_compensation import ScanGapCompensator, _pose_at
+    from test_scan_gap_compensation import scan, wall
+
+    from vehicle_core.diagnostics import RuntimeDiagnostics
+    from vehicle_core.pose_history import ReferencePose as CanonicalReferencePose
+    from vehicle_core.pose_history import history_pose
+
+    raw = scan(1, wall())
+    capture = raw.message.raw_capture
+    center = capture.stamp.sec * 1_000_000_000 + capture.stamp.nanosec
+    producer = adapter()
+    for index, offset in enumerate((-50_000_000, 50_000_000)):
+        stamp = center + offset
+        steady = round(raw.received * 1e9) + offset
+        timing = sample_time(
+            stamp_ns=stamp,
+            received_ros_ns=stamp,
+            received_steady_ns=steady,
+            clock_generation=capture.clock_generation,
+        )
+        wheel = N(
+            child_frame_id="base_link",
+            header=N(
+                stamp=N(sec=stamp // 1_000_000_000, nanosec=stamp % 1_000_000_000), frame_id="odom"
+            ),
+            twist=N(twist=N(linear=N(x=0.2, y=0), angular=N(z=0))),
+            pose=N(
+                pose=N(position=N(x=float(index), y=0.0), orientation=N(x=0.0, y=0.0, z=0.0, w=1.0))
+            ),
+        )
+        assert producer.wheel(
+            wheel,
+            b"wheel",
+            stamp / 1e9,
+            steady / 1e9,
+            timing=timing,
+            generation=1,
+            sequence=25 + index,
+        )
+    history = tuple(producer.poses)
+    assert ReferencePose is CanonicalReferencePose
+    assert len(history) == 2 and all(isinstance(row, ReferencePose) for row in history)
+    for row in history:
+        assert history_pose(row) is row
+        assert history_pose(row).time is row.time
+    sensors = MotionSensorRuntime(generic_motion_profile(), RuntimeDiagnostics())
+    seen = []
+    ingest = sensors.pose_estimator.ingest
+
+    def record(observation):
+        seen.append(observation)
+        return ingest(observation)
+
+    monkeypatch.setattr(sensors.pose_estimator, "ingest", record)
+    sensors.ingest_poses(history)
+    assert [row.roots[0].sequence for row in seen] == [25, 26]
+    assert [row.roots[0].epoch for row in seen] == [row.epoch for row in history]
+    assert [row.roots[0].time for row in seen] == [row.time for row in history]
+    aligned = _pose_at(history, center)
+    assert aligned is not None
+    assert aligned[0] == pytest.approx((0.5, 0.0, 0.0)) and aligned[1] == history[0].epoch
+    assert _pose_at(history, center + 1_000_000_000) is None  # Never extrapolate.
+    compensator = ScanGapCompensator(generic_motion_profile())
+    result = compensator.update(raw, history, now=raw.received)
+    assert result.message is raw.message and compensator._done
+
+
+def test_actual_runtime_report_producer_emits_named_runtime_and_diagnostic_values():
+    from senior_motion_control.report_projection import StatusReport
+    from senior_motion_control.vehicle_diagnostics import CoreDiagnostics
+
+    from vehicle_core.motion_state import MotionMode, MotionState
+    from vehicle_core.runtime_state import MotionRuntimeState
+
+    reports = []
+    statuses = []
+    state = MotionState(MotionMode.IDLE, "clear", "owner-boot", 2, 3, True, ())
+    context = N(
+        boot="owner-boot",
+        sequence=7,
+        arbitration=N(machine=N(state=state), output_generation=4),
+        sensors=N(
+            independent=None,
+            latest=N(healthy=True),
+            stationary=lambda _: True,
+            wheel_linear=lambda _: 0.0,
+        ),
+        node=N(get_parameter=lambda _: N(value="robot")),
+        learning=N(failure_report="original-learning-reason"),
+    )
+    producer = CoreDiagnostics(context)
+    producer._runtime = N(
+        publish=reports.append,
+        status=statuses.append,
+    )
+    producer._publish_runtime(10.0, "clear")
+    assert len(reports) == 1 and isinstance(reports[0], MotionRuntimeState)
+    assert reports[0].model_dump(mode="json") == {
+        "schema": 1,
+        "robot_id": "robot",
+        "boot_id": "owner-boot",
+        "sequence": 7,
+        "sampled_steady": 10.0,
+        "mode": "idle",
+        "reason": "clear",
+        "stationary": True,
+        "healthy": True,
+        "evidence_stamp_steady": None,
+        "evidence_deadline_steady": None,
+        "estop_revision": 2,
+        "fault_revision": 3,
+        "confirmed_estop_status": "clear",
+        "allowed_actions": ["acquire"],
+        "task_id": "owner-boot",
+        "output_generation": 4,
+        "body_reference": None,
+        "wheel_linear_mps": 0.0,
+    }
+    # Exercise the actual internal consumer and its bounded snapshot, without a ROS child.
+    import multiprocessing as mp
+
+    from senior_motion_control.runtime_reports import RuntimeReports
+
+    from vehicle_core.process_resources import LatestSnapshot
+
+    receiver = object.__new__(RuntimeReports)
+    receiver.slot = LatestSnapshot(mp.get_context("spawn"), 128 * 1024)
+    receiver.publish(reports[0])
+    stored = receiver.slot.take(0)
+    assert stored is not None
+    assert isinstance(stored[1], MotionRuntimeState)
+    assert stored[1] == reports[0]
+
+    diagnostic = StatusReport(body="base_link", reason="clear", values={"count.clear": "1"})
+    producer.report_status(diagnostic)
+    assert statuses[0].values == {
+        "count.clear": "1",
+        "learning_failure": "original-learning-reason",
+    }
+    assert diagnostic.values == {"count.clear": "1"}
+
+
 def test_real_context_cannot_select_candidate_and_unknown_covariance_not_invented():
     a = adapter()
     wheel = N(
@@ -38,7 +184,7 @@ def test_real_context_cannot_select_candidate_and_unknown_covariance_not_invente
         sequence=25,
     )
     s = a.snapshot(1.0, 10.0)
-    assert s["sources"][0]["sample"]["covariance"] is None
+    assert s.sources[0].sample.covariance is None
     assert "NaN" not in strict_reference_json(s)
 
 
@@ -81,7 +227,7 @@ def test_source_identity_tracks_producer_lifetime_and_replays_cannot_refresh():
         generation=1,
         sequence=42,
     )
-    assert a.snapshot(2.0, 11.0)["sources"] == []
+    assert a.snapshot(2.0, 11.0).sources == []
 
 
 def test_gid_is_diagnostic_and_configured_unique_writer_is_required():

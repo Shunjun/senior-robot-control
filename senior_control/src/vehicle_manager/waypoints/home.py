@@ -103,7 +103,9 @@ def _error_code(error: Exception) -> ErrorCode:
     return cast(DomainError, error).code
 
 
-class HomeService(_HomeService[Waypoint, Pose2D, HomeResult, HomeLink, HomeGoal, OperationResult]):
+class HomeService(
+    _HomeService[Waypoint, Pose2D, HomeResult, HomeLink, HomeGoal, OperationResult, MapRef]
+):
     """//Compatible: original constructor; inherited business/guard methods, original map owner."""
 
     def __init__(
@@ -120,6 +122,20 @@ class HomeService(_HomeService[Waypoint, Pose2D, HomeResult, HomeLink, HomeGoal,
                 anchor_pose=anchor_pose,
             )
 
+        def link(robot_id: str, waypoint: Waypoint, status: str, adopted: bool) -> HomeLink:
+            return HomeLink(
+                robot_id, waypoint.source_robot_id, waypoint.map_ref, waypoint.id, status, adopted
+            )
+
+        def goal(
+            map_ref: MapRef,
+            waypoint: Waypoint,
+            map_generation: str,
+            intent_token: str,
+            on_accepted: Callable[[str], None] | None,
+        ) -> HomeGoal:
+            return HomeGoal(map_ref, waypoint.pose, map_generation, intent_token, on_accepted)
+
         super().__init__(
             database,
             WaypointStore(database, robot_id=robot_id),
@@ -135,8 +151,8 @@ class HomeService(_HomeService[Waypoint, Pose2D, HomeResult, HomeLink, HomeGoal,
                 bind_waypoint=bind_waypoint,
                 pose=Pose2D,
                 result=HomeResult,
-                link=HomeLink,
-                goal=HomeGoal,
+                link=link,
+                goal=goal,
                 error=DomainError,
                 error_code=_error_code,
                 succeeded_status=OperationStatus.SUCCEEDED,

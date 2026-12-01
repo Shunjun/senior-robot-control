@@ -12,14 +12,97 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from senior_contracts.wire import validate_envelope
+from senior_mapping.backend_messages import (
+    BACKEND_REQUEST,
+    BackendGateReply,
+    BackendGateRequest,
+    BackendPendingReply,
+    BackendReferenceRequest,
+    BackendReply,
+    BackendRequest,
+    BackendStartReply,
+    BackendStatusReply,
+    BackendTransferReply,
+    ScanChannelInfo,
+    TransferReceipt,
+    exchange_backend,
+)
+from senior_mapping.messages import GraphObservation
 from senior_robot.agent_adapter import AdapterCore
 from test_agent import rig as rig
+from vehicle_manager.agent.local_clients import LocalClient
 from vehicle_manager.agent.mapping_catalog import mapping_requests
 from vehicle_manager.storage.bindings import Database
 from vehicle_manager.storage.domain_bindings import WaypointStore
 
 from vehicle_core.ipc import IpcClient, IpcServer
+from vehicle_core.ipc_models import IpcFailure, IpcSuccess
+from vehicle_core.map_messages import (
+    ActiveMapRequest,
+    CatalogRequest,
+    ManifestRequest,
+    MapCalibrationRequest,
+    MapCreateRequest,
+    MapExportRequest,
+    MapHomeRequest,
+    MapTargetRequest,
+    TileRequest,
+)
+from vehicle_core.state_messages import PoseRequest, StateRequest
 from vehicle_core.values import Pose2D
+
+
+async def test_task5_workspace_direct_socket_returns_identical_owner_data():
+    from senior_mapping.workspace import WorkspaceGrid, WorkspaceMap
+    from vehicle_manager.agent.local_clients import LocalClient
+
+    from vehicle_core.map_messages import ActiveMapRequest, ManifestRequest, TileRequest
+    from vehicle_core.values import MapRef
+
+    grid = WorkspaceGrid(
+        MapRef("owner-map", 2),
+        "grid-cut",
+        2,
+        2,
+        0.05,
+        Pose2D(1.0, 2.0, 0.0),
+        bytes([0, 100, 255, 0]),
+        display_only=True,
+        waypoint_writes=True,
+    )
+    owner = WorkspaceMap(lambda: grid)
+    core = AdapterCore(
+        robot_id="r1",
+        submit=lambda *_: None,
+        disconnect=lambda _: None,
+        request_exit=lambda: None,
+        workspace_map=owner,
+    )
+    active = ActiveMapRequest(v=1)
+    manifest = ManifestRequest(v=1, map_id="owner-map", reference_revision=2)
+    tile = TileRequest(
+        v=1, map_id="owner-map", reference_revision=2, grid_id="grid-cut", tile_x=0, tile_y=0
+    )
+    with tempfile.TemporaryDirectory(prefix="task5-map-", dir="/tmp") as raw:
+        server = IpcServer(Path(raw) / "m.sock", typed_handler=core.handle)
+        transport = IpcClient(Path(raw) / "m.sock")
+        client = LocalClient(transport)
+        await server.start()
+        try:
+            assert owner.active(active) == await client.active(active)
+            assert owner.manifest(manifest) == await client.manifest(manifest)
+            assert owner.tile(tile) == await client.tile(tile)
+            direct = await core.handle(tile.model_dump(mode="json"))
+            assert direct == await client.tile(tile)
+            assert direct.v == 1
+            assert direct.model_dump(mode="json")["map_ref"] == {
+                "map_id": "owner-map",
+                "reference_revision": 2,
+            }
+        finally:
+            await client.close()
+            await server.close()
 
 
 def admitted_profile():
@@ -63,20 +146,33 @@ class NativeFixture:
             local_instance_permit="l",
         )
 
+    async def exchange(self, request):
+        return await self.backend(BACKEND_REQUEST.validate_python(request.model_dump(mode="json")))
+
+    async def notify(self, request):
+        raise AssertionError("mapping has no intent notifications")
+
+    async def close(self):
+        pass
+
     def transfer(self, cut):
         path = self.root / "transfer.json"
         payload = json.dumps(cut).encode()
         path.write_bytes(payload)
         path.chmod(0o600)
-        return dict(ok=True, path=str(path), sha256=hashlib.sha256(payload).hexdigest())
+        return TransferReceipt(path=str(path), sha256=hashlib.sha256(payload).hexdigest())
 
-    async def request(self, kind, **fields):
-        action = kind.removeprefix("map.backend.")
+    def wire_transfer(self, cut) -> BackendTransferReply:
+        receipt = self.transfer(cut)
+        return BackendTransferReply(v=1, path=receipt.path, sha256=receipt.sha256)
+
+    async def backend(self, request: BackendRequest) -> BackendReply:
+        action = request.type.removeprefix("map.backend.")
         if action == "status":
-            return dict(ok=True, stopped=True)
+            return BackendStatusReply(v=1, stopped=True)
         if action == "start":
             self.started += 1
-            self.seeds.append(fields.get("seed"))
+            self.seeds.append(request.seed)
             self.boot, self.sequence = str(uuid.uuid4()), 0
             self.cuts.clear()
             self.pose_sequence = 0
@@ -92,12 +188,12 @@ class NativeFixture:
                 host_boot_id="host",
             )
             self.anchors = (
-                json.loads(Path(fields["prefix"] + ".posegraph").read_text())
-                if fields.get("prefix")
+                json.loads(Path(request.prefix + ".posegraph").read_text())
+                if request.prefix
                 else []
             )
-            return dict(
-                ok=True,
+            return BackendStartReply(
+                v=1,
                 boot_id=self.boot,
                 loaded=self.transfer(self.cut()),
                 map_frame="map",
@@ -113,8 +209,10 @@ class NativeFixture:
                 self.navigation.slot.close()
                 self.navigation.slot = None
             self.reference.withdraw()
-            return dict(ok=True)
-        assert fields["boot_id"] == self.boot
+            return IpcSuccess(
+                v=1,
+            )
+        assert request.boot_id == self.boot
         if action == "grid":
             if self.corrected and self.sequence == 4:
                 # A real raster RPC yields after the corrected graph commit becomes visible.
@@ -129,42 +227,56 @@ class NativeFixture:
                 origin=[-1.0, -1.0, 0.0],
                 cells_b64=base64.b64encode(bytes(400)).decode(),
             )
-            return self.transfer(self.raster)
+            return self.wire_transfer(self.raster)
         if action == "reference":
-            if not fields["active"]:
+            if not request.active:
                 self.navigation.withdraw()
-                return dict(ok=True)
-            if fields.get("navigation_selected") is True:
+                return IpcSuccess(
+                    v=1,
+                )
+            if request.navigation_selected is True:
                 before = (self.reference.grid() is not None, self.reference._navigation_covered())
-                self.navigation.authorize_reference(fields)
+                self.navigation.authorize(request)
                 self.selection_observations.append((before, self.reference._authorization))
             else:
-                self.navigation.authorize_reference(fields)
-            return dict(ok=True)
+                self.navigation.authorize(request)
+            return IpcSuccess(
+                v=1,
+            )
         if action == "install_fixed":
             from senior_mapping.ros_runtime import _read_fixed_transfer
 
             ack = self.navigation.install_fixed(
-                _read_fixed_transfer(fields["path"], fields["sha256"]),
+                _read_fixed_transfer(request.path, request.sha256),
                 graph_cut=self.navigation._cut,
             )
-            if fields.get("coverage_reason") == "coverage_limit":
-                self.navigation.authorize_reference(
-                    {**fields, "sequence": self.navigation._cut["sequence"]}
+            if request.coverage_reason == "coverage_limit":
+                self.navigation.authorize(
+                    BackendReferenceRequest(
+                        v=1,
+                        boot_id=request.boot_id,
+                        active=True,
+                        sequence=self.navigation._cut["sequence"],
+                        map_id=request.map_id,
+                        reference_revision=request.reference_revision,
+                        generation=request.generation,
+                        acceptance_floor_steady_ns=request.acceptance_floor_steady_ns,
+                        coverage_reason=request.coverage_reason,
+                    )
                 )
             return ack
         if action == "gate":
-            return dict(ok=True, sequence=self.sequence)
+            return BackendGateReply(v=1, sequence=self.sequence)
         if action == "next":
             self.emit_scan()
             if getattr(self, "pending_graph", False):
-                return dict(ok=True, pending=True)
-            sequence = fields["sequence"]
+                return BackendPendingReply(v=1, pending=True)
+            sequence = request.sequence
             if sequence in self.cuts:
-                return self.transfer(self.cuts[sequence])
+                return self.wire_transfer(self.cuts[sequence])
             assert sequence == self.sequence + 1
             if self.sequence >= 4:
-                return dict(ok=True, pending=True)
+                return BackendPendingReply(v=1, pending=True)
             self.sequence += 1
             self.anchors.append(dict(id=len(self.anchors), x=0.0, y=0.0, yaw=0.0))
             if self.corrected and (self.sequence >= 4 or self.started > 1):
@@ -172,10 +284,10 @@ class NativeFixture:
                     row["yaw"] = 0.15
             self.navigation.observe_cut(self.cut())
             self.cuts[sequence] = json.loads(json.dumps(self.cut()))
-            return self.transfer(self.cuts[sequence])
+            return self.wire_transfer(self.cuts[sequence])
         if action == "capture":
             if getattr(self, "fail_capture", False):
-                return dict(ok=False, error="operation_unknown")
+                return IpcFailure(v=1, error="operation_unknown")
             slot = self.root / "capture"
             slot.mkdir(mode=0o700)  # Native CaptureDirectory reserves one directory per pair.
             prefix = slot / "graph"
@@ -191,8 +303,8 @@ class NativeFixture:
                     b"".join(hashlib.sha256(p).digest() for p in data)
                 ).hexdigest(),
             )
-            return self.transfer(cut)
-        raise AssertionError(kind)
+            return self.wire_transfer(cut)
+        raise AssertionError(request.type)
 
     def scan_capture(self):
         from senior_perception.vision.raw_capture import capture_from_message
@@ -372,7 +484,10 @@ async def native_pair(tmp_path):
     )
     with tempfile.TemporaryDirectory(prefix="mapping-", dir="/tmp") as directory:
         socket = Path(directory) / "m.sock"
-        server, client = IpcServer(socket, core.handle), IpcClient(socket, timeout_ms=5000)
+        server, client = (
+            IpcServer(socket, typed_handler=core.handle),
+            IpcClient(socket, timeout_ms=5000),
+        )
         await server.start()
         try:
             yield native, client
@@ -384,7 +499,6 @@ async def native_pair(tmp_path):
 async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, native_pair):
     from dataclasses import asdict
 
-    from senior_contracts.wire import WorkspaceEnvelope
     from vehicle_manager.agent.workspace_bindings import WorkspaceReader
     from vehicle_manager.storage.domain_bindings import TaskStore
 
@@ -396,8 +510,8 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
         await points.prepare()
         managed = await mapping_requests(
             database,
-            client,
-            client,
+            LocalClient(client),
+            LocalClient(client),
             robot_id="r1",
             root=tmp_path / "maps",
             waypoints=points,
@@ -407,49 +521,62 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
         running = asyncio.create_task(managed.run())
         try:
             for _ in range(100):
-                if (await managed.request("map.catalog"))["runtime_available"]:
+                if ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                    "runtime_available"
+                ]:
                     break
                 await asyncio.sleep(0.01)
-            created = await managed.request(
-                "map.create", operation_id="workspace-map", name="仓库", expected_generation=0
-            )
+            created = (
+                await managed.map_write(
+                    MapCreateRequest(
+                        v=1, operation_id="workspace-map", name="仓库", expected_generation=0
+                    )
+                )
+            ).model_dump(mode="json")
             assert created["ok"], created
             for _ in range(200):
-                grid = managed._runtime.grid()
-                if grid is not None and native.sequence == 4:
-                    break
+                # Freeze only after the complete ingest has left its update boundary.
+                async with managed._runtime._updates:
+                    session = managed._runtime._session
+                    grid = managed._runtime.grid()
+                    if grid is not None and session is not None and session.graph.sequence == 4:
+                        # run() has no cancellation cleanup requiring _updates; a pending
+                        # lock acquisition is cancelled before it can start another ingest.
+                        running.cancel()
+                        await asyncio.gather(running, return_exceptions=True)
+                        break
                 await asyncio.sleep(0.01)
             else:
                 raise AssertionError("owned mapping raster did not become available")
 
-            # Freeze the published cut while checking the production requester/reader boundary.
-            running.cancel()
-            await asyncio.gather(running, return_exceptions=True)
             assert managed._runtime.owns_reference
             grid = managed._runtime.grid()
             assert grid is not None
-            catalog = await managed.request("map.catalog")
+            catalog = (await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json")
             ref = catalog["selection"]["map_ref"]
             assert asdict(grid.map_ref) == ref
             reader = WorkspaceReader("r1", tasks, points, managed)
 
             def command(kind, **fields):
-                return WorkspaceEnvelope.model_validate(
-                    dict(
-                        v=1,
-                        type=kind,
-                        robot_id="r1",
-                        session_id="web",
-                        request_id=kind,
-                        seq=1,
-                        connection_epoch=2,
-                        expires_at=time.time() + 5,
-                        payload=dict(map_ref=ref, **fields),
-                    )
+                return validate_envelope(
+                    json.dumps(
+                        dict(
+                            v=1,
+                            type=kind,
+                            robot_id="r1",
+                            session_id="web",
+                            request_id=kind,
+                            seq=1,
+                            connection_epoch=2,
+                            expires_at=time.time() + 5,
+                            payload=dict(map_ref=ref, **fields),
+                        )
+                    ).encode(),
+                    "r1",
                 )
 
             assert await reader.active_map() == grid.map_ref
-            manifest = await reader.read(command("map.manifest"))
+            manifest = (await reader.read(command("map.manifest"))).model_dump(mode="json")
             assert manifest["robot_id"] == "r1"
             assert manifest["map_ref"] == ref
             assert manifest["grid_id"] == grid.grid_id
@@ -458,9 +585,11 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
             assert manifest["origin"] == asdict(grid.origin)
             assert manifest["tile_size"] == 32
 
-            tile = await reader.read(
-                command("map.tile", grid_id=manifest["grid_id"], tile_x=0, tile_y=0)
-            )
+            tile = (
+                await reader.read(
+                    command("map.tile", grid_id=manifest["grid_id"], tile_x=0, tile_y=0)
+                )
+            ).model_dump(mode="json")
             assert tile["robot_id"] == "r1"
             assert tile["map_ref"] == ref
             assert tile["grid_id"] == manifest["grid_id"]
@@ -472,6 +601,84 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
                 for row in range(height)
                 for cell in grid.cells[row * grid.width : row * grid.width + width]
             ]
+            # The same owned cut must carry its version before any server adapter sees it.
+            from senior_mapping.workspace import WorkspaceMap
+
+            from vehicle_core.map_messages import (
+                VersionedActiveMapReply,
+                VersionedManifestReply,
+                VersionedTileReply,
+            )
+
+            direct_manifest = await managed.manifest(
+                ManifestRequest(
+                    v=1,
+                    map_id=grid.map_ref.map_id,
+                    reference_revision=grid.map_ref.reference_revision,
+                )
+            )
+            assert isinstance(direct_manifest, VersionedManifestReply) and direct_manifest.v == 1
+            direct_tile = await managed.tile(
+                TileRequest(
+                    v=1,
+                    map_id=grid.map_ref.map_id,
+                    reference_revision=grid.map_ref.reference_revision,
+                    grid_id=grid.grid_id,
+                    tile_x=0,
+                    tile_y=0,
+                )
+            )
+            assert isinstance(direct_tile, VersionedTileReply) and direct_tile.v == 1
+            with tempfile.TemporaryDirectory(prefix="owned-wire-", dir="/tmp") as directory:
+                path = Path(directory) / "read.sock"
+                adapter = AdapterCore(
+                    robot_id="r1",
+                    submit=lambda **_: None,
+                    disconnect=lambda _: None,
+                    request_exit=lambda: None,
+                    workspace_map=WorkspaceMap(lambda: grid),
+                )
+                server = IpcServer(path, typed_handler=adapter.handle)
+                raw_client = IpcClient(path, robot_id="r1")
+                socket_client = LocalClient(raw_client)
+                await server.start()
+                try:
+                    active = await socket_client.active(ActiveMapRequest(v=1))
+                    assert isinstance(active, VersionedActiveMapReply) and active.v == 1
+                    assert (
+                        active.map_ref == direct_manifest.map_ref and active.grid_id == grid.grid_id
+                    )
+                    socket_manifest = await socket_client.manifest(
+                        ManifestRequest(
+                            v=1,
+                            map_id=grid.map_ref.map_id,
+                            reference_revision=grid.map_ref.reference_revision,
+                        )
+                    )
+                    socket_tile = await socket_client.tile(
+                        TileRequest(
+                            v=1,
+                            map_id=grid.map_ref.map_id,
+                            reference_revision=grid.map_ref.reference_revision,
+                            grid_id=grid.grid_id,
+                            tile_x=0,
+                            tile_y=0,
+                        )
+                    )
+                    assert socket_manifest == direct_manifest
+                    assert socket_tile == direct_tile
+                    socket_reader = WorkspaceReader("r1", tasks, points, socket_client)
+                    assert (await socket_reader.read(command("map.manifest"))).model_dump(
+                        mode="json"
+                    ) == manifest
+                    assert (
+                        await socket_reader.read(
+                            command("map.tile", grid_id=grid.grid_id, tile_x=0, tile_y=0)
+                        )
+                    ).model_dump(mode="json") == tile
+                finally:
+                    await socket_client.close()
+                    await server.close()
         finally:
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
@@ -491,8 +698,8 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
         await points.prepare()
         managed = await mapping_requests(
             database,
-            client,
-            client,
+            LocalClient(client),
+            LocalClient(client),
             robot_id="r1",
             root=tmp_path / "maps",
             waypoints=points,
@@ -502,20 +709,34 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
         managed._runtime.backend.geometry_profile = admitted_profile()
         running = asyncio.create_task(managed.run())
         for _ in range(100):
-            if (await managed.request("map.catalog"))["runtime_available"]:
+            if ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                "runtime_available"
+            ]:
                 break
             await asyncio.sleep(0.01)
         try:
-            reply = await managed.request(
-                "map.create", operation_id="first", name="仓库", expected_generation=0
-            )
+            reply = (
+                await managed.map_write(
+                    MapCreateRequest(v=1, operation_id="first", name="仓库", expected_generation=0)
+                )
+            ).model_dump(mode="json")
             assert reply["ok"]
             for _ in range(200):
-                catalog = await managed.request("map.catalog")
+                catalog = (await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json")
                 if catalog["entries"][0]["version"] >= 2 and native.sequence == 4:
                     ref = catalog["entries"][0]["map_ref"]
-                    view = await managed.request("map.manifest", **ref)
-                    live = await managed.state_requests(client).request("state.get")
+                    view = (
+                        await managed.manifest(
+                            ManifestRequest(
+                                v=1,
+                                map_id=ref["map_id"],
+                                reference_revision=ref["reference_revision"],
+                            )
+                        )
+                    ).model_dump(mode="json")
+                    live = (
+                        await managed.state_requests(LocalClient(client)).state(StateRequest(v=1))
+                    ).model_dump(mode="json")
                     # Receipt of cut 4 precedes publishing its qualified navigation view.
                     # During correction the production owner deliberately exposes read-only data.
                     published = (
@@ -547,12 +768,17 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
             first = catalog["entries"][0]
             if scenario == "matched":
                 destination = tmp_path / "map-transfer/authoritative.zip"
-                exported = await managed.request(
-                    "map.export",
-                    operation_id="runtime-export",
-                    **first["map_ref"],
-                    path=str(destination),
-                )
+                exported = (
+                    await managed.map_write(
+                        MapExportRequest(
+                            v=1,
+                            operation_id="runtime-export",
+                            map_id=first["map_ref"]["map_id"],
+                            reference_revision=first["map_ref"]["reference_revision"],
+                            path=str(destination),
+                        )
+                    )
+                ).model_dump(mode="json")
                 assert exported["ok"], exported
                 from senior_mapping.archive import MapArchive
                 from senior_mapping.references import load_snapshot
@@ -562,14 +788,31 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
                 assert manifest.format_version == 2
                 assert exported_cut.fixed is not None
                 assert exported_cut.fixed.watermark.backend_boot == native.boot
-            manifest = await managed.request("map.manifest", **first["map_ref"])
+            manifest = (
+                await managed.manifest(
+                    ManifestRequest(
+                        v=1,
+                        map_id=first["map_ref"]["map_id"],
+                        reference_revision=first["map_ref"]["reference_revision"],
+                    )
+                )
+            ).model_dump(mode="json")
             assert manifest.get("display_only", False) is False
             assert manifest["waypoint_writes"] is True
-            # Checkpoint publication can withdraw live coverage between these read RPCs.
-            # Wait for qualified current coverage again; keep the source/grid assertions below.
+            # Checkpoint publication can withdraw coverage between these read RPCs.
             for _ in range(200):
-                manifest = await managed.request("map.manifest", **first["map_ref"])
-                state = await managed.state_requests(client).request("state.get")
+                manifest = (
+                    await managed.manifest(
+                        ManifestRequest(
+                            v=1,
+                            map_id=first["map_ref"]["map_id"],
+                            reference_revision=first["map_ref"]["reference_revision"],
+                        )
+                    )
+                ).model_dump(mode="json")
+                state = (
+                    await managed.state_requests(LocalClient(client)).state(StateRequest(v=1))
+                ).model_dump(mode="json")
                 if (
                     state.get("navigation_ready") is True
                     and state.get("map_grid_id") == manifest["grid_id"]
@@ -577,7 +820,15 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
                 ):
                     break
                 await asyncio.sleep(0.01)
-            manifest_after = await managed.request("map.manifest", **first["map_ref"])
+            manifest_after = (
+                await managed.manifest(
+                    ManifestRequest(
+                        v=1,
+                        map_id=first["map_ref"]["map_id"],
+                        reference_revision=first["map_ref"]["reference_revision"],
+                    )
+                )
+            ).model_dump(mode="json")
             diagnostic = {
                 "manifest_before": manifest,
                 "manifest_after": manifest_after,
@@ -601,37 +852,52 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
                     "global", replace(previous_global, cycle=native.receipt_cycle, status="invalid")
                 )
                 native.emit_scan()
-                refused = await managed.state_requests(client).request("state.get")
+                refused = (
+                    await managed.state_requests(LocalClient(client)).state(StateRequest(v=1))
+                ).model_dump(mode="json")
                 assert refused["localized"] and not refused["navigation_ready"]
                 native.coverage_roles = {"global", "local"}
                 native.complete_costmaps()
-                restored = await managed.state_requests(client).request("state.get")
+                restored = (
+                    await managed.state_requests(LocalClient(client)).state(StateRequest(v=1))
+                ).model_dump(mode="json")
                 assert restored["navigation_ready"]
             assert (await points.home()).waypoint.map_ref.map_id == first["map_ref"]["map_id"]
             if scenario == "matched":
-                selected = (await managed.request("map.catalog"))["selection"]
+                selected = ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                    "selection"
+                ]
                 revision = await points.home_revision()
-                reply = await managed.request(
-                    "map.home",
-                    operation_id="home-coordinates",
-                    **first["map_ref"],
-                    expected_generation=selected["generation"],
-                    expected_home_revision=revision,
-                    x=0.12,
-                    y=0.08,
-                    yaw=0.4,
-                )
+                reply = (
+                    await managed.map_write(
+                        MapHomeRequest(
+                            v=1,
+                            operation_id="home-coordinates",
+                            map_id=first["map_ref"]["map_id"],
+                            reference_revision=first["map_ref"]["reference_revision"],
+                            expected_generation=selected["generation"],
+                            expected_home_revision=revision,
+                            x=0.12,
+                            y=0.08,
+                            yaw=0.4,
+                        )
+                    )
+                ).model_dump(mode="json")
                 assert reply["ok"], reply
                 assert (await points.home()).waypoint.pose == Pose2D(0.12, 0.08, 0.4)
                 assert native.anchors[-1]["x"] == 0.0
-                pose = await managed.state_requests(client).request("pose.get")
+                pose = (
+                    await managed.state_requests(LocalClient(client)).pose(PoseRequest(v=1))
+                ).model_dump(mode="json")
                 assert (pose["x"], pose["y"]) == (0.0, 0.0)
 
         finally:
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
             await managed.close()
-        latest = (await managed.request("map.catalog"))["entries"][0]
+        latest = ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))["entries"][
+            0
+        ]
     if native.corrected:
         directory = (
             tmp_path
@@ -663,8 +929,8 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
         await points.prepare()
         managed = await mapping_requests(
             database,
-            client,
-            client,
+            LocalClient(client),
+            LocalClient(client),
             robot_id="r1",
             root=tmp_path / "maps",
             waypoints=points,
@@ -675,7 +941,7 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
         running = asyncio.create_task(managed.run())
         try:
             for _ in range(200):
-                catalog = await managed.request("map.catalog")
+                catalog = (await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json")
                 if catalog["phase"] == ("mapping" if matched else "pending_calibration"):
                     break
                 await asyncio.sleep(0.01)
@@ -707,19 +973,26 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
             if not matched:
                 original_home = (await points.home()).waypoint.pose
                 native.misaligned = False
-                reply = await managed.request(
-                    "map.calibrate",
-                    operation_id="manual-match",
-                    **first["map_ref"],
-                    expected_generation=catalog["selection"]["generation"],
-                    x=0.08,
-                    y=-0.03,
-                    yaw=0.1,
-                )
+                reply = (
+                    await managed.map_write(
+                        MapCalibrationRequest(
+                            v=1,
+                            operation_id="manual-match",
+                            map_id=first["map_ref"]["map_id"],
+                            reference_revision=first["map_ref"]["reference_revision"],
+                            expected_generation=catalog["selection"]["generation"],
+                            x=0.08,
+                            y=-0.03,
+                            yaw=0.1,
+                        )
+                    )
+                ).model_dump(mode="json")
                 assert reply["ok"], reply
                 assert native.started == 3
                 assert native.seeds[-1] == [0.08, -0.03, 0.1]
-                assert (await managed.request("map.catalog"))["phase"] == "mapping"
+                assert ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                    "phase"
+                ] == "mapping"
                 assert (await points.home()).waypoint.pose == original_home
                 assert (await points.home()).waypoint.status == "confirmed"
 
@@ -760,22 +1033,35 @@ async def test_deleted_map_reclaims_its_persisted_graph_files(tmp_path):
         points = WaypointStore(database, robot_id="r1")
         await points.prepare()
         managed = await mapping_requests(
-            database, native, native, robot_id="r1", root=tmp_path / "maps", waypoints=points
+            database,
+            LocalClient(native),
+            LocalClient(native),
+            robot_id="r1",
+            root=tmp_path / "maps",
+            waypoints=points,
         )
 
         managed._runtime.backend.geometry_profile = admitted_profile()
         running = asyncio.create_task(managed.run())
         try:
             for _ in range(100):
-                if (await managed.request("map.catalog"))["runtime_available"]:
+                if ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                    "runtime_available"
+                ]:
                     break
                 await asyncio.sleep(0.01)
             assert (
-                await managed.request(
-                    "map.create", operation_id="create", name="temporary", expected_generation=0
-                )
+                (
+                    await managed.map_write(
+                        MapCreateRequest(
+                            v=1, operation_id="create", name="temporary", expected_generation=0
+                        )
+                    )
+                ).model_dump(mode="json")
             )["ok"]
-            entry = (await managed.request("map.catalog"))["entries"][0]
+            entry = ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                "entries"
+            ][0]
             directory = (
                 tmp_path
                 / "maps/checkpoints"
@@ -783,11 +1069,22 @@ async def test_deleted_map_reclaims_its_persisted_graph_files(tmp_path):
             )
             assert list(directory.rglob("graph.posegraph"))
             assert (
-                await managed.request(
-                    "map.delete", operation_id="delete", **entry["map_ref"], expected_generation=1
-                )
+                (
+                    await managed.map_write(
+                        MapTargetRequest(
+                            v=1,
+                            type="map.delete",
+                            operation_id="delete",
+                            map_id=entry["map_ref"]["map_id"],
+                            reference_revision=entry["map_ref"]["reference_revision"],
+                            expected_generation=1,
+                        )
+                    )
+                ).model_dump(mode="json")
             )["ok"]
-            assert (await managed.request("map.catalog"))["entries"] == []
+            assert ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                "entries"
+            ] == []
             assert not directory.exists()
         finally:
             running.cancel()
@@ -801,12 +1098,14 @@ async def test_native_internal_error_is_reported_as_unavailable():
     from vehicle_core.errors import DomainError, ErrorCode
 
     class FailedClient:
-        async def request(self, *args, **kwargs):
-            return dict(ok=False, error="internal")
+        async def exchange(self, request):
+            return IpcFailure(v=1, error="internal")
 
     graph = NativeGraph(FailedClient(), None)
     with pytest.raises(DomainError) as result:
-        await graph.request("gate")
+        await exchange_backend(
+            graph.client, BackendGateRequest(v=1, boot_id="boot", accepting=False)
+        )
     assert result.value.code is ErrorCode.UNAVAILABLE
 
 
@@ -960,11 +1259,11 @@ def test_native_reference_refresh_preserves_a_fresh_pose_within_the_same_generat
     )
     reference.observe("owned-boot", header, Pose2D(0.02, 0.0, 0.0))
     before = reference.pose_reply()
-    assert before["ok"]
+    assert before.ok
     install_synthetic_fixed(bridge, fields)
     assert reference.pose_reply() == before, "A normal map refresh revoked a still-fresh pose"
     install_synthetic_fixed(bridge, {**fields, "generation": "reference-2"})
-    assert not reference.pose_reply()["ok"], "A corrected reference retained the old qualification"
+    assert not reference.pose_reply().ok, "A corrected reference retained the old qualification"
 
 
 def shared_owner(tmp_path, monkeypatch, *, profile=True):
@@ -991,7 +1290,7 @@ def shared_owner(tmp_path, monkeypatch, *, profile=True):
     owner = NativeSession(backend, entry)
     owner.graph.boot = native.boot
     owner._configure_scan_channel(
-        dict(
+        ScanChannelInfo(
             map_frame="map",
             odom_frame="odom",
             lidar_frame="laser",
@@ -1003,7 +1302,7 @@ def shared_owner(tmp_path, monkeypatch, *, profile=True):
     )
     cut = native.cut()
     cut["capture"] = asdict(episode_frame(1).capture)
-    owner._apply(cut)
+    owner._apply(GraphObservation.model_validate_json(json.dumps(cut)))
     native.navigation.observe_cut(cut)
     return owner, native, clock
 
@@ -1333,7 +1632,7 @@ async def test_shared_owner_occlusion_then_other_anchor_free_removes_only_wall_f
     native.anchors.append(dict(id=1, x=0.0, y=0.0, yaw=0.0))
     graph = native.cut()
     graph["capture"] = asdict(episode_frame(16).capture)
-    owner._apply(graph)
+    owner._apply(GraphObservation.model_validate_json(json.dumps(graph)))
     native.navigation.observe_cut(graph)
     for sequence in range(17, 31):
         cut = await offer_owner_scan(
@@ -1368,8 +1667,8 @@ async def test_production_save_keeps_independent_q_and_observed_retirement_fence
         await points.prepare()
         managed = await mapping_requests(
             database,
-            client,
-            client,
+            LocalClient(client),
+            LocalClient(client),
             robot_id="r1",
             root=tmp_path / "maps",
             waypoints=points,
@@ -1381,16 +1680,22 @@ async def test_production_save_keeps_independent_q_and_observed_retirement_fence
         capture_failed = False
         try:
             for _ in range(100):
-                if (await managed.request("map.catalog"))["runtime_available"]:
+                if ((await managed.catalog(CatalogRequest(v=1))).model_dump(mode="json"))[
+                    "runtime_available"
+                ]:
                     break
                 await asyncio.sleep(0.01)
             assert (
-                await managed.request(
-                    "map.create",
-                    operation_id="concurrent-save",
-                    name="capture",
-                    expected_generation=0,
-                )
+                (
+                    await managed.map_write(
+                        MapCreateRequest(
+                            v=1,
+                            operation_id="concurrent-save",
+                            name="capture",
+                            expected_generation=0,
+                        )
+                    )
+                ).model_dump(mode="json")
             )["ok"]
             session = managed._runtime._session
             for _ in range(100):
@@ -1509,7 +1814,7 @@ async def test_shared_owner_graph_correction_overlaps_independent_wall_before_ob
         native.sequence = sequence
         graph = native.cut()
         graph["capture"] = asdict(episode_frame(sample).capture)
-        owner._apply(graph)
+        owner._apply(GraphObservation.model_validate_json(json.dumps(graph)))
         native.navigation.observe_cut(graph)
         return owner.active.fixed_snapshot(owner.source)
 
@@ -1964,6 +2269,7 @@ async def test_mapping_owner_shutdown_does_not_turn_cancellation_into_recovery()
     from vehicle_manager.agent.mapping_catalog import ProductionMappingRequests
 
     from vehicle_core.ipc import IpcError
+    from vehicle_core.map_messages import BackendStopRequest
 
     entered = asyncio.Event()
 
@@ -1996,8 +2302,8 @@ async def test_mapping_owner_shutdown_does_not_turn_cancellation_into_recovery()
             self.closed = True
 
     class Endpoint:
-        async def request(self, *args, **kwargs):
-            return {"ok": True}
+        async def backend_stop(self, request: BackendStopRequest) -> IpcSuccess:
+            return IpcSuccess(v=1)
 
     runtime = Runtime()
     owner = ProductionMappingRequests(Endpoint(), runtime, Endpoint(), Endpoint(), None)

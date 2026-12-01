@@ -76,7 +76,7 @@ async def test_limited_action_does_not_open_settings_or_navigation(tmp_path, mon
     from vehicle_manager.settings.store import SettingsStore
     from vehicle_manager.storage.bindings import Database
 
-    monkeypatch.setattr("vehicle_manager.agent.local_adapters.time.monotonic", lambda: 10.0)
+    monkeypatch.setattr("vehicle_manager.agent.settings_wire.time.monotonic", lambda: 10.0)
     frame = runtime(
         10.0, mode="braking", stationary=False, body_reference=None, allowed_actions=["acquire"]
     )

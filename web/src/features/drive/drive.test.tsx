@@ -1,3 +1,4 @@
+import { testRequest } from "../../api/vehicleState.testUtils";
 import { StrictMode } from "react";
 import {
   act,
@@ -22,7 +23,7 @@ function link(port = testPort()): RobotLink {
     vehicle: port,
     connect: async () => {},
     disconnect() {},
-    request: vi.fn(async () => ({ ok: true })) as RobotLink["request"],
+    request: testRequest(vi.fn(async () => ({ ok: true }))),
     subscribe: () => () => {},
     subscribeStatus: () => () => {},
   };
@@ -178,10 +179,10 @@ it("sends emergency stop before fencing a held input, and requires owner permiss
     return { authority_id: "a", state: "prepared" };
   });
   const l = link(port);
-  l.request = (async () => {
+  l.request = testRequest((async () => {
     sent.push("safety.estop");
     return { ok: true };
-  }) as RobotLink["request"];
+  }));
   render(
     <StrictMode>
       <DriveView robotId="robot" link={l} snapshot={null} />

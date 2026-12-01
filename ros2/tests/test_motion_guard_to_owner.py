@@ -14,6 +14,7 @@ from types import SimpleNamespace as N
 
 from control_process_test_support import capture_inputs, read_inputs
 from senior_motion_control.arbiter import FinalCommandFence
+from senior_motion_control.final_command_frame import CommandFrame
 from senior_motion_estimation.motion_observation_adapter import (
     NativeObservations,
     strict_reference_json,
@@ -49,6 +50,7 @@ def test_real_native_frame_crosses_gate_fence_before_retirement_ack(core, monkey
     )
     scope = {
         "time": time,
+        "CommandFrame": CommandFrame,
         "Velocity": Velocity,
         "DriveFeedbackMessage": lambda: N(),
     }

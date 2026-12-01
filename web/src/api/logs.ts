@@ -1,3 +1,4 @@
+import type { LogsContracts } from "./generated/messages";
 import type { SocketLike } from './client';
 import { decodeLogDownload, decodeLogPage, record, boolean, type LogDownload, type LogPage, type LogQuery, type VehicleLogPort } from './vehicleState';
 
@@ -11,7 +12,7 @@ export class BrowserVehicleLogs implements VehicleLogPort {
   close(): void {
     for (const close of [...this.active]) close();
   }
-  private open(action: string, query: LogQuery, receive: (data: unknown) => void, error: (error: Error) => void): () => void {
+  private open(action: 'query' | 'download' | 'follow', query: LogQuery, receive: (data: unknown) => void, error: (error: Error) => void): () => void {
     const robot = this.robot();
     if (!robot) {
       error(new Error('车辆日志连接不可用'));
@@ -34,7 +35,10 @@ export class BrowserVehicleLogs implements VehicleLogPort {
     const cancel = (): void => fail(new Error('日志连接已关闭'));
     this.active.add(cancel);
     socket.onopen = () => {
-      socket.send(JSON.stringify({ action, query }));
+      const frame: LogsContracts['logs.query']['input'] | LogsContracts['logs.download']['input'] | LogsContracts['logs.follow']['input'] = {
+        action, query: { ...query, levels: [...query.levels] },
+      };
+      socket.send(JSON.stringify(frame));
       // An idle follow is healthy without new events; ASGI monitors authorization.
       if (action === 'follow') clear();
     };

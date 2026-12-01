@@ -5,6 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from senior_contracts.wire import (
+    EmptyPayload,
     SdpPayload,
     VideoCandidateEnvelope,
     VideoCloseEnvelope,
@@ -58,8 +59,7 @@ class VideoSignaling:
                 if frame.session_id != self._viewer and (
                     self._refusal is None or self._refusal.done()
                 ):
-                    metadata = frame.model_dump(exclude={"type", "payload"})
-                    self._refusal = asyncio.create_task(self._notify_closed(metadata))
+                    self._refusal = asyncio.create_task(self._notify_closed(frame))
                 return
             previous = self._task
             self._viewer = frame.session_id
@@ -105,28 +105,35 @@ class VideoSignaling:
 
     async def _serve(self, offer: VideoSdpEnvelope, candidates: asyncio.Queue[str]) -> None:
         session = None
-        metadata = offer.model_dump(exclude={"type", "payload"})
         try:
             session = self._make_session()
             if session is None:
-                await self._notify_closed(metadata)
+                await self._notify_closed(offer)
                 return
             answer = await session.offer(
                 self._robot_id, SessionDescription("offer", offer.payload.sdp)
             )
             await self._send(
                 VideoSdpEnvelope(
-                    **metadata, type="video.answer", payload=SdpPayload(sdp=answer.sdp)
+                    v=1,
+                    robot_id=offer.robot_id,
+                    session_id=offer.session_id,
+                    connection_epoch=offer.connection_epoch,
+                    request_id=offer.request_id,
+                    seq=offer.seq,
+                    expires_at=offer.expires_at,
+                    type="video.answer",
+                    payload=SdpPayload(sdp=answer.sdp),
                 )
             )
             while True:
                 await session.add_ice_candidate(await candidates.get())
         except (VideoError, ValueError) as error:
             logger.info("video session refused: %s", error)
-            await self._notify_closed(metadata)
+            await self._notify_closed(offer)
         except Exception:
             logger.warning("video signaling failed", exc_info=True)
-            await self._notify_closed(metadata)
+            await self._notify_closed(offer)
         finally:
             if self._task is asyncio.current_task():
                 self._viewer = None
@@ -136,11 +143,19 @@ class VideoSignaling:
                 except Exception:
                     logger.warning("video peer cleanup failed", exc_info=True)
 
-    async def _notify_closed(self, metadata: dict[str, object]) -> None:
+    async def _notify_closed(self, offer: VideoSdpEnvelope) -> None:
         try:
             await self._send(
-                VideoCloseEnvelope.model_validate(
-                    {**metadata, "type": "video.close", "payload": {}}
+                VideoCloseEnvelope(
+                    v=1,
+                    robot_id=offer.robot_id,
+                    session_id=offer.session_id,
+                    connection_epoch=offer.connection_epoch,
+                    request_id=offer.request_id,
+                    seq=offer.seq,
+                    expires_at=offer.expires_at,
+                    type="video.close",
+                    payload=EmptyPayload(),
                 )
             )
         except Exception:

@@ -242,3 +242,71 @@ def test_reception_child_inherits_typed_sensor_remaps_without_twist_or_untyped_f
     assert mappings["/wheel/odom"] == "/isolated/wheel/odom"
     assert mappings["/imu/data"] == "/isolated/imu/data"
     assert channel.slot is captured["args"][2]
+
+
+def test_reception_health_uses_original_wheel_sample_time(monkeypatch):
+    from collections import deque
+    from types import SimpleNamespace as N
+
+    import senior_motion_control.control_inputs as control_inputs
+    from senior_motion_estimation.motion_sensor_runtime import MotionSensorRuntime
+    from senior_motion_estimation.observations import Frame, Source, SourceStatus
+    from senior_motion_estimation.sample_types import PointObservation
+
+    from vehicle_core.diagnostics import RuntimeDiagnostics
+    from vehicle_core.sample_time import map_sample
+
+    profile = generic_motion_profile()
+    producer = MotionSensorRuntime(profile, RuntimeDiagnostics())
+    sample = PointObservation(
+        source=Source.WHEEL,
+        frame=Frame.BODY,
+        time=map_sample(
+            stamp_ns=20_000_000_000,
+            received_ros_ns=20_020_000_000,
+            received_steady_ns=10_020_000_000,
+            clock_generation=7,
+        ),
+        epoch="wheel-owner",
+        sequence=3,
+        quality=1.0,
+        status=SourceStatus.VALID,
+        values=(0.1, 0.0),
+        covariance=None,
+        model_id=None,
+        body_from_sensor=None,
+    )
+    assert producer.ingest(sample, 20.05, 10.05, 20.02)
+    snapshot = producer.decision_snapshot()
+    assert snapshot.raw_wheel.measured_steady == 10.0
+    assert snapshot.raw_wheel.epoch == sample.epoch
+    assert snapshot.raw_wheel.sequence == sample.sequence
+    assert snapshot.raw_wheel.roots[0].time == sample.time
+    observed = []
+
+    class Provider:
+        def submit(self, action, **fields):
+            observed.append((action, fields))
+
+    channel = control_inputs.ControlInputs.__new__(control_inputs.ControlInputs)
+    channel.slot = LatestSnapshot(mp.get_context("spawn"))
+    channel.version = 0
+    channel.process = object()  # Active offline mailbox owner; no SDK/process is started.
+    channel._closed = False
+    channel._health_sequence = 0
+    channel._recovery = Provider()
+    receiver = MotionSensorRuntime(profile, RuntimeDiagnostics())
+    node = N(_scans=deque(), _input_scan_ready=False, _scan_generation=0)
+    now = 10.05
+    monkeypatch.setattr(control_inputs, "time", N(monotonic=lambda: now))
+    assert channel.slot.put((snapshot, (), False, 0, None))
+    channel.update(node, receiver)
+    assert receiver.raw_wheel == snapshot.raw_wheel
+    assert observed == [
+        ("observed", {"observed_module": "chassis_driver", "sampled_at": 10.0, "sequence": 1})
+    ]
+    now = 10.101
+    assert channel.slot.put((snapshot, (), False, 0, None))
+    channel.update(node, receiver)
+    assert receiver.raw_wheel.measured_steady == 10.0
+    assert len(observed) == 1  # Re-delivery past 0.1s cannot refresh acquisition health.

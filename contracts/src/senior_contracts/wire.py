@@ -1,269 +1,127 @@
 """Versioned, bounded remote control wire format."""
 
-from typing import Annotated, Any, Literal, Protocol, get_args
+from typing import Annotated, Literal, get_args
 
 from pydantic import (
     BaseModel,
-    ConfigDict,
     Field,
-    PrivateAttr,
+    SerializerFunctionWrapHandler,
     TypeAdapter,
     ValidationError,
     model_serializer,
     model_validator,
 )
 
+from senior_contracts import (
+    http,
+    logs,
+    manual,
+    mapping,
+    responses,
+    settings,
+    tasks,
+    transport,
+    video,
+    workspace,
+)
+
+# //Compatible: the following explicit aliases preserve public wire imports.
+from senior_contracts.base import (
+    MAX_SAFE_WEB_INTEGER,
+    ConditionalOmission,
+    ContractSpec,
+    FieldAlias,
+)
+from senior_contracts.base import ShortText as ShortText
+from senior_contracts.base import StrictModel as StrictModel
 from senior_contracts.errors import ErrorCode
-from senior_contracts.navigation import RouteProgress
-from senior_contracts.task_names import normalize_task_name
+from senior_contracts.json_types import JsonObject, serialized_object
+from senior_contracts.learning import LearningActiveModel as LearningActiveModel
+from senior_contracts.learning import LearningStartEnvelope as LearningStartEnvelope
+from senior_contracts.learning import LearningStartPayload as LearningStartPayload
+from senior_contracts.learning import LearningStartReceipt as LearningStartReceipt
+from senior_contracts.learning import LearningStatus as LearningStatus
+from senior_contracts.learning import LearningStatusEnvelope as LearningStatusEnvelope
+from senior_contracts.learning import LearningStatusPayload as LearningStatusPayload
+from senior_contracts.manual import EmptyPayload as EmptyPayload
+from senior_contracts.manual import ManualIntentEnvelope as ManualIntentEnvelope
+from senior_contracts.manual import ManualIntentPayload as ManualIntentPayload
+from senior_contracts.manual import PreparedAuthorityPayload as PreparedAuthorityPayload
+from senior_contracts.manual import RecoveryEnvelope as RecoveryEnvelope
+from senior_contracts.manual import RecoveryPayload as RecoveryPayload
+from senior_contracts.manual import SimpleEnvelope as SimpleEnvelope
+from senior_contracts.mapping import MapCalibrationBody as MapCalibrationBody
+from senior_contracts.mapping import MapCatalogEntryPayload as MapCatalogEntryPayload
+from senior_contracts.mapping import MapCatalogPayload as MapCatalogPayload
+from senior_contracts.mapping import MapCatalogReply as MapCatalogReply
+from senior_contracts.mapping import MapCreateBody as MapCreateBody
+from senior_contracts.mapping import MapHomeBody as MapHomeBody
+from senior_contracts.mapping import MapPhase as MapPhase
+from senior_contracts.mapping import MapRefPayload as MapRefPayload
+from senior_contracts.mapping import MapRuntimeStatus as MapRuntimeStatus
+from senior_contracts.mapping import MapSelectionPayload as MapSelectionPayload
+from senior_contracts.mapping import MapTargetBody as MapTargetBody
+from senior_contracts.mapping import parse_mapping_body as parse_mapping_body
+from senior_contracts.navigation import RouteProgress as RouteProgress
+from senior_contracts.recovery import ModuleRecoveryPort as ModuleRecoveryPort
+from senior_contracts.recovery import ModuleRecoverySnapshot as ModuleRecoverySnapshot
+from senior_contracts.recovery import ModuleRecoveryState as ModuleRecoveryState
+from senior_contracts.recovery import ModuleRestartBody as ModuleRestartBody
+from senior_contracts.recovery import ModuleRestartEnvelope as ModuleRestartEnvelope
+from senior_contracts.recovery import ModuleRestartQuery as ModuleRestartQuery
+from senior_contracts.recovery import ModuleRestartReceipt as ModuleRestartReceipt
+from senior_contracts.recovery import ModuleRestartResult as ModuleRestartResult
+from senior_contracts.recovery import ModuleRestartStatusEnvelope as ModuleRestartStatusEnvelope
+from senior_contracts.recovery import ModuleStatusBody as ModuleStatusBody
+from senior_contracts.recovery import ModuleStatusEnvelope as ModuleStatusEnvelope
+from senior_contracts.recovery import RecoveryBlockReason as RecoveryBlockReason
+from senior_contracts.recovery import RecoveryIdentity as RecoveryIdentity
+from senior_contracts.recovery import RecoveryModuleId as RecoveryModuleId
+from senior_contracts.recovery import RecoveryPhase as RecoveryPhase
+from senior_contracts.settings import SettingsEnvelopeBase as SettingsEnvelopeBase
+from senior_contracts.settings import SettingsGetEnvelope as SettingsGetEnvelope
+from senior_contracts.settings import SettingsGetPayload as SettingsGetPayload
+from senior_contracts.settings import SettingsResultEnvelope as SettingsResultEnvelope
+from senior_contracts.settings import SettingsResultPayload as SettingsResultPayload
+from senior_contracts.snapshot import HomePayload as HomePayload
+from senior_contracts.snapshot import ModulePerformance as ModulePerformance
+from senior_contracts.snapshot import PerformancePayload as PerformancePayload
+from senior_contracts.snapshot import RobotPosePayload as RobotPosePayload
+from senior_contracts.snapshot import ScanLayerPayload as ScanLayerPayload
+from senior_contracts.snapshot import ScanPointPayload as ScanPointPayload
+from senior_contracts.snapshot import SnapshotEnvelope as SnapshotEnvelope
+from senior_contracts.snapshot import SnapshotPayload as SnapshotPayload
+from senior_contracts.task_names import normalize_task_name as normalize_task_name
+from senior_contracts.tasks import TaskCommandReceiptPayload as TaskCommandReceiptPayload
+from senior_contracts.tasks import TaskExecutionCommandPayload as TaskExecutionCommandPayload
+from senior_contracts.tasks import TaskExecutionEnvelope as TaskExecutionEnvelope
+from senior_contracts.tasks import TaskNavigationState as TaskNavigationState
+from senior_contracts.tasks import TaskSummaryPayload as TaskSummaryPayload
+from senior_contracts.transport import EnvelopeBase as EnvelopeBase
+from senior_contracts.transport import HeartbeatRequest as HeartbeatRequest
+from senior_contracts.video import MAX_CANDIDATE_CHARS as MAX_CANDIDATE_CHARS
+from senior_contracts.video import MAX_SDP_CHARS as MAX_SDP_CHARS
+from senior_contracts.video import CandidatePayload as CandidatePayload
+from senior_contracts.video import SdpPayload as SdpPayload
+from senior_contracts.video import VideoCandidateEnvelope as VideoCandidateEnvelope
+from senior_contracts.video import VideoCloseEnvelope as VideoCloseEnvelope
+from senior_contracts.video import VideoSdpEnvelope as VideoSdpEnvelope
 
 HEARTBEAT_WINDOW_SECONDS = 5.0
 HEARTBEAT_INTERVAL_MS = 1000.0
 DEVICE_REVOKED_CLOSE_CODE = 4403
-_MAX_SAFE_WEB_INTEGER = 2**53 - 1
-
-
-class StrictModel(BaseModel):
-    model_config = ConfigDict(
-        extra="forbid",
-        allow_inf_nan=False,
-        strict=True,
-        revalidate_instances="always",
-        hide_input_in_errors=True,
-    )
-
-
-RecoveryModuleId = Literal[
-    "chassis_driver",
-    "lidar_driver",
-    "camera_capture",
-    "camera_jpeg",
-    "camera_depth_compressed",
-    "motion_receiver",
-    "sensor_receiver",
-    "motion_stack",
-    "adapter",
-    "mapping_runtime",
-]
-RecoveryPhase = Literal[
-    "idle",
-    "starting",
-    "healthy",
-    "waiting",
-    "backoff",
-    "failed",
-    "exhausted",
-    "cleanup_blocked",
-]
-RecoveryBlockReason = Literal[
-    "not_failed",
-    "in_progress",
-    "cleanup_unproven",
-    "provider_unavailable",
-    "permanent_failure",
-    "ledger_unavailable",
-]
-RecoveryIdentity = Annotated[str, Field(min_length=1, max_length=32, pattern=r"^[a-zA-Z0-9_-]+$")]
-
-
-class ModuleRecoveryState(StrictModel):
-    module_id: RecoveryModuleId
-    phase: RecoveryPhase
-    retries_used: int = Field(ge=0, le=3)
-    retry_limit: Literal[3] = 3
-    owner_epoch: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-    state_revision: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-    failure_id: RecoveryIdentity | None = None
-    root_cause_module: RecoveryModuleId | None = None
-    last_error_at: float | None = None
-    reason: str = Field(default="", max_length=24)
-    can_restart: bool
-    restart_block_reason: RecoveryBlockReason | None = None
-
-
-class ModuleRecoverySnapshot(StrictModel):
-    service_run_id: RecoveryIdentity
-    capability: Literal["module.recovery.v1"] = "module.recovery.v1"
-    modules: list[ModuleRecoveryState] = Field(max_length=10)
-
-    @model_validator(mode="after")
-    def unique_modules(self) -> "ModuleRecoverySnapshot":
-        if len({row.module_id for row in self.modules}) != len(self.modules):
-            raise ValueError("duplicate recovery module")
-        return self
-
-
-class ModuleRestartBody(StrictModel):
-    module_id: RecoveryModuleId
-    restart_id: RecoveryIdentity
-    expected_service_run_id: RecoveryIdentity
-    expected_owner_epoch: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-    expected_state_revision: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-
-
-class ModuleRestartReceipt(StrictModel):
-    restart_id: RecoveryIdentity
-    module_id: RecoveryModuleId
-    service_run_id: RecoveryIdentity
-    status: Literal["accepted"] = "accepted"
-    state_revision: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-
-
-class ModuleRestartQuery(StrictModel):
-    restart_id: RecoveryIdentity
-
-
-class ModuleRestartResult(StrictModel):
-    receipt: ModuleRestartReceipt
-    status: Literal["pending", "recovered", "exhausted", "cleanup_blocked", "canceled"]
-    state: ModuleRecoveryState
-
-
-class ModuleStatusBody(StrictModel):
-    pass
-
-
-class ModuleRecoveryPort(Protocol):
-    async def status(self) -> ModuleRecoverySnapshot: ...
-    async def restart(self, body: ModuleRestartBody) -> ModuleRestartReceipt: ...
-    async def result(self, restart_id: str) -> ModuleRestartResult: ...
-
-
-class HeartbeatRequest(StrictModel):
-    v: Literal[1]
-    type: Literal["heartbeat.request"]
-    robot_id: str = Field(min_length=1, max_length=128)
-    connection_epoch: int = Field(ge=1)
-    nonce: str = Field(min_length=1, max_length=128)
-    sent_at: float
-
-
-class EmptyPayload(StrictModel):
-    authority_id: str | None = Field(default=None, min_length=1, max_length=128)
-    # //Compatible: this optional shape is part of persisted emergency-intent fingerprints.
-    gesture: int | None = Field(default=None, ge=1, le=_MAX_SAFE_WEB_INTEGER)
-
-    @model_serializer(mode="wrap")
-    def serialize_authority(self, handler: Any) -> dict[str, Any]:
-        value: dict[str, Any] = handler(self)
-        if self.authority_id is None:
-            value.pop("authority_id", None)
-        return value
-
-
-class EnvelopeBase(StrictModel):
-    _received_steady: float | None = PrivateAttr(default=None)
-    v: Literal[1]
-    robot_id: str = Field(min_length=1, max_length=128)
-    session_id: str = Field(min_length=1, max_length=128)
-    connection_epoch: int = Field(ge=0)
-    request_id: str = Field(min_length=1, max_length=128)
-    seq: int = Field(ge=0, le=2**63 - 1)
-    expires_at: float
-
-
-class SimpleEnvelope(EnvelopeBase):
-    type: Literal[
-        "control.acquire",
-        "control.release",
-        "drive.stop",
-        "safety.estop",
-    ]
-    payload: EmptyPayload
-    controller_generation: int | None = Field(default=None, ge=1, le=_MAX_SAFE_WEB_INTEGER)
-
-    @model_serializer(mode="wrap")
-    def serialize_context(self, handler: Any) -> dict[str, Any]:
-        value: dict[str, Any] = handler(self)
-        if self.controller_generation is None:
-            value.pop("controller_generation", None)
-        return value
-
-    @model_validator(mode="after")
-    def validate_gesture(self) -> "SimpleEnvelope":
-        if self.payload.gesture is not None and self.type != "drive.stop":
-            raise ValueError("gesture is only supported for drive.stop")
-        if self.payload.authority_id is not None and self.type not in {
-            "control.release",
-            "drive.stop",
-        }:
-            raise ValueError("authority id is only supported for control.release and drive.stop")
-        if (
-            self.type == "drive.stop"
-            and self.payload.authority_id is not None
-            and self.payload.gesture is None
-        ):
-            raise ValueError("scoped stop requires a gesture")
-        if self.controller_generation is not None and self.type not in {
-            "control.acquire",
-            "control.release",
-            "drive.stop",
-        }:
-            raise ValueError("trusted controller context belongs only to manual requests")
-        return self
-
-
-class ManualIntentPayload(StrictModel):
-    authority_id: str = Field(min_length=1, max_length=128)
-    gesture: int = Field(ge=1, le=_MAX_SAFE_WEB_INTEGER)
-    sequence: int = Field(ge=1, le=_MAX_SAFE_WEB_INTEGER)
-    linear: float = Field(ge=-1, le=1)
-    turn: float = Field(ge=-1, le=1)
-    gear: Literal["low", "high"]
-
-
-class ManualIntentEnvelope(EnvelopeBase):
-    type: Literal["drive.intent"]
-    payload: ManualIntentPayload
-    controller_generation: int | None = Field(default=None, ge=1, le=_MAX_SAFE_WEB_INTEGER)
-
-    @model_serializer(mode="wrap")
-    def serialize_context(self, handler: Any) -> dict[str, Any]:
-        value: dict[str, Any] = handler(self)
-        if self.controller_generation is None:
-            value.pop("controller_generation", None)
-        return value
-
-
-class RecoveryPayload(StrictModel):
-    revision: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-
-
-class RecoveryEnvelope(EnvelopeBase):
-    type: Literal["safety.estop.reset", "safety.fault.recover"]
-    payload: RecoveryPayload
+# //Compatible: local runtime consumers still import the original private constant.
+_MAX_SAFE_WEB_INTEGER = MAX_SAFE_WEB_INTEGER
 
 
 class SettingsApplyPayload(StrictModel):
+    """//Compatible: task 2 replaces this unconnected legacy JSON input with settings DTOs."""
+
     request_id: str = Field(min_length=1, max_length=128)
     expected_version: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
     group: Literal["driving", "logging"]
-    values: dict[str, Any]
+    values: JsonObject
     restore_defaults: bool = False
-
-
-class SettingsResultPayload(StrictModel):
-    request_id: str = Field(min_length=1, max_length=128)
-
-
-class SettingsGetPayload(StrictModel):
-    pass
-
-
-class SettingsEnvelopeBase(EnvelopeBase):
-    controller_generation: int | None = Field(default=None, ge=1, le=_MAX_SAFE_WEB_INTEGER)
-
-    @model_serializer(mode="wrap")
-    def serialize_context(self, handler: Any) -> dict[str, Any]:
-        value: dict[str, Any] = handler(self)
-        if self.controller_generation is None:
-            value.pop("controller_generation", None)
-        return value
-
-
-class SettingsGetEnvelope(SettingsEnvelopeBase):
-    type: Literal["settings.get"]
-    payload: SettingsGetPayload
 
 
 class SettingsApplyEnvelope(SettingsEnvelopeBase):
@@ -271,92 +129,7 @@ class SettingsApplyEnvelope(SettingsEnvelopeBase):
     payload: SettingsApplyPayload
 
 
-class SettingsResultEnvelope(SettingsEnvelopeBase):
-    type: Literal["settings.result"]
-    payload: SettingsResultPayload
-
-
 SettingsEnvelope = SettingsGetEnvelope | SettingsApplyEnvelope | SettingsResultEnvelope
-
-
-class ModuleStatusEnvelope(SettingsEnvelopeBase):
-    type: Literal["module.status"]
-    payload: ModuleStatusBody
-
-
-class ModuleRestartEnvelope(SettingsEnvelopeBase):
-    type: Literal["module.restart"]
-    payload: ModuleRestartBody
-
-
-class ModuleRestartStatusEnvelope(SettingsEnvelopeBase):
-    type: Literal["module.restart.status"]
-    payload: ModuleRestartQuery
-
-
-class LearningStartPayload(StrictModel):
-    expected_active_revision: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-    expected_authority_id: str | None = Field(min_length=1, max_length=128)
-
-
-class LearningStatusPayload(StrictModel):
-    attempt_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
-    start_request_id: str | None = Field(default=None, min_length=1, max_length=128)
-
-    @model_validator(mode="after")
-    def one_identity(self) -> "LearningStatusPayload":
-        if self.attempt_id is not None and self.start_request_id is not None:
-            raise ValueError("learning_query_identity")
-        return self
-
-
-class LearningStartEnvelope(SettingsEnvelopeBase):
-    type: Literal["learning.start"]
-    payload: LearningStartPayload
-
-
-class LearningStatusEnvelope(SettingsEnvelopeBase):
-    type: Literal["learning.status"]
-    payload: LearningStatusPayload
-
-
-class LearningStartReceipt(StrictModel):
-    start_request_id: str = Field(min_length=1, max_length=128)
-    attempt_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    state: Literal["accepted", "busy"]
-
-
-class LearningActiveModel(StrictModel):
-    attempt_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    model_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    point_count: int = Field(ge=0, le=2048)
-
-
-class LearningStatus(StrictModel):
-    run_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    active_revision: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-    active_model: LearningActiveModel | None
-    attempt_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    phase: str = Field(min_length=1, max_length=64)
-    reason: str = Field(max_length=256)
-    motion_complete: bool
-    capture_complete: bool
-    compute_complete: bool
-    durable: bool
-    can_start: bool
-    cannot_start_reason: str | None = Field(max_length=256)
-
-
-class TaskExecutionCommandPayload(StrictModel):
-    request_id: str = Field(min_length=1, max_length=128)
-    expected_version: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-    task_id: str = Field(min_length=1, max_length=128)
-    action: Literal["pause", "resume", "cancel", "takeover"]
-
-
-class TaskExecutionEnvelope(EnvelopeBase):
-    type: Literal["task.execution.command"]
-    payload: TaskExecutionCommandPayload
 
 
 OPERATION_TYPES = (
@@ -381,11 +154,13 @@ OPERATION_TYPES = (
 
 
 class OperationPayload(StrictModel):
+    # //Compatible: legacy Frame parser; migrate to concrete request classes in task 2.
+
     """Device-owned edit. The robot dedupes by ``operation_id`` and guards by revision."""
 
     operation_id: str = Field(min_length=1, max_length=128)
     expected_revision: int | None = Field(default=None, ge=0)
-    body: dict[str, Any] = Field(default_factory=dict)
+    body: JsonObject = Field(default_factory=dict)
 
 
 class OperationEnvelope(EnvelopeBase):
@@ -411,14 +186,6 @@ class OperationEnvelope(EnvelopeBase):
     payload: OperationPayload
 
 
-ShortText = Annotated[str, Field(min_length=1, max_length=128)]
-
-
-class MapRefPayload(StrictModel):
-    map_id: ShortText
-    reference_revision: int = Field(ge=0)
-
-
 MapReadScope = Literal["task.get", "waypoint.list", "map.manifest", "map.tile"]
 WorkspaceRequest = Literal["task.get", "waypoint.list", "map.manifest", "map.tile", "map.catalog"]
 WORKSPACE_REQUEST_TYPES = frozenset(get_args(WorkspaceRequest))
@@ -433,8 +200,8 @@ class WorkspacePayload(StrictModel):
     tile_y: int | None = Field(default=None, ge=0, le=2047)
 
     @model_serializer(mode="wrap")
-    def serialize(self, handler: Any) -> dict[str, Any]:
-        result: dict[str, Any] = handler(self)
+    def serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        result: dict[str, object] = serialized_object(handler(self))
         return {field: value for field, value in result.items() if value is not None}
 
 
@@ -470,297 +237,12 @@ class MapCatalogEnvelope(EnvelopeBase):
     payload: CatalogReadPayload
 
 
-class MapCreateBody(StrictModel):
-    name: str = Field(min_length=1, max_length=64)
-    expected_generation: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-
-    @model_validator(mode="after")
-    def nonblank_name(self) -> "MapCreateBody":
-        if not self.name.strip():
-            raise ValueError("map name is blank")
-        return self
-
-
-class MapTargetBody(MapRefPayload):
-    expected_generation: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-
-
-class MapCalibrationBody(MapTargetBody):
-    x: float = Field(ge=-1_000_000, le=1_000_000)
-    y: float = Field(ge=-1_000_000, le=1_000_000)
-    yaw: float = Field(ge=-6.2831853072, le=6.2831853072)
-
-
-class MapHomeBody(MapCalibrationBody):
-    expected_home_revision: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-
-
-def parse_mapping_body(kind: str, body: Any) -> MapCreateBody | MapTargetBody:
-    if kind == "map.create":
-        return MapCreateBody.model_validate(body)
-    if kind == "map.calibrate":
-        return MapCalibrationBody.model_validate(body)
-    if kind == "map.home":
-        return MapHomeBody.model_validate(body)
-    if kind in {"map.activate", "map.delete"}:
-        return MapTargetBody.model_validate(body)
-    raise ValueError("unsupported map command")
-
-
-class MapCatalogEntryPayload(StrictModel):
-    map_ref: MapRefPayload
-    name: str = Field(min_length=1, max_length=64)
-    checkpoint_id: ShortText | None
-    home_id: ShortText | None
-    version: int = Field(ge=0)
-    saved_at: float | None
-
-
-class MapSelectionPayload(StrictModel):
-    map_ref: MapRefPayload | None
-    generation: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-    state: Literal["none", "matching", "ready", "pending_calibration"]
-
-
-MapPhase = Literal[
-    "idle",
-    "loading",
-    "mapping",
-    "saving",
-    "matching",
-    "pending_calibration",
-    "unavailable",
-    "failed",
-]
-
-
-class MapCatalogPayload(StrictModel):
-    robot_id: ShortText
-    entries: list[MapCatalogEntryPayload] = Field(max_length=64)
-    selection: MapSelectionPayload
-    runtime_available: bool
-    phase: MapPhase
-
-
-class MapCatalogReply(MapCatalogPayload):
-    v: Literal[1] = 1
-    ok: Literal[True] = True
-
-
-class MapRuntimeStatus(StrictModel):
-    v: Literal[1] = 1
-    ok: Literal[True] = True
-    phase: MapPhase
-
-
-class HomePayload(StrictModel):
-    waypoint_id: ShortText
-    map_ref: MapRefPayload
-    status: ShortText
-
-
-class TaskSummaryPayload(StrictModel):
-    task_id: ShortText
-    revision: int = Field(ge=0)
-    enabled: bool
-    # //Compatible: old producers omit display metadata.
-    name: str | None = None
-
-    @model_validator(mode="after")
-    def validate_name(self) -> "TaskSummaryPayload":
-        if "name" in self.model_fields_set:
-            self.name = normalize_task_name(self.name)
-        return self
-
-    @model_serializer(mode="wrap")
-    def serialize(self, handler: Any) -> dict[str, Any]:
-        result: dict[str, Any] = handler(self)
-        # //Compatible: old frames retain omission rather than acquire a null name.
-        if self.name is None:
-            result.pop("name", None)
-        return result
-
-
-class ScanPointPayload(StrictModel):
-    x: float
-    y: float
-
-
-class ScanLayerPayload(StrictModel):
-    """Display-only Q identity and its original vehicle monotonic deadline."""
-
-    map_ref: MapRefPayload
-    map_generation: ShortText
-    backend_boot: ShortText
-    source_id: str = Field(pattern=r"^[0-9a-f]{64}$")
-    sequence: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-    sampled_at: float = Field(ge=0)
-    expires_at: float = Field(ge=0)
-    remaining_s: float = Field(ge=0, le=0.5)
-    hit_count: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-    preview_count: int = Field(ge=0, le=96)
-    display_mode: Literal["preview"]
-    valid: bool
-
-    @model_validator(mode="after")
-    def display_bounds(self) -> "ScanLayerPayload":
-        if (
-            self.map_ref.reference_revision > _MAX_SAFE_WEB_INTEGER
-            or not 0 <= self.expires_at - self.sampled_at <= 0.5
-            or self.preview_count > self.hit_count
-            or (not self.valid and self.preview_count != 0)
-        ):
-            raise ValueError("invalid display observation")
-        return self
-
-
-class RobotPosePayload(ScanPointPayload):
-    yaw: float
-
-
-class ModulePerformance(StrictModel):
-    name: Literal["video", "navigation", "mapping"]
-    status: Literal["running", "inactive", "unavailable"]
-    cpu_percent: float | None = Field(default=None, ge=0, le=100)
-    rss_bytes: int | None = Field(default=None, ge=0)
-    process_count: int = Field(ge=0, le=128)
-
-
-class PerformancePayload(StrictModel):
-    """CPU shares use all visible CPUs; RSS sums may count shared pages twice.
-
-    procfs scope is deliberately explicit: container/cgroup quotas are not host
-    CPU capacity and must not be inferred from these counters.
-    """
-
-    sequence: int = Field(ge=1)
-    sampled_at: float
-    interval_s: float | None = Field(default=None, gt=0)
-    scope: Literal["procfs_visible"] = "procfs_visible"
-    cpu_count: int = Field(ge=0)
-    cpu_percent: float | None = Field(default=None, ge=0, le=100)
-    memory_total_bytes: int | None = Field(default=None, gt=0)
-    memory_used_bytes: int | None = Field(default=None, ge=0)
-    modules: list[ModulePerformance] = Field(max_length=3)
-
-
-class SnapshotPayload(StrictModel):
-    """The robot's own view of itself, pushed on connect and after each change."""
-
-    # //Compatible: older vehicles omit resource telemetry.
-    performance: PerformancePayload | None = None
-    # //Compatible: missing recovery state means unsupported, never healthy.
-    module_recovery: ModuleRecoverySnapshot | None = None
-    # //Compatible: older managers do not understand lifecycle catalog commands.
-    mapping_protocol_version: Literal[1, 2] | None = None
-    connected: bool
-    localized: bool
-    map_ref: MapRefPayload | None
-    home: HomePayload | None
-    task_revision: int = Field(ge=0)
-    runnable_task_ids: list[ShortText] = Field(max_length=200)
-    execution_status: str = Field(min_length=1, max_length=64)
-    collected_at: float
-    # Set only by the cloud when it sends its cached copy to a browser; an agent may omit both.
-    stale: bool = False
-    last_synced_at: float | None = None
-    tasks: list[TaskSummaryPayload] = Field(default_factory=list, max_length=200)
-    # home_edit.revision. 0 is the store's answer when that row does not exist yet.
-    home_revision: int = Field(default=0, ge=0)
-    map_generation: ShortText | None = None
-    # //Compatible: absent on legacy snapshots; map_generation remains their grid ID.
-    map_grid_id: ShortText | None = None
-    route_progress: RouteProgress | None = None
-    navigation_ready: bool = False
-    # //Compatible: legacy snapshots have no live geometry.
-    robot_pose: RobotPosePayload | None = None
-    navigation_block_reason: str | None = Field(default=None, max_length=256)
-    scan_points: list[ScanPointPayload] = Field(default_factory=list, max_length=96)
-    # //Compatible: legacy points do not establish qualified current coverage.
-    scan_layer: ScanLayerPayload | None = None
-    # //Compatible: absent on unmigrated vehicles; never fabricate a new capability.
-    vehicle_ui: dict[str, Any] | None = None
-    # Relay-only owner metadata; stripped before control-socket delivery.
-    manual_controller_generation: int | None = None
-    manual_agent_epoch: int | None = None
-
-    @model_validator(mode="after")
-    def scan_count(self) -> "SnapshotPayload":
-        if self.scan_layer is not None and self.scan_layer.preview_count != len(self.scan_points):
-            raise ValueError("scan preview count mismatch")
-        return self
-
-    @model_serializer(mode="wrap")
-    def serialize(self, handler: Any) -> dict[str, Any]:
-        result: dict[str, Any] = handler(self)
-        for optional in (
-            "scan_layer",
-            "performance",
-            "module_recovery",
-            "mapping_protocol_version",
-            "vehicle_ui",
-            "manual_controller_generation",
-            "manual_agent_epoch",
-        ):
-            if getattr(self, optional) is None:
-                result.pop(optional, None)
-        # //Compatible: do not add even a null field to legacy snapshot bytes.
-        if self.map_grid_id is None:
-            result.pop("map_grid_id", None)
-        # //Compatible: omit generation in snapshots without a qualified source.
-        if self.map_generation is None:
-            result.pop("map_generation", None)
-        if self.route_progress is None:
-            result.pop("route_progress", None)
-        # //Compatible: omit optional geometry when the source has no live observation.
-        if self.navigation_block_reason is None:
-            result.pop("navigation_block_reason", None)
-        if self.robot_pose is None:
-            result.pop("robot_pose", None)
-        if not self.scan_points:
-            result.pop("scan_points", None)
-        # //Compatible: a missing readiness bit keeps the legacy manifest fallback.
-        if "navigation_ready" not in self.model_fields_set:
-            result.pop("navigation_ready", None)
-        return result
-
-
-class SnapshotEnvelope(EnvelopeBase):
-    type: Literal["snapshot"]
-    payload: SnapshotPayload
-
-
-class TaskNavigationState(StrictModel):
-    """Optional lifecycle details on navigation acceptance and operation query."""
-
-    execution_id: str = Field(min_length=1, max_length=128)
-    phase: Literal["starting", "running", "revoking", "paused", "succeeded", "canceled", "failed"]
-    epoch: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-    completed: list[Annotated[str, Field(min_length=1, max_length=256)]]
-    remaining: list[Annotated[str, Field(min_length=1, max_length=256)]]
-
-    @model_validator(mode="after")
-    def unique_actions(self) -> "TaskNavigationState":
-        actions = self.completed + self.remaining
-        if len(set(actions)) != len(actions):
-            raise ValueError("task action identities must be unique")
-        return self
-
-
-class TaskCommandReceiptPayload(StrictModel):
-    request_id: str = Field(min_length=1, max_length=128)
-    task_id: str = Field(min_length=1, max_length=128)
-    accepted: bool
-    reason: str = Field(min_length=1, max_length=512)
-    version: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-
-
-class PreparedAuthorityPayload(StrictModel):
-    authority_id: str = Field(min_length=1, max_length=128)
-    state: Literal["prepared", "active", "closed"]
+# //Compatible: map phase remains available from wire.
 
 
 class ResponsePayload(StrictModel):
+    # //Compatible: legacy Frame parser only; new producers use responses.Success/Failure.
+
     request_type: Literal[
         "module.status",
         "module.restart",
@@ -807,7 +289,7 @@ class ResponsePayload(StrictModel):
     ok: bool
     error: ErrorCode | None = None
     operation_id: str | None = None
-    data: dict[str, Any] | None = None
+    data: JsonObject | None = None
     status: (
         Literal["accepted", "dispatching", "running", "succeeded", "failed", "needs_review"] | None
     ) = None
@@ -868,106 +350,127 @@ class ResponsePayload(StrictModel):
         return self
 
     @model_serializer(mode="wrap")
-    def serialize(self, handler: Any) -> dict[str, Any]:
-        result: dict[str, Any] = handler(self)
+    def serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        result: dict[str, object] = serialized_object(handler(self))
         # //Compatible: strict v1 peers accept the original response fields.
         if self.data is None and self.request_type != "settings.result":
             result.pop("data", None)
         return result
 
 
-class ResponseEnvelope(EnvelopeBase):
-    type: Literal["response"]
-    payload: ResponsePayload
-    controller_generation: int | None = Field(default=None, ge=1, le=_MAX_SAFE_WEB_INTEGER)
+class ResponseEnvelope(responses.TypedResponseEnvelope):
+    """//Compatible: retain the old import at the concrete codec boundary."""
 
-    @model_serializer(mode="wrap")
-    def serialize_context(self, handler: Any) -> dict[str, Any]:
-        value: dict[str, Any] = handler(self)
-        if self.controller_generation is None:
-            value.pop("controller_generation", None)
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_payload(cls, value: object) -> object:
+        if isinstance(value, dict) and isinstance(value.get("payload"), ResponsePayload):
+            value = dict(value)
+            value["payload"] = value["payload"].model_dump(mode="python")
         return value
-
-
-MAX_SDP_CHARS = 16384
-MAX_CANDIDATE_CHARS = 512
-
-
-class SdpPayload(StrictModel):
-    sdp: str = Field(min_length=1, max_length=MAX_SDP_CHARS)
-    # //Compatible: legacy SDP still decodes; managed Agents reject unbound offers before a lease.
-    service_run_id: RecoveryIdentity | None = None
-
-    @model_serializer(mode="plain")
-    def serialize_scope(self) -> dict[str, str]:
-        result = {"sdp": self.sdp}
-        if self.service_run_id is not None:
-            result["service_run_id"] = self.service_run_id
-        return result
-
-
-class CandidatePayload(StrictModel):
-    candidate: str = Field(min_length=1, max_length=MAX_CANDIDATE_CHARS, pattern=r"^candidate:")
-
-
-class VideoSdpEnvelope(EnvelopeBase):
-    """Video signaling. The controller sends the offer; the vehicle sends the answer."""
-
-    type: Literal["video.offer", "video.answer"]
-    payload: SdpPayload
-
-
-class VideoCandidateEnvelope(EnvelopeBase):
-    """An ICE candidate, in either direction."""
-
-    type: Literal["video.candidate"]
-    payload: CandidatePayload
-
-
-class VideoCloseEnvelope(EnvelopeBase):
-    """Ends the video of one signaling id. The relay sends it when the viewer goes away."""
-
-    type: Literal["video.close"]
-    payload: EmptyPayload
 
 
 VideoEnvelope = VideoSdpEnvelope | VideoCandidateEnvelope | VideoCloseEnvelope
 
+OperationRequest = (
+    tasks.TaskCreateRequest
+    | tasks.TaskUpdateRequest
+    | tasks.TaskDeleteRequest
+    | tasks.TaskEnableRequest
+    | tasks.HomeSetRequest
+    | tasks.NavigationGoalRequest
+    | tasks.NavigationReturnHomeRequest
+    | tasks.WaypointCreateRequest
+    | tasks.OperationQueryRequest
+    | mapping.MapCreateRequest
+    | mapping.MapActivateRequest
+    | mapping.MapDeleteRequest
+    | mapping.MapCalibrateRequest
+    | mapping.MapHomeRequest
+    | mapping.MapExportRequest
+    | mapping.MapImportRequest
+    | mapping.MapClearRequest
+)
+WorkspaceReadRequest = (
+    workspace.TaskGetRequest
+    | workspace.WaypointListRequest
+    | workspace.MapManifestRequest
+    | workspace.MapTileRequest
+)
+TypedSettingsEnvelope = SettingsGetEnvelope | settings.SettingsApplyRequest | SettingsResultEnvelope
 Envelope = Annotated[
-    SimpleEnvelope
-    | TaskExecutionEnvelope
-    | ModuleStatusEnvelope
+    ModuleStatusEnvelope
     | ModuleRestartEnvelope
     | ModuleRestartStatusEnvelope
+    | SimpleEnvelope
+    | TaskExecutionEnvelope
     | LearningStartEnvelope
     | LearningStatusEnvelope
     | SettingsGetEnvelope
-    | SettingsApplyEnvelope
+    | settings.SettingsApplyRequest
     | SettingsResultEnvelope
     | ManualIntentEnvelope
     | RecoveryEnvelope
-    | OperationEnvelope
-    | WorkspaceEnvelope
+    | tasks.TaskCreateRequest
+    | tasks.TaskUpdateRequest
+    | tasks.TaskDeleteRequest
+    | tasks.TaskEnableRequest
+    | tasks.HomeSetRequest
+    | tasks.NavigationGoalRequest
+    | tasks.NavigationReturnHomeRequest
+    | tasks.WaypointCreateRequest
+    | tasks.OperationQueryRequest
+    | mapping.MapCreateRequest
+    | mapping.MapActivateRequest
+    | mapping.MapDeleteRequest
+    | mapping.MapCalibrateRequest
+    | mapping.MapHomeRequest
+    | mapping.MapExportRequest
+    | mapping.MapImportRequest
+    | mapping.MapClearRequest
+    | workspace.TaskGetRequest
+    | workspace.WaypointListRequest
+    | workspace.MapManifestRequest
+    | workspace.MapTileRequest
     | MapCatalogEnvelope
     | SnapshotEnvelope
     | ResponseEnvelope,
     Field(discriminator="type"),
 ]
 Frame = Annotated[
-    SimpleEnvelope
-    | TaskExecutionEnvelope
-    | ModuleStatusEnvelope
+    ModuleStatusEnvelope
     | ModuleRestartEnvelope
     | ModuleRestartStatusEnvelope
+    | SimpleEnvelope
+    | TaskExecutionEnvelope
     | LearningStartEnvelope
     | LearningStatusEnvelope
     | SettingsGetEnvelope
-    | SettingsApplyEnvelope
+    | settings.SettingsApplyRequest
     | SettingsResultEnvelope
     | ManualIntentEnvelope
     | RecoveryEnvelope
-    | OperationEnvelope
-    | WorkspaceEnvelope
+    | tasks.TaskCreateRequest
+    | tasks.TaskUpdateRequest
+    | tasks.TaskDeleteRequest
+    | tasks.TaskEnableRequest
+    | tasks.HomeSetRequest
+    | tasks.NavigationGoalRequest
+    | tasks.NavigationReturnHomeRequest
+    | tasks.WaypointCreateRequest
+    | tasks.OperationQueryRequest
+    | mapping.MapCreateRequest
+    | mapping.MapActivateRequest
+    | mapping.MapDeleteRequest
+    | mapping.MapCalibrateRequest
+    | mapping.MapHomeRequest
+    | mapping.MapExportRequest
+    | mapping.MapImportRequest
+    | mapping.MapClearRequest
+    | workspace.TaskGetRequest
+    | workspace.WaypointListRequest
+    | workspace.MapManifestRequest
+    | workspace.MapTileRequest
     | MapCatalogEnvelope
     | SnapshotEnvelope
     | ResponseEnvelope
@@ -976,8 +479,8 @@ Frame = Annotated[
     | VideoCloseEnvelope,
     Field(discriminator="type"),
 ]
-_adapter = TypeAdapter(Envelope)
-_frame_adapter = TypeAdapter(Frame)
+_adapter: TypeAdapter[Envelope] = TypeAdapter(Envelope)
+_frame_adapter: TypeAdapter[Frame] = TypeAdapter(Frame)
 MAX_MESSAGE_BYTES = 65536
 
 
@@ -1007,10 +510,31 @@ def validate_frame(raw: bytes, expected_robot_id: str) -> Envelope | VideoEnvelo
     return frame
 
 
-def serialize_envelope(envelope: Envelope | VideoEnvelope) -> bytes:
+def serialize_envelope(
+    envelope: Envelope
+    | VideoEnvelope
+    | OperationEnvelope
+    | WorkspaceEnvelope
+    | SettingsApplyEnvelope
+    | responses.TypedResponseEnvelope,
+) -> bytes:
     """Serialize a validated envelope with the same size bound as input."""
     try:
-        validated = _frame_adapter.validate_python(envelope)
+        # //Compatible: old public constructors forward through the concrete codec only.
+        value = (
+            envelope.model_dump(mode="python")
+            if isinstance(
+                envelope,
+                (
+                    OperationEnvelope,
+                    WorkspaceEnvelope,
+                    SettingsApplyEnvelope,
+                    responses.TypedResponseEnvelope,
+                ),
+            )
+            else envelope
+        )
+        validated = _frame_adapter.validate_python(value)
     except ValidationError as exc:
         raise ValueError("invalid envelope") from exc
     excluded: dict[str, set[str]] = {}
@@ -1022,3 +546,361 @@ def serialize_envelope(envelope: Envelope | VideoEnvelope) -> bytes:
     if len(raw) > MAX_MESSAGE_BYTES:
         raise ValueError("message too large")
     return raw
+
+
+_ABSENT_RESPONSE_DATA: tuple[ConditionalOmission, ...] = (
+    ConditionalOmission("data", "none", root="success"),
+    ConditionalOmission("data", "none", root="failure"),
+)
+
+_CONTROLLER_CONTEXT: tuple[ConditionalOmission, ...] = (
+    ConditionalOmission("controller_generation", "none"),
+)
+
+_MANUAL_CONTEXT: tuple[ConditionalOmission, ...] = _CONTROLLER_CONTEXT + (
+    ConditionalOmission("payload.authority_id", "none"),
+    ConditionalOmission("payload.gesture", "none"),
+)
+
+_TASK_EDIT_OMISSIONS: tuple[ConditionalOmission, ...] = (
+    ConditionalOmission("payload.body.name", "unset"),
+    ConditionalOmission("payload.body.grid_id", "unset"),
+)
+
+_MANIFEST_DEFAULT_OMISSIONS: tuple[ConditionalOmission, ...] = (
+    ConditionalOmission("data.display_only", "default", root="success"),
+    ConditionalOmission("data.waypoint_writes", "default", root="success"),
+    ConditionalOmission("data.navigation_ready", "default", root="success"),
+)
+
+_SNAPSHOT_OMISSIONS: tuple[ConditionalOmission, ...] = (
+    ConditionalOmission("payload.scan_layer", "none"),
+    ConditionalOmission("payload.module_recovery", "none"),
+    ConditionalOmission("payload.performance", "none"),
+    ConditionalOmission("payload.mapping_protocol_version", "none"),
+    ConditionalOmission("payload.vehicle_ui", "none"),
+    ConditionalOmission("payload.manual_controller_generation", "none"),
+    ConditionalOmission("payload.manual_agent_epoch", "none"),
+    ConditionalOmission("payload.map_grid_id", "none"),
+    ConditionalOmission("payload.map_generation", "none"),
+    ConditionalOmission("payload.route_progress", "none"),
+    ConditionalOmission("payload.navigation_block_reason", "none"),
+    ConditionalOmission("payload.robot_pose", "none"),
+    ConditionalOmission("payload.scan_points", "empty"),
+    ConditionalOmission("payload.navigation_ready", "unset"),
+    ConditionalOmission("payload.tasks.*.name", "none"),
+    ConditionalOmission("payload.vehicle_ui.observation", "unset"),
+    ConditionalOmission("payload.vehicle_ui.module_faults", "unset"),
+    ConditionalOmission("payload.vehicle_ui.task.name", "unset"),
+    ConditionalOmission("payload.vehicle_ui.task.definition_task_id", "unset"),
+    ConditionalOmission("payload.vehicle_ui.module_faults.*.lost", "unset"),
+    ConditionalOmission("payload.vehicle_ui.module_faults.*.pid", "unset"),
+    ConditionalOmission("payload.vehicle_ui.module_faults.*.returncode", "unset"),
+    ConditionalOmission("payload.vehicle_ui.module_faults.*.component", "unset"),
+    ConditionalOmission("payload.vehicle_ui.module_faults.*.resource_module", "unset"),
+    ConditionalOmission("payload.vehicle_ui.module_faults.*.process_start", "unset"),
+)
+
+
+def _frame_request(
+    name: str,
+    model: type[BaseModel],
+    success: type[BaseModel],
+    *,
+    direction: Literal[
+        "controller_to_agent", "agent_to_controller", "bidirectional"
+    ] = "controller_to_agent",
+    output_omissions: tuple[ConditionalOmission, ...] = (),
+    response_omissions: tuple[ConditionalOmission, ...] = _ABSENT_RESPONSE_DATA,
+) -> ContractSpec:
+    """Associate one concrete request with its response payload and serializer rules."""
+    return ContractSpec(
+        name,
+        "frame",
+        direction,
+        model,
+        model,
+        success_model=success,
+        failure_model=responses.Failure,
+        conditional_omissions=output_omissions + response_omissions,
+    )
+
+
+def _http_endpoint(
+    name: str,
+    method: Literal["GET", "POST", "DELETE"],
+    path: str,
+    status_code: int,
+    input_model: type[BaseModel] | None,
+    output_model: type[BaseModel] | None,
+) -> ContractSpec:
+    """Describe one existing HTTP body pair; None preserves bodyless endpoints."""
+    return ContractSpec(
+        name,
+        "http",
+        "client_to_cloud",
+        input_model,
+        output_model,
+        failure_model=http.HttpErrorData,
+        http_method=method,
+        http_path=path,
+        status_code=status_code,
+    )
+
+
+_CONTRACT_SPECS: tuple[ContractSpec, ...] = (
+    _frame_request(
+        "control.acquire",
+        manual.ControlAcquireRequest,
+        responses.ControlAcquireSuccess,
+        output_omissions=_MANUAL_CONTEXT,
+    ),
+    _frame_request(
+        "control.release",
+        manual.ControlReleaseRequest,
+        responses.ControlReleaseSuccess,
+        output_omissions=_MANUAL_CONTEXT,
+    ),
+    _frame_request(
+        "drive.stop",
+        manual.DriveStopRequest,
+        responses.DriveStopSuccess,
+        output_omissions=_MANUAL_CONTEXT,
+    ),
+    _frame_request(
+        "safety.estop",
+        manual.SafetyEstopRequest,
+        responses.SafetyEstopSuccess,
+        output_omissions=_MANUAL_CONTEXT,
+    ),
+    _frame_request("safety.estop.reset", manual.EstopResetRequest, responses.EstopResetSuccess),
+    _frame_request(
+        "safety.fault.recover", manual.FaultRecoverRequest, responses.FaultRecoverSuccess
+    ),
+    _frame_request(
+        "task.create",
+        tasks.TaskCreateRequest,
+        responses.TaskCreateSuccess,
+        output_omissions=_TASK_EDIT_OMISSIONS,
+    ),
+    _frame_request(
+        "task.update",
+        tasks.TaskUpdateRequest,
+        responses.TaskUpdateSuccess,
+        output_omissions=_TASK_EDIT_OMISSIONS,
+    ),
+    _frame_request("task.delete", tasks.TaskDeleteRequest, responses.TaskDeleteSuccess),
+    _frame_request("task.enable", tasks.TaskEnableRequest, responses.TaskEnableSuccess),
+    _frame_request("home.set", tasks.HomeSetRequest, responses.HomeSetSuccess),
+    _frame_request("navigation.goal", tasks.NavigationGoalRequest, responses.NavigationGoalSuccess),
+    _frame_request(
+        "navigation.return_home",
+        tasks.NavigationReturnHomeRequest,
+        responses.NavigationReturnHomeSuccess,
+    ),
+    _frame_request("waypoint.create", tasks.WaypointCreateRequest, responses.WaypointCreateSuccess),
+    _frame_request("operation.query", tasks.OperationQueryRequest, responses.OperationQuerySuccess),
+    _frame_request("map.create", mapping.MapCreateRequest, responses.MapCreateSuccess),
+    _frame_request("map.activate", mapping.MapActivateRequest, responses.MapActivateSuccess),
+    _frame_request("map.delete", mapping.MapDeleteRequest, responses.MapDeleteSuccess),
+    _frame_request("map.calibrate", mapping.MapCalibrateRequest, responses.MapCalibrateSuccess),
+    _frame_request("map.home", mapping.MapHomeRequest, responses.MapHomeSuccess),
+    _frame_request("map.export", mapping.MapExportRequest, responses.MapExportSuccess),
+    _frame_request("map.import", mapping.MapImportRequest, responses.MapImportSuccess),
+    _frame_request("map.clear", mapping.MapClearRequest, responses.MapClearSuccess),
+    _frame_request("task.get", workspace.TaskGetRequest, responses.TaskGetSuccess),
+    _frame_request(
+        "waypoint.list",
+        workspace.WaypointListRequest,
+        responses.WaypointListSuccess,
+        output_omissions=(ConditionalOmission("payload.cursor", "none"),),
+    ),
+    _frame_request(
+        "map.manifest",
+        workspace.MapManifestRequest,
+        responses.MapManifestSuccess,
+        response_omissions=_ABSENT_RESPONSE_DATA + _MANIFEST_DEFAULT_OMISSIONS,
+    ),
+    _frame_request("map.tile", workspace.MapTileRequest, responses.MapTileSuccess),
+    _frame_request(
+        "video.offer",
+        video.VideoOfferRequest,
+        responses.VideoOfferSuccess,
+        output_omissions=(ConditionalOmission("payload.service_run_id", "none"),),
+    ),
+    # Current wire direction; this metadata is not a sendVideo construction permission.
+    _frame_request(
+        "video.answer",
+        video.VideoAnswerRequest,
+        responses.VideoAnswerSuccess,
+        output_omissions=(ConditionalOmission("payload.service_run_id", "none"),),
+        direction="agent_to_controller",
+    ),
+    ContractSpec(
+        "drive.intent",
+        "frame",
+        "controller_to_agent",
+        ManualIntentEnvelope,
+        ManualIntentEnvelope,
+        conditional_omissions=_CONTROLLER_CONTEXT,
+    ),
+    _frame_request(
+        "settings.get",
+        SettingsGetEnvelope,
+        responses.SettingsGetSuccess,
+        output_omissions=_CONTROLLER_CONTEXT,
+    ),
+    _frame_request(
+        "settings.apply",
+        settings.SettingsApplyRequest,
+        responses.SettingsApplySuccess,
+        output_omissions=_CONTROLLER_CONTEXT,
+    ),
+    # //Compatible: settings.result preserves null data for both success and failure.
+    _frame_request(
+        "settings.result",
+        SettingsResultEnvelope,
+        responses.SettingsResultSuccess,
+        output_omissions=_CONTROLLER_CONTEXT,
+        response_omissions=(),
+    ),
+    _frame_request(
+        "learning.start",
+        LearningStartEnvelope,
+        responses.LearningStartSuccess,
+        output_omissions=_CONTROLLER_CONTEXT,
+    ),
+    _frame_request(
+        "learning.status",
+        LearningStatusEnvelope,
+        responses.LearningStatusSuccess,
+        output_omissions=_CONTROLLER_CONTEXT,
+    ),
+    _frame_request(
+        "module.status",
+        ModuleStatusEnvelope,
+        responses.ModuleStatusSuccess,
+        output_omissions=_CONTROLLER_CONTEXT,
+    ),
+    _frame_request(
+        "module.restart",
+        ModuleRestartEnvelope,
+        responses.ModuleRestartSuccess,
+        output_omissions=_CONTROLLER_CONTEXT,
+    ),
+    _frame_request(
+        "module.restart.status",
+        ModuleRestartStatusEnvelope,
+        responses.ModuleRestartStatusSuccess,
+        output_omissions=_CONTROLLER_CONTEXT,
+    ),
+    _frame_request("task.execution.command", TaskExecutionEnvelope, responses.TaskExecutionSuccess),
+    _frame_request("map.catalog", MapCatalogEnvelope, responses.MapCatalogSuccess),
+    ContractSpec(
+        "snapshot",
+        "frame",
+        "agent_to_controller",
+        SnapshotEnvelope,
+        SnapshotEnvelope,
+        aliases=(FieldAlias("payload.vehicle_ui.schema_version", "schema"),),
+        conditional_omissions=_SNAPSHOT_OMISSIONS,
+    ),
+    ContractSpec(
+        "response",
+        "frame",
+        "agent_to_controller",
+        responses.TypedResponseEnvelope,
+        responses.TypedResponseEnvelope,
+        conditional_omissions=(
+            ConditionalOmission("controller_generation", "none"),
+            ConditionalOmission("payload.data", "none", unless_request_type=("settings.result",)),
+        ),
+    ),
+    _frame_request(
+        "video.candidate",
+        VideoCandidateEnvelope,
+        responses.VideoCandidateSuccess,
+        direction="bidirectional",
+    ),
+    _frame_request(
+        "video.close",
+        VideoCloseEnvelope,
+        responses.VideoCloseSuccess,
+        direction="bidirectional",
+        output_omissions=(ConditionalOmission("payload.authority_id", "none"),),
+    ),
+    ContractSpec(
+        "heartbeat.request", "heartbeat", "agent_to_cloud", HeartbeatRequest, HeartbeatRequest
+    ),
+    ContractSpec(
+        "heartbeat.reply",
+        "heartbeat",
+        "cloud_to_agent",
+        transport.HeartbeatReply,
+        transport.HeartbeatReply,
+    ),
+    ContractSpec(
+        "control.connection",
+        "connection",
+        "cloud_to_controller",
+        transport.ControlConnection,
+        transport.ControlConnection,
+    ),
+    ContractSpec(
+        "logs.query",
+        "logs",
+        "client_to_cloud",
+        logs.LogQueryRequest,
+        logs.LogPageSuccess,
+        failure_model=logs.LogFailure,
+    ),
+    ContractSpec(
+        "logs.download",
+        "logs",
+        "client_to_cloud",
+        logs.LogDownloadRequest,
+        logs.LogDownloadSuccess,
+        failure_model=logs.LogFailure,
+    ),
+    ContractSpec(
+        "logs.follow",
+        "logs",
+        "client_to_cloud",
+        logs.LogFollowRequest,
+        logs.LogPageSuccess,
+        failure_model=logs.LogFailure,
+    ),
+    ContractSpec(
+        "logs.agent.request", "logs", "cloud_to_agent", logs.AgentLogRequest, logs.AgentLogRequest
+    ),
+    ContractSpec(
+        "logs.agent.close", "logs", "cloud_to_agent", logs.AgentLogClose, logs.AgentLogClose
+    ),
+    ContractSpec(
+        "logs.agent.success", "logs", "agent_to_cloud", logs.AgentLogSuccess, logs.AgentLogSuccess
+    ),
+    ContractSpec(
+        "logs.agent.failure", "logs", "agent_to_cloud", logs.AgentLogFailure, logs.AgentLogFailure
+    ),
+    _http_endpoint(
+        "http.session.create", "POST", "/api/session", 200, http.LoginBody, http.SessionData
+    ),
+    _http_endpoint("http.session.delete", "DELETE", "/api/session", 204, None, None),
+    _http_endpoint(
+        "http.pairing_codes.create", "POST", "/api/pairing-codes", 201, None, http.PairingCodeData
+    ),
+    _http_endpoint(
+        "http.devices.pair", "POST", "/api/devices/pair", 200, http.PairBody, http.PairedDeviceData
+    ),
+    _http_endpoint("http.robots.list", "GET", "/api/robots", 200, None, http.RobotsData),
+    _http_endpoint("http.robots.delete", "DELETE", "/api/robots/{robot_id}", 204, None, None),
+)
+
+
+def contract_specs() -> tuple[ContractSpec, ...]:
+    """Return the immutable exporter specification in protocol order.
+
+    Models own field definitions; explicit metadata records serializer exceptions.
+    Legacy Frame/producer integration still belongs to task 2.
+    """
+    return _CONTRACT_SPECS

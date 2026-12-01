@@ -1,16 +1,26 @@
 """Agent link and client consumption shapes; no local IPC execution or ROS imports."""
 
+# //Compatible: public forwarding imports retain their original names.
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Protocol, overload
 
+from senior_contracts.json_types import JsonValue
+from senior_contracts.learning import (
+    LearningStartEnvelope,
+    LearningStartReceipt,
+    LearningStatus,
+    LearningStatusEnvelope,
+)
+from senior_contracts.responses import TypedResponseEnvelope as ResponseEnvelope
+from senior_contracts.settings import DrivingValues
 from senior_contracts.wire import (
     Envelope,
     ManualIntentEnvelope,
-    ResponseEnvelope,
     SimpleEnvelope,
     VideoEnvelope,
 )
 
+from vehicle_core.control_messages import ManualReply
 from vehicle_manager.agent.snapshots import RobotSnapshot
 
 
@@ -50,14 +60,20 @@ class MotionPort(Protocol):
         *,
         received_steady: float | None = None,
         deadline_steady: float | None = None,
-        **fields: Any,
-    ) -> dict[str, Any]: ...
+        driving: DrivingValues | None = None,
+        driving_version: int | None = None,
+    ) -> ManualReply: ...
 
     async def learning_available(self) -> bool: ...
 
+    @overload
     async def learning(
-        self, envelope: Envelope, *, received_steady: float, deadline_steady: float
-    ) -> dict[str, Any]: ...
+        self, envelope: LearningStartEnvelope, *, received_steady: float, deadline_steady: float
+    ) -> LearningStartReceipt: ...
+    @overload
+    async def learning(
+        self, envelope: LearningStatusEnvelope, *, received_steady: float, deadline_steady: float
+    ) -> LearningStatus: ...
 
     async def send_intent(
         self,
@@ -77,6 +93,6 @@ class MotionPort(Protocol):
 
     async def exit(self) -> None: ...
 
-    async def call(self, name: str) -> Any: ...
+    async def call(self, name: str) -> JsonValue: ...
 
     async def close(self) -> None: ...

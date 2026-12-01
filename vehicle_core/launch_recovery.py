@@ -6,6 +6,7 @@ Shutdown, never an outer leaf-prefix loop or an additional launch respawn.
 """
 
 import asyncio
+import importlib
 import json
 import logging
 import os
@@ -17,7 +18,8 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, TypedDict
 
 from senior_contracts.wire import RecoveryModuleId
 
@@ -280,10 +282,57 @@ def run_node(
                 signal.signal(number, handler)
 
 
+class LifecyclePacket(TypedDict):
+    launch: str
+    arguments: dict[str, str]
+    parent_pid: int
+
+
+@dataclass(frozen=True)
+class LifecycleLaunch:
+    launch: str
+    arguments: dict[str, str]
+    parent_pid: int
+
+    def json_value(self) -> LifecyclePacket:
+        return LifecyclePacket(
+            launch=self.launch, arguments=self.arguments, parent_pid=self.parent_pid
+        )
+
+    @classmethod
+    def from_json(cls, payload: str) -> "LifecycleLaunch":
+        value: object = json.loads(payload)
+        if not isinstance(value, dict):
+            raise ValueError("invalid lifecycle launch packet")
+        launch, arguments, parent = (
+            value.get("launch"),
+            value.get("arguments"),
+            value.get("parent_pid"),
+        )
+        if (
+            not isinstance(launch, str)
+            or not isinstance(arguments, dict)
+            or type(parent) is not int
+        ):
+            raise ValueError("invalid lifecycle launch packet")
+        decoded: dict[str, str] = {}
+        for key, item in arguments.items():
+            if not isinstance(key, str) or not isinstance(item, str):
+                raise ValueError("invalid lifecycle launch argument")
+            decoded[key] = item
+        return cls(launch=launch, arguments=decoded, parent_pid=parent)
+
+
 def lifecycle_group_command(filename: str, arguments: dict[str, str]) -> list[str]:
     """Private Nav2/localization launch boundary; never a user CLI entry point."""
-    packet = {"launch": filename, "arguments": arguments, "parent_pid": os.getpid()}
-    return [sys.executable, "-m", _MODULE, "--lifecycle-group", json.dumps(packet)]
+    packet = LifecycleLaunch(launch=filename, arguments=arguments, parent_pid=os.getpid())
+    return [
+        sys.executable,
+        "-m",
+        _MODULE,
+        "--lifecycle-group",
+        json.dumps(packet.json_value()),
+    ]
 
 
 def lifecycle_owner_prefix() -> str:
@@ -377,8 +426,12 @@ class _LifecycleGroup:
         _LOG.error("lifecycle owner group %s still exists; replacement refused", pid)
 
 
-async def _run_lifecycle_group(packet: dict[str, Any]) -> int:
-    from launch import LaunchDescription, LaunchService
+async def _run_lifecycle_group(packet: LifecycleLaunch) -> int:
+    # //Compatible: load the optional SDK at runtime; checkout launch resource
+    # directories can otherwise look like a namespace package without ROS.
+    launch = importlib.import_module("launch")
+    LaunchDescription = launch.LaunchDescription
+    LaunchService = launch.LaunchService
     from launch.actions import IncludeLaunchDescription, OpaqueFunction, RegisterEventHandler
     from launch.event_handlers import OnProcessExit, OnProcessStart
     from launch.events import Shutdown
@@ -394,7 +447,7 @@ async def _run_lifecycle_group(packet: dict[str, Any]) -> int:
 
     previous = {number: signal.signal(number, stop) for number in (signal.SIGINT, signal.SIGTERM)}
     try:
-        child_lifetime(packet["parent_pid"])
+        child_lifetime(packet.parent_pid)
         while not stopped.is_set():
             service = LaunchService(noninteractive=True)
             owner = _LifecycleGroup(stop)
@@ -406,8 +459,8 @@ async def _run_lifecycle_group(packet: dict[str, Any]) -> int:
                         RegisterEventHandler(OnProcessExit(on_exit=owner.exited)),
                         OpaqueFunction(function=owner.setup),
                         IncludeLaunchDescription(
-                            PythonLaunchDescriptionSource(packet["launch"]),
-                            launch_arguments=packet["arguments"].items(),
+                            PythonLaunchDescriptionSource(packet.launch),
+                            launch_arguments=packet.arguments.items(),
                         ),
                     ]
                 )
@@ -437,7 +490,7 @@ async def _run_lifecycle_group(packet: dict[str, Any]) -> int:
 def _main() -> int:
     logging.basicConfig(level=logging.INFO, format="[launch_recovery] %(message)s")
     if len(sys.argv) == 3 and sys.argv[1] == "--lifecycle-group":
-        return asyncio.run(_run_lifecycle_group(json.loads(sys.argv[2])))
+        return asyncio.run(_run_lifecycle_group(LifecycleLaunch.from_json(sys.argv[2])))
     if len(sys.argv) > 4 and sys.argv[1] == "--owner" and sys.argv[3] == "--":
         _exec_owner(sys.argv[4:], int(sys.argv[2]))
         return 1  # exec never returns on success.

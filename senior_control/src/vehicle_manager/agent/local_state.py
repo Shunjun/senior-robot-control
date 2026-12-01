@@ -1,13 +1,15 @@
 """Concrete local IPC state and task projection; no navigation executor imports."""
 
 from dataclasses import dataclass
-from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 from senior_contracts.navigation import RouteProgress
-from senior_contracts.wire import RobotPosePayload, ScanLayerPayload, ScanPointPayload, ShortText
+from senior_contracts.wire import RobotPosePayload, ScanLayerPayload, ScanPointPayload
 
+from vehicle_core.control_messages import ManualAuthority
 from vehicle_core.runtime_state import MotionRuntimeState, RuntimeObservation
+
+# //Compatible: the vehicle-local reply has a single canonical owner.
+from vehicle_core.state_messages import StateReply as StateReply
 from vehicle_core.values import MapRef
 from vehicle_manager.tasks.models import ExecutionContext
 
@@ -34,7 +36,7 @@ class RuntimeState:
     motion_runtime: MotionRuntimeState | None = None
     motion_runtime_version: int = 0
     manual_protocol_version: int = 0
-    manual_authority: dict[str, Any] | None = None
+    manual_authority: ManualAuthority | None = None
     task_lifecycle_version: int = 0
     task_evidence_ready: bool = False
     valid_until: float | None = None
@@ -58,55 +60,3 @@ class RuntimeState:
             admission_ready=admission,
             motion_halt_reason=None,
         )
-
-
-class StateReply(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
-    v: Literal[1]
-    ok: Literal[True]
-    sampled_at: float
-    localized: bool
-    safety_clear: bool
-    manual_driving: bool
-    map_id: str | None
-    reference_revision: int | None
-    execution_status: str
-    # //Compatible: older state replies have no qualified reference or navigation fields.
-    map_generation: str | None = None
-    # //Compatible: older state replies use map_generation as their raster ID.
-    map_grid_id: ShortText | None = None
-    localization_generation: str | None = None
-    # //Compatible: older IPC omits observation metadata.
-    runtime_observation: RuntimeObservation | None = None
-    motion_runtime: MotionRuntimeState | None = None
-    motion_runtime_version: int = 0
-    manual_protocol_version: int = 0
-    manual_authority: dict[str, Any] | None = None
-    task_lifecycle_version: int = 0
-    task_evidence_ready: bool = False
-    navigation_ready: bool = False
-    route_progress: RouteProgress | None = None
-    # //Compatible: older adapters omit live geometry.
-    robot_pose: RobotPosePayload | None = None
-    navigation_block_reason: str | None = Field(default=None, max_length=256)
-    scan_points: list[ScanPointPayload] = Field(default_factory=list, max_length=96)
-    # //Compatible: old adapters have no qualified display observation or internal reason.
-    scan_layer: ScanLayerPayload | None = None
-    current_coverage_reason: ShortText | None = None
-
-    @model_validator(mode="after")
-    def scan_count(self) -> "StateReply":
-        if self.scan_layer is not None and self.scan_layer.preview_count != len(self.scan_points):
-            raise ValueError("scan preview count mismatch")
-        return self
-
-    @model_serializer(mode="wrap")
-    def serialize(self, handler: Any) -> dict[str, Any]:
-        result: dict[str, Any] = handler(self)
-        # //Compatible: preserve the omitted-field wire shape of legacy replies.
-        for optional in ("scan_layer", "current_coverage_reason"):
-            if getattr(self, optional) is None:
-                result.pop(optional, None)
-        if self.map_grid_id is None:
-            result.pop("map_grid_id", None)
-        return result

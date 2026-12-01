@@ -3,7 +3,7 @@
 import asyncio
 import os
 import time
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Literal, Protocol, overload, runtime_checkable
 
 from senior_contracts.wire import (
     MapCalibrationBody,
@@ -40,7 +40,7 @@ class MappingSession(Protocol):
     async def activate(self) -> None: ...
     async def flush(self) -> None: ...
     async def close(self) -> None: ...
-    async def ingest(self, observation: Any) -> None: ...
+    async def ingest(self, observation: object) -> None: ...
     async def edit_home(self, pose: Pose2D, expected_revision: int) -> None: ...
     def grid(self) -> WorkspaceGrid | None: ...
 
@@ -89,7 +89,7 @@ class MappingRuntime:
     def map_generation(self) -> str | None:
         return getattr(self._session, "map_generation", None) if self.phase == "mapping" else None
 
-    async def ingest(self, observation: Any) -> bool:
+    async def ingest(self, observation: object) -> bool:
         # Do not queue loading-window data behind the switch barrier.
         if self.phase != "mapping" or self._closing:
             return False
@@ -112,6 +112,23 @@ class MappingRuntime:
                 if sample is not None:
                     await self._recovery.request("health", sampled_at=sample[0], sequence=sample[1])
             return True
+
+    @overload
+    async def execute(
+        self, kind: Literal["map.create"], operation_id: str, body: MapCreateBody
+    ) -> None: ...
+    @overload
+    async def execute(
+        self, kind: Literal["map.activate", "map.delete"], operation_id: str, body: MapTargetBody
+    ) -> None: ...
+    @overload
+    async def execute(
+        self, kind: Literal["map.home"], operation_id: str, body: MapHomeBody
+    ) -> None: ...
+    @overload
+    async def execute(
+        self, kind: Literal["map.calibrate"], operation_id: str, body: MapCalibrationBody
+    ) -> None: ...
 
     async def execute(
         self, kind: MapCommand, operation_id: str, body: MapCreateBody | MapTargetBody
@@ -138,10 +155,17 @@ class MappingRuntime:
             selected = await self.catalog.selection()
             if selected.generation != body.expected_generation:
                 raise DomainError(ErrorCode.CONFLICT, "map selection changed")
-            target_body = cast(MapTargetBody, body)
+            target_body: MapTargetBody | None = None
+            if kind == "map.create":
+                if not isinstance(body, MapCreateBody):
+                    raise DomainError(ErrorCode.VALIDATION, "map command body mismatch")
+            elif isinstance(body, MapTargetBody):
+                target_body = body
+            else:
+                raise DomainError(ErrorCode.VALIDATION, "map command body mismatch")
             target = (
                 None
-                if kind == "map.create"
+                if target_body is None
                 else next(
                     (
                         row
@@ -164,7 +188,9 @@ class MappingRuntime:
                     raise DomainError(
                         ErrorCode.CONFLICT, "Home editing needs the active localized map"
                     )
-                edit = cast(MapHomeBody, body)
+                if not isinstance(body, MapHomeBody):
+                    raise DomainError(ErrorCode.VALIDATION, "map command body mismatch")
+                edit = body
                 async with self._updates:
                     await self._session.edit_home(
                         Pose2D(edit.x, edit.y, edit.yaw), edit.expected_home_revision
@@ -214,9 +240,8 @@ class MappingRuntime:
                             raise DomainError(ErrorCode.UNAVAILABLE, "mapping recovery is stopped")
                         self._restore_permitted = True
                     if kind == "map.create":
-                        target = await self.catalog.create(
-                            operation_id, cast(MapCreateBody, body).name
-                        )
+                        assert isinstance(body, MapCreateBody)
+                        target = await self.catalog.create(operation_id, body.name)
                     assert target is not None
                     if kind != "map.create":
                         # Retiring the selected map may publish a newer complete checkpoint.
@@ -226,7 +251,9 @@ class MappingRuntime:
                             if row.map_ref == target.map_ref
                         )
                     if kind == "map.calibrate":
-                        hint = cast(MapCalibrationBody, body)
+                        if not isinstance(body, MapCalibrationBody):
+                            raise DomainError(ErrorCode.VALIDATION, "map command body mismatch")
+                        hint = body
                         session = await self.backend.open(
                             target, restore=True, seed=Pose2D(hint.x, hint.y, hint.yaw)
                         )

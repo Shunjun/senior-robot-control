@@ -1,7 +1,9 @@
 import asyncio
-from dataclasses import replace
+from contextlib import asynccontextmanager
 
 import pytest
+from pydantic import ValidationError
+from senior_contracts.settings import DrivingRestorePayload
 from vehicle_manager.settings.models import (
     DrivingSettings,
     LoggingSettings,
@@ -43,6 +45,36 @@ def request(id="r", version=0, group="driving", **changes):
     return SettingsRequest(request_id=id, expected_version=version, group=group, values=values)
 
 
+async def durable_settings_image(db):
+    async with db.connection.execute(
+        "SELECT id, schema_version, payload FROM vehicle_settings ORDER BY id"
+    ) as cursor:
+        settings = await cursor.fetchall()
+    async with db.connection.execute(
+        "SELECT request_id, fingerprint, receipt FROM vehicle_settings_request ORDER BY request_id"
+    ) as cursor:
+        receipts = await cursor.fetchall()
+    return settings, receipts
+
+
+@asynccontextmanager
+async def rejected_at_ingress(service, db, request_id):
+    """Schema rejection cannot reach the settings owner or create a durable receipt."""
+    before = await service.get()
+    durable_before = await durable_settings_image(db)
+    changes_before = db.connection.total_changes
+    with pytest.raises(ValidationError):
+        yield
+    after = await service.get()
+    assert after == before
+    assert after.driving_version == before.driving_version
+    assert after.logging_version == before.logging_version
+    assert after.debug_deadline_utc == before.debug_deadline_utc
+    assert await service.result(request_id) is None
+    assert await durable_settings_image(db) == durable_before
+    assert db.connection.total_changes == changes_before
+
+
 async def test_persistence_concurrency_idempotency_and_failure(tmp_path):
     path = tmp_path / "settings.db"
     async with Database(path) as db:
@@ -79,7 +111,19 @@ async def test_reject_all_invalid_driving_fields(tmp_path, field, value):
         service = SettingsService(SettingsStore(db), profile(), RuntimeGate())
         await service.runtime.update(stationary=True, executing_motion_task=False)
         await service.prepare()
-        assert (await service.apply(request(**{field: value}))).reason == "invalid_values"
+        if value == 99 and field != "low_linear_mps":
+            # These values satisfy the schema but exceed this vehicle's profile.
+            before = await service.get()
+            durable_before, _ = await durable_settings_image(db)
+            result = await service.apply(request(**{field: value}))
+            assert result.reason == "invalid_values"
+            assert await service.result("r") == result
+            assert await service.get() == before
+            assert (await durable_settings_image(db))[0] == durable_before
+        else:
+            # Includes 99-low_linear_mps: canonical values enforce low <= high.
+            async with rejected_at_ingress(service, db, "r"):
+                request(**{field: value})
         assert (await service.get()).driving_version == 0
 
 
@@ -97,11 +141,18 @@ async def test_runtime_gate_and_logging(tmp_path):
         await gate.update(stationary=True, executing_motion_task=False)
         assert (await service.apply(request("paused"))).reason == "applied"
         assert (await service.get()).driving.reverse_limit(high=False) == 0.3
+        async with rejected_at_ingress(service, db, "order"):
+            request("order", 1, low_linear_mps=1.6)
         assert (
-            await service.apply(request("order", 1, low_linear_mps=1.6))
-        ).reason == "invalid_values"
-        assert (
-            await service.apply(replace(request("defaults", 1), restore_defaults=True))
+            await service.apply(
+                DrivingRestorePayload(
+                    request_id="defaults",
+                    expected_version=1,
+                    group="driving",
+                    values=profile().driving_defaults,
+                    restore_defaults=True,
+                )
+            )
         ).reason == "applied"
 
 
@@ -205,9 +256,8 @@ async def test_logging_validation(tmp_path, field, value):
     async with Database(tmp_path / "test.db") as db:
         service = SettingsService(SettingsStore(db), profile(), RuntimeGate())
         await service.prepare()
-        assert (
-            await service.apply(request(group="logging", **{field: value}))
-        ).reason == "invalid_values"
+        async with rejected_at_ingress(service, db, "r"):
+            request(group="logging", **{field: value})
         assert (await service.get()).logging_version == 0
 
 
@@ -279,7 +329,15 @@ async def test_idempotent_debug_does_not_extend_and_restore_defaults_is_gated(tm
         assert await service.apply(enabling) == first
         assert (await service.get()).debug_deadline_utc == 1300
         assert (
-            await service.apply(replace(request("restore"), restore_defaults=True))
+            await service.apply(
+                DrivingRestorePayload(
+                    request_id="restore",
+                    expected_version=0,
+                    group="driving",
+                    values=profile().driving_defaults,
+                    restore_defaults=True,
+                )
+            )
         ).reason == "stop_required"
 
 
@@ -506,7 +564,15 @@ async def test_degraded_preference_rejects_invalid_or_out_of_policy_values(tmp_p
         await service.prepare()
         values = policy.driving_defaults.model_dump()
         values["degraded_linear_mps"] = value
-        assert (
-            await service.apply(SettingsRequest("bad", 0, "driving", values))
-        ).reason == "invalid_values"
+        if value == 2:
+            before = await service.get()
+            durable_before, _ = await durable_settings_image(db)
+            result = await service.apply(SettingsRequest("bad", 0, "driving", values))
+            assert result.reason == "invalid_values"
+            assert await service.result("bad") == result
+            assert await service.get() == before
+            assert (await durable_settings_image(db))[0] == durable_before
+        else:
+            async with rejected_at_ingress(service, db, "bad"):
+                SettingsRequest("bad", 0, "driving", values)
         assert (await service.get()).driving.degraded_linear_mps == 0.3

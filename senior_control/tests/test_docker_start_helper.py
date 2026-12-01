@@ -218,8 +218,8 @@ async def test_identity_or_domain_mismatch_prevents_agent_readiness(
         def __init__(self, *args, **kwargs):
             pass
 
-        async def request(self, kind, **kwargs):
-            return reply
+        async def exchange(self, request):
+            return {"v": 1, **reply}
 
         async def close(self):
             pass

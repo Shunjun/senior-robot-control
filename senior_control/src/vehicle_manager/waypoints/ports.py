@@ -14,6 +14,7 @@ PoseT = TypeVar("PoseT", bound=PoseReading)
 MapT = TypeVar("MapT", bound=MapReference)
 _PoseCo = TypeVar("_PoseCo", bound=PoseReading, covariant=True)
 _PoseContra = TypeVar("_PoseContra", bound=PoseReading, contravariant=True)
+_WaypointCo = TypeVar("_WaypointCo", covariant=True)
 _MapContra = TypeVar("_MapContra", bound=MapReference, contravariant=True)
 
 
@@ -33,8 +34,24 @@ class BindingReading(Protocol):
     def anchor_pose(self) -> PoseReading: ...
 
 
+class WaypointFactory(Protocol[_PoseContra, _MapContra, _WaypointCo]):
+    def __call__(
+        self,
+        waypoint_id: str,
+        kind: str,
+        pose: _PoseContra,
+        map_ref: _MapContra,
+        anchor_id: str,
+        source_robot_id: str,
+        status: str,
+        latitude: float | None,
+        longitude: float | None,
+        /,
+    ) -> _WaypointCo: ...
+
+
 @dataclass(frozen=True)
-class WaypointStorePorts(Generic[WaypointT, StoredT, PoseT]):
+class WaypointStorePorts(Generic[WaypointT, StoredT, PoseT, MapT]):
     """Keep caller-owned value classes and domain preparation on the same database.
 
     The result types follow the injected constructors; no replacement values or
@@ -42,9 +59,9 @@ class WaypointStorePorts(Generic[WaypointT, StoredT, PoseT]):
     """
 
     prepare_schema: Callable[[], Awaitable[None]]
-    map_reference: Callable[[str, int], MapReference]
+    map_reference: Callable[[str, int], MapT]
     pose: Callable[[float, float, float], PoseT]
-    waypoint: Callable[..., WaypointT]
+    waypoint: WaypointFactory[PoseT, MapT, WaypointT]
     stored: Callable[[WaypointT, PoseT, bool | None, str | None], StoredT]
     error: Callable[[ErrorCode, str], Exception]
 
@@ -113,7 +130,7 @@ class NavigationStatePort(Protocol):
     async def read(self) -> NavigationStateReading: ...
 
 
-class HomeWriter(Protocol[_PoseContra]):
+class HomeWriter(Protocol[_PoseContra, _MapContra]):
     async def home_revision(self) -> int: ...
 
     async def save_home(
@@ -121,7 +138,7 @@ class HomeWriter(Protocol[_PoseContra]):
         *,
         waypoint_id: str | None,
         pose: _PoseContra,
-        map_ref: MapReference,
+        map_ref: _MapContra,
         anchor_id: str,
         anchor_pose: _PoseContra,
         source_robot_id: str,

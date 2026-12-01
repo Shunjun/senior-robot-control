@@ -1,25 +1,35 @@
 """Independent authenticated log relay. No control outbox or control epoch changes."""
 
 import asyncio
-import json
 import secrets
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
-from senior_contracts.logs import LOG_WIRE_BYTES, LogRequest
+from pydantic import TypeAdapter
+from senior_contracts.logs import (
+    LOG_WIRE_BYTES,
+    AgentLogClose,
+    AgentLogFailure,
+    AgentLogRequest,
+    AgentLogSuccess,
+    LogFailure,
+    LogRequest,
+    LogSuccess,
+)
 
-from cloud.ports import LogQueueFactory
+from cloud.ports import LogFrame, LogQueueFactory
+
+_AGENT_REPLY = TypeAdapter(AgentLogSuccess | AgentLogFailure)
 
 
 @dataclass(eq=False)
 class LogPeer:
-    queue: asyncio.Queue[dict[str, Any]]
+    queue: asyncio.Queue[LogFrame]
     closed: asyncio.Event = field(default_factory=asyncio.Event)
 
-    def offer(self, frame: dict[str, Any]) -> bool:
+    def offer(self, frame: LogFrame) -> bool:
         if self.closed.is_set():
             return False
         try:
@@ -57,13 +67,16 @@ class LogRelay:
                 raw = await socket.receive_text()
                 if len(raw.encode()) > LOG_WIRE_BYTES:
                     raise ValueError("log frame too large")
-                frame = await asyncio.to_thread(json.loads, raw)
-                if not isinstance(frame, dict) or set(frame) != {"client", "ok", "data"}:
-                    raise ValueError("invalid log reply")
-                target = self.viewers.get(frame["client"])
+                frame = await asyncio.to_thread(_AGENT_REPLY.validate_json, raw)
+                target = self.viewers.get(frame.client)
                 if target and target[0] == robot:
-                    if not target[1].offer({"ok": frame["ok"], "data": frame["data"]}):
-                        peer.offer({"client": frame["client"], "action": "close"})
+                    shown = (
+                        LogSuccess(ok=True, data=frame.data)
+                        if isinstance(frame, AgentLogSuccess)
+                        else LogFailure(ok=False, data=None)
+                    )
+                    if not target[1].offer(shown):
+                        peer.offer(AgentLogClose(client=frame.client, action="close"))
 
         try:
             await self._serve(socket, peer, read, valid)
@@ -95,7 +108,7 @@ class LogRelay:
                 raise ValueError("log request too large")
             request = LogRequest.model_validate_json(raw)
             if not await valid() or not agent.offer(
-                {"client": client, **request.model_dump(mode="json")}
+                AgentLogRequest(client=client, action=request.action, query=request.query)
             ):
                 raise PermissionError("log access unavailable")
             await socket.receive_text()
@@ -105,7 +118,7 @@ class LogRelay:
             await self._serve(socket, peer, read, valid)
         finally:
             self.viewers.pop(client, None)
-            agent.offer({"client": client, "action": "close"})
+            agent.offer(AgentLogClose(client=client, action="close"))
 
     @staticmethod
     async def _serve(
@@ -117,7 +130,7 @@ class LogRelay:
         async def write() -> None:
             while True:
                 frame = await peer.queue.get()
-                raw = await asyncio.to_thread(json.dumps, frame, ensure_ascii=False)
+                raw = await asyncio.to_thread(frame.model_dump_json)
                 if not await valid():
                     raise PermissionError("log authorization expired")
                 await asyncio.wait_for(socket.send_text(raw), 5)

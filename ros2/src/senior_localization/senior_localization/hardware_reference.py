@@ -4,34 +4,55 @@ The operator pins a map reference and expected publishers. An untagged /map,
 wheel odometry, or a TF alone never establishes map identity or localization.
 """
 
+from __future__ import annotations
+
 import json
 import math
 import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
+from senior_contracts.json_types import JsonValue
+from senior_contracts.snapshot import RobotPosePayload
+from senior_mapping.messages import sdk_float, sdk_text
+from senior_mapping.workspace import WorkspaceGrid
 from senior_sensor_ingress.native_receipt import with_dds_info
 
 from senior_localization.navigation_reference import load_navigation_reference
+from vehicle_core.ipc_models import IpcFailure
 from vehicle_core.sample_time import SampleTime
 from vehicle_core.sensor_policy import default_policy
 from vehicle_core.source_order import SourceOrder
-from vehicle_core.values import Pose2D
+from vehicle_core.state_messages import PoseReply, StateReply
+from vehicle_core.values import MapRef, Pose2D
+
+if TYPE_CHECKING:
+    from geometry_msgs.msg import PoseWithCovarianceStamped
+    from nav_msgs.msg import OccupancyGrid
+    from senior_motion_control.command_node import CommandNode
+    from senior_sensor_ingress.native_receipt import NativeReceiptInfo
+
+
+def _endpoint_gid(endpoint: object) -> bytes:
+    """Decode the SDK's native byte sequence only at the diagnostic adapter edge."""
+    attribute = "endpoint_gid"
+    return bytes(getattr(endpoint, attribute))
 
 
 class HardwareReference:
-    def __init__(self, node: Any, path: Path):
+    def __init__(self, node: CommandNode, path: Path) -> None:
         from geometry_msgs.msg import PoseWithCovarianceStamped
         from nav_msgs.msg import OccupancyGrid
 
         self._node = node
         self.config = load_navigation_reference(path)
-        self._grid = self.config.grid()
-        self._map_gid = None
-        self._pose_gid = None
-        self._pose = None
+        self._grid: WorkspaceGrid = self.config.grid()
+        self._map_gid: bytes | None = None
+        self._pose_gid: bytes | None = None
+        self._pose: Pose2D | None = None
         self._pose_at = float("-inf")
-        self._pose_time = None
+        self._pose_time: SampleTime | None = None
         self._pose_identity = None
         self._pose_stamp_ns = -1
         self._pose_sequence = 0
@@ -66,8 +87,16 @@ class HardwareReference:
         )
 
     def _diagnose(
-        self, event, reason, *, msg=None, info=None, sample=None, endpoints=None, **fields
-    ):
+        self,
+        event: str,
+        reason: str,
+        *,
+        msg: OccupancyGrid | PoseWithCovarianceStamped | None = None,
+        info: NativeReceiptInfo | None = None,
+        sample: SampleTime | None = None,
+        endpoints: Sequence[object] | None = None,
+        **fields: JsonValue,
+    ) -> None:
         """Bound each finite event/reason pair to one ROS log per second.
 
         Receipt fields are observations only; never remap time or renew a sample.
@@ -88,7 +117,8 @@ class HardwareReference:
                     self._diagnostic_pose_stamp = coordinate
             rows = getattr(self, "_diagnostic_rows", None)
             if rows is None:
-                rows = self._diagnostic_rows = {}
+                self._diagnostic_rows: dict[tuple[str, str], tuple[int | None, int]] = {}
+                rows = self._diagnostic_rows
             key = (event, reason)
             previous, suppressed = rows.get(key, (None, 0))
             if previous is not None and now - previous < 1_000_000_000:
@@ -108,9 +138,9 @@ class HardwareReference:
                     writer_count=len(endpoints),
                     writers=[
                         dict(
-                            name=e.node_name,
-                            namespace=e.node_namespace,
-                            gid=bytes(e.endpoint_gid).hex(),
+                            name=sdk_text(e, "node_name"),
+                            namespace=sdk_text(e, "node_namespace"),
+                            gid=_endpoint_gid(e).hex(),
                         )
                         for e in endpoints[:4]
                     ],
@@ -156,18 +186,18 @@ class HardwareReference:
             # native payload-fault handling. Do not log a failing logger again.
             return
 
-    def _invalidate_map(self):
+    def _invalidate_map(self) -> None:
         self._map_gid = None
         self._pose = None
         self._map_serial += 1
         self._diagnose("map_callback", "invalidated")
 
-    def _invalidate_pose(self):
+    def _invalidate_pose(self) -> None:
         self._pose = None
         self._pose_gid = None
         self._diagnose("pose_callback", "invalidated")
 
-    def _source(self, topic, name, info=None):
+    def _source(self, topic: str, name: str, info: NativeReceiptInfo | None = None) -> bytes | None:
         endpoints = self._node.get_publishers_info_by_topic(topic)
         self._diagnose(
             "source_topology",
@@ -196,7 +226,7 @@ class HardwareReference:
         return origin.topology_gid if origin is not None else None
 
     @with_dds_info
-    def _on_map(self, msg, info):
+    def _on_map(self, msg: OccupancyGrid, info: NativeReceiptInfo) -> None:
         self._map_serial += 1
         self._map_gid = None
         self._pose = None
@@ -233,16 +263,17 @@ class HardwareReference:
         self._map_gid = gid
 
     @staticmethod
-    def _yaw_matches(q, yaw):
+    def _yaw_matches(q: object, yaw: float) -> bool:
+        x, y, z, w = (sdk_float(q, axis) for axis in ("x", "y", "z", "w"))
         return (
-            all(math.isfinite(x) for x in (q.x, q.y, q.z, q.w))
-            and abs(q.x) < 1e-6
-            and abs(q.y) < 1e-6
-            and math.isclose(q.z * q.z + q.w * q.w, 1, abs_tol=1e-6)
-            and math.isclose(math.atan2(2 * q.w * q.z, 1 - 2 * q.z * q.z), yaw, abs_tol=1e-6)
+            all(math.isfinite(x) for x in (x, y, z, w))
+            and abs(x) < 1e-6
+            and abs(y) < 1e-6
+            and math.isclose(z * z + w * w, 1, abs_tol=1e-6)
+            and math.isclose(math.atan2(2 * w * z, 1 - 2 * z * z), yaw, abs_tol=1e-6)
         )
 
-    def grid(self):
+    def grid(self) -> WorkspaceGrid | None:
         return (
             self._grid
             if (
@@ -252,7 +283,7 @@ class HardwareReference:
             else None
         )
 
-    def _accept_pose_time(self, gid: bytes, sample: SampleTime, info: dict) -> bool:
+    def _accept_pose_time(self, gid: bytes, sample: SampleTime, info: NativeReceiptInfo) -> bool:
         if not hasattr(self, "_pose_order"):
             self._pose_order = SourceOrder()  # //Compatible: isolated facade fixtures.
         boot = str(info.get("receipt_boot_id", "legacy-receiver"))
@@ -266,7 +297,7 @@ class HardwareReference:
         return accepted
 
     @with_dds_info
-    def _on_pose(self, msg, info):
+    def _on_pose(self, msg: PoseWithCovarianceStamped, info: NativeReceiptInfo) -> None:
         from senior_sensor_ingress.native_receipt import received_sample
 
         gid = self._source(self._pose_topic, self.config.pose_publisher, info)
@@ -330,7 +361,7 @@ class HardwareReference:
         self._pose_map_serial = self._map_serial
         self._diagnose("pose_callback", "accepted", msg=msg, info=info, sample=sample)
 
-    def pose(self):
+    def pose(self) -> Pose2D | None:
         reason = None
         if self.grid() is None:
             reason = "map"
@@ -359,50 +390,52 @@ class HardwareReference:
         )
         return self._pose
 
-    def qualified(self, ref, generation):
+    def qualified(self, ref: MapRef, generation: str) -> bool:
         return (
             ref == self._grid.map_ref
             and generation == self._grid.grid_id
             and self.pose() is not None
         )
 
-    def state(self, mode, execution_status="idle", *, navigation_ready=False):
+    def state(
+        self, mode: str, execution_status: str = "idle", *, navigation_ready: bool = False
+    ) -> StateReply:
         pose, grid = self.pose(), self.grid()
-        return {
-            "v": 1,
-            "ok": True,
-            "sampled_at": time.monotonic(),
-            "localized": pose is not None,
-            "safety_clear": self._node.task_motion_allowed(continuing=False),
-            "manual_driving": mode == "manual",
-            "execution_status": execution_status,
-            "map_id": grid.map_ref.map_id if grid else None,
-            "reference_revision": grid.map_ref.reference_revision if grid else None,
-            "map_generation": grid.grid_id if grid else None,
-            "localization_generation": grid.grid_id if grid and pose else None,
-            "navigation_ready": navigation_ready,
-            "robot_pose": {"x": pose.x, "y": pose.y, "yaw": pose.yaw} if pose else None,
-            "scan_points": [],
-        }
+        return StateReply(
+            v=1,
+            ok=True,
+            sampled_at=time.monotonic(),
+            localized=pose is not None,
+            safety_clear=self._node.task_motion_allowed(continuing=False),
+            manual_driving=mode == "manual",
+            execution_status=execution_status,
+            map_id=grid.map_ref.map_id if grid else None,
+            reference_revision=grid.map_ref.reference_revision if grid else None,
+            map_generation=grid.grid_id if grid else None,
+            localization_generation=grid.grid_id if grid and pose else None,
+            navigation_ready=navigation_ready,
+            robot_pose=RobotPosePayload(x=pose.x, y=pose.y, yaw=pose.yaw) if pose else None,
+            scan_points=[],
+        )
 
-    def pose_reply(self):
+    def pose_reply(self) -> PoseReply | IpcFailure:
         p = self.pose()
         if p is None:
-            return {"ok": False, "error": "unavailable"}
+            return IpcFailure(v=1, error="unavailable")
         a = self.config.anchor_pose
-        return {
-            "v": 1,
-            "ok": True,
-            "healthy": True,
-            "sampled_at": self._pose_at,
-            "map_id": self._grid.map_ref.map_id,
-            "reference_revision": self._grid.map_ref.reference_revision,
-            "map_generation": self._grid.grid_id,
-            "anchor_id": self.config.anchor_id,
-            "anchor_x": a.x,
-            "anchor_y": a.y,
-            "anchor_yaw": a.yaw,
-            "x": p.x,
-            "y": p.y,
-            "yaw": p.yaw,
-        }
+        return PoseReply(
+            v=1,
+            ok=True,
+            healthy=True,
+            sampled_at=self._pose_at,
+            map_id=self._grid.map_ref.map_id,
+            reference_revision=self._grid.map_ref.reference_revision,
+            map_generation=self._grid.grid_id,
+            anchor_id=self.config.anchor_id,
+            anchor_x=a.x,
+            anchor_y=a.y,
+            anchor_yaw=a.yaw,
+            x=p.x,
+            y=p.y,
+            yaw=p.yaw,
+        )

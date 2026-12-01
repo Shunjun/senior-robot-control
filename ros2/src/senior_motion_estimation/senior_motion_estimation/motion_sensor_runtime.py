@@ -5,7 +5,11 @@ raw wheel/IMU stillness are separate views. This module never supplies a
 stopping envelope or a truth bound.
 """
 
-from dataclasses import asdict, dataclass, replace
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Literal, overload
 
 from senior_motion_estimation.estimator import (
     MotionEstimate,
@@ -15,15 +19,32 @@ from senior_motion_estimation.estimator import (
     origin_key,
 )
 from senior_motion_estimation.feedback import Feedback
+from senior_motion_estimation.gps_course import CourseHeading
 from senior_motion_estimation.kinematics import body_delta, logarithm
 from senior_motion_estimation.observations import Frame, Source, SourceStatus
 from senior_motion_estimation.pose_estimator import PoseEstimation, PoseObservation
+from senior_motion_estimation.recovery_observation import RecoveryObservation
+from senior_motion_estimation.reference_messages import (
+    InputReference,
+    LegacyMotionPacket,
+    LegacyMotionSource,
+    MotionEstimateRecord,
+    MotionReference,
+    PoseHistory,
+    ReferenceHealth,
+    estimate_record,
+    history_pose,
+    history_sequence,
+)
 from senior_motion_estimation.sample_types import DeltaObservation, MotionSample, PointObservation
 from senior_motion_estimation.source_modes import SourceMode
 from senior_motion_estimation.stillness import stationary
 from vehicle_core.diagnostics import QueueSnapshot, RuntimeDiagnostics
 from vehicle_core.sample_time import SampleTime, interval_ns
 from vehicle_core.values import Pose2D, Velocity
+
+if TYPE_CHECKING:
+    from senior_motion_control.hardware_profile import HardwareMotionProfile
 
 
 @dataclass(frozen=True)
@@ -41,7 +62,18 @@ class MotionDecisionSnapshot:
 
 
 class MotionSensorRuntime:
-    def __init__(self, profile, diagnostics: RuntimeDiagnostics):
+    gps_heading: CourseHeading | None
+    latest: MotionEstimate | None
+    independent: Feedback | None
+    tracking: Feedback | None
+    raw_wheel: MotionObservation | None
+    raw_imu: MotionObservation | None
+    _evidence_key: tuple[tuple[str, str, int], ...] | None
+    _independent_key: tuple[tuple[str, str, int], ...] | None
+    poses: list[PoseHistory]
+    input_reference: InputReference | None
+
+    def __init__(self, profile: HardwareMotionProfile, diagnostics: RuntimeDiagnostics) -> None:
         self.profile = profile
         self.diagnostics = diagnostics
         a = profile.acceleration_model().upper
@@ -81,7 +113,9 @@ class MotionSensorRuntime:
             self.raw_imu,
         )
 
-    def apply_decision_snapshot(self, snapshot: MotionDecisionSnapshot, reference) -> None:
+    def apply_decision_snapshot(
+        self, snapshot: MotionDecisionSnapshot, reference: InputReference | None
+    ) -> None:
         """Apply original values without ingesting, estimating or refreshing clocks."""
         self.latest = snapshot.latest
         self.independent = snapshot.independent
@@ -114,15 +148,20 @@ class MotionSensorRuntime:
             if isinstance(sample, PointObservation)
             else (sample.first_time, sample.last_time)
         )
-        physical = None if len(times) == 1 else interval_ns(*times)
+        physical = (
+            None
+            if isinstance(sample, PointObservation)
+            else interval_ns(sample.first_time, sample.last_time)
+        )
         coordinate = times[-1].stamp_ns
         roots = origins or tuple(
             Origin(source, sample.epoch, sample.sequence, t) for t in dict.fromkeys(times)
         )
+        values: tuple[float | None, float | None, float | None]
         if isinstance(sample, DeltaObservation):
             values = logarithm(
                 body_delta(sample.delta, sample.body_from_sensor),
-                ((physical.end_ns - physical.start_ns) / 1e9),
+                ((sample.last_time.stamp_ns - sample.first_time.stamp_ns) / 1e9),
             )
         elif isinstance(sample, PointObservation):
             if sample.source is Source.IMU:
@@ -132,10 +171,12 @@ class MotionSensorRuntime:
             else:
                 values = (sample.values[0], sample.values[1], None)
         else:
+            if sample.source is not Source.WHEEL and len(sample.values) != 3:
+                raise ValueError("invalid motion observation")
             values = (
                 (sample.values[0], None, sample.values[2])
                 if sample.source is Source.WHEEL
-                else sample.values
+                else (sample.values[0], sample.values[1], sample.values[2])
             )
         quality = sample.quality if sample.source not in (Source.WHEEL, Source.IMU) else None
         if sample.status is SourceStatus.UNAVAILABLE:
@@ -145,7 +186,7 @@ class MotionSensorRuntime:
         independent = (sample.source is not Source.WHEEL,) * 3
         o = MotionObservation(
             source,
-            tuple(values),
+            values,
             (sample.start_ros + sample.end_ros) / 2,
             roots,
             quality,
@@ -159,7 +200,9 @@ class MotionSensorRuntime:
             measurement_delta=(
                 body_delta(sample.delta, sample.body_from_sensor)
                 if isinstance(sample, DeltaObservation)
-                else getattr(sample, "measurement_delta", None)
+                else sample.measurement_delta
+                if not isinstance(sample, PointObservation)
+                else None
             ),
             epoch=sample.epoch,
             sequence=sample.sequence,
@@ -199,7 +242,9 @@ class MotionSensorRuntime:
         self.diagnostics.sensor_attempt(observation.source, "raw", age, (outcome,), key=key)
         return accepted
 
-    def estimate(self, now_ros: float, now_steady: float, *, now_ros_ns: int | None = None):
+    def estimate(
+        self, now_ros: float, now_steady: float, *, now_ros_ns: int | None = None
+    ) -> tuple[MotionReference, Feedback | None, Feedback | None]:
         if self.gps_heading is not None and now_steady >= self.gps_heading.deadline_steady:
             self.gps_heading = None
         heading = self.gps_heading
@@ -306,8 +351,11 @@ class MotionSensorRuntime:
                 + "|"
                 + "|".join(sorted({root.family + ":" + root.epoch for root in independent_roots}))
             )
+            linear, angular = independent[0].value, independent[1].value
+            if linear is None or angular is None:
+                raise ValueError("observed independent axes require values")
             self.independent = Feedback(
-                Velocity(independent[0].value, independent[1].value),
+                Velocity(linear, angular),
                 min(root.measurement_steady for root in independent_roots),
                 min(a.deadline_steady for a in independent),
                 independent_epoch,
@@ -323,10 +371,12 @@ class MotionSensorRuntime:
             else SourceMode.WHEEL_IMU_LIMITED
         )
         health = [
-            dict(source=source, ready=True, epoch=epoch, valid_until_steady=r.deadline_steady)
+            ReferenceHealth(
+                source=source, ready=True, epoch=epoch, valid_until_steady=r.deadline_steady
+            )
             for source in sorted({s for a in observed for s in a.sources})
         ]
-        ref = dict(
+        ref = MotionReference(
             mode=mode.value,
             start_steady=min(
                 (
@@ -355,7 +405,7 @@ class MotionSensorRuntime:
         )
         return ref, self.tracking, self.tracking
 
-    def raw_feedback(self, source, now):
+    def raw_feedback(self, source: Literal["wheel", "imu"], now: float) -> Feedback | None:
         observation = self.raw_wheel if source == "wheel" else self.raw_imu
         if observation is None or self.latest is None:
             return None
@@ -380,7 +430,7 @@ class MotionSensorRuntime:
             observed_axes=(source == "wheel", True),
         )
 
-    def stationary(self, now):
+    def stationary(self, now: float) -> bool:
         if self.raw_wheel is None or self.raw_imu is None:
             return False
         config = self.profile.controller()
@@ -392,7 +442,7 @@ class MotionSensorRuntime:
             yaw_limit=config.still_yaw_rps,
         )
 
-    def recovery(self, now):
+    def recovery(self, now: float) -> RecoveryObservation | None:
         wheel, imu = self.raw_feedback("wheel", now), self.raw_feedback("imu", now)
         if wheel is None or imu is None:
             return None
@@ -408,13 +458,14 @@ class MotionSensorRuntime:
             manual_rearm_ready=True,
         )
 
-    def ingest_poses(self, rows):
-        for row in rows:
-            root = Origin("wheel", row["epoch"], row["sequence"], SampleTime(**row["time"]))
+    def ingest_poses(self, rows: Iterable[PoseHistory]) -> None:
+        for original in rows:
+            row = history_pose(original)
+            root = Origin("wheel", row.epoch, history_sequence(original), row.time)
             self.pose_estimator.ingest(
                 PoseObservation(
                     "wheel_pose",
-                    Pose2D(row["x"], row["y"], row["yaw"]),
+                    Pose2D(row.x, row.y, row.yaw),
                     root.stamp_ros,
                     (root,),
                     measurement_steady=root.measurement_steady,
@@ -422,7 +473,19 @@ class MotionSensorRuntime:
                 )
             )
 
-    def wheel_linear(self, now_steady, *, with_deadline=False):
+    @overload
+    def wheel_linear(
+        self, now_steady: float, *, with_deadline: Literal[False] = False
+    ) -> float | None: ...
+
+    @overload
+    def wheel_linear(
+        self, now_steady: float, *, with_deadline: Literal[True]
+    ) -> tuple[float | None, float] | None: ...
+
+    def wheel_linear(
+        self, now_steady: float, *, with_deadline: bool = False
+    ) -> float | tuple[float | None, float] | None:
         # //Compatible: existing callers retain scalar raw-wheel velocity.
         o = self.raw_wheel
         if o is None or self.latest is None:
@@ -435,36 +498,47 @@ class MotionSensorRuntime:
             return None
         return (o.values[0], age.deadline_steady) if with_deadline else o.values[0]
 
-    def report(self):
-        return None if self.latest is None else asdict(self.latest)
+    def report(self) -> MotionEstimateRecord | None:
+        return None if self.latest is None else estimate_record(self.latest)
 
-    def ingest_packet(self, packet):
+    def ingest_packet(self, packet: LegacyMotionPacket) -> None:
         """Consume current raw-source snapshots without reconstructing missing receipts."""
         for row in packet.get("sources", []):
             self._ingest_packet_sample(row, packet)
         self.poses = packet.get("poses", [])
 
-    def _ingest_packet_sample(self, row, packet):
+    def _ingest_packet_sample(self, row: LegacyMotionSource, packet: LegacyMotionPacket) -> None:
         sample = row["sample"]
         source = row["source"]
+        times: tuple[SampleTime, ...]
         if "time" in sample:
             times = (SampleTime(**sample["time"]),)
         else:
             times = (SampleTime(**sample["first_time"]), SampleTime(**sample["last_time"]))
-        support = None if len(times) == 1 else interval_ns(*times)
-        values = sample.get("values")
+        support = None if len(times) == 1 else interval_ns(times[0], times[1])
+        values: tuple[float | None, float | None, float | None]
         if "delta" in sample:
+            if support is None:
+                raise AttributeError("delta requires an interval")
             values = logarithm(Pose2D(**sample["delta"]), (support.end_ns - support.start_ns) / 1e9)
-        elif source == "wheel":
-            values = (values[0], None, values[-1])
-        elif source == "imu":
-            values = (None, None, values[0])
+        else:
+            original = sample.get("values")
+            if original is None:
+                raise TypeError("motion sample values are unavailable")
+            if source == "wheel":
+                values = (original[0], None, original[-1])
+            elif source == "imu":
+                values = (None, None, original[0])
+            else:
+                if len(original) != 3:
+                    raise ValueError("motion observation requires three axes")
+                values = (original[0], original[1], original[2])
         roots = tuple(
             Origin(source, sample["epoch"], sample["sequence"], t) for t in dict.fromkeys(times)
         )
         observation = MotionObservation(
             source,
-            tuple(values),
+            values,
             times[-1].stamp_ns / 1e9,
             roots,
             sample.get("quality", 0.5) if sample.get("status", "valid") == "valid" else 0.0,

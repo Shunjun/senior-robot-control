@@ -38,12 +38,14 @@ from agent_fakes import (
     until,
 )
 from vehicle_manager.agent.local_adapters import IpcMotion
+from vehicle_manager.agent.local_clients import LocalClient
 from vehicle_manager.agent.production_bindings import AgentJournal
 from vehicle_manager.agent.runtime_bindings import Agent
 from vehicle_manager.storage.bindings import Database
 
+from vehicle_core.control_messages import IdentityRequest, ManualReply
 from vehicle_core.errors import DomainError
-from vehicle_core.ipc import MAX_FRAME, IpcClient, IpcError, IpcServer
+from vehicle_core.ipc import MAX_FRAME, IpcClient, IpcError, IpcServer, VersionedReply
 
 
 @pytest.fixture
@@ -99,7 +101,7 @@ async def build(
         home=FakeHome(),
         maps=FakeMaps(),
         state=FakeState(),
-        motion=IpcMotion(client, intent_client=IpcClient(socket_path)),
+        motion=IpcMotion(LocalClient(client), intent_client=LocalClient(IpcClient(socket_path))),
         heartbeat_ms=20,
         retry_delay_ms=10,
         **extra,
@@ -341,11 +343,7 @@ class ArbiterRig:
             submit=self.submit,
             disconnect=self.disconnect,
             request_exit=lambda: self.exits.append(True),
-            manual=lambda message: {
-                "ok": True,
-                "authority_id": "storage-test",
-                "state": "prepared",
-            },
+            manual=lambda message: ManualReply(v=1, authority_id="storage-test", state="prepared"),
         )
 
     def submit(self, envelope, received_at=None):
@@ -383,7 +381,7 @@ async def test_background_failure_keeps_agent_reporting(tmp_path: Path, socket_p
     local = ArbiterRig()
     local.now = time.monotonic()
     _arbiter, adapter = local.arbiter, local.core
-    server = IpcServer(socket_path, adapter.handle)
+    server = IpcServer(socket_path, typed_handler=adapter.handle)
     await server.start()
     trigger = asyncio.Event()
 
@@ -403,7 +401,10 @@ async def test_background_failure_keeps_agent_reporting(tmp_path: Path, socket_p
             home=FakeHome(),
             maps=FakeMaps(),
             state=FakeState(),
-            motion=IpcMotion(IpcClient(socket_path), intent_client=IpcClient(socket_path)),
+            motion=IpcMotion(
+                LocalClient(IpcClient(socket_path)),
+                intent_client=LocalClient(IpcClient(socket_path)),
+            ),
             heartbeat_ms=20,
             background={"tasks": background},
         )
@@ -432,7 +433,7 @@ async def test_buffered_stop_then_estop_latches_estop(tmp_path: Path, socket_pat
     local = ArbiterRig()
     local.now = time.monotonic()
     adapter = local.core
-    server = IpcServer(socket_path, adapter.handle)
+    server = IpcServer(socket_path, typed_handler=adapter.handle)
     await server.start()
     link = FakeLink(epoch=1)
     async with Database(tmp_path / "robot.db") as database:
@@ -446,7 +447,10 @@ async def test_buffered_stop_then_estop_latches_estop(tmp_path: Path, socket_pat
             home=FakeHome(),
             maps=FakeMaps(),
             state=FakeState(),
-            motion=IpcMotion(IpcClient(socket_path), intent_client=IpcClient(socket_path)),
+            motion=IpcMotion(
+                LocalClient(IpcClient(socket_path)),
+                intent_client=LocalClient(IpcClient(socket_path)),
+            ),
             heartbeat_ms=50,
         )
         runner = asyncio.create_task(agent.run())
@@ -475,13 +479,13 @@ async def test_disconnect_keeps_buffered_estop_while_stop_ipc_is_blocked(
     core = local.core
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def handle(message: dict[str, Any]) -> dict[str, Any]:
-        if message["type"] == "stop":
+    async def handle(message: object) -> VersionedReply:
+        if isinstance(message, dict) and message["type"] == "stop":
             entered.set()
             await release.wait()
         return await core.handle(message)
 
-    server = IpcServer(socket_path, handle)
+    server = IpcServer(socket_path, typed_handler=handle)
     await server.start()
     link = FakeLink(epoch=1)
     async with Database(tmp_path / "robot.db") as database:
@@ -495,7 +499,10 @@ async def test_disconnect_keeps_buffered_estop_while_stop_ipc_is_blocked(
             home=FakeHome(),
             maps=FakeMaps(),
             state=FakeState(),
-            motion=IpcMotion(IpcClient(socket_path), intent_client=IpcClient(socket_path)),
+            motion=IpcMotion(
+                LocalClient(IpcClient(socket_path)),
+                intent_client=LocalClient(IpcClient(socket_path)),
+            ),
             heartbeat_ms=50,
         )
         runner = asyncio.create_task(agent.run())
@@ -529,8 +536,8 @@ async def test_background_fault_preserves_cloud_while_safety_ipc_is_blocked(
     _arbiter, core = local.arbiter, local.core
     entered, release, fail = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def handle(message: dict[str, Any]) -> dict[str, Any]:
-        if message["type"] == "stop":
+    async def handle(message: object) -> VersionedReply:
+        if isinstance(message, dict) and message["type"] == "stop":
             entered.set()
             await release.wait()
         return await core.handle(message)
@@ -539,16 +546,16 @@ async def test_background_fault_preserves_cloud_while_safety_ipc_is_blocked(
         await fail.wait()
         raise RuntimeError("background failure")
 
-    server = IpcServer(socket_path, handle)
+    server = IpcServer(socket_path, typed_handler=handle)
     await server.start()
     link = FakeLink(1)
     async with Database(tmp_path / "robot.db") as database:
         journal = AgentJournal(database, robot_id=ROBOT)
         await journal.prepare()
         motion = IpcMotion(
-            IpcClient(socket_path),
-            disable_client=IpcClient(socket_path),
-            intent_client=IpcClient(socket_path),
+            LocalClient(IpcClient(socket_path)),
+            disable_client=LocalClient(IpcClient(socket_path)),
+            intent_client=LocalClient(IpcClient(socket_path)),
         )
         agent = Agent(
             ROBOT,
@@ -603,13 +610,18 @@ async def test_newer_or_other_session_estop_is_not_swallowed(
     )
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def handle(message: dict[str, Any]) -> dict[str, Any]:
-        if first_inflight and message["type"] == "estop" and not entered.is_set():
+    async def handle(message: object) -> VersionedReply:
+        if (
+            first_inflight
+            and isinstance(message, dict)
+            and message["type"] == "estop"
+            and not entered.is_set()
+        ):
             entered.set()
             await release.wait()
         return await rig.core.handle(message)
 
-    server = IpcServer(socket_path, handle)
+    server = IpcServer(socket_path, typed_handler=handle)
     await server.start()
     try:
         async with Database(tmp_path / "robot.db") as database:
@@ -624,7 +636,10 @@ async def test_newer_or_other_session_estop_is_not_swallowed(
                 home=FakeHome(),
                 maps=FakeMaps(),
                 state=FakeState(),
-                motion=IpcMotion(IpcClient(socket_path), intent_client=IpcClient(socket_path)),
+                motion=IpcMotion(
+                    LocalClient(IpcClient(socket_path)),
+                    intent_client=LocalClient(IpcClient(socket_path)),
+                ),
             )
             agent._last_epoch = 1
             first = simple("safety.estop", seq=4).model_copy(update={"session_id": "page-a"})
@@ -670,8 +685,10 @@ async def test_newer_or_other_session_estop_is_not_swallowed(
 
 async def test_adapter_identity_must_match_paired_robot() -> None:
     rig = ArbiterRig()
-    assert (await rig.core.handle({"type": "identity", "robot_id": ROBOT}))["ok"]
-    assert not (await rig.core.handle({"type": "identity", "robot_id": "other-car"}))["ok"]
+    assert (await rig.core.handle(IdentityRequest(v=1, robot_id=ROBOT).model_dump(mode="json"))).ok
+    assert not (
+        await rig.core.handle(IdentityRequest(v=1, robot_id="other-car").model_dump(mode="json"))
+    ).ok
 
 
 @pytest.mark.parametrize("domain", [None, 73])
@@ -683,9 +700,12 @@ async def test_adapter_identity_reports_its_own_runtime_domain_only_for_matching
         request_exit=lambda: None,
         ros_domain=domain,
     )
-    expected = {"ok": True} if domain is None else {"ok": True, "ros_domain": domain}
-    assert await core.handle({"type": "identity", "robot_id": ROBOT}) == expected
-    assert await core.handle({"type": "identity", "robot_id": "other-robot"}) == {"ok": False}
+    reply = await core.handle(IdentityRequest(v=1, robot_id=ROBOT).model_dump(mode="json"))
+    assert reply.ok and reply.ros_domain == domain
+    rejected = await core.handle(
+        IdentityRequest(v=1, robot_id="other-robot").model_dump(mode="json")
+    )
+    assert not rejected.ok
 
 
 async def test_capacity_fault_then_immediate_release_delivers_every_accepted_estop(
@@ -695,7 +715,7 @@ async def test_capacity_fault_then_immediate_release_delivers_every_accepted_est
     from vehicle_manager.agent.main import MAX_SAFETY_PENDING
 
     owner = ArbiterRig()
-    server = IpcServer(socket_path, owner.core.handle)
+    server = IpcServer(socket_path, typed_handler=owner.core.handle)
     await server.start()
     agent, _, database = await build(tmp_path, socket_path, [])
     agent._last_epoch = 1
@@ -746,13 +766,13 @@ async def test_blocked_estop_transport_has_bounded_release_and_explicit_unconfir
     entered, release = asyncio.Event(), asyncio.Event()
     owner = ArbiterRig()
 
-    async def handle(message):
-        if message["type"] == "estop":
+    async def handle(message: object) -> VersionedReply:
+        if isinstance(message, dict) and message["type"] == "estop":
             entered.set()
             await release.wait()
         return await owner.core.handle(message)
 
-    server = IpcServer(socket_path, handle)
+    server = IpcServer(socket_path, typed_handler=handle)
     await server.start()
     agent, _, database = await build(
         tmp_path, socket_path, [], deadlines=Deadlines(safety_ms=300.0)

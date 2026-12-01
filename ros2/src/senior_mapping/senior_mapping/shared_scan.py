@@ -11,18 +11,24 @@ import os
 import stat
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeVar, overload
 
-from senior_perception.external_motion_features import external_feature_ranges
-from senior_perception.learning_view import LearningFilterView
-from senior_perception.self_filter import ScanObservation, filter_self
 from senior_perception.vision.raw_capture import RawCaptureHeader, capture_from_message
 
 from vehicle_core.config import DeviceProfile
 from vehicle_core.sample_time import SampleTime
 from vehicle_core.values import Pose2D
+
+if TYPE_CHECKING:
+    from senior_perception.learning_view import LearningFilterView
+
+    from senior_mapping.messages import SourceWire
+    from senior_mapping.workspace import WorkspaceGrid
+
+ScanSource: TypeAlias = tuple[str, str, str, int, int, str, str]
 
 # The existing serialized-slot byte budget is independent of scan beam count.
 MAX_SLOT_BYTES = 672 * 1024
@@ -75,7 +81,7 @@ class ScanKey:
         )
 
     @property
-    def source(self) -> tuple:
+    def source(self) -> ScanSource:
         return (
             self.backend_boot,
             self.bridge_boot_id,
@@ -87,17 +93,16 @@ class ScanKey:
         )
 
     @property
-    def source_payload(self) -> dict:
-        names = (
-            "backend_boot",
-            "bridge_boot_id",
-            "source_epoch",
-            "capture_generation",
-            "clock_generation",
-            "raw_gid",
-            "bridge_gid",
-        )
-        return dict(zip(names, self.source, strict=True))
+    def source_payload(self) -> "SourceWire":
+        return {
+            "backend_boot": self.backend_boot,
+            "bridge_boot_id": self.bridge_boot_id,
+            "source_epoch": "",
+            "capture_generation": self.capture_generation,
+            "clock_generation": self.clock_generation,
+            "raw_gid": "",
+            "bridge_gid": "",
+        }
 
 
 @dataclass(frozen=True)
@@ -159,31 +164,41 @@ def decode_qualified_scan(
     message: object,
     profile: DeviceProfile,
     *,
-    learning_view: LearningFilterView | None,
+    learning_view: "LearningFilterView | None",
     host_boot_id: str,
 ) -> QualifiedScan:
-    raw = message.scan
-    capture = capture_from_message(raw.capture)
+    # //Compatible: base imports do not load optional safety geometry until decoding.
+    from senior_perception.external_motion_features import external_feature_ranges
+    from senior_perception.raw_safety_observation import SafetyScanView
+    from senior_perception.self_filter import ScanObservation, filter_self
+
+    from senior_mapping.messages import sdk_field, sdk_float, sdk_int, sdk_text
+
+    scan = sdk_field(message, "scan")
+    raw = SafetyScanView(scan)
+    capture = capture_from_message(sdk_field(scan, "capture"))
+    status, angle_sign = sdk_int(message, "status"), sdk_int(message, "raw_ray_angle_sign")
+    geometry_id = sdk_text(message, "geometry_id")
     if (
-        message.status != 1
+        status != 1
         or not capture.valid
-        or message.raw_ray_angle_sign not in (-1, 1)
+        or angle_sign not in (-1, 1)
         or not raw.ranges
-        or not message.geometry_id
+        or not geometry_id
     ):
         raise ValueError("unqualified scan")
-    mount, odom = message.base_lidar, message.odom_base
-    q = mount.rotation
-    yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
-    base = Pose2D(odom.x, odom.y, odom.theta)
-    if not all(
-        math.isfinite(v)
-        for v in (base.x, base.y, base.yaw, mount.translation.x, mount.translation.y, yaw)
-    ):
+    mount, odom = sdk_field(message, "base_lidar"), sdk_field(message, "odom_base")
+    q = sdk_field(mount, "rotation")
+    qx, qy, qz, qw = (sdk_float(q, axis) for axis in ("x", "y", "z", "w"))
+    yaw = math.atan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz))
+    translation = sdk_field(mount, "translation")
+    mount_x, mount_y = sdk_float(translation, "x"), sdk_float(translation, "y")
+    base = Pose2D(sdk_float(odom, "x"), sdk_float(odom, "y"), sdk_float(odom, "theta"))
+    if not all(math.isfinite(v) for v in (base.x, base.y, base.yaw, mount_x, mount_y, yaw)):
         raise ValueError("nonfinite qualified geometry")
     # filter_self requires positive angular order. Reverse only for filtering, then
     # map every result back to the original raw beam index, including inverted mounts.
-    inverted = message.raw_ray_angle_sign == -1
+    inverted = angle_sign == -1
     ranges = tuple(
         float(v) if math.isfinite(v) and v < raw.range_max else math.nan for v in raw.ranges
     )  # no protocol proof for finite max or no-return
@@ -199,7 +214,7 @@ def decode_qualified_scan(
         raw.range_max,
         seconds,
         "ros",
-        Pose2D(mount.translation.x, mount.translation.y, yaw),
+        Pose2D(mount_x, mount_y, yaw),
         seconds,
         "base_link",
         seconds,
@@ -222,9 +237,9 @@ def decode_qualified_scan(
             )
         )
     return QualifiedScan(
-        ScanKey.of(message.backend_boot, capture),
+        ScanKey.of(sdk_text(message, "backend_boot"), capture),
         capture,
-        message.geometry_id,
+        geometry_id,
         base,
         tuple(sorted(beams, key=lambda b: b.index)),
         capture.time.sample_steady_ns + 500_000_000,
@@ -264,7 +279,7 @@ class ReferenceBasis:
         _u64(self.graph_sequence)
 
     @property
-    def token(self) -> tuple:
+    def token(self) -> tuple[str, int, str]:
         return self.map_id, self.reference_revision, self.reference_generation
 
 
@@ -291,52 +306,238 @@ class SlotRead:
     envelope: ScanEnvelope | None = None
 
 
-def _decode(data: dict) -> ScanEnvelope:
-    def key(row):
-        return None if row is None else ScanKey(**row)
+def _wire_record(value: object, names: str) -> dict[str, object]:
+    if not isinstance(value, dict) or set(value) != set(names.split()):
+        raise ValueError("contract fields changed")
+    return {str(key): item for key, item in value.items()}
 
-    basis = data["basis"]
-    if basis is not None:
-        basis = ReferenceBasis(
-            **{
-                **basis,
-                "map_basis": Pose2D(**basis["map_basis"]),
-                "odom_basis": Pose2D(**basis["odom_basis"]),
-            }
-        )
-    scan = data["scan"]
-    if scan is not None:
-        capture = scan["capture"]
-        capture = RawCaptureHeader(**{**capture, "time": SampleTime(**capture["time"])})
-        beams = tuple(
+
+def _wire_text(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("text required")
+    return value
+
+
+def _wire_int(value: object) -> int:
+    if type(value) is not int:
+        raise ValueError("integer required")
+    return value
+
+
+def _wire_bool(value: object) -> bool:
+    if type(value) is not bool:
+        raise ValueError("boolean required")
+    return value
+
+
+def _wire_real(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("number required")
+    return value
+
+
+def _wire_array(value: object) -> Sequence[object]:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("array required")
+    return value
+
+
+def _wire_point(value: object) -> tuple[float, float]:
+    pair = _wire_array(value)
+    if len(pair) != 2:
+        raise ValueError("two coordinates required")
+    return _wire_real(pair[0]), _wire_real(pair[1])
+
+
+def _wire_pose(value: object) -> Pose2D:
+    row = _wire_record(value, "x y yaw")
+    return Pose2D(_wire_real(row["x"]), _wire_real(row["y"]), _wire_real(row["yaw"]))
+
+
+def _wire_time(value: object) -> SampleTime:
+    row = _wire_record(
+        value, "stamp_ns received_ros_ns received_steady_ns sample_steady_ns clock_generation"
+    )
+    return SampleTime(
+        _wire_int(row["stamp_ns"]),
+        _wire_int(row["received_ros_ns"]),
+        _wire_int(row["received_steady_ns"]),
+        _wire_int(row["sample_steady_ns"]),
+        _wire_int(row["clock_generation"]),
+    )
+
+
+def _wire_key(value: object) -> ScanKey | None:
+    if value is None:
+        return None
+    # //Compatible: old serialized scan keys omitted the optional source stamp.
+    if isinstance(value, dict) and "stamp_ns" not in value:
+        value = {**value, "stamp_ns": None}
+    row = _wire_record(
+        value,
+        "backend_boot bridge_boot_id source_epoch capture_generation "
+        "clock_generation raw_gid bridge_gid sequence stamp_ns",
+    )
+    return ScanKey(
+        backend_boot=_wire_text(row["backend_boot"]),
+        bridge_boot_id=_wire_text(row["bridge_boot_id"]),
+        source_epoch=_wire_text(row["source_epoch"]),
+        capture_generation=_wire_int(row["capture_generation"]),
+        clock_generation=_wire_int(row["clock_generation"]),
+        raw_gid=_wire_text(row["raw_gid"]),
+        bridge_gid=_wire_text(row["bridge_gid"]),
+        sequence=_wire_int(row["sequence"]),
+        stamp_ns=None if row["stamp_ns"] is None else _wire_int(row["stamp_ns"]),
+    )
+
+
+def _wire_source(value: object) -> "SourceWire | None":
+    if value is None:
+        return None
+    row = _wire_record(
+        value,
+        "backend_boot bridge_boot_id source_epoch capture_generation "
+        "clock_generation raw_gid bridge_gid",
+    )
+    result: SourceWire = dict(
+        backend_boot=_wire_text(row["backend_boot"]),
+        bridge_boot_id=_wire_text(row["bridge_boot_id"]),
+        source_epoch=_wire_text(row["source_epoch"]),
+        capture_generation=_wire_int(row["capture_generation"]),
+        clock_generation=_wire_int(row["clock_generation"]),
+        raw_gid=_wire_text(row["raw_gid"]),
+        bridge_gid=_wire_text(row["bridge_gid"]),
+    )
+    ScanKey(
+        result["backend_boot"],
+        result["bridge_boot_id"],
+        result["source_epoch"],
+        result["capture_generation"],
+        result["clock_generation"],
+        result["raw_gid"],
+        result["bridge_gid"],
+        0,
+    )
+    return result
+
+
+def _wire_bounds(value: object) -> tuple[float, float, float, float] | None:
+    if value is None:
+        return None
+    raw = _wire_array(value)
+    if len(raw) != 4:
+        raise ValueError("invalid update bounds")
+    bounds = (_wire_real(raw[0]), _wire_real(raw[1]), _wire_real(raw[2]), _wire_real(raw[3]))
+    if not all(math.isfinite(v) for v in bounds) or bounds[0] > bounds[2] or bounds[1] > bounds[3]:
+        raise ValueError("invalid update bounds")
+    return bounds
+
+
+def _wire_basis(value: object) -> ReferenceBasis | None:
+    if value is None:
+        return None
+    row = _wire_record(
+        value,
+        "map_id reference_revision reference_generation graph_sequence "
+        "anchor_digest anchor_id map_basis odom_basis",
+    )
+    return ReferenceBasis(
+        map_id=_wire_text(row["map_id"]),
+        reference_revision=_wire_int(row["reference_revision"]),
+        reference_generation=_wire_text(row["reference_generation"]),
+        graph_sequence=_wire_int(row["graph_sequence"]),
+        anchor_digest=_wire_text(row["anchor_digest"]),
+        anchor_id=_wire_text(row["anchor_id"]),
+        map_basis=_wire_pose(row["map_basis"]),
+        odom_basis=_wire_pose(row["odom_basis"]),
+    )
+
+
+def _wire_scan(value: object) -> QualifiedScan | None:
+    if value is None:
+        return None
+    row = _wire_record(
+        value, "key capture geometry_id odom_base beams valid_until_steady_ns host_boot_id"
+    )
+    capture = _wire_record(
+        row["capture"],
+        "time frame_id raw_gid bridge_gid source_epoch bridge_boot_id "
+        "capture_generation sequence valid reason",
+    )
+    header = RawCaptureHeader(
+        time=_wire_time(capture["time"]),
+        frame_id=_wire_text(capture["frame_id"]),
+        raw_gid=_wire_text(capture["raw_gid"]),
+        bridge_gid=_wire_text(capture["bridge_gid"]),
+        source_epoch=_wire_text(capture["source_epoch"]),
+        bridge_boot_id=_wire_text(capture["bridge_boot_id"]),
+        capture_generation=_wire_int(capture["capture_generation"]),
+        sequence=_wire_int(capture["sequence"]),
+        valid=_wire_bool(capture["valid"]),
+        reason=_wire_text(capture["reason"]),
+    )
+    beams = []
+    for value in _wire_array(row["beams"]):
+        # //Compatible: the original Beam codec allowed an omitted clear limit.
+        if isinstance(value, dict) and "clear_limit_m" not in value:
+            value = {**value, "clear_limit_m": None}
+        beam = _wire_record(value, "index origin_odom endpoint_odom kind clear_limit_m")
+        kind = _wire_text(beam["kind"])
+        if kind not in ("hit", "self", "invalid", "clear"):
+            raise ValueError("invalid beam kind")
+        beams.append(
             Beam(
-                **{
-                    **b,
-                    "origin_odom": tuple(b["origin_odom"]),
-                    "endpoint_odom": None
-                    if b["endpoint_odom"] is None
-                    else tuple(b["endpoint_odom"]),
-                }
+                _wire_int(beam["index"]),
+                _wire_point(beam["origin_odom"]),
+                None if beam["endpoint_odom"] is None else _wire_point(beam["endpoint_odom"]),
+                "hit"
+                if kind == "hit"
+                else "self"
+                if kind == "self"
+                else "invalid"
+                if kind == "invalid"
+                else "clear",
+                None if beam["clear_limit_m"] is None else _wire_real(beam["clear_limit_m"]),
             )
-            for b in scan["beams"]
         )
-        scan = QualifiedScan(
-            **{
-                **scan,
-                "key": key(scan["key"]),
-                "capture": capture,
-                "odom_base": Pose2D(**scan["odom_base"]),
-                "beams": beams,
-            }
-        )
+    key = _wire_key(row["key"])
+    if key is None:
+        raise ValueError("qualified scan requires key")
+    return QualifiedScan(
+        key,
+        header,
+        _wire_text(row["geometry_id"]),
+        _wire_pose(row["odom_base"]),
+        tuple(beams),
+        _wire_int(row["valid_until_steady_ns"]),
+        _wire_text(row["host_boot_id"]),
+    )
+
+
+def _decode(value: object) -> ScanEnvelope:
+    row = _wire_record(
+        value,
+        "schema revision status reason session_nonce host_boot_id backend_boot "
+        "key acceptance_floor acceptance_floor_steady_ns basis "
+        "valid_until_steady_ns scan",
+    )
+    status = _wire_text(row["status"])
+    if status not in ("valid", "invalid", "retired"):
+        raise ValueError("invalid scan status")
     return ScanEnvelope(
-        **{
-            **data,
-            "key": key(data["key"]),
-            "acceptance_floor": key(data["acceptance_floor"]),
-            "basis": basis,
-            "scan": scan,
-        }
+        schema=_wire_int(row["schema"]),
+        revision=_wire_int(row["revision"]),
+        status="valid" if status == "valid" else "invalid" if status == "invalid" else "retired",
+        reason=_wire_text(row["reason"]),
+        session_nonce=_wire_text(row["session_nonce"]),
+        host_boot_id=_wire_text(row["host_boot_id"]),
+        backend_boot=_wire_text(row["backend_boot"]),
+        key=_wire_key(row["key"]),
+        acceptance_floor=_wire_key(row["acceptance_floor"]),
+        acceptance_floor_steady_ns=_wire_int(row["acceptance_floor_steady_ns"]),
+        basis=_wire_basis(row["basis"]),
+        valid_until_steady_ns=_wire_int(row["valid_until_steady_ns"]),
+        scan=_wire_scan(row["scan"]),
     )
 
 
@@ -348,7 +549,7 @@ class LatestScanSlot:
     as its floor; it never reprojects the previous scan under a new R.
     """
 
-    def __init__(self, path: Path, *, nonce: str, backend_boot: str, host_boot_id: str):
+    def __init__(self, path: Path, *, nonce: str, backend_boot: str, host_boot_id: str) -> None:
         for value in (nonce, backend_boot, host_boot_id):
             _text(value, 36)
         self.path = path
@@ -362,17 +563,23 @@ class LatestScanSlot:
         self.nonce, self.boot, self.host = nonce, backend_boot, host_boot_id
         self._condition = threading.Condition()
         self._revision = 0
-        self._basis = None
-        self._last = self._floor = None
+        self._basis: ReferenceBasis | None = None
+        self._last: ScanKey | None = None
+        self._floor: ScanKey | None = None
         self._floor_steady_ns = 0
         self._retired = self._closed = self._busy = False
-        self._pending = None
-        self.error = None
+        self._pending: ScanEnvelope | None = None
+        self.error: str | None = None
         self._thread = threading.Thread(target=self._run, name="latest-mapping-scan")
         self._thread.start()
         self.invalidate("starting")
 
-    def _offer(self, status, scan, reason):
+    def _offer(
+        self,
+        status: Literal["valid", "invalid", "retired"],
+        scan: QualifiedScan | None,
+        reason: str,
+    ) -> None:
         if len(reason.encode("utf-8")) > 64:
             raise ValueError("scan reason exceeds bound")
         self._revision += 1
@@ -426,7 +633,7 @@ class LatestScanSlot:
             self._offer("valid", scan, "")
             return True
 
-    def invalidate(self, reason="invalid") -> None:
+    def invalidate(self, reason: str = "invalid") -> None:
         with self._condition:
             if not self._closed and not self._retired:
                 self._offer("invalid", None, reason)
@@ -438,7 +645,7 @@ class LatestScanSlot:
                 self._floor = self._last
                 self._offer("retired", None, "retired")
 
-    def _run(self):
+    def _run(self) -> None:
         while True:
             with self._condition:
                 self._condition.wait_for(lambda: self._pending is not None or self._closed)
@@ -466,7 +673,7 @@ class LatestScanSlot:
                     self._busy = False
                     self._condition.notify_all()
 
-    def flush(self):
+    def flush(self) -> None:
         """Lifecycle/test barrier, never called from the scan callback."""
         with self._condition:
             self._condition.wait_for(lambda: self._pending is None and not self._busy)
@@ -478,7 +685,7 @@ class LatestScanSlot:
             self.path, revision, nonce=self.nonce, backend_boot=self.boot, host_boot_id=self.host
         )
 
-    def close(self):
+    def close(self) -> None:
         self.retire()
         with self._condition:
             self._closed = True
@@ -529,6 +736,7 @@ def read_latest_scan(
     if row.status == "valid":
         if (
             row.scan is None
+            or row.key is None
             or row.key != row.scan.key
             or row.key.backend_boot != backend_boot
             or row.scan.host_boot_id != host_boot_id
@@ -553,7 +761,7 @@ class CostmapGeometry:
     origin_x: float
     origin_y: float
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         for v in (self.width, self.height):
             _u64(v)
             if not v:
@@ -569,7 +777,7 @@ class CostmapGeometry:
             raise ValueError("invalid costmap geometry")
 
     @classmethod
-    def of(cls, grid):
+    def of(cls, grid: "WorkspaceGrid") -> "CostmapGeometry":
         return cls(grid.width, grid.height, grid.resolution, grid.origin.x, grid.origin.y)
 
 
@@ -587,7 +795,7 @@ class ReferenceAuthorization:
     reference_revision: int = 0
     reference_generation: str = ""
     backend_boot: str = ""
-    source: dict | None = None
+    source: "SourceWire | None" = None
     selection_token: str = ""
     selection_generation: int = 0
     acceptance_floor: ScanKey | None = None
@@ -640,50 +848,218 @@ class CurrentLayerCoverage:
     cleanup_complete: bool = False
 
 
-def _contract_decode(row, record_type):
-    from dataclasses import fields
+def _contract_key(value: object) -> ScanKey:
+    row = _wire_record(
+        value,
+        "backend_boot bridge_boot_id source_epoch capture_generation "
+        "clock_generation raw_gid bridge_gid sequence stamp_ns",
+    )
+    return ScanKey(
+        backend_boot=_wire_text(row["backend_boot"]),
+        bridge_boot_id=_wire_text(row["bridge_boot_id"]),
+        source_epoch=_wire_text(row["source_epoch"]),
+        capture_generation=_wire_int(row["capture_generation"]),
+        clock_generation=_wire_int(row["clock_generation"]),
+        raw_gid=_wire_text(row["raw_gid"]),
+        bridge_gid=_wire_text(row["bridge_gid"]),
+        sequence=_wire_int(row["sequence"]),
+        stamp_ns=None if row["stamp_ns"] is None else _wire_int(row["stamp_ns"]),
+    )
 
-    if not isinstance(row, dict) or set(row) != {f.name for f in fields(record_type)}:
-        raise ValueError("contract fields changed")
-    data = dict(row)
-    for name in ("key", "acceptance_floor"):
-        if name in data and data[name] is not None:
-            data[name] = _contract_decode(data[name], ScanKey)
-    for name in ("geometry", "master_geometry"):
-        if name in data and data[name] is not None:
-            data[name] = _contract_decode(data[name], CostmapGeometry)
-    if data.get("source") is not None:
-        source = data["source"]
-        if not isinstance(source, dict) or "sequence" in source:
-            raise ValueError("invalid source")
-        _contract_decode({**source, "sequence": 0, "stamp_ns": None}, ScanKey)
-    if data.get("updated_bounds") is not None:
-        bounds = data["updated_bounds"]
-        if (
-            not isinstance(bounds, (list, tuple))
-            or len(bounds) != 4
-            or not all(type(v) in (int, float) and math.isfinite(v) for v in bounds)
-            or bounds[0] > bounds[2]
-            or bounds[1] > bounds[3]
+
+def _geometry(value: object) -> CostmapGeometry:
+    row = _wire_record(value, "width height resolution origin_x origin_y")
+    return CostmapGeometry(
+        width=_wire_int(row["width"]),
+        height=_wire_int(row["height"]),
+        resolution=_wire_real(row["resolution"]),
+        origin_x=_wire_real(row["origin_x"]),
+        origin_y=_wire_real(row["origin_y"]),
+    )
+
+
+def _authorization(value: object) -> ReferenceAuthorization:
+    row = _wire_record(
+        value,
+        "schema run_nonce host_boot_id owner_instance revision authority_epoch "
+        "status reason map_id reference_revision reference_generation "
+        "backend_boot source selection_token selection_generation "
+        "acceptance_floor acceptance_floor_steady_ns navigation_floor_steady_ns "
+        "fixed_revision graph_sequence anchor_digest expected_grid_id geometry "
+        "coverage_domain_epoch global_instance_permit local_instance_permit "
+        "lease_until_steady_ns",
+    )
+    return ReferenceAuthorization(
+        schema=_wire_int(row["schema"]),
+        run_nonce=_wire_text(row["run_nonce"]),
+        host_boot_id=_wire_text(row["host_boot_id"]),
+        owner_instance=_wire_text(row["owner_instance"]),
+        revision=_wire_int(row["revision"]),
+        authority_epoch=_wire_int(row["authority_epoch"]),
+        status=_wire_text(row["status"]),
+        reason=_wire_text(row["reason"]),
+        map_id=_wire_text(row["map_id"]),
+        reference_revision=_wire_int(row["reference_revision"]),
+        reference_generation=_wire_text(row["reference_generation"]),
+        backend_boot=_wire_text(row["backend_boot"]),
+        source=_wire_source(row["source"]),
+        selection_token=_wire_text(row["selection_token"]),
+        selection_generation=_wire_int(row["selection_generation"]),
+        acceptance_floor=_wire_key(row["acceptance_floor"]),
+        acceptance_floor_steady_ns=_wire_int(row["acceptance_floor_steady_ns"]),
+        navigation_floor_steady_ns=_wire_int(row["navigation_floor_steady_ns"]),
+        fixed_revision=_wire_int(row["fixed_revision"]),
+        graph_sequence=_wire_int(row["graph_sequence"]),
+        anchor_digest=_wire_text(row["anchor_digest"]),
+        expected_grid_id=_wire_text(row["expected_grid_id"]),
+        geometry=None if row["geometry"] is None else _geometry(row["geometry"]),
+        coverage_domain_epoch=_wire_int(row["coverage_domain_epoch"]),
+        global_instance_permit=_wire_text(row["global_instance_permit"]),
+        local_instance_permit=_wire_text(row["local_instance_permit"]),
+        lease_until_steady_ns=_wire_int(row["lease_until_steady_ns"]),
+    )
+
+
+def _coverage(value: object) -> CurrentLayerCoverage:
+    row = _wire_record(
+        value,
+        "schema run_nonce host_boot_id owner_instance authority_epoch role "
+        "role_instance_permit plugin_instance cycle status reason map_id "
+        "reference_revision reference_generation backend_boot key "
+        "sample_steady_ns scan_deadline_steady_ns coverage_domain_epoch "
+        "geometry expected_fixed_revision expected_grid_id "
+        "cycle_started_steady_ns cycle_completed_steady_ns "
+        "valid_until_steady_ns master_frame master_geometry updated_bounds "
+        "global_all_hits_covered local_in_window_hits_covered transform_valid "
+        "cleanup_complete",
+    )
+    return CurrentLayerCoverage(
+        schema=_wire_int(row["schema"]),
+        run_nonce=_wire_text(row["run_nonce"]),
+        host_boot_id=_wire_text(row["host_boot_id"]),
+        owner_instance=_wire_text(row["owner_instance"]),
+        authority_epoch=_wire_int(row["authority_epoch"]),
+        role=_wire_text(row["role"]),
+        role_instance_permit=_wire_text(row["role_instance_permit"]),
+        plugin_instance=_wire_text(row["plugin_instance"]),
+        cycle=_wire_int(row["cycle"]),
+        status=_wire_text(row["status"]),
+        reason=_wire_text(row["reason"]),
+        map_id=_wire_text(row["map_id"]),
+        reference_revision=_wire_int(row["reference_revision"]),
+        reference_generation=_wire_text(row["reference_generation"]),
+        backend_boot=_wire_text(row["backend_boot"]),
+        key=_wire_key(row["key"]),
+        sample_steady_ns=_wire_int(row["sample_steady_ns"]),
+        scan_deadline_steady_ns=_wire_int(row["scan_deadline_steady_ns"]),
+        coverage_domain_epoch=_wire_int(row["coverage_domain_epoch"]),
+        geometry=None if row["geometry"] is None else _geometry(row["geometry"]),
+        expected_fixed_revision=_wire_int(row["expected_fixed_revision"]),
+        expected_grid_id=_wire_text(row["expected_grid_id"]),
+        cycle_started_steady_ns=_wire_int(row["cycle_started_steady_ns"]),
+        cycle_completed_steady_ns=_wire_int(row["cycle_completed_steady_ns"]),
+        valid_until_steady_ns=_wire_int(row["valid_until_steady_ns"]),
+        master_frame=_wire_text(row["master_frame"]),
+        master_geometry=None
+        if row["master_geometry"] is None
+        else _geometry(row["master_geometry"]),
+        updated_bounds=_wire_bounds(row["updated_bounds"]),
+        global_all_hits_covered=_wire_bool(row["global_all_hits_covered"]),
+        local_in_window_hits_covered=_wire_bool(row["local_in_window_hits_covered"]),
+        transform_valid=_wire_bool(row["transform_valid"]),
+        cleanup_complete=_wire_bool(row["cleanup_complete"]),
+    )
+
+
+def _contract_text_value(value: str) -> None:
+    if not isinstance(value, str) or len(value.encode()) > 128:
+        raise ValueError("contract text exceeds bound")
+
+
+def _validate_contract(record: ReferenceAuthorization | CurrentLayerCoverage) -> None:
+    if isinstance(record, ReferenceAuthorization):
+        for value in (
+            record.schema,
+            record.revision,
+            record.authority_epoch,
+            record.reference_revision,
+            record.selection_generation,
+            record.acceptance_floor_steady_ns,
+            record.navigation_floor_steady_ns,
+            record.fixed_revision,
+            record.graph_sequence,
+            record.coverage_domain_epoch,
+            record.lease_until_steady_ns,
         ):
-            raise ValueError("invalid update bounds")
-        data["updated_bounds"] = tuple(bounds)
-    record = record_type(**data)
-    if record_type in (ScanKey, CostmapGeometry):
-        return record
-    for f in fields(record_type):
-        value = data[f.name]
-        if f.type is int:
             _u64(value)
-        elif f.type is bool and type(value) is not bool:
-            raise ValueError("contract boolean required")
-        elif f.type is str and (not isinstance(value, str) or len(value.encode()) > 128):
-            raise ValueError("contract text exceeds bound")
+        for text in (
+            record.run_nonce,
+            record.host_boot_id,
+            record.owner_instance,
+            record.status,
+            record.reason,
+            record.map_id,
+            record.reference_generation,
+            record.backend_boot,
+            record.selection_token,
+            record.anchor_digest,
+            record.expected_grid_id,
+            record.global_instance_permit,
+            record.local_instance_permit,
+        ):
+            _contract_text_value(text)
+        if record.acceptance_floor is not None:
+            record.acceptance_floor.__post_init__()
+    else:
+        for value in (
+            record.schema,
+            record.authority_epoch,
+            record.cycle,
+            record.reference_revision,
+            record.sample_steady_ns,
+            record.scan_deadline_steady_ns,
+            record.coverage_domain_epoch,
+            record.expected_fixed_revision,
+            record.cycle_started_steady_ns,
+            record.cycle_completed_steady_ns,
+            record.valid_until_steady_ns,
+        ):
+            _u64(value)
+        for text in (
+            record.run_nonce,
+            record.host_boot_id,
+            record.owner_instance,
+            record.role,
+            record.role_instance_permit,
+            record.plugin_instance,
+            record.status,
+            record.reason,
+            record.map_id,
+            record.reference_generation,
+            record.backend_boot,
+            record.expected_grid_id,
+            record.master_frame,
+        ):
+            _contract_text_value(text)
+        for value in (
+            record.global_all_hits_covered,
+            record.local_in_window_hits_covered,
+            record.transform_valid,
+            record.cleanup_complete,
+        ):
+            _wire_bool(value)
+        if record.key is not None:
+            record.key.__post_init__()
+        if record.master_geometry is not None:
+            record.master_geometry.__post_init__()
+        _wire_bounds(record.updated_bounds)
+    if record.geometry is not None:
+        record.geometry.__post_init__()
     if type(record.schema) is not int or record.schema != 1:
         raise ValueError("unsupported navigation contract")
     if not all((record.run_nonce, record.host_boot_id, record.owner_instance)):
         raise ValueError("missing contract identity")
-    if record_type is ReferenceAuthorization:
+    if isinstance(record, ReferenceAuthorization):
         if record.status not in ("bootstrap", "selected", "revoked"):
             raise ValueError("invalid authorization status")
         if record.status != "selected" and record.lease_until_steady_ns:
@@ -713,10 +1089,45 @@ def _contract_decode(row, record_type):
             )
         ):
             raise ValueError("invalid completed coverage deadline")
+
+
+@overload
+def _contract_decode(row: object, record_type: type[ScanKey]) -> ScanKey: ...
+
+
+@overload
+def _contract_decode(row: object, record_type: type[CostmapGeometry]) -> CostmapGeometry: ...
+
+
+@overload
+def _contract_decode(
+    row: object, record_type: type[ReferenceAuthorization]
+) -> ReferenceAuthorization: ...
+
+
+@overload
+def _contract_decode(
+    row: object, record_type: type[CurrentLayerCoverage]
+) -> CurrentLayerCoverage: ...
+
+
+def _contract_decode(
+    row: object,
+    record_type: type[ScanKey]
+    | type[CostmapGeometry]
+    | type[ReferenceAuthorization]
+    | type[CurrentLayerCoverage],
+) -> ScanKey | CostmapGeometry | ReferenceAuthorization | CurrentLayerCoverage:
+    if record_type is ScanKey:
+        return _contract_key(row)
+    if record_type is CostmapGeometry:
+        return _geometry(row)
+    record = _authorization(row) if record_type is ReferenceAuthorization else _coverage(row)
+    _validate_contract(record)
     return record
 
 
-def _unique_contract_pairs(pairs):
+def _unique_contract_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         if key in result:
@@ -725,7 +1136,7 @@ def _unique_contract_pairs(pairs):
     return result
 
 
-def _contract_directory(path):
+def _contract_directory(path: Path) -> int:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     info = os.fstat(fd)
     if info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -734,7 +1145,11 @@ def _contract_directory(path):
     return fd
 
 
-def read_contract_record(path: Path, record_type):
+RecordT = TypeVar("RecordT", ScanKey, CostmapGeometry, ReferenceAuthorization, CurrentLayerCoverage)
+SlotRecordT = TypeVar("SlotRecordT", ReferenceAuthorization, CurrentLayerCoverage)
+
+
+def read_contract_record(path: Path, record_type: type[RecordT]) -> RecordT | None:
     directory = _contract_directory(path.parent)
     try:
         try:
@@ -759,33 +1174,53 @@ def read_contract_record(path: Path, record_type):
     )
 
 
-class ContractSlot:
+@overload
+def _snapshot_contract(record: ReferenceAuthorization) -> ReferenceAuthorization: ...
+
+
+@overload
+def _snapshot_contract(record: CurrentLayerCoverage) -> CurrentLayerCoverage: ...
+
+
+def _snapshot_contract(
+    record: ReferenceAuthorization | CurrentLayerCoverage,
+) -> ReferenceAuthorization | CurrentLayerCoverage:
+    if isinstance(record, ReferenceAuthorization):
+        return replace(record, source=_wire_source(record.source))
+    return replace(record, updated_bounds=_wire_bounds(record.updated_bounds))
+
+
+class ContractSlot(Generic[SlotRecordT]):
     """One writer plus one replaceable pending immutable record; no callback file I/O."""
 
-    def __init__(self, path: Path, record_type):
-        self.path, self.record_type = path, record_type
+    def __init__(self, path: Path, record_type: type[SlotRecordT]) -> None:
+        self.path = path
+        self.record_type: type[SlotRecordT] = record_type
         self._directory = _contract_directory(path.parent)
         self._condition = threading.Condition()
-        self._pending = None
+        self._pending: SlotRecordT | None = None
         self._offered_revision = -1
         self._closed = self._busy = False
-        self.error = None
+        self.error: str | None = None
         self._thread = threading.Thread(target=self._run, name="navigation-authorization")
         self._thread.start()
 
-    def offer(self, record):
-        # Snapshot nested source too, so a caller cannot mutate an in-flight record.
-        row = _contract_decode(asdict(record), self.record_type)
+    def offer(self, record: SlotRecordT) -> None:
+        if type(record) is not self.record_type:
+            raise ValueError("contract record type changed")
+        _validate_contract(record)
+        # Snapshot only the mutable source; no internal DTO/JSON validation roundtrip.
+        row = _snapshot_contract(record)
         with self._condition:
             if not self._closed:
-                if self.record_type is ReferenceAuthorization:
+                if isinstance(row, ReferenceAuthorization):
                     if row.revision <= self._offered_revision:
                         return
                     self._offered_revision = row.revision
                 self._pending = row
                 self._condition.notify()
 
-    def _run(self):
+    def _run(self) -> None:
         while True:
             with self._condition:
                 self._condition.wait_for(lambda: self._pending is not None or self._closed)
@@ -822,13 +1257,13 @@ class ContractSlot:
                     self._busy = False
                     self._condition.notify_all()
 
-    def flush(self):
+    def flush(self) -> None:
         with self._condition:
             self._condition.wait_for(lambda: self._pending is None and not self._busy)
         if self.error:
             raise OSError(self.error)
 
-    def close(self):
+    def close(self) -> None:
         with self._condition:
             self._closed = True
             self._condition.notify_all()

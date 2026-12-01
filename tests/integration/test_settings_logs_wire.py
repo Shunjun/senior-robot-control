@@ -3,6 +3,7 @@
 No ROS, VM, server or physical motion is started by these tests.
 """
 
+# //Compatible: public forwarding imports retain their original names.
 import asyncio
 import json
 import logging
@@ -18,6 +19,7 @@ from senior_contracts.wire import ResponseEnvelope, serialize_envelope, validate
 from test_cloud import ORIGIN, Cloud, WsClient
 from test_cloud import cloud as cloud
 from test_manual_wire import runtime
+from vehicle_manager.agent.local_clients import LocalClient
 from vehicle_manager.agent.local_state import RuntimeState
 from vehicle_manager.agent.logs_wire import AgentLogHandler, CloudLogGrants
 from vehicle_manager.agent.production_bindings import (
@@ -35,6 +37,8 @@ from vehicle_manager.storage.domain_bindings import TaskStore
 from vehicle_manager.tasks.lifecycle_store import LifecycleStore
 from vehicle_manager.vehicle_logs.models import LogInput, LogQuery
 from vehicle_manager.vehicle_logs.store import VehicleLogStore
+
+from vehicle_core.control_messages import ManualAuthority
 
 
 def frame(robot: str, kind: str, payload: dict[str, Any], seq: int) -> bytes:
@@ -124,7 +128,11 @@ async def test_authenticated_settings_apply_read_result_and_reopen(
             response = validate_envelope(raw, robot)
             assert isinstance(response, ResponseEnvelope) and response.payload.ok
             assert await other.receive(0.01) is None
-            return response.payload.data
+            return (
+                response.payload.data.model_dump(mode="json")
+                if response.payload.data is not None
+                else None
+            )
 
         initial = await request("settings.get", {}, 1)
         assert initial["can_apply_driving"] is True
@@ -183,7 +191,15 @@ async def test_real_runtime_gate_rejects_unsafe_write(tmp_path: Path, boundary: 
         elif boundary == "released_not_still":
             source.value = replace(source.value, motion_runtime=runtime(now, stationary=False))
         elif boundary == "prepared":
-            source.value = replace(source.value, manual_authority={"state": "prepared"})
+            source.value = replace(
+                source.value,
+                manual_authority=ManualAuthority(
+                    authority_id="prepared",
+                    state="prepared",
+                    controller_generation=1,
+                    connection_epoch=1,
+                ),
+            )
         else:
             source.value = replace(source.value, motion_runtime=runtime(now, mode="task"))
         result = await service.apply(
@@ -367,7 +383,7 @@ async def test_settings_gate_uses_real_framed_ipc_and_durable_task_phase(
         ipc_pair(state_reply, monkeypatch) as ipc,
     ):
         lifecycle, task = await setup_store(database)
-        observer = SettingsRuntime(IpcState(ipc), lifecycle)
+        observer = SettingsRuntime(IpcState(LocalClient(ipc)), lifecycle)
         service = SettingsService(
             SettingsStore(database),
             simulation_settings_profile(),

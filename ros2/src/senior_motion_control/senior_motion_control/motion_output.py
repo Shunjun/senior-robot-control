@@ -11,12 +11,48 @@ import struct
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
+from typing import TypedDict
 
 from senior_motion_control.native import native_executable
+from vehicle_core.values import Velocity
+
+TraceClock = tuple[int, int, int]
+
+
+class TraceCommand(TypedDict):
+    owner_boot_id: str
+    session_id: str
+    request_id: str
+    generation: int
+    connection_epoch: int
+    sequence: int
+    gesture: int
+    source_kind: str
+    source_id: str
+    source_epoch: int
+    received_steady: float
+    steady_deadline: float
+    close_reason: str
+    vx: float
+    wz: float
+
+
+class TraceStatus(TypedDict):
+    state: str
+    trace_id: str
+    lost: int
 
 
 class MotionOutput:
-    def __init__(self, output_topic="/cmd_vel"):
+    _trace_marks: list[tuple[str, int, int, int]]
+    _trace_gc: list[tuple[str, int, int, int, int, int]]
+    _trace_send: dict[str, object] | None
+    _trace_sent_clock: TraceClock | None
+    _trace_targets: list[tuple[str, dict[str, object]]]
+    _trace_last_target: TraceCommand | None
+
+    def __init__(self, output_topic: str = "/cmd_vel") -> None:
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self._init_trace()
         executable = native_executable("motion_output_guard")
@@ -37,7 +73,7 @@ class MotionOutput:
         self.channel, self.sequence = parent, 0
         self._closed = False
 
-    def _init_trace(self):
+    def _init_trace(self) -> None:
         # Temporary same-host diagnostics only; never change the original stderr flags.
         self._trace_fd, self._trace_lost, self._trace_rows = -1, 0, 0
         self._trace_marks, self._trace_gc = [], []
@@ -82,10 +118,10 @@ class MotionOutput:
                     pass
 
     @staticmethod
-    def trace_clock():
+    def trace_clock() -> TraceClock:
         return (time.monotonic_ns(), time.thread_time_ns(), time.process_time_ns())
 
-    def trace_active(self):
+    def trace_active(self) -> bool:
         if getattr(self, "_trace_fd", -1) < 0:
             return False
         now = time.monotonic_ns()
@@ -98,7 +134,7 @@ class MotionOutput:
             gc.callbacks.append(self._trace_gc_event)
         return True
 
-    def _trace_gc_event(self, phase, info):
+    def _trace_gc_event(self, phase: str, info: dict[str, int]) -> None:
         # GC may run on another thread; thread id and all three clocks remain explicit.
         if self._trace_start <= time.monotonic_ns() < self._trace_end:
             if len(self._trace_gc) < 32:
@@ -108,27 +144,32 @@ class MotionOutput:
             else:
                 self._trace_lost += 1
 
-    def mark(self, stage):
+    def mark(self, stage: str) -> None:
         if self.trace_active() and len(self._trace_marks) < 64:
             self._trace_marks.append((stage, *self.trace_clock()))
 
-    def target_fact(self, event, **facts):
+    def target_fact(
+        self, event: str, *, boot: str, core_sequence: int, now: float, command: TraceCommand
+    ) -> None:
         # Bounded observations only; flush after the next actual send, never replay commands.
         if self.trace_active():
             if event == "target_installed":
-                self._trace_last_target = facts["command"]
+                self._trace_last_target = command
             elif event == "target_closed":
                 self._trace_last_target = None
             if len(self._trace_targets) < 16:
-                self._trace_targets.append((event, facts))
+                self._trace_targets.append(
+                    (event, dict(boot=boot, core_sequence=core_sequence, now=now, command=command))
+                )
             else:
                 self._trace_lost += 1
 
-    def trace_record(self, event, **facts):
+    def trace_record(self, event: str, **facts: object) -> None:
+        # Explicit diagnostic extension boundary; never a control or runtime DTO input.
         if self.trace_active():
             self._write_trace(event, facts)
 
-    def _write_trace(self, event, facts):
+    def _write_trace(self, event: str, facts: Mapping[str, object]) -> None:
         # A FIFO write <= PIPE_BUF is atomic; full logs are dropped, never retried.
         try:
             if self._trace_rows >= 4095 and event != "trace_end":
@@ -152,7 +193,7 @@ class MotionOutput:
         except Exception:
             self._trace_lost += 1
 
-    def trace_status(self):
+    def trace_status(self) -> TraceStatus:
         self.trace_active()  # Also removes the callback/closes our fd at window end.
         return dict(
             state=getattr(self, "_trace_state", "disabled"),
@@ -160,7 +201,7 @@ class MotionOutput:
             lost=getattr(self, "_trace_lost", 0),
         )
 
-    def finish_trace(self, reason):
+    def finish_trace(self, reason: str) -> None:
         fd = getattr(self, "_trace_fd", -1)
         if fd < 0:
             return
@@ -178,7 +219,7 @@ class MotionOutput:
             except OSError:
                 pass
 
-    def publish(self, velocity, deadline, *, computed_steady):
+    def publish(self, velocity: Velocity, deadline: float, *, computed_steady: float) -> None:
         traced = self.trace_active()
         entered = self.trace_clock() if traced else None
         if self.process.poll() is not None:
@@ -227,7 +268,7 @@ class MotionOutput:
                 native_pid=getattr(self.process, "pid", None),
             )
 
-    def flush_send_trace(self, **context):
+    def flush_send_trace(self, **context: object) -> None:
         # Only a diagnostic fact, never a queued actuator packet or retry.
         value, self._trace_send = getattr(self, "_trace_send", None), None
         targets, self._trace_targets = getattr(self, "_trace_targets", []), []
@@ -236,7 +277,7 @@ class MotionOutput:
         if value is not None:
             self.trace_record("transport_send", **value, **context)
 
-    def close(self):
+    def close(self) -> None:
         if self._closed:
             return
         self._closed = True

@@ -6,8 +6,9 @@ from typing import Generic
 
 from senior_contracts.errors import ErrorCode
 
+from vehicle_core.ipc_models import IpcFailure
+from vehicle_core.state_messages import PoseReply
 from vehicle_manager.waypoints.ports import (
-    HomePoseReading,
     HomeStatePort,
     HomeWriter,
     MapT,
@@ -19,12 +20,11 @@ from vehicle_manager.waypoints.ports import (
 class HomeCapture(Generic[MapT, PoseT]):
     def __init__(
         self,
-        request_pose: Callable[[], Awaitable[object]],
-        store: HomeWriter[PoseT],
+        request_pose: Callable[[], Awaitable[PoseReply | IpcFailure]],
+        store: HomeWriter[PoseT, MapT],
         *,
         robot_id: str,
         state: HomeStatePort,
-        parse_pose: Callable[[object], HomePoseReading],
         values: WaypointValuePorts[MapT, PoseT],
         transport_errors: tuple[type[Exception], ...],
     ) -> None:
@@ -32,7 +32,6 @@ class HomeCapture(Generic[MapT, PoseT]):
         self._store = store
         self._robot_id = robot_id
         self._state = state
-        self._parse_pose = parse_pose
         self._values = values
         self._transport_errors = transport_errors
 
@@ -41,7 +40,9 @@ class HomeCapture(Generic[MapT, PoseT]):
 
     async def set_current(self, expected_revision: int) -> int:
         try:
-            pose = self._parse_pose(await self._request_pose())
+            pose = await self._request_pose()
+            if isinstance(pose, IpcFailure):
+                raise ValueError("pose unavailable")
             map_ref = self._values.map_reference(pose.map_id, pose.reference_revision)
             state = await self._state.read()
         except self._transport_errors as exc:

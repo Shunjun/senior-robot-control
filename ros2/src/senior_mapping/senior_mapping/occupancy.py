@@ -1,6 +1,7 @@
 """Confirm and clear a long-term occupancy layer from repeated observations."""
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from senior_mapping.evidence import (
@@ -12,8 +13,10 @@ from senior_mapping.evidence import (
     OccupancySnapshot,
     OccupancyThresholds,
     RangeRay,
+    VerifiedBasis,
 )
 from senior_mapping.references import CellBinding
+from senior_mapping.shared_scan import QualifiedScan, ScanSource
 from vehicle_core.errors import DomainError, ErrorCode
 from vehicle_core.values import MapRef, Pose2D
 
@@ -512,10 +515,16 @@ class FreeSpaceAccumulator:
     def __init__(self, thresholds: OccupancyThresholds) -> None:
         self.limits = _parse_limits(thresholds)
         self.cells: dict[tuple[int, int], _FreeConfidence] = {}
-        self.anchor = None
-        self.previous = None
+        self.anchor: tuple[ScanSource, str, str, str] | None = None
+        self.previous: QualifiedScan | None = None
 
-    def update(self, scan, basis, *, initial_belief=lambda cell: 0.0) -> set[tuple[int, int]]:
+    def update(
+        self,
+        scan: QualifiedScan,
+        basis: VerifiedBasis,
+        *,
+        initial_belief: Callable[[tuple[int, int]], float] = lambda cell: 0.0,
+    ) -> set[tuple[int, int]]:
         from senior_mapping.references import rebase_pose
         from senior_mapping.workspace import _inverse, _transform
 

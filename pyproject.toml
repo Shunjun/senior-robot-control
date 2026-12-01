@@ -66,12 +66,63 @@ select = ["E", "F", "I", "B", "UP"]
 [tool.mypy]
 python_version = "3.10"
 strict = true
-# This ROS package is installed by colcon rather than the Python workspace.
-mypy_path = ["ros2/src/senior_sensor_ingress"]
+plugins = ["pydantic.mypy"]
+# Explicit source roots keep message checks on this checkout, including colcon-only ingress.
+mypy_path = [
+    '.',
+    'contracts/src',
+    'senior_control/src',
+    'cloud/src',
+    'ros2/src/senior_sensor_ingress',
+    'ros2/src/senior_localization',
+    'ros2/src/senior_mapping',
+    'ros2/src/senior_motion_control',
+    'ros2/src/senior_motion_estimation',
+    'ros2/src/senior_navigation',
+    'ros2/src/senior_perception',
+    'ros2/src/senior_robot',
+]
+
+[tool.pydantic-mypy]
+init_typed = true
+init_forbid_extra = true
+warn_required_dynamic_aliases = true
 
 [[tool.mypy.overrides]]
 module = ["launch", "launch.*"]
 # The optional ROS Launch SDK has no Python stubs in the portable CI environment.
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# 23 real Humble modules lack py.typed; serialization is the explicit additional
+# adapter dependency whose installed provenance must be checked at the new SHA.
+# Project owners retain strict checking; no project-package exceptions.
+module = [
+    'action_msgs.msg',
+    'ament_index_python.packages',
+    'diagnostic_msgs.msg',
+    'geometry_msgs.msg',
+    'lifecycle_msgs.msg',
+    'lifecycle_msgs.srv',
+    'nav2_msgs.action',
+    'nav_msgs.msg',
+    'rclpy',
+    'rclpy.action',
+    'rclpy.clock',
+    'rclpy.executors',
+    'rclpy.node',
+    'rclpy.parameter',
+    'rclpy.qos',
+    'rclpy.serialization',
+    'rclpy.subscription',
+    'rclpy.time',
+    'rclpy.timer',
+    'senior_interfaces.msg',
+    'senior_interfaces.srv',
+    'sensor_msgs.msg',
+    'std_msgs.msg',
+    'tf2_ros',
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
