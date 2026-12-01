@@ -2,15 +2,18 @@
 
 import math
 
+from senior_perception.collision import DirectionalClearance
+
+from senior_motion_control.hardware_profile import HardwareMotionProfile
 from vehicle_core.values import Velocity
 
 
-def _approach(current, target, rate, dt):
+def _approach(current: float, target: float, rate: float, dt: float) -> float:
     delta = rate * dt
     return min(target, current + delta) if target > current else max(target, current - delta)
 
 
-def _braking_speed_limit(distance, decel, lag_s):
+def _braking_speed_limit(distance: float, decel: float, lag_s: float) -> float:
     """Solve distance = speed*lag + speed²/(2*decel), without cancellation."""
     if distance <= 0:
         return 0.0
@@ -21,7 +24,14 @@ def _braking_speed_limit(distance, decel, lag_s):
     return braking_term / (math.sqrt(lag_speed**2 + braking_term) + lag_speed)
 
 
-def limit_velocity(requested, previous, measured_linear, clearance, profile, dt):
+def limit_velocity(
+    requested: Velocity,
+    previous: Velocity,
+    measured_linear: float | None,
+    clearance: DirectionalClearance,
+    profile: HardwareMotionProfile,
+    dt: float,
+) -> Velocity:
     """v*lag + v²/(2*a) <= d: positive clearance permits a positive speed.
 
     Ramp ordinary requests from the last output; wheel speed selects the braking
@@ -54,8 +64,15 @@ def limit_velocity(requested, previous, measured_linear, clearance, profile, dt)
 
 
 class SpeedCalculation:
-    def __init__(self, profile):
+    def __init__(self, profile: HardwareMotionProfile) -> None:
         self.profile = profile
 
-    def calculate(self, requested, previous, measured, clearance, dt):
+    def calculate(
+        self,
+        requested: Velocity,
+        previous: Velocity,
+        measured: float | None,
+        clearance: DirectionalClearance,
+        dt: float,
+    ) -> Velocity:
         return limit_velocity(requested, previous, measured, clearance, self.profile, dt)

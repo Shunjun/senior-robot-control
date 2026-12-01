@@ -16,6 +16,71 @@ def adapter():
     return NativeObservations(p.admission(), p.temporal(), p.fusion())
 
 
+def test_actual_wheel_pose_history_reaches_motion_and_scan_consumers(monkeypatch):
+    import pytest
+    from senior_motion_estimation.motion_sensor_runtime import MotionSensorRuntime
+    from senior_motion_estimation.reference_messages import ReferencePose
+    from senior_perception.scan_gap_compensation import ScanGapCompensator, _pose_at
+    from test_scan_gap_compensation import scan, wall
+
+    from vehicle_core.diagnostics import RuntimeDiagnostics
+
+    raw = scan(1, wall())
+    capture = raw.message.raw_capture
+    center = capture.stamp.sec * 1_000_000_000 + capture.stamp.nanosec
+    producer = adapter()
+    for index, offset in enumerate((-50_000_000, 50_000_000)):
+        stamp = center + offset
+        steady = round(raw.received * 1e9) + offset
+        timing = sample_time(
+            stamp_ns=stamp,
+            received_ros_ns=stamp,
+            received_steady_ns=steady,
+            clock_generation=capture.clock_generation,
+        )
+        wheel = N(
+            child_frame_id="base_link",
+            header=N(
+                stamp=N(sec=stamp // 1_000_000_000, nanosec=stamp % 1_000_000_000), frame_id="odom"
+            ),
+            twist=N(twist=N(linear=N(x=0.2, y=0), angular=N(z=0))),
+            pose=N(
+                pose=N(position=N(x=float(index), y=0.0), orientation=N(x=0.0, y=0.0, z=0.0, w=1.0))
+            ),
+        )
+        assert producer.wheel(
+            wheel,
+            b"wheel",
+            stamp / 1e9,
+            steady / 1e9,
+            timing=timing,
+            generation=1,
+            sequence=25 + index,
+        )
+    history = tuple(producer.poses)
+    assert len(history) == 2 and all(isinstance(row, ReferencePose) for row in history)
+    sensors = MotionSensorRuntime(generic_motion_profile(), RuntimeDiagnostics())
+    seen = []
+    ingest = sensors.pose_estimator.ingest
+
+    def record(observation):
+        seen.append(observation)
+        return ingest(observation)
+
+    monkeypatch.setattr(sensors.pose_estimator, "ingest", record)
+    sensors.ingest_poses(history)
+    assert [row.roots[0].sequence for row in seen] == [25, 26]
+    assert [row.roots[0].epoch for row in seen] == [row.epoch for row in history]
+    assert [row.roots[0].time for row in seen] == [row.time for row in history]
+    aligned = _pose_at(history, center)
+    assert aligned is not None
+    assert aligned[0] == pytest.approx((0.5, 0.0, 0.0)) and aligned[1] == history[0].epoch
+    assert _pose_at(history, center + 1_000_000_000) is None  # Never extrapolate.
+    compensator = ScanGapCompensator(generic_motion_profile())
+    result = compensator.update(raw, history, now=raw.received)
+    assert result.message is raw.message and compensator._done
+
+
 def test_actual_runtime_report_producer_emits_named_runtime_and_diagnostic_values():
     from senior_motion_control.report_projection import StatusReport
     from senior_motion_control.vehicle_diagnostics import CoreDiagnostics

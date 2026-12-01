@@ -10,6 +10,65 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+SDK_NODE_BASE_EXCEPTIONS = {
+    "ros2/src/senior_motion_control/senior_motion_control/command_node.py": "CommandNode",
+    "ros2/src/senior_motion_control/senior_motion_control/safety_node.py": "SafetyGate",
+    "ros2/src/senior_navigation/senior_navigation/navigation_adapter.py": (
+        "create_navigation_node.NavigationNode"
+    ),
+}
+SDK_NODE_EXPLANATION = "Humble SDK Node has no static type metadata."
+
+
+def sdk_node_exception_lines(tree: ast.Module, source: str, relative: str) -> set[int]:
+    """Approve only the three actual untyped external SDK inheritance expressions."""
+    qualified = SDK_NODE_BASE_EXCEPTIONS.get(relative)
+    if qualified is None:
+        return set()
+    found: list[ast.ClassDef] = []
+
+    def visit(node: ast.AST, scope: tuple[str, ...] = ()) -> None:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = (*scope, node.name)
+            if isinstance(node, ast.ClassDef) and ".".join(scope) == qualified:
+                found.append(node)
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope)
+
+    visit(tree)
+    if len(found) != 1:
+        raise RuntimeError(f"SDK Node exception class missing/duplicated: {relative}:{qualified}")
+    node = found[0]
+    sdk_imports = [
+        imported
+        for imported in ast.walk(tree)
+        if isinstance(imported, ast.ImportFrom)
+        and imported.module == "rclpy.node"
+        and any(name.name == "Node" and name.asname is None for name in imported.names)
+    ]
+    rebound = any(
+        isinstance(item, ast.Name)
+        and isinstance(item.ctx, ast.Store)
+        and item.id == "Node"
+        or isinstance(item, (ast.ClassDef, ast.FunctionDef))
+        and item.name == "Node"
+        for item in ast.walk(tree)
+    )
+    if (
+        len(sdk_imports) != 1
+        or rebound
+        or node.keywords
+        or len(node.bases) != 1
+        or not isinstance(node.bases[0], ast.Name)
+        or node.bases[0].id != "Node"
+    ):
+        raise RuntimeError(f"SDK Node inheritance exception changed: {relative}:{qualified}")
+    expected = f"class {node.name}(Node):  # type: ignore[misc]  # {SDK_NODE_EXPLANATION}"
+    if source.splitlines()[node.lineno - 1].strip() != expected:
+        raise RuntimeError(f"SDK Node exception code/explanation changed: {relative}:{qualified}")
+    return {node.lineno}
+
+
 # Limit this audit to message interfaces, not historical control algorithm internals.
 TARGETS = (
     "cloud/src/cloud/relay.py",
@@ -479,13 +538,17 @@ class Audit(ast.NodeVisitor):
 
 def inspect(path: Path, relative: str, scopes: tuple[str, ...] = ()) -> list[Finding]:
     source = path.read_text()
+    tree = ast.parse(source, filename=str(path))
+    sdk_lines = sdk_node_exception_lines(tree, source, relative)
     audit = Audit(relative, scopes)
-    audit.visit(ast.parse(source, filename=str(path)))
+    audit.visit(tree)
     missing = set(scopes) - audit.seen_scopes
     if missing:
         raise RuntimeError(f"stale boundary scopes in {relative}: {sorted(missing)}")
     for number, line in enumerate(source.splitlines(), 1):
         if re.search(r"#\s*type:\s*ignore", line):
+            if number in sdk_lines:
+                continue
             # Also report explicit ignores outside an annotation.
             audit.findings.append(
                 Finding(relative, "<module>", "type-ignore", line.strip(), number)
@@ -494,6 +557,13 @@ def inspect(path: Path, relative: str, scopes: tuple[str, ...] = ()) -> list[Fin
 
 
 def check(root: Path) -> int:
+    # All three inheritance licenses are checked even outside message audit scopes.
+    for relative in SDK_NODE_BASE_EXCEPTIONS:
+        source = (root / relative).read_text()
+        permitted_lines = sdk_node_exception_lines(ast.parse(source), source, relative)
+        for number, line in enumerate(source.splitlines(), 1):
+            if re.search(r"#\s*type:\s*ignore", line) and number not in permitted_lines:
+                raise RuntimeError(f"unapproved SDK-file type ignore: {relative}:{number}")
     paths = set(TARGETS) | set(SCOPES)
     paths.update(
         str(path.relative_to(root))

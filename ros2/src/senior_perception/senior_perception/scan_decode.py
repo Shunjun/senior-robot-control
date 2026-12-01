@@ -5,13 +5,17 @@ plus sensor_error once. Learned self returns are excluded without pose/sweep exp
 """
 
 import math
+from collections.abc import Sequence
 
-from senior_perception.self_filter import ScanObservation, filter_self
+from senior_perception.raw_safety_observation import RawSafetyObservation
+from senior_perception.self_filter import FilteredObservation, ScanObservation, filter_self
 from vehicle_core.config import DeviceProfile
 from vehicle_core.values import Pose2D
 
 
-def _scan_observation(raw, body_frame, ranges):
+def _scan_observation(
+    raw: RawSafetyObservation, body_frame: str, ranges: Sequence[float]
+) -> FilteredObservation:
     scan = raw.message
     return filter_self(
         ScanObservation(
@@ -31,12 +35,12 @@ def _scan_observation(raw, body_frame, ranges):
     )
 
 
-def scan_observation(raw, body_frame):
+def scan_observation(raw: RawSafetyObservation, body_frame: str) -> FilteredObservation:
     """Decode only original endpoints for learning and its visibility policy."""
     return _scan_observation(raw, body_frame, raw.message.ranges)
 
 
-def avoidance_observation(raw, body_frame):
+def avoidance_observation(raw: RawSafetyObservation, body_frame: str) -> FilteredObservation:
     """Compose the current sparse predictions without modifying the raw message."""
     ranges = list(raw.message.ranges)
     for prediction in raw.predictions:

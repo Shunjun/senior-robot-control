@@ -5,6 +5,8 @@ socket, ROS relay publisher, or discovery-as-sample identity fallback. Native
 callback receipts and RMW timestamps survive serialization and Python scheduling.
 """
 
+from __future__ import annotations
+
 import os
 import socket
 import struct
@@ -12,21 +14,24 @@ import subprocess
 import threading
 import time
 import uuid
-from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, TypedDict, TypeVar
+
+if TYPE_CHECKING:
+    from rclpy.node import Node
 
 from vehicle_core.diagnostics import DiagnosticDeque, QueueSnapshot, process_diagnostics
 from vehicle_core.sample_time import SampleTime
 from vehicle_core.sensor_policy import default_policy
 
-_MetadataCallback = TypeVar("_MetadataCallback", bound=Callable)
+_MetadataCallback = TypeVar("_MetadataCallback", bound=Callable[..., object])
+_DDS_INFO_MARKER = "_senior_dds_info"
 
 
 def with_dds_info(callback: _MetadataCallback) -> _MetadataCallback:
-    callback._senior_dds_info = True
+    setattr(callback, _DDS_INFO_MARKER, True)
     return callback
 
 
@@ -61,14 +66,35 @@ def _child_exit_reason(returncode: int | None) -> str:
     return _CHILD_EXIT_REASONS.get(returncode, f"unknown_exit_{returncode}")
 
 
-def received_steady(info: Any) -> float:
+class NativeReceiptInfo(TypedDict):
+    publisher_gid: bytes
+    sample_time: SampleTime | None
+    native_receipt_authenticated: bool
+    native_writer_name: str
+    native_writer_namespace: str
+    native_received_steady: float
+    source_timestamp: int
+    received_timestamp: int
+    receipt_generation: int
+    receipt_boot_id: str
+    receipt_sequence: int
+    receipt_barrier: int
+
+
+ReceiptCallback = Callable[[object, NativeReceiptInfo], None]
+
+
+def received_steady(info: object) -> float:
     """Native callback transport time; never a Python delivery-time fallback."""
     if not isinstance(info, dict) or "native_received_steady" not in info:
         raise ValueError("missing native callback receipt")
-    return float(info["native_received_steady"])
+    value: object = info["native_received_steady"]
+    if not isinstance(value, (str, int, float)):
+        raise TypeError("native callback receipt is not numeric")
+    return float(value)
 
 
-def received_sample(info: dict[str, Any]) -> SampleTime:
+def received_sample(info: Mapping[str, object]) -> SampleTime:
     """Return the immutable original mapping decoded from SDR2 metadata."""
     value = info.get("sample_time")
     if not isinstance(value, SampleTime):
@@ -78,14 +104,14 @@ def received_sample(info: dict[str, Any]) -> SampleTime:
 
 @dataclass
 class _Input:
-    message_type: Any
+    message_type: type[object]
     topic: str
     writer: str
     namespace: str
     qos: str
-    callback: Callable[..., None]
+    callback: ReceiptCallback
     invalidate: Callable[[], None]
-    expired: Callable[..., None] | None = None
+    expired: ReceiptCallback | None = None
     generation: int = 0
     sequence: int = 0
     barrier: int = 0
@@ -102,7 +128,7 @@ def native_executable() -> Path:
 
 
 class NativeReceiptGroup:
-    def __init__(self, node: Any):
+    def __init__(self, node: Node) -> None:
         from rclpy.clock import Clock, ClockType
 
         self.node = node
@@ -123,7 +149,7 @@ class NativeReceiptGroup:
         )
         self.inputs: list[_Input] = []
         self._lock = threading.Lock()
-        self._pending: dict[int, deque[tuple[bytes, dict[str, Any]]]] = {}
+        self._pending: dict[int, DiagnosticDeque[tuple[bytes, NativeReceiptInfo]]] = {}
         self._queued_bytes = 0
         self._invalid: set[int] = set()
         self._last_receipt = float("-inf")
@@ -141,7 +167,17 @@ class NativeReceiptGroup:
         )
         node.context.on_shutdown(self.close)
 
-    def add(self, message_type, topic, writer, namespace, qos, callback, invalidate, expired=None):
+    def add(
+        self,
+        message_type: type[object],
+        topic: str,
+        writer: str,
+        namespace: str,
+        qos: str,
+        callback: ReceiptCallback,
+        invalidate: Callable[[], None],
+        expired: ReceiptCallback | None = None,
+    ) -> _Input:
         if self._started_at is not None or len(self.inputs) >= 16:
             raise ValueError("native receipt inputs must be registered before spinning (max 16)")
         entry = _Input(
@@ -167,7 +203,7 @@ class NativeReceiptGroup:
         )
         return entry
 
-    def _start(self):
+    def _start(self) -> None:
         executable = native_executable()
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         arguments = [str(executable), str(child.fileno()), str(os.getpid())]
@@ -193,7 +229,7 @@ class NativeReceiptGroup:
         )
         self._thread.start()
 
-    def _read(self, size):
+    def _read(self, size: int) -> bytes:
         assert self._socket is not None
         result = bytearray(size)
         offset = 0
@@ -223,7 +259,7 @@ class NativeReceiptGroup:
             raise OSError("native receipt stopped")
         return bytes(result)
 
-    def _receive(self):
+    def _receive(self) -> None:
         try:
             while not self._closed:
                 (
@@ -336,7 +372,7 @@ class NativeReceiptGroup:
                 self._queued_bytes = 0
                 self._invalid.update(range(len(self.inputs)))
 
-    def _drain(self):
+    def _drain(self) -> None:
         process_diagnostics().pump(time.monotonic())
         if self._closed:
             return
@@ -400,7 +436,7 @@ class NativeReceiptGroup:
                         self._invalid.update(range(len(self.inputs)))
                     return
 
-    def close(self):
+    def close(self) -> None:
         if self._closed:
             return
         self._closed = True
@@ -422,20 +458,22 @@ class NativeReceiptGroup:
 
 
 def subscribe(
-    node,
-    message_type,
-    topic,
-    callback,
+    node: Node,
+    message_type: type[object],
+    topic: str,
+    callback: ReceiptCallback,
     *,
-    writer,
-    namespace="/",
-    qos="sensor",
-    invalidate,
-    expired=None,
-):
+    writer: str,
+    namespace: str = "/",
+    qos: str = "sensor",
+    invalidate: Callable[[], None],
+    expired: ReceiptCallback | None = None,
+) -> _Input:
     """Subscribe with bounded ordered delivery; expired hooks preserve negative edges only."""
     group = getattr(node, "_native_receipt_group", None)
     if group is None:
         group = NativeReceiptGroup(node)
         node._native_receipt_group = group
+    if not isinstance(group, NativeReceiptGroup):
+        raise TypeError("native receipt group is not the registered owner")
     return group.add(message_type, topic, writer, namespace, qos, callback, invalidate, expired)

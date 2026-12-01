@@ -7,9 +7,11 @@ import math
 import os
 import shutil
 import struct
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, TypedDict, TypeVar, overload
 
 from senior_mapping.evidence import (
     FIXED_MEMBERS,
@@ -160,9 +162,9 @@ class SlamSnapshot:
     def write(self, destination: Path) -> None:
         destination.mkdir(parents=True, exist_ok=True)
         if self.fixed is not None:
-            payload = encode_snapshot(self)
+            encoded = encode_snapshot(self)
             temporary = destination / "occupancy.json.tmp"
-            temporary.write_bytes(payload)
+            temporary.write_bytes(encoded)
             durable_replace(temporary, destination / "occupancy.json")
             return
         payload = {
@@ -569,7 +571,39 @@ class FixedSnapshot:
                 raise ValueError("fixed_capacity: members must be bounded immutable tuples")
 
 
-def fixed_anchor_records(anchors: tuple[AnchorPose, ...]) -> list[dict]:
+class PoseRecord(TypedDict):
+    x: float
+    y: float
+    yaw: float
+
+
+class AnchorRecord(TypedDict):
+    anchor_id: str
+    available: bool
+    pose: PoseRecord | None
+
+
+def _string(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("text required")
+    return value
+
+
+def _point_v2(value: object) -> tuple[float, float]:
+    values = _fixed_array(value, 2)
+    if len(values) != 2:
+        raise ValueError("point needs two coordinates")
+    return _number_v2(values[0]), _number_v2(values[1])
+
+
+def _number_v2(value: object) -> float:
+    # JSON integers remain integers in canonical V2 bytes; narrowing must not recode them.
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("expected number")
+    return value
+
+
+def fixed_anchor_records(anchors: tuple[AnchorPose, ...]) -> list[AnchorRecord]:
     return [
         dict(
             anchor_id=a.anchor_id,
@@ -658,21 +692,24 @@ def validate_fixed_snapshot(cut: FixedSnapshot, *, render: bool = True) -> None:
                 base.grid.height,
                 base.grid.resolution,
                 base.grid.origin,
-                base.grid.cells,
+                bytes(base.grid.cells),
             )
         ):
             raise ValueError("legacy base identity mismatch")
         indices = set()
         binding_ids = set()
-        for b in base.anchor_bindings:
-            if b.anchor_id in binding_ids:
+        for legacy_binding in base.anchor_bindings:
+            if legacy_binding.anchor_id in binding_ids:
                 raise ValueError("duplicate legacy anchor binding")
-            binding_ids.add(b.anchor_id)
-            if poses.get(b.anchor_id) is None:
+            binding_ids.add(legacy_binding.anchor_id)
+            if poses.get(legacy_binding.anchor_id) is None:
                 raise ValueError("unavailable legacy anchor")
-            members += len(b.base_cell_indices) * 2
+            members += len(legacy_binding.base_cell_indices) * 2
             for index, quad, original in zip(
-                b.base_cell_indices, b.local_quads, b.original_bindings, strict=False
+                legacy_binding.base_cell_indices,
+                legacy_binding.local_quads,
+                legacy_binding.original_bindings,
+                strict=False,
             ):
                 if index in indices or index >= len(base.grid.cells):
                     raise ValueError("duplicate or out of range legacy index")
@@ -690,8 +727,8 @@ def validate_fixed_snapshot(cut: FixedSnapshot, *, render: bool = True) -> None:
                     and y <= original.world_y < y + grid.resolution
                 ):
                     raise ValueError("original binding does not belong to base index")
-                p = b.anchor_pose_at_migration
-                c, s = math.cos(p.yaw), math.sin(p.yaw)
+                p = legacy_binding.anchor_pose_at_migration
+                c, sine = math.cos(p.yaw), math.sin(p.yaw)
                 expected = tuple(
                     v
                     for wx, wy in (
@@ -700,7 +737,10 @@ def validate_fixed_snapshot(cut: FixedSnapshot, *, render: bool = True) -> None:
                         (x + grid.resolution, y + grid.resolution),
                         (x, y + grid.resolution),
                     )
-                    for v in (c * (wx - p.x) + s * (wy - p.y), -s * (wx - p.x) + c * (wy - p.y))
+                    for v in (
+                        c * (wx - p.x) + sine * (wy - p.y),
+                        -sine * (wx - p.x) + c * (wy - p.y),
+                    )
                 )
                 if any(
                     not math.isclose(a, z, rel_tol=0, abs_tol=1e-10)
@@ -710,7 +750,7 @@ def validate_fixed_snapshot(cut: FixedSnapshot, *, render: bool = True) -> None:
     if members > FIXED_MEMBERS:
         raise ValueError("fixed_capacity: aggregate members")
     if grid.grid_id != fixed_grid_id(
-        grid.map_ref, grid.width, grid.height, grid.resolution, grid.origin, grid.cells
+        grid.map_ref, grid.width, grid.height, grid.resolution, grid.origin, bytes(grid.cells)
     ):
         raise ValueError("absolute grid digest mismatch")
     if render:
@@ -724,7 +764,8 @@ def validate_fixed_snapshot(cut: FixedSnapshot, *, render: bool = True) -> None:
             grid.waypoint_writes,
         )
         raster.install(cut.anchors, cut.supports, cut.free_tiles, cut.legacy_base)
-        if raster.grid().cells != grid.cells:
+        rendered = raster.grid()
+        if rendered is None or rendered.cells != grid.cells:
             raise ValueError("absolute grid and evidence disagree")
 
 
@@ -735,7 +776,7 @@ _FIXED_TRANSFER_BYTES = 8 * 1024 * 1024
 
 
 def _fixed_json(value: object) -> bytes:
-    def normalized(v):
+    def normalized(v: object) -> object:
         if type(v) is float:
             return 0.0 if v == 0 else v
         if isinstance(v, dict):
@@ -749,17 +790,17 @@ def _fixed_json(value: object) -> bytes:
     ).encode("utf-8")
 
 
-def _fixed_object(value: object, fields: str) -> dict:
+def _fixed_object(value: object, fields: str) -> dict[str, object]:
     if type(value) is not dict or set(value) != set(fields.split()):
         raise ValueError("invalid fixed record fields")
-    return value
+    return {str(k): v for k, v in value.items()}
 
 
 def _fixed_b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
-def _fixed_bytes(value: str, size: int) -> bytes:
+def _fixed_bytes(value: object, size: int) -> bytes:
     if type(value) is not str or len(value) != 4 * ((size + 2) // 3):
         raise ValueError("invalid encoded length")
     data = base64.b64decode(value, validate=True)
@@ -768,13 +809,15 @@ def _fixed_bytes(value: str, size: int) -> bytes:
     return data
 
 
-def _fixed_array(value: object, limit: int) -> list:
+def _fixed_array(value: object, limit: int) -> list[object]:
     if type(value) is not list or len(value) > limit:
         raise ValueError("invalid bounded array")
-    return value
+    return list(value)
 
 
-def _packed(points: tuple, fmt: str) -> dict:
+def _packed(
+    points: tuple[tuple[float, float], ...] | tuple[tuple[int, int], ...], fmt: str
+) -> dict[str, object]:
     return dict(
         count=len(points),
         encoding="le-" + fmt,
@@ -787,64 +830,100 @@ def _packed(points: tuple, fmt: str) -> dict:
     )
 
 
-def _unpacked(body: dict, fmt: str, limit: int | None = None) -> tuple:
-    body = _fixed_object(body, "count encoding data_b64")
-    fixed_uint(body["count"])
-    if (limit is not None and body["count"] > limit) or body["encoding"] != "le-" + fmt:
+@overload
+def _unpacked(
+    body: object, fmt: Literal["dd"], limit: int | None = None
+) -> tuple[tuple[float, float], ...]: ...
+
+
+@overload
+def _unpacked(
+    body: object, fmt: Literal["ii"], limit: int | None = None
+) -> tuple[tuple[int, int], ...]: ...
+
+
+def _unpacked(
+    body: object, fmt: Literal["dd", "ii"], limit: int | None = None
+) -> tuple[tuple[float, float], ...] | tuple[tuple[int, int], ...]:
+    row = _fixed_object(body, "count encoding data_b64")
+    count = _whole(row["count"])
+    fixed_uint(count)
+    if (limit is not None and count > limit) or row["encoding"] != "le-" + fmt:
         raise ValueError("invalid packed coordinate encoding")
-    return tuple(
+    values: tuple[tuple[object, ...], ...] = tuple(
         struct.iter_unpack(
-            "<" + fmt, _fixed_bytes(body["data_b64"], body["count"] * struct.calcsize("<" + fmt))
+            "<" + fmt, _fixed_bytes(row["data_b64"], count * struct.calcsize("<" + fmt))
         )
     )
+    if fmt == "dd":
+        return tuple((_real(v[0]), _real(v[1])) for v in values)
+    return tuple((_whole(v[0]), _whole(v[1])) for v in values)
 
 
-def _key_payload(key: ScanKey | None) -> dict | None:
+def _key_payload(key: ScanKey | None) -> dict[str, object] | None:
     return None if key is None else asdict(key)
 
 
-def _key_v2(body: dict | None) -> ScanKey | None:
+def _key_v2(body: object) -> ScanKey | None:
     if body is None:
         return None
     # //Compatible: archived keys have no source stamp. Preserve None as
     # unavailable; never invent a timestamp from their diagnostic sequence.
-    fields = dict(body)
+    fields = _mapping(body)
     fields.setdefault("stamp_ns", None)
+    row = _fixed_object(
+        fields,
+        "backend_boot bridge_boot_id source_epoch capture_generation "
+        "clock_generation raw_gid bridge_gid sequence stamp_ns",
+    )
     return ScanKey(
-        **_fixed_object(
-            fields,
-            "backend_boot bridge_boot_id source_epoch capture_generation clock_generation "
-            "raw_gid bridge_gid sequence stamp_ns",
-        )
+        backend_boot=_text(row["backend_boot"]),
+        bridge_boot_id=_text(row["bridge_boot_id"]),
+        source_epoch=_string(row["source_epoch"]),
+        capture_generation=_whole(row["capture_generation"]),
+        clock_generation=_whole(row["clock_generation"]),
+        raw_gid=_string(row["raw_gid"]),
+        bridge_gid=_string(row["bridge_gid"]),
+        sequence=_whole(row["sequence"]),
+        stamp_ns=None if row["stamp_ns"] is None else _whole(row["stamp_ns"]),
     )
 
 
-def _source_v2(body: dict | None) -> SourceIdentity | None:
+def _source_v2(body: object) -> SourceIdentity | None:
     if body is None:
         return None
+    row = _fixed_object(
+        body,
+        "backend_boot bridge_boot_id source_epoch capture_generation "
+        "clock_generation raw_gid bridge_gid",
+    )
     return SourceIdentity(
-        **_fixed_object(
-            body,
-            "backend_boot bridge_boot_id source_epoch capture_generation clock_generation "
-            "raw_gid bridge_gid",
-        )
+        backend_boot=_text(row["backend_boot"]),
+        bridge_boot_id=_text(row["bridge_boot_id"]),
+        source_epoch=_string(row["source_epoch"]),
+        capture_generation=_whole(row["capture_generation"]),
+        clock_generation=_whole(row["clock_generation"]),
+        raw_gid=_string(row["raw_gid"]),
+        bridge_gid=_string(row["bridge_gid"]),
     )
 
 
-def _map_v2(body: dict) -> MapRef:
-    body = _fixed_object(body, "map_id reference_revision")
-    fixed_text(body["map_id"])
-    fixed_uint(body["reference_revision"])
-    return MapRef(**body)
+def _map_v2(body: object) -> MapRef:
+    row = _fixed_object(body, "map_id reference_revision")
+    identity, revision = _text(row["map_id"]), _whole(row["reference_revision"])
+    fixed_text(identity)
+    fixed_uint(revision)
+    return MapRef(map_id=identity, reference_revision=revision)
 
 
-def _pose_v2(body: dict) -> Pose2D:
-    p = Pose2D(**_fixed_object(body, "x y yaw"))
+def _pose_v2(body: object) -> Pose2D:
+    row = _fixed_object(body, "x y yaw")
+    p = Pose2D(x=_number_v2(row["x"]), y=_number_v2(row["y"]), yaw=_number_v2(row["yaw"]))
     fixed_pose(p)
     return p
 
 
-def _absolute_payload(grid: "WorkspaceGrid") -> dict:
+def _absolute_payload(grid: "WorkspaceGrid") -> dict[str, object]:
     return dict(
         width=grid.width,
         height=grid.height,
@@ -852,49 +931,50 @@ def _absolute_payload(grid: "WorkspaceGrid") -> dict:
         origin=[float(grid.origin.x), float(grid.origin.y), 0.0],
         display_only=grid.display_only,
         waypoint_writes=grid.waypoint_writes,
-        cells_b64=_fixed_b64(grid.cells),
+        cells_b64=_fixed_b64(bytes(grid.cells)),
         encoding="u8-ofu-v1",
         grid_id=grid.grid_id,
     )
 
 
-def _absolute_v2(body: dict, map_ref: MapRef) -> "WorkspaceGrid":
+def _absolute_v2(body: object, map_ref: MapRef) -> "WorkspaceGrid":
     from senior_mapping.workspace import WorkspaceGrid, validate_absolute_grid
 
-    body = _fixed_object(
+    row = _fixed_object(
         body,
         "width height resolution_m origin display_only waypoint_writes cells_b64 encoding grid_id",
     )
-    for v in (body["width"], body["height"]):
-        fixed_uint(v)
-        if not 0 < v <= 65536:
+    width, height = _whole(row["width"]), _whole(row["height"])
+    for side in (width, height):
+        fixed_uint(side)
+        if not 0 < side <= 65536:
             raise ValueError("invalid absolute side")
-    n = body["width"] * body["height"]
-    origin = _fixed_array(body["origin"], 3)
+    n = width * height
+    origin = _fixed_array(row["origin"], 3)
     if (
         n > FIXED_PIXELS
         or len(origin) != 3
         or type(origin[2]) not in (int, float)
         or origin[2] != 0
-        or body["encoding"] != "u8-ofu-v1"
+        or row["encoding"] != "u8-ofu-v1"
     ):
         raise ValueError("invalid absolute geometry/encoding")
     grid = WorkspaceGrid(
         map_ref,
-        body["grid_id"],
-        body["width"],
-        body["height"],
-        body["resolution_m"],
-        Pose2D(*origin),
-        _fixed_bytes(body["cells_b64"], n),
-        body["display_only"],
-        body["waypoint_writes"],
+        _string(row["grid_id"]),
+        width,
+        height,
+        _real(row["resolution_m"]),
+        Pose2D(_real(origin[0]), _real(origin[1]), _real(origin[2])),
+        _fixed_bytes(row["cells_b64"], n),
+        _flag(row["display_only"]),
+        _flag(row["waypoint_writes"]),
     )
     validate_absolute_grid(grid)
     return grid
 
 
-def _support_payload(s: StableSupport) -> dict:
+def _support_payload(s: StableSupport) -> dict[str, object]:
     return dict(
         support_id=s.support_id,
         anchor_id=s.anchor_id,
@@ -913,24 +993,36 @@ def _support_payload(s: StableSupport) -> dict:
     )
 
 
-def _support_v2(body: dict) -> StableSupport:
-    b = dict(
-        _fixed_object(
-            body,
-            "support_id anchor_id resolution_m local_surface local_endpoints local_cells "
-            "first_key last_key source provenance profile_id evidence_digest "
-            "created_evidence_revision updated_evidence_revision",
-        )
+def _support_v2(body: object) -> StableSupport:
+    row = _fixed_object(
+        body,
+        "support_id anchor_id resolution_m local_surface local_endpoints "
+        "local_cells first_key last_key source provenance profile_id "
+        "evidence_digest created_evidence_revision updated_evidence_revision",
     )
-    b["local_surface"] = tuple(tuple(p) for p in _fixed_array(b["local_surface"], 32))
-    b["local_endpoints"] = _unpacked(b["local_endpoints"], "dd")
-    b["local_cells"] = _unpacked(b["local_cells"], "ii")
-    b["first_key"], b["last_key"], b["source"] = (
-        _key_v2(b["first_key"]),
-        _key_v2(b["last_key"]),
-        _source_v2(b["source"]),
+    provenance = _string(row["provenance"])
+    if provenance not in ("geometric", "legacy", "legacy-derived"):
+        raise ValueError("invalid support provenance")
+    return StableSupport(
+        support_id=_text(row["support_id"]),
+        anchor_id=_text(row["anchor_id"]),
+        resolution_m=_real(row["resolution_m"]),
+        local_surface=tuple(_point_v2(p) for p in _fixed_array(row["local_surface"], 32)),
+        local_endpoints=_unpacked(row["local_endpoints"], "dd"),
+        local_cells=_unpacked(row["local_cells"], "ii"),
+        first_key=_key_v2(row["first_key"]),
+        last_key=_key_v2(row["last_key"]),
+        source=_source_v2(row["source"]),
+        provenance="geometric"
+        if provenance == "geometric"
+        else "legacy"
+        if provenance == "legacy"
+        else "legacy-derived",
+        profile_id=None if row["profile_id"] is None else _string(row["profile_id"]),
+        evidence_digest=None if row["evidence_digest"] is None else _string(row["evidence_digest"]),
+        created_evidence_revision=_whole(row["created_evidence_revision"]),
+        updated_evidence_revision=_whole(row["updated_evidence_revision"]),
     )
-    return StableSupport(**b)
 
 
 def encode_fixed_snapshot(cut: FixedSnapshot, *, transfer: bool = False) -> bytes:
@@ -1006,115 +1098,159 @@ def encode_fixed_snapshot(cut: FixedSnapshot, *, transfer: bool = False) -> byte
 
 
 def decode_fixed_snapshot(data: bytes, *, transfer: bool = False) -> FixedSnapshot:
-    b = _fixed_object(
+    row = _fixed_object(
         _fixed_load(data, transfer=transfer),
-        "schema_version localization_role watermark grid anchors basis supports free_tiles "
-        "legacy_base waypoint_bindings profiles",
+        "schema_version localization_role watermark grid anchors basis supports "
+        "free_tiles legacy_base waypoint_bindings profiles",
     )
-    watermark = _watermark_v2(b["watermark"])
+    watermark = _watermark_v2(row["watermark"])
     anchors = []
-    for a in _fixed_array(b["anchors"], 16_384):
-        a = _fixed_object(a, "anchor_id pose available")
+    for value in _fixed_array(row["anchors"], 16384):
+        anchor = _fixed_object(value, "anchor_id pose available")
         anchors.append(
             AnchorPose(
-                a["anchor_id"], None if a["pose"] is None else _pose_v2(a["pose"]), a["available"]
+                _string(anchor["anchor_id"]),
+                None if anchor["pose"] is None else _pose_v2(anchor["pose"]),
+                _flag(anchor["available"]),
             )
         )
-    basis = b["basis"]
-    if basis is not None:
-        basis = dict(
-            _fixed_object(
-                basis,
-                "anchor_id map_basis odom_basis graph_sequence anchor_digest map_ref "
-                "reference_generation",
-            )
+    basis = None
+    if row["basis"] is not None:
+        fields = _fixed_object(
+            row["basis"],
+            "anchor_id map_basis odom_basis graph_sequence anchor_digest map_ref "
+            "reference_generation",
         )
-        basis["map_ref"], basis["map_basis"], basis["odom_basis"] = (
-            _map_v2(basis["map_ref"]),
-            _pose_v2(basis["map_basis"]),
-            _pose_v2(basis["odom_basis"]),
+        basis = VerifiedBasis(
+            anchor_id=_string(fields["anchor_id"]),
+            map_basis=_pose_v2(fields["map_basis"]),
+            odom_basis=_pose_v2(fields["odom_basis"]),
+            graph_sequence=_whole(fields["graph_sequence"]),
+            anchor_digest=_string(fields["anchor_digest"]),
+            map_ref=_map_v2(fields["map_ref"]),
+            reference_generation=_string(fields["reference_generation"]),
         )
-        basis = VerifiedBasis(**basis)
-    tiles = [_tile_v2(t) for t in _fixed_array(b["free_tiles"], FIXED_TILES)]
-    legacy = b["legacy_base"]
-    if legacy is not None:
-        legacy = dict(
-            _fixed_object(
-                legacy,
-                "base_id grid provenance original_archive_digest migration_id live_mask "
-                "anchor_bindings",
-            )
+    legacy = None
+    if row["legacy_base"] is not None:
+        fields = _fixed_object(
+            row["legacy_base"],
+            "base_id grid provenance original_archive_digest migration_id live_mask "
+            "anchor_bindings",
         )
-        legacy["grid"] = _absolute_v2(legacy["grid"], watermark.map_ref)
-        legacy["live_mask"] = _fixed_bytes(
-            legacy["live_mask"], (len(legacy["grid"].cells) + 7) // 8
-        )
+        grid = _absolute_v2(fields["grid"], watermark.map_ref)
+        live_mask = _fixed_bytes(fields["live_mask"], (len(grid.cells) + 7) // 8)
         bindings = []
-        for item in _fixed_array(legacy["anchor_bindings"], FIXED_MEMBERS):
-            item = dict(
-                _fixed_object(
-                    item,
-                    "anchor_id anchor_pose_at_migration base_cell_indices local_quads_b64 count "
-                    "original_bindings",
-                )
+        for value in _fixed_array(fields["anchor_bindings"], FIXED_MEMBERS):
+            item = _fixed_object(
+                value,
+                "anchor_id anchor_pose_at_migration base_cell_indices local_quads_b64 "
+                "count original_bindings",
             )
-            item["anchor_pose_at_migration"] = _pose_v2(item["anchor_pose_at_migration"])
-            item["base_cell_indices"] = tuple(
-                _fixed_array(item["base_cell_indices"], FIXED_MEMBERS)
-            )
-            fixed_uint(item["count"])
-            if item["count"] > FIXED_MEMBERS:
+            count = _whole(item["count"])
+            fixed_uint(count)
+            if count > FIXED_MEMBERS:
                 raise ValueError("legacy quad count exceeds cap")
-            item["local_quads"] = tuple(
-                struct.iter_unpack(
-                    "<8d", _fixed_bytes(item.pop("local_quads_b64"), item.pop("count") * 64)
+            unpacked: tuple[tuple[object, ...], ...] = tuple(
+                struct.iter_unpack("<8d", _fixed_bytes(item["local_quads_b64"], count * 64))
+            )
+            bindings.append(
+                LegacyAnchorBinding(
+                    anchor_id=_string(item["anchor_id"]),
+                    anchor_pose_at_migration=_pose_v2(item["anchor_pose_at_migration"]),
+                    base_cell_indices=tuple(
+                        _whole(v) for v in _fixed_array(item["base_cell_indices"], FIXED_MEMBERS)
+                    ),
+                    local_quads=tuple(tuple(_real(v) for v in quad) for quad in unpacked),
+                    original_bindings=tuple(
+                        _binding_v2(v)
+                        for v in _fixed_array(item["original_bindings"], FIXED_MEMBERS)
+                    ),
                 )
             )
-            item["original_bindings"] = tuple(
-                _binding_v2(x) for x in _fixed_array(item["original_bindings"], FIXED_MEMBERS)
+        legacy = LegacyBase(
+            base_id=_string(fields["base_id"]),
+            grid=grid,
+            provenance=_string(fields["provenance"]),
+            original_archive_digest=_string(fields["original_archive_digest"]),
+            migration_id=_string(fields["migration_id"]),
+            live_mask=live_mask,
+            anchor_bindings=tuple(bindings),
+        )
+    profiles = []
+    for value in _fixed_array(row["profiles"], 128):
+        profile = _fixed_object(value, "profile_id evidence_digest parameters")
+        parameters = {
+            key: _whole(value) if type(value) is int else _real(value)
+            for key, value in _mapping(profile["parameters"]).items()
+        }
+        profiles.append(
+            ProfileProvenance(
+                _string(profile["profile_id"]), _string(profile["evidence_digest"]), parameters
             )
-            bindings.append(LegacyAnchorBinding(**item))
-        legacy["anchor_bindings"] = tuple(bindings)
-        legacy = LegacyBase(**legacy)
+        )
     cut = FixedSnapshot(
-        watermark,
-        _absolute_v2(b["grid"], watermark.map_ref),
-        tuple(anchors),
-        basis,
-        tuple(_support_v2(s) for s in _fixed_array(b["supports"], FIXED_MEMBERS)),
-        tuple(tiles),
-        legacy,
-        tuple(_waypoint_v2(x) for x in _fixed_array(b["waypoint_bindings"], FIXED_MEMBERS)),
-        tuple(
-            ProfileProvenance(**_fixed_object(p, "profile_id evidence_digest parameters"))
-            for p in _fixed_array(b["profiles"], 128)
+        watermark=watermark,
+        grid=_absolute_v2(row["grid"], watermark.map_ref),
+        anchors=tuple(anchors),
+        basis=basis,
+        supports=tuple(
+            _support_v2(value) for value in _fixed_array(row["supports"], FIXED_MEMBERS)
         ),
-        b["schema_version"],
-        b["localization_role"],
+        free_tiles=tuple(_tile_v2(value) for value in _fixed_array(row["free_tiles"], FIXED_TILES)),
+        legacy_base=legacy,
+        waypoint_bindings=tuple(
+            _waypoint_v2(value) for value in _fixed_array(row["waypoint_bindings"], FIXED_MEMBERS)
+        ),
+        profiles=tuple(profiles),
+        schema_version=_whole(row["schema_version"]),
+        localization_role=_string(row["localization_role"]),
     )
     validate_fixed_snapshot(cut)
     return cut
 
 
-def fixed_payload_size(cut: FixedSnapshot, cache: dict | None = None) -> int:
+PayloadIdentity = (
+    tuple[
+        AnchorPose
+        | StableSupport
+        | FreeTile
+        | WaypointBinding
+        | ProfileProvenance
+        | LegacyAnchorBinding,
+        ...,
+    ]
+    | StableSupport
+    | FreeTile
+)
+PayloadKey = str | tuple[str, str | tuple[str, float, int, int]]
+PayloadSizeCache = dict[PayloadKey, tuple[PayloadIdentity, int]]
+PayloadMember = TypeVar("PayloadMember", StableSupport, FreeTile)
+
+
+def fixed_payload_size(cut: FixedSnapshot, cache: PayloadSizeCache | None = None) -> int:
     """Exact codec length without serializing dense bytes or unchanged members.
 
     Cache contains object identities and lengths only, no second authoritative
     state. Rejected candidates may replace this disposable cache safely.
     """
-    cache = {} if cache is None else cache
+    size_cache: PayloadSizeCache = {} if cache is None else cache
 
-    def piece(key, obj, build):
-        prior = cache.get(key)
+    def piece(key: PayloadKey, obj: PayloadIdentity, build: Callable[[], object]) -> int:
+        prior = size_cache.get(key)
         if prior is not None and prior[0] is obj:
             return prior[1]
         size = len(_fixed_json(build()))
-        cache[key] = (obj, size)
+        size_cache[key] = (obj, size)
         return size
 
-    def array(name, items, identity, build):
+    def array(
+        name: str,
+        items: tuple[PayloadMember, ...],
+        identity: Callable[[PayloadMember], str | tuple[str, float, int, int]],
+        build: Callable[[PayloadMember], object],
+    ) -> int:
         collection_key = ("array", name)
-        prior = cache.get(collection_key)
+        prior = size_cache.get(collection_key)
         if prior is not None and prior[0] is items:
             return prior[1]
         lengths = []
@@ -1122,15 +1258,16 @@ def fixed_payload_size(cut: FixedSnapshot, cache: dict | None = None) -> int:
         for item in items:
             key = (name, identity(item))
             live.add(key)
-            lengths.append(piece(key, item, lambda item=item: build(item)))
-        for key in tuple(cache):
-            if isinstance(key, tuple) and key[0] == name and key not in live:
-                del cache[key]
+
+            lengths.append(piece(key, item, partial(build, item)))
+        for cached_key in tuple(size_cache):
+            if isinstance(cached_key, tuple) and cached_key[0] == name and cached_key not in live:
+                del size_cache[cached_key]
         total = 2 + sum(lengths) + max(0, len(lengths) - 1)
-        cache[collection_key] = (items, total)
+        size_cache[collection_key] = (items, total)
         return total
 
-    def grid_size(g):
+    def grid_size(g: "WorkspaceGrid") -> int:
         b = dict(
             width=g.width,
             height=g.height,
@@ -1182,7 +1319,7 @@ def fixed_payload_size(cut: FixedSnapshot, cache: dict | None = None) -> int:
         "free_tiles": array(
             "tiles",
             cut.free_tiles,
-            lambda t: t.tile_key,
+            lambda t: (t.anchor_id, t.resolution_m, t.tile_x, t.tile_y),
             lambda t: dict(
                 t.__dict__,
                 active_mask=_fixed_b64(t.active_mask),
@@ -1247,15 +1384,15 @@ def fixed_payload_size(cut: FixedSnapshot, cache: dict | None = None) -> int:
     return 2 + sum(len(_fixed_json(k)) + 1 + v for k, v in sizes.items()) + len(sizes) - 1
 
 
-def _binding_v2(body: dict) -> CellBinding:
+def _binding_v2(body: object) -> CellBinding:
     b = _fixed_object(
         body,
         "cell anchor_id hit_count free_count last_valid_time belief change_source world_x "
         "world_y anchor_x anchor_y anchor_yaw removed",
     )
-    fixed_text(b["anchor_id"])
+    fixed_text(_text(b["anchor_id"]))
     for k in ("hit_count", "free_count"):
-        fixed_uint(b[k])
+        fixed_uint(_whole(b[k]))
     for k in (
         "last_valid_time",
         "belief",
@@ -1265,25 +1402,25 @@ def _binding_v2(body: dict) -> CellBinding:
         "anchor_y",
         "anchor_yaw",
     ):
-        fixed_real(b[k])
+        fixed_real(_real(b[k]))
     pair = _fixed_array(b["cell"], 2)
     if len(pair) != 2 or any(type(v) is not int or not -(1 << 31) <= v < 1 << 31 for v in pair):
         raise ValueError("invalid original legacy cell")
     return _binding(b)
 
 
-def _waypoint_v2(body: dict) -> WaypointBinding:
+def _waypoint_v2(body: object) -> WaypointBinding:
     b = _fixed_object(
         body, "waypoint_id x y yaw anchor_id review_required anchor_x anchor_y anchor_yaw"
     )
     for k in ("waypoint_id", "anchor_id"):
-        fixed_text(b[k])
+        fixed_text(_text(b[k]))
     for k in ("x", "y", "yaw", "anchor_x", "anchor_y", "anchor_yaw"):
-        fixed_real(b[k])
+        fixed_real(_real(b[k]))
     return _waypoint(b)
 
 
-def _watermark_payload(w: FixedWatermark) -> dict:
+def _watermark_payload(w: FixedWatermark) -> dict[str, object]:
     return dict(
         w.__dict__,
         map_ref=asdict(w.map_ref),
@@ -1292,23 +1429,29 @@ def _watermark_payload(w: FixedWatermark) -> dict:
     )
 
 
-def _watermark_v2(body: dict) -> FixedWatermark:
-    b = dict(
-        _fixed_object(
-            body,
-            "map_ref reference_generation backend_boot host_boot_id source graph_sequence "
-            "anchor_digest fixed_revision evidence_key evidence_revision change_sequence",
-        )
+def _watermark_v2(body: object) -> FixedWatermark:
+    row = _fixed_object(
+        body,
+        "map_ref reference_generation backend_boot host_boot_id source "
+        "graph_sequence anchor_digest fixed_revision evidence_key "
+        "evidence_revision change_sequence",
     )
-    b["map_ref"], b["source"], b["evidence_key"] = (
-        _map_v2(b["map_ref"]),
-        _source_v2(b["source"]),
-        _key_v2(b["evidence_key"]),
+    return FixedWatermark(
+        map_ref=_map_v2(row["map_ref"]),
+        reference_generation=_string(row["reference_generation"]),
+        backend_boot=_string(row["backend_boot"]),
+        host_boot_id=_string(row["host_boot_id"]),
+        source=_source_v2(row["source"]),
+        graph_sequence=_whole(row["graph_sequence"]),
+        anchor_digest=_string(row["anchor_digest"]),
+        fixed_revision=_whole(row["fixed_revision"]),
+        evidence_key=_key_v2(row["evidence_key"]),
+        evidence_revision=_whole(row["evidence_revision"]),
+        change_sequence=_whole(row["change_sequence"]),
     )
-    return FixedWatermark(**b)
 
 
-def _tile_payload(t: FreeTile) -> dict:
+def _tile_payload(t: FreeTile) -> dict[str, object]:
     return dict(
         t.__dict__,
         active_mask=_fixed_b64(t.active_mask),
@@ -1317,29 +1460,35 @@ def _tile_payload(t: FreeTile) -> dict:
     )
 
 
-def _tile_v2(body: dict) -> FreeTile:
-    b = dict(
-        _fixed_object(
-            body,
-            "anchor_id resolution_m tile_x tile_y active_mask tile_revision "
-            "last_observed_key source evidence_revision",
-        )
+def _tile_v2(body: object) -> FreeTile:
+    row = _fixed_object(
+        body,
+        "anchor_id resolution_m tile_x tile_y active_mask tile_revision "
+        "last_observed_key source evidence_revision",
     )
-    b["active_mask"], b["last_observed_key"], b["source"] = (
-        _fixed_bytes(b["active_mask"], 128),
-        _key_v2(b["last_observed_key"]),
-        _source_v2(b["source"]),
+    key, source = _key_v2(row["last_observed_key"]), _source_v2(row["source"])
+    if key is None or source is None:
+        raise ValueError("free tile requires its observed key and source")
+    return FreeTile(
+        anchor_id=_string(row["anchor_id"]),
+        resolution_m=_real(row["resolution_m"]),
+        tile_x=_whole(row["tile_x"]),
+        tile_y=_whole(row["tile_y"]),
+        active_mask=_fixed_bytes(row["active_mask"], 128),
+        tile_revision=_whole(row["tile_revision"]),
+        last_observed_key=key,
+        source=source,
+        evidence_revision=_whole(row["evidence_revision"]),
     )
-    return FreeTile(**b)
 
 
-def _fixed_load(data: bytes, *, transfer: bool) -> dict:
+def _fixed_load(data: bytes, *, transfer: bool) -> dict[str, object]:
     if type(data) is not bytes or len(data) > (
         _FIXED_TRANSFER_BYTES if transfer else _FIXED_PAYLOAD_BYTES
     ):
         raise ValueError("fixed payload exceeds bound")
 
-    def pairs(items):
+    def pairs(items: list[tuple[str, object]]) -> dict[str, object]:
         result = {}
         for k, v in items:
             if k in result:
@@ -1347,13 +1496,13 @@ def _fixed_load(data: bytes, *, transfer: bool) -> dict:
             result[k] = v
         return result
 
-    return json.loads(data, object_pairs_hook=pairs)
+    return _mapping(json.loads(data, object_pairs_hook=pairs))
 
 
 def encode_fixed_delta(delta: FixedDelta) -> bytes:
     """Same C3 field encodings for a prepared batch; never conveys authorization."""
 
-    def removal(item):
+    def removal(item: SupportRevocation | SupportCellRemoval | LegacyMaskEdit) -> dict[str, object]:
         body = dict(item.__dict__, trigger_key=_key_payload(item.trigger_key))
         if isinstance(item, SupportCellRemoval):
             body["local_cells"] = _packed(item.local_cells, "ii")
@@ -1385,48 +1534,86 @@ def encode_fixed_delta(delta: FixedDelta) -> bytes:
 
 
 def decode_fixed_delta(data: bytes) -> FixedDelta:
-    b = dict(
-        _fixed_object(
-            _fixed_load(data, transfer=True),
-            "schema_version expected key evidence_revision trigger_anchor_id upsert_supports "
-            "revocations support_cell_removals free_tiles legacy_edits",
-        )
+    row = _fixed_object(
+        _fixed_load(data, transfer=True),
+        "schema_version expected key evidence_revision trigger_anchor_id "
+        "upsert_supports revocations support_cell_removals free_tiles "
+        "legacy_edits",
     )
-    version = b.pop("schema_version")
+    version = row["schema_version"]
     if type(version) is not int or version != 2:
         raise ValueError("unsupported fixed delta schema")
-    b["expected"], b["key"] = _watermark_v2(b["expected"]), _key_v2(b["key"])
-    b["upsert_supports"] = tuple(_support_v2(s) for s in _fixed_array(b["upsert_supports"], 8192))
-    b["free_tiles"] = tuple(_tile_v2(t) for t in _fixed_array(b["free_tiles"], 1024))
-    for name, kind, fields in (
-        (
-            "revocations",
-            SupportRevocation,
-            "support_id expected_support_revision reason trigger_key trigger_anchor_id",
-        ),
-        (
-            "support_cell_removals",
-            SupportCellRemoval,
+    key = _key_v2(row["key"])
+    if key is None:
+        raise ValueError("fixed delta requires an observed key")
+    revocations = []
+    for value in _fixed_array(row["revocations"], 8192):
+        item = _fixed_object(
+            value, "support_id expected_support_revision reason trigger_key trigger_anchor_id"
+        )
+        trigger = _key_v2(item["trigger_key"])
+        reason = _string(item["reason"])
+        if trigger is None or reason not in ("motion_evidenced", "observed_free_space"):
+            raise ValueError("invalid support revocation")
+        revocations.append(
+            SupportRevocation(
+                _string(item["support_id"]),
+                _whole(item["expected_support_revision"]),
+                "motion_evidenced" if reason == "motion_evidenced" else "observed_free_space",
+                trigger,
+                _string(item["trigger_anchor_id"]),
+            )
+        )
+    removals = []
+    for value in _fixed_array(row["support_cell_removals"], 8192):
+        item = _fixed_object(
+            value,
             "support_id expected_support_revision local_cells reason trigger_key trigger_anchor_id",
+        )
+        trigger = _key_v2(item["trigger_key"])
+        if trigger is None or item["reason"] != "observed_free_space":
+            raise ValueError("invalid support removal")
+        removals.append(
+            SupportCellRemoval(
+                _string(item["support_id"]),
+                _whole(item["expected_support_revision"]),
+                _unpacked(item["local_cells"], "ii"),
+                "observed_free_space",
+                trigger,
+                _string(item["trigger_anchor_id"]),
+            )
+        )
+    edits = []
+    for value in _fixed_array(row["legacy_edits"], 8192):
+        item = _fixed_object(
+            value, "base_id cell_indices expected_values reason trigger_key trigger_anchor_id"
+        )
+        trigger = _key_v2(item["trigger_key"])
+        if trigger is None or item["reason"] != "observed_free_space":
+            raise ValueError("invalid legacy removal")
+        edits.append(
+            LegacyMaskEdit(
+                _string(item["base_id"]),
+                tuple(_whole(v) for v in _fixed_array(item["cell_indices"], 8192)),
+                tuple(_whole(v) for v in _fixed_array(item["expected_values"], 8192)),
+                "observed_free_space",
+                trigger,
+                _string(item["trigger_anchor_id"]),
+            )
+        )
+    return FixedDelta(
+        expected=_watermark_v2(row["expected"]),
+        key=key,
+        evidence_revision=_whole(row["evidence_revision"]),
+        trigger_anchor_id=_string(row["trigger_anchor_id"]),
+        upsert_supports=tuple(
+            _support_v2(value) for value in _fixed_array(row["upsert_supports"], 8192)
         ),
-        (
-            "legacy_edits",
-            LegacyMaskEdit,
-            "base_id cell_indices expected_values reason trigger_key trigger_anchor_id",
-        ),
-    ):
-        items = []
-        for item in _fixed_array(b[name], 8192):
-            item = dict(_fixed_object(item, fields))
-            item["trigger_key"] = _key_v2(item["trigger_key"])
-            if kind is SupportCellRemoval:
-                item["local_cells"] = _unpacked(item["local_cells"], "ii")
-            if kind is LegacyMaskEdit:
-                item["cell_indices"] = tuple(_fixed_array(item["cell_indices"], 8192))
-                item["expected_values"] = tuple(_fixed_array(item["expected_values"], 8192))
-            items.append(kind(**item))
-        b[name] = tuple(items)
-    return FixedDelta(**b)
+        revocations=tuple(revocations),
+        support_cell_removals=tuple(removals),
+        free_tiles=tuple(_tile_v2(value) for value in _fixed_array(row["free_tiles"], 1024)),
+        legacy_edits=tuple(edits),
+    )
 
 
 def encode_snapshot(snapshot: SlamSnapshot) -> bytes:
@@ -1452,8 +1639,13 @@ def encode_snapshot(snapshot: SlamSnapshot) -> bytes:
 
 
 def snapshot_from_fixed(
-    cut, *, odom_owner, prefix=Path("pose_graph"), review_required=False, legacy_json=None
-):
+    cut: FixedSnapshot,
+    *,
+    odom_owner: str,
+    prefix: Path = Path("pose_graph"),
+    review_required: bool = False,
+    legacy_json: bytes | None = None,
+) -> SlamSnapshot:
     grid = cut.grid
     return SlamSnapshot(
         cut.watermark.map_ref,
@@ -1495,8 +1687,10 @@ def load_snapshot(data: bytes) -> SlamSnapshot:
     if checksum != hashlib.sha256(_fixed_json(body)).hexdigest():
         raise ValueError("snapshot checksum mismatch")
     cut = decode_fixed_snapshot(_fixed_json(body["fixed"]))
-    legacy = body["legacy_audit_b64"]
-    legacy = None if legacy is None else base64.b64decode(legacy, validate=True)
+    legacy_value = body["legacy_audit_b64"]
+    legacy = (
+        None if legacy_value is None else base64.b64decode(_string(legacy_value), validate=True)
+    )
     if legacy is not None:
         original = SlamSnapshot.from_json(legacy)
         if original.map_ref != cut.watermark.map_ref:
@@ -1511,7 +1705,11 @@ def load_snapshot(data: bytes) -> SlamSnapshot:
 
 
 def migrate_legacy(
-    snapshot: SlamSnapshot, *, legacy_grid, native_legacy_grid, original_archive_digest=None
+    snapshot: SlamSnapshot,
+    *,
+    legacy_grid: "WorkspaceGrid | None",
+    native_legacy_grid: "WorkspaceGrid | None",
+    original_archive_digest: str | None = None,
 ) -> FixedSnapshot:
     """One explicit V1 conversion; native raster is admitted only at this boundary.
 
@@ -1580,7 +1778,7 @@ def migrate_legacy(
         display_only=True,
     )
 
-    def index(x, y):
+    def index(x: float, y: float) -> int:
         ix, iy = (
             math.floor((x - grid.origin.x) / grid.resolution),
             math.floor((y - grid.origin.y) / grid.resolution),
@@ -1589,13 +1787,13 @@ def migrate_legacy(
             raise ValueError("legacy binding is outside migration raster")
         return iy * grid.width + ix
 
-    grouped = {}
+    grouped: dict[str, list[tuple[int, tuple[float, ...], CellBinding]]] = {}
     for b in snapshot.bindings:
         i = index(b.world_x, b.world_y)
         cells[i] = 255 if b.removed else 100
         if b.removed:
             continue
-        x, y = (
+        world_x, world_y = (
             grid.origin.x + (i % grid.width) * grid.resolution,
             grid.origin.y + (i // grid.width) * grid.resolution,
         )
@@ -1604,10 +1802,10 @@ def migrate_legacy(
         quad = tuple(
             v
             for wx, wy in (
-                (x, y),
-                (x + grid.resolution, y),
-                (x + grid.resolution, y + grid.resolution),
-                (x, y + grid.resolution),
+                (world_x, world_y),
+                (world_x + grid.resolution, world_y),
+                (world_x + grid.resolution, world_y + grid.resolution),
+                (world_x, world_y + grid.resolution),
             )
             for v in (c * (wx - p.x) + si * (wy - p.y), -si * (wx - p.x) + c * (wy - p.y))
         )
@@ -1666,9 +1864,12 @@ def migrate_legacy(
         0,
         0,
     )
+    rendered = raster.grid()
+    if rendered is None:
+        raise ValueError("legacy migration raster is empty")
     cut = FixedSnapshot(
         watermark,
-        raster.grid(),
+        rendered,
         snapshot.anchors,
         None,
         (),

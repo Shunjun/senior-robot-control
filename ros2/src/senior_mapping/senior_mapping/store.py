@@ -1,14 +1,17 @@
 """Reconcile long-term occupancy and waypoints with pose-graph anchors."""
 
+from __future__ import annotations
+
 import math
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TypeVar
 
 from senior_mapping.evidence import (
     FIXED_CHANGES,
@@ -17,9 +20,13 @@ from senior_mapping.evidence import (
     CellEvidence,
     FixedDelta,
     FixedWatermark,
+    FreeTile,
     OccupancySnapshot,
     ProfileProvenance,
     SourceIdentity,
+    StableSupport,
+    SupportCellRemoval,
+    SupportRevocation,
     VerifiedBasis,
     anchor_digest,
     fixed_text,
@@ -32,10 +39,22 @@ from senior_mapping.references import (
     CellBinding,
     FixedSnapshot,
     GridExtent,
+    LegacyBase,
+    PayloadSizeCache,
     ReferenceChange,
     SlamSnapshot,
     WaypointBinding,
     fixed_anchor_records,
+)
+from senior_mapping.shared_scan import QualifiedScan, ScanKey
+from senior_mapping.workspace import (
+    Cell,
+    Extent,
+    FixedRaster,
+    RasterKey,
+    RasterPatch,
+    TileKey,
+    _Projection,
 )
 from vehicle_core.errors import DomainError, ErrorCode
 from vehicle_core.values import MapRef, Pose2D
@@ -114,6 +133,15 @@ def _wrap(yaw: float) -> float:
     return math.atan2(math.sin(yaw), math.cos(yaw))
 
 
+SupportEdits = dict[str, StableSupport | None]
+TileEdits = dict[TileKey, FreeTile | None]
+ProjectionEdits = dict[RasterKey, _Projection | None]
+Bounds = tuple[float, float, float, float]
+FixedStage = tuple[FixedSnapshot, SupportEdits, TileEdits, RasterPatch, int]
+MemberT = TypeVar("MemberT", StableSupport, FreeTile)
+MemberKeyT = TypeVar("MemberKeyT", str, TileKey)
+
+
 class MapReferenceStore:
     """One map, one odometry owner, and occupancy cells tied to their anchor.
 
@@ -122,6 +150,21 @@ class MapReferenceStore:
     An anchor that is missing or has no corrected pose leaves those records
     where they are and marks the reference review-required.
     """
+
+    _archived_fixed: FixedSnapshot | None
+    _legacy_json: bytes | None
+    _fixed_accepting: Callable[[], bool]
+    _fixed_clock: Callable[[], int]
+    _fixed_floor: ScanKey | None
+    _fixed_floor_ns: int
+    _fixed_last_accepted: ScanKey | None
+    _fixed_accepted: tuple[QualifiedScan, VerifiedBasis, Bounds | None] | None
+    _fixed_supports: dict[str, StableSupport]
+    _fixed_tiles: dict[TileKey, FreeTile]
+    _fixed_by_anchor: dict[str, set[RasterKey]]
+    _fixed_raster: FixedRaster
+    _fixed_issued: set[str]
+    _fixed_size_cache: PayloadSizeCache
 
     def __init__(self, map_ref: MapRef, odom_owner: str, cell_size_m: float) -> None:
         owner = odom_owner.strip()
@@ -199,7 +242,7 @@ class MapReferenceStore:
     @classmethod
     def resume_verified(
         cls, snapshot: SlamSnapshot, *, backend_boot: str, source_epoch: str
-    ) -> tuple["MapReferenceStore", OccupancyIngestBinding]:
+    ) -> tuple[MapReferenceStore, OccupancyIngestBinding]:
         """Build a fresh writer after an independently verified load and localization.
 
         The production caller must first verify the actual loaded graph, its
@@ -233,11 +276,11 @@ class MapReferenceStore:
             raise DomainError(ErrorCode.CONFLICT, "saved graph anchors are incomplete")
         for item in snapshot.bindings:
             fresh._validate_cell_binding(item, poses)
-        for item in snapshot.waypoint_bindings:
+        for waypoint_binding in snapshot.waypoint_bindings:
             if (
-                item.waypoint.review_required
-                or not _canonical_identity(item.waypoint.waypoint_id)
-                or item.anchor_pose != poses.get(item.waypoint.anchor_id)
+                waypoint_binding.waypoint.review_required
+                or not _canonical_identity(waypoint_binding.waypoint.waypoint_id)
+                or waypoint_binding.anchor_pose != poses.get(waypoint_binding.waypoint.anchor_id)
             ):
                 raise DomainError(ErrorCode.CONFLICT, "saved waypoint anchor is incomplete")
         if (
@@ -359,12 +402,13 @@ class MapReferenceStore:
             raise DomainError(ErrorCode.VALIDATION, "waypoint edit exceeds reference capacity")
         if changes:
             candidate = None
-            if self._fixed_cut is not None:
+            cut_before = self._fixed_cut
+            if cut_before is not None:
                 self._check_fixed_owner(binding)
                 candidate = replace(
-                    self._fixed_cut,
+                    cut_before,
                     watermark=replace(
-                        self._fixed_cut.watermark, change_sequence=self.change_sequence + 1
+                        cut_before.watermark, change_sequence=self.change_sequence + 1
                     ),
                     waypoint_bindings=tuple(
                         WaypointBinding(v.waypoint, v.anchor_pose) for v in staged.values()
@@ -374,15 +418,13 @@ class MapReferenceStore:
                     raise DomainError(ErrorCode.VALIDATION, "fixed_capacity: waypoint payload")
             self._waypoints = list(staged.values())
             self._change_sequence += 1
-            if candidate is not None:
-                self._fixed_member_count += len(self._waypoints) - len(
-                    self._fixed_cut.waypoint_bindings
-                )
+            if candidate is not None and cut_before is not None:
+                self._fixed_member_count += len(self._waypoints) - len(cut_before.waypoint_bindings)
                 self._fixed_cut = candidate
 
     def _prepare_ingest(
         self, keyframe_id: str, anchors: AnchorSnapshot, changes: tuple[CellBinding, ...]
-    ) -> "MapReferenceStore":
+    ) -> MapReferenceStore:
         if (
             len(anchors.anchors) > _MAX_INGEST_ANCHORS
             or len(changes) > _MAX_INGEST_CHANGES
@@ -754,7 +796,7 @@ class MapReferenceStore:
         self._waypoints.clear()
 
     @staticmethod
-    def _validate_archived_fixed(snapshot):
+    def _validate_archived_fixed(snapshot: SlamSnapshot) -> None:
         if snapshot.fixed is None:
             return
         from senior_mapping.references import validate_fixed_snapshot
@@ -915,12 +957,12 @@ class MapReferenceStore:
         *,
         source_identity: SourceIdentity,
         host_boot_id: str,
-        acceptance_floor,
+        acceptance_floor: ScanKey | None,
         acceptance_floor_steady_ns: int,
         accepting: Callable[[], bool],
         clock: Callable[[], int] = time.monotonic_ns,
         profiles: tuple[ProfileProvenance, ...] = (),
-        legacy_base=None,
+        legacy_base: LegacyBase | None = None,
     ) -> FixedSnapshot:
         """Opt-in pure C3 boundary after independently verified graph/source intake.
 
@@ -965,7 +1007,7 @@ class MapReferenceStore:
             True,
             False,
         )
-        restored = getattr(self, "_archived_fixed", None)
+        restored = self._archived_fixed if hasattr(self, "_archived_fixed") else None
         supports = () if restored is None else restored.supports
         tiles = () if restored is None else restored.free_tiles
         if restored is not None:
@@ -985,9 +1027,12 @@ class MapReferenceStore:
             0 if restored is None else restored.watermark.evidence_revision,
             self.change_sequence,
         )
+        rendered = raster.grid()
+        if rendered is None:
+            raise ValueError("fixed context requires an absolute raster")
         cut = FixedSnapshot(
             watermark,
-            raster.grid(),
+            rendered,
             anchors,
             None,
             supports,
@@ -1008,14 +1053,16 @@ class MapReferenceStore:
         self._fixed_accepted = None
         self._fixed_last_accepted = acceptance_floor
         self._fixed_supports = {s.support_id: s for s in supports}
-        self._fixed_tiles = {t.tile_key: t for t in tiles}
+        self._fixed_tiles = {(t.anchor_id, t.resolution_m, t.tile_x, t.tile_y): t for t in tiles}
         self._fixed_by_anchor = {}
         for support in supports:
             self._fixed_by_anchor.setdefault(support.anchor_id, set()).add(
                 ("s", support.support_id)
             )
         for tile in tiles:
-            self._fixed_by_anchor.setdefault(tile.anchor_id, set()).add(("f", tile.tile_key))
+            self._fixed_by_anchor.setdefault(tile.anchor_id, set()).add(
+                ("f", (tile.anchor_id, tile.resolution_m, tile.tile_x, tile.tile_y))
+            )
         if legacy_base is not None:
             for b in legacy_base.anchor_bindings:
                 self._fixed_by_anchor.setdefault(b.anchor_id, set()).update(
@@ -1034,7 +1081,7 @@ class MapReferenceStore:
         )
         return cut
 
-    def _check_binding(self, binding) -> None:
+    def _check_binding(self, binding: OccupancyIngestBinding | None) -> None:
         if (
             binding is not self._ingest_binding
             or binding is None
@@ -1043,7 +1090,7 @@ class MapReferenceStore:
         ):
             raise DomainError(ErrorCode.CONFLICT, "fixed source binding is stale")
 
-    def _check_fixed_owner(self, binding) -> FixedSnapshot:
+    def _check_fixed_owner(self, binding: OccupancyIngestBinding | None) -> FixedSnapshot:
         self._require_capture_writable()
         self._check_binding(binding)
         if self._fixed_cut is None or self._fixed_retired:
@@ -1054,13 +1101,13 @@ class MapReferenceStore:
             raise DomainError(ErrorCode.CONFLICT, "fixed owner observed retirement")
         return self._fixed_cut
 
-    def retire_fixed(self, binding) -> None:
+    def retire_fixed(self, binding: OccupancyIngestBinding) -> None:
         self._check_binding(binding)
         self._interrupt_capture()
         self._fixed_retired = True
         self._fixed_accepted = None
 
-    def fixed_snapshot(self, binding) -> FixedSnapshot:
+    def fixed_snapshot(self, binding: OccupancyIngestBinding) -> FixedSnapshot:
         self._check_binding(binding)
         if self._fixed_cut is None:
             raise DomainError(ErrorCode.CONFLICT, "fixed mode is not bound")
@@ -1073,7 +1120,9 @@ class MapReferenceStore:
             )
         return self._fixed_cut
 
-    def accept_scan(self, binding, scan, basis: VerifiedBasis) -> None:
+    def accept_scan(
+        self, binding: OccupancyIngestBinding, scan: QualifiedScan, basis: VerifiedBasis
+    ) -> None:
         """Verifier-owned accepted fact, retaining original capture/floor/deadline.
 
         File readers call this only after original session verification. PENDING is
@@ -1116,7 +1165,7 @@ class MapReferenceStore:
         self._fixed_last_accepted = scan.key
         self._fixed_cut = replace(cut, basis=basis)
 
-    def _observed_bounds(self, scan, basis):
+    def _observed_bounds(self, scan: QualifiedScan, basis: VerifiedBasis) -> Bounds | None:
         from senior_mapping.workspace import _inverse, _transform
 
         points = []
@@ -1136,14 +1185,20 @@ class MapReferenceStore:
             max(p[1] for p in points),
         )
 
-    def _check_fixed_scan_time(self, scan, *, check_deadline=True) -> None:
+    def _check_fixed_scan_time(self, scan: QualifiedScan, *, check_deadline: bool = True) -> None:
         current = self._fixed_clock()
         if type(current) is not int or current < scan.capture.time.sample_steady_ns:
             raise DomainError(ErrorCode.CONFLICT, "accepted capture clock is invalid")
         if check_deadline and current >= scan.valid_until_steady_ns:
             raise FixedScanExpired()
 
-    def _check_fixed_fact(self, binding, expected, *, check_deadline=True):
+    def _check_fixed_fact(
+        self,
+        binding: OccupancyIngestBinding,
+        expected: FixedWatermark,
+        *,
+        check_deadline: bool = True,
+    ) -> tuple[FixedSnapshot, QualifiedScan, VerifiedBasis, Bounds | None]:
         self._check_fixed_owner(binding)
         cut = self.fixed_snapshot(binding)
         accepted = self._fixed_accepted
@@ -1180,7 +1235,9 @@ class MapReferenceStore:
         self._check_fixed_scan_time(scan, check_deadline=check_deadline)
         return cut, scan, basis, bounds
 
-    def ensure_observed_extent(self, binding, *, expected, bounds) -> FixedSnapshot:
+    def ensure_observed_extent(
+        self, binding: OccupancyIngestBinding, *, expected: FixedWatermark, bounds: Bounds
+    ) -> FixedSnapshot:
         cut, scan, basis, actual = self._check_fixed_fact(binding, expected, check_deadline=False)
         if actual is None or bounds != actual:
             raise DomainError(ErrorCode.VALIDATION, "extent is not the accepted scan bounds")
@@ -1205,12 +1262,14 @@ class MapReferenceStore:
         self._change_sequence = watermark.change_sequence
         return candidate
 
-    def _fixed_extent(self, bounds, updates=None):
+    def _fixed_extent(
+        self, bounds: Bounds | None, updates: Mapping[RasterKey, _Projection | None] | None = None
+    ) -> Extent:
         raster = self._fixed_raster
         x0, y0, x1, y1 = raster.extent
         if bounds is not None:
-            lo = raster._cell(bounds[:2])
-            hi = raster._cell(bounds[2:])
+            lo = raster._cell((bounds[0], bounds[1]))
+            hi = raster._cell((bounds[2], bounds[3]))
             x0, y0, x1, y1 = min(x0, lo[0]), min(y0, lo[1]), max(x1, hi[0] + 1), max(y1, hi[1] + 1)
         for key, projection in (updates or {}).items():
             if projection is not None:
@@ -1221,7 +1280,7 @@ class MapReferenceStore:
                     x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x + 1), max(y1, y + 1)
         return x0, y0, x1, y1
 
-    def allocate_support_id(self, binding) -> str:
+    def allocate_support_id(self, binding: OccupancyIngestBinding) -> str:
         """Only this owner issues new support identities, never reused on revocation."""
         self._check_fixed_owner(binding)
         identity = uuid.uuid4().hex
@@ -1234,7 +1293,7 @@ class MapReferenceStore:
 
     def commit_evidence(
         self,
-        binding,
+        binding: OccupancyIngestBinding,
         *,
         expected_graph_sequence: int,
         expected_anchor_digest: str,
@@ -1275,12 +1334,18 @@ class MapReferenceStore:
         self._publish_fixed(candidate, supports, tiles, patch)
         return candidate
 
-    def _stage_support_removals(self, delta):
-        supports = {}
+    def _stage_support_removals(
+        self, delta: FixedDelta
+    ) -> tuple[SupportEdits, int, list[StableSupport]]:
+        supports: SupportEdits = {}
         charge = 0
         handled = set()
         free_removals = []
-        for removal in (*delta.revocations, *delta.support_cell_removals):
+        removals: tuple[SupportRevocation | SupportCellRemoval, ...] = (
+            *delta.revocations,
+            *delta.support_cell_removals,
+        )
+        for removal in removals:
             old = self._fixed_supports.get(removal.support_id)
             if (
                 old is None
@@ -1291,7 +1356,7 @@ class MapReferenceStore:
             ):
                 raise ValueError("invalid support removal reference or trigger")
             handled.add(removal.support_id)
-            if hasattr(removal, "local_cells"):
+            if isinstance(removal, SupportCellRemoval):
                 removed = set(removal.local_cells)
                 free_removals.append(
                     replace(
@@ -1346,7 +1411,9 @@ class MapReferenceStore:
             supports[old.support_id] = new
         return supports, charge, free_removals
 
-    def _stage_support_upserts(self, cut, delta, supports):
+    def _stage_support_upserts(
+        self, cut: FixedSnapshot, delta: FixedDelta, supports: SupportEdits
+    ) -> int:
         charge = 0
         handled = set(supports)
         profile_lookup = {p.profile_id: p for p in cut.profiles}
@@ -1397,14 +1464,16 @@ class MapReferenceStore:
             )
         return charge
 
-    def _stage_free_tiles(self, cut, delta, updates):
-        tiles = {}
+    def _stage_free_tiles(
+        self, cut: FixedSnapshot, delta: FixedDelta, updates: ProjectionEdits
+    ) -> tuple[TileEdits, list[_Projection]]:
+        tiles: TileEdits = {}
         raster = self._fixed_raster
         observed_free_regions = []
         for t in delta.free_tiles:
-            old = self._fixed_tiles.get(t.tile_key)
+            old = self._fixed_tiles.get((t.anchor_id, t.resolution_m, t.tile_x, t.tile_y))
             if (
-                t.tile_key in tiles
+                (t.anchor_id, t.resolution_m, t.tile_x, t.tile_y) in tiles
                 or t.anchor_id != delta.trigger_anchor_id
                 or t.resolution_m != self.cell_size_m
                 or t.source != cut.watermark.source
@@ -1421,16 +1490,24 @@ class MapReferenceStore:
             if xor == 0:
                 # Reobserving already active bits is not a new local generation.
                 continue
-            tiles[t.tile_key] = t if any(t.active_mask) else None
-            updates["f", t.tile_key] = None if tiles[t.tile_key] is None else observed_projection
+            tiles[(t.anchor_id, t.resolution_m, t.tile_x, t.tile_y)] = (
+                t if any(t.active_mask) else None
+            )
+            updates["f", (t.anchor_id, t.resolution_m, t.tile_x, t.tile_y)] = (
+                None
+                if tiles[(t.anchor_id, t.resolution_m, t.tile_x, t.tile_y)] is None
+                else observed_projection
+            )
         return tiles, observed_free_regions
 
-    def _prepare_fixed_delta(self, cut, delta, bounds):
+    def _prepare_fixed_delta(
+        self, cut: FixedSnapshot, delta: FixedDelta, bounds: Bounds | None
+    ) -> FixedStage:
         from senior_mapping.workspace import _Projection
 
         supports, charge, free_removals = self._stage_support_removals(delta)
         charge += self._stage_support_upserts(cut, delta, supports)
-        updates = {}
+        updates: ProjectionEdits = {}
         raster = self._fixed_raster
         for identity, s in supports.items():
             updates["s", identity] = (
@@ -1442,7 +1519,7 @@ class MapReferenceStore:
         # Explicit legacy O removal must precede free conflict resolution;
         # otherwise the old base would delete the very free proof replacing it.
         legacy, explicit_dirty, explicit_charge = self._legacy_edits(cut, delta, set(), updates)
-        qualified_free = set()
+        qualified_free: set[Cell] = set()
         for projection in observed_free_regions:
             qualified_free.update(projection.free)
         for removed in free_removals:
@@ -1454,7 +1531,10 @@ class MapReferenceStore:
         occupied = raster.occupied_cells(updates)
         # A qualified current hit invalidates older free generations even while
         # physical stable classification is unresolved. It paints no fixed O.
-        scan, basis, _ = self._fixed_accepted
+        accepted = self._fixed_accepted
+        if accepted is None:
+            raise ValueError("fixed delta requires its accepted scan")
+        scan, basis, _ = accepted
         from senior_mapping.references import rebase_pose
         from senior_mapping.workspace import _transform
 
@@ -1465,9 +1545,9 @@ class MapReferenceStore:
             if b.kind == "hit" and b.endpoint_odom is not None
         )
         # New free also cannot survive an independent occupied support.
-        for projection in tuple(updates.values()):
-            if projection is not None:
-                for cell, _local in projection.free_bits:
+        for candidate_projection in tuple(updates.values()):
+            if candidate_projection is not None:
+                for cell, _local in candidate_projection.free_bits:
                     if raster._legacy_value(cell, legacy) == 100:
                         occupied.add(cell)
                     for key in raster.reverse.get(cell, ()):
@@ -1479,13 +1559,13 @@ class MapReferenceStore:
         legacy, legacy_dirty, legacy_charge = self._legacy_edits(
             replace(cut, legacy_base=legacy), replace(delta, legacy_edits=()), occupied, updates
         )
-        legacy_dirty = set(legacy_dirty) | set(explicit_dirty)
+        all_legacy_dirty = set(legacy_dirty) | set(explicit_dirty)
         charge += legacy_charge + explicit_charge
         patch = raster.prepare(
             updates,
             extent=self._fixed_extent(bounds, updates),
             legacy=legacy,
-            legacy_dirty=legacy_dirty,
+            legacy_dirty=all_legacy_dirty,
         )
         watermark = replace(
             cut.watermark,
@@ -1502,21 +1582,39 @@ class MapReferenceStore:
                 self._fixed_supports, supports, cut.supports, lambda s: s.support_id
             ),
             free_tiles=self._patched_fixed_members(
-                self._fixed_tiles, tiles, cut.free_tiles, lambda t: t.tile_key
+                self._fixed_tiles,
+                tiles,
+                cut.free_tiles,
+                lambda t: (t.anchor_id, t.resolution_m, t.tile_x, t.tile_y),
             ),
             legacy_base=legacy,
         )
         return candidate, supports, tiles, patch, charge
 
     @staticmethod
-    def _patched_fixed_members(current, edits, original, sort_key):
+    def _patched_fixed_members(
+        current: Mapping[MemberKeyT, MemberT],
+        edits: Mapping[MemberKeyT, MemberT | None],
+        original: tuple[MemberT, ...],
+        sort_key: Callable[[MemberT], str | TileKey],
+    ) -> tuple[MemberT, ...]:
         if not edits:
             return original
-        members = [edits.get(k, v) for k, v in current.items() if edits.get(k, v) is not None]
+        members: list[MemberT] = []
+        for k, v in current.items():
+            value = edits.get(k, v)
+            if value is not None:
+                members.append(value)
         members.extend(v for k, v in edits.items() if k not in current and v is not None)
         return tuple(sorted(members, key=sort_key))
 
-    def _invalidate_fixed_free(self, occupied, tiles, updates, poses=None):
+    def _invalidate_fixed_free(
+        self,
+        occupied: set[Cell],
+        tiles: TileEdits,
+        updates: ProjectionEdits,
+        poses: dict[str, Pose2D] | None = None,
+    ) -> int:
         charge = 0
         raster = self._fixed_raster
         poses = self._known_anchors if poses is None else poses
@@ -1544,7 +1642,9 @@ class MapReferenceStore:
                 )
         return charge
 
-    def _finalize_fixed_tiles(self, tiles, updates, poses):
+    def _finalize_fixed_tiles(
+        self, tiles: TileEdits, updates: ProjectionEdits, poses: dict[str, Pose2D]
+    ) -> int:
         """Charge committed bit differences and retain no-op local generations."""
         charge = 0
         for key in tuple(tiles):
@@ -1571,17 +1671,25 @@ class MapReferenceStore:
                 )
         return charge
 
-    def _legacy_edits(self, cut, delta, occupied, updates, poses=None):
+    def _legacy_edits(
+        self,
+        cut: FixedSnapshot,
+        delta: FixedDelta | None,
+        occupied: set[Cell],
+        updates: ProjectionEdits,
+        poses: dict[str, Pose2D] | None = None,
+    ) -> tuple[LegacyBase | None, Iterable[Cell], int]:
         base = cut.legacy_base
         if base is None:
-            if delta.legacy_edits:
+            if delta is not None and delta.legacy_edits:
                 raise ValueError("legacy edit without base")
             return None, (), 0
         mask = bytearray(base.live_mask)
         cleared = set()
-        for edit in delta.legacy_edits:
+        for edit in () if delta is None else delta.legacy_edits:
             if (
-                edit.base_id != base.base_id
+                delta is None
+                or edit.base_id != base.base_id
                 or edit.trigger_key != delta.key
                 or edit.trigger_anchor_id != delta.trigger_anchor_id
             ):
@@ -1609,7 +1717,7 @@ class MapReferenceStore:
         for i in cleared:
             mask[i // 8] &= ~(1 << (i % 8))
         new = replace(base, live_mask=bytes(mask)) if cleared else base
-        dirty = set()
+        dirty: set[Cell] = set()
         bound = []
         for i in cleared:
             if i in raster.legacy_bound:
@@ -1621,7 +1729,9 @@ class MapReferenceStore:
         )
         return new, dirty, len(cleared)
 
-    def _fixed_capacity(self, candidate, supports, tiles, charge):
+    def _fixed_capacity(
+        self, candidate: FixedSnapshot, supports: SupportEdits, tiles: TileEdits, charge: int
+    ) -> int:
         # Count aggregate full members, including surface summaries, not just IDs.
         count = self._fixed_member_count
         for key, new in supports.items():
@@ -1643,7 +1753,9 @@ class MapReferenceStore:
             raise ValueError("fixed_capacity: encoded transfer")
         return count
 
-    def _fixed_encoded_size(self, cut, supports, tiles):
+    def _fixed_encoded_size(
+        self, cut: FixedSnapshot, supports: SupportEdits, tiles: TileEdits
+    ) -> int:
         # Filled by references' explicit codec component encoder; no second schema.
         from senior_mapping.references import fixed_payload_size
 
@@ -1651,7 +1763,9 @@ class MapReferenceStore:
             self._fixed_size_cache = {}
         return fixed_payload_size(cut, self._fixed_size_cache)
 
-    def _publish_fixed(self, candidate, supports, tiles, patch):
+    def _publish_fixed(
+        self, candidate: FixedSnapshot, supports: SupportEdits, tiles: TileEdits, patch: RasterPatch
+    ) -> None:
         for key, new in supports.items():
             old = self._fixed_supports.get(key)
             self._fixed_member_count += (0 if new is None else new.member_count) - (
@@ -1665,22 +1779,26 @@ class MapReferenceStore:
                 self._fixed_supports[key] = new
                 self._fixed_by_anchor.setdefault(new.anchor_id, set()).add(("s", key))
             getattr(self, "_fixed_issued", set()).discard(key)
-        for key, new in tiles.items():
-            old = self._fixed_tiles.get(key)
-            if old is not None:
-                self._fixed_by_anchor[old.anchor_id].discard(("f", key))
-            if new is None:
-                self._fixed_tiles.pop(key, None)
+        for tile_key, new_tile in tiles.items():
+            old_tile = self._fixed_tiles.get(tile_key)
+            if old_tile is not None:
+                self._fixed_by_anchor[old_tile.anchor_id].discard(("f", tile_key))
+            if new_tile is None:
+                self._fixed_tiles.pop(tile_key, None)
             else:
-                self._fixed_tiles[key] = new
-                self._fixed_by_anchor.setdefault(new.anchor_id, set()).add(("f", key))
+                self._fixed_tiles[tile_key] = new_tile
+                self._fixed_by_anchor.setdefault(new_tile.anchor_id, set()).add(("f", tile_key))
         self._fixed_raster.publish(patch)
         self._fixed_raster.legacy = candidate.legacy_base
         self._fixed_cut = candidate
         self._change_sequence = candidate.watermark.change_sequence
 
-    def _prepare_fixed_graph(self, staged, sequence, anchors):
+    def _prepare_fixed_graph(
+        self, staged: MapReferenceStore, sequence: int, anchors: AnchorSnapshot
+    ) -> FixedStage:
         cut = self._fixed_cut
+        if cut is None:
+            raise ValueError("fixed graph requires its current cut")
         if self._fixed_retired or not self._fixed_accepting():
             self._fixed_retired = True
             raise DomainError(ErrorCode.CONFLICT, "fixed session retired")
@@ -1688,19 +1806,19 @@ class MapReferenceStore:
         # validation itself retains the original complete-graph continuity check.
         changed = {k for k, v in staged._known_anchors.items() if self._known_anchors.get(k) != v}
         raster = self._fixed_raster
-        updates = {}
-        affected_legacy = []
+        updates: ProjectionEdits = {}
+        affected_legacy: list[int] = []
         for anchor in changed:
-            for kind, key in self._fixed_by_anchor.get(anchor, ()):
-                if kind == "s":
-                    s = self._fixed_supports[key]
-                    updates[kind, key] = raster.support_projection(s, staged._known_anchors[anchor])
-                elif kind == "f":
-                    t = self._fixed_tiles[key]
-                    updates[kind, key] = raster.free_projection(t, staged._known_anchors[anchor])
+            for member in self._fixed_by_anchor.get(anchor, ()):
+                if member[0] == "s":
+                    s = self._fixed_supports[member[1]]
+                    updates[member] = raster.support_projection(s, staged._known_anchors[anchor])
+                elif member[0] == "f":
+                    t = self._fixed_tiles[member[1]]
+                    updates[member] = raster.free_projection(t, staged._known_anchors[anchor])
                 else:
-                    affected_legacy.append(key)
-        tiles = {}
+                    affected_legacy.append(member[1])
+        tiles: TileEdits = {}
         base = cut.legacy_base
         if base is not None:
             updates.update(raster.legacy_projections(base, staged._known_anchors, affected_legacy))
@@ -1717,11 +1835,8 @@ class MapReferenceStore:
         self._invalidate_fixed_free(occupied, tiles, updates, staged._known_anchors)
         charge = self._finalize_fixed_tiles(tiles, updates, staged._known_anchors)
         # Same legacy edit engine, with no synthetic observation or new evidence key.
-        from types import SimpleNamespace
-
-        legacy_delta = SimpleNamespace(legacy_edits=())
         base, legacy_dirty, legacy_charge = self._legacy_edits(
-            cut, legacy_delta, occupied, updates, staged._known_anchors
+            cut, None, occupied, updates, staged._known_anchors
         )
         charge += legacy_charge
         grid = anchors.grid
@@ -1748,16 +1863,20 @@ class MapReferenceStore:
             fixed_revision=cut.watermark.fixed_revision + 1,
             change_sequence=staged.change_sequence,
         )
-        tt = tuple(
-            tiles.get(k, v) for k, v in self._fixed_tiles.items() if tiles.get(k, v) is not None
-        )
+        tt: list[FreeTile] = []
+        for k, v in self._fixed_tiles.items():
+            value = tiles.get(k, v)
+            if value is not None:
+                tt.append(value)
         candidate = replace(
             cut,
             watermark=watermark,
             anchors=tuple(sorted(anchors.anchors, key=lambda a: a.anchor_id.encode("utf-8"))),
             basis=None,
             grid=patch.grid,
-            free_tiles=tuple(sorted(tt, key=lambda t: t.tile_key)),
+            free_tiles=tuple(
+                sorted(tt, key=lambda t: (t.anchor_id, t.resolution_m, t.tile_x, t.tile_y))
+            ),
             legacy_base=base,
             waypoint_bindings=staged.waypoint_bindings(),
         )
@@ -1769,26 +1888,32 @@ class MapReferenceStore:
         self._check_fixed_owner(self._ingest_binding)
         return candidate, {}, tiles, patch, floor
 
-    def _publish_fixed_graph(self, stage):
+    def _publish_fixed_graph(self, stage: FixedStage) -> None:
         self._publish_fixed(*stage[:4])
         self._fixed_floor_ns = stage[4]
         self._fixed_accepted = None
         self._fixed_floor = self._fixed_last_accepted
         # Original graph basis changes require a fresh scan but graph PENDING does not.
 
-    def local_support_candidates(self, binding, bounds, *, limit=8):
+    def local_support_candidates(
+        self,
+        binding: OccupancyIngestBinding,
+        bounds: tuple[float, float, float, float],
+        *,
+        limit: int = 8,
+    ) -> tuple[StableSupport, ...] | None:
         """Query only current spatial contributions; saturation never truncates identity."""
         self._check_fixed_owner(binding)
         raster = self._fixed_raster
-        lo, hi = raster._cell(bounds[:2]), raster._cell(bounds[2:])
+        lo, hi = raster._cell((bounds[0], bounds[1])), raster._cell((bounds[2], bounds[3]))
         if (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) > 8192:
             return None
-        identities = set()
+        identities: set[str] = set()
         for y in range(lo[1], hi[1] + 1):
             for x in range(lo[0], hi[0] + 1):
-                for kind, identity in raster.reverse.get((x, y), ()):
-                    if kind == "s":
-                        identities.add(identity)
+                for member in raster.reverse.get((x, y), ()):
+                    if member[0] == "s":
+                        identities.add(member[1])
                         if len(identities) > limit:
                             return None
         return tuple(self._fixed_supports[i] for i in sorted(identities))

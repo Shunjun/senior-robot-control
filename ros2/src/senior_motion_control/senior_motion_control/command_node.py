@@ -12,7 +12,6 @@ import re
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any
 
 from geometry_msgs.msg import Twist
 from rclpy.clock import Clock as RosClock
@@ -23,7 +22,7 @@ from rclpy.qos import qos_profile_sensor_data
 from rclpy.subscription import Subscription
 from senior_contracts.wire import Envelope, ManualIntentEnvelope, RecoveryEnvelope, SimpleEnvelope
 from senior_interfaces.msg import DriveExecutionFeedback, FinalCommand
-from senior_sensor_ingress.native_receipt import with_dds_info
+from senior_sensor_ingress.native_receipt import NativeReceiptInfo, with_dds_info
 from std_msgs.msg import String
 from vehicle_manager.settings.models import DrivingSettings
 
@@ -97,7 +96,7 @@ class _TerminalCollection:
     acknowledged: bool = False
 
 
-class CommandNode(Node):
+class CommandNode(Node):  # type: ignore[misc]  # Humble SDK Node has no static type metadata.
     def __init__(
         self,
         arbiter: Arbiter | None = None,
@@ -358,7 +357,7 @@ class CommandNode(Node):
         try:
 
             @with_dds_info
-            def on_sample(message: Twist, info: dict[str, Any]) -> None:
+            def on_sample(message: Twist, info: NativeReceiptInfo) -> None:
                 self._on_navigation_sample(topic, message, info)
 
             subscription = self.create_subscription(
@@ -764,7 +763,7 @@ class CommandNode(Node):
         # ACK admission checks both endpoint frontiers before matching a nonce.
         self._retirement_incarnation_current()
 
-    def _on_navigation_sample(self, topic: str, msg: Twist, info: dict[str, Any]) -> None:
+    def _on_navigation_sample(self, topic: str, msg: Twist, info: NativeReceiptInfo) -> None:
         received = self._monotonic_clock.monotonic()
         source = self._navigation_source
         if source is None or source.topic != topic:
@@ -885,7 +884,7 @@ class CommandNode(Node):
         self._publish_barrier()
 
     @with_dds_info
-    def _on_motion_runtime(self, msg: String, info: dict[str, Any] | None = None) -> None:
+    def _on_motion_runtime(self, msg: String, info: NativeReceiptInfo | None = None) -> None:
         endpoints = self.get_publishers_info_by_topic(TOPICS.motion_runtime)
         if len(endpoints) != 1:
             return
@@ -1221,7 +1220,7 @@ class CommandNode(Node):
 
     @with_dds_info
     def _on_drive_feedback(
-        self, msg: DriveExecutionFeedback, info: dict[str, Any] | None = None
+        self, msg: DriveExecutionFeedback, info: NativeReceiptInfo | None = None
     ) -> None:
         endpoints = self.get_publishers_info_by_topic(TOPICS.safety_drive_feedback)
         if len(endpoints) != 1:
@@ -1236,7 +1235,10 @@ class CommandNode(Node):
             and msg.robot_id == str(self.get_parameter("robot_id").value)
             and msg.status in {"retired", "task_retired", "task_collected"}
         ):
-            if not self._retirement_incarnation_current() or msg.reason != self._retirement_core[1]:
+            if not self._retirement_incarnation_current():
+                return
+            retirement_core = self._retirement_core
+            if retirement_core is None or msg.reason != retirement_core[1]:
                 return
             if msg.status == "task_collected":
                 collection = self._terminal_collections.get(msg.request_id)
@@ -1334,7 +1336,11 @@ class CommandNode(Node):
         msg.owner_boot_id = self._owner_boot
         msg.generation = output_generation
         msg.sequence, msg.steady_deadline, msg.vx, msg.wz = 0, 0.0, 0.0, 0.0
-        source = source_override or getattr(self, "_last_close_source", ("idle", "", 0, 0.0, "", 0))
+        source = source_override or (
+            self._last_close_source
+            if hasattr(self, "_last_close_source")
+            else ("idle", "", 0, 0.0, "", 0)
+        )
         if reason in {"estop_reset", "fault_recover"}:
             source = ("idle", "", 0, self._monotonic_clock.monotonic(), "", 0)
         msg.request_id = request_id
@@ -1363,9 +1369,9 @@ class CommandNode(Node):
         self._active = False
         self._publish_barrier()
 
-    def destroy_node(self):
+    def destroy_node(self) -> bool:
         self.shutdown_motion()
-        return super().destroy_node()
+        return bool(super().destroy_node())
 
 
 def main() -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -27,6 +28,34 @@ SOURCE_ROOTS = (
     "ros2/src/senior_navigation",
     "ros2/src/senior_perception",
     "ros2/src/senior_robot",
+)
+# Exact external modules observed without py.typed in the real Humble installation.
+# rclpy.serialization is an additional explicit adapter dependency; verify it on-car.
+SDK_UNTYPED_MODULES = (
+    "action_msgs.msg",
+    "ament_index_python.packages",
+    "diagnostic_msgs.msg",
+    "geometry_msgs.msg",
+    "lifecycle_msgs.msg",
+    "lifecycle_msgs.srv",
+    "nav2_msgs.action",
+    "nav_msgs.msg",
+    "rclpy",
+    "rclpy.action",
+    "rclpy.clock",
+    "rclpy.executors",
+    "rclpy.node",
+    "rclpy.parameter",
+    "rclpy.qos",
+    "rclpy.serialization",
+    "rclpy.subscription",
+    "rclpy.time",
+    "rclpy.timer",
+    "senior_interfaces.msg",
+    "senior_interfaces.srv",
+    "sensor_msgs.msg",
+    "std_msgs.msg",
+    "tf2_ros",
 )
 PORTABLE_TARGETS = (
     "ros2/src/senior_localization/senior_localization/live_mapping_reference.py",
@@ -59,7 +88,7 @@ PORTABLE_TARGETS = (
     "vehicle_core/process_resources.py",
     "vehicle_core/service_messages.py",
 )
-ROS_OWNER_TARGETS = (
+ROS_INITIAL_OWNER_TARGETS = (
     "ros2/src/senior_localization/senior_localization/hardware_reference.py",
     "ros2/src/senior_localization/senior_localization/live_mapping_reference.py",
     "ros2/src/senior_mapping/senior_mapping/backend_messages.py",
@@ -103,6 +132,31 @@ ROS_OWNER_TARGETS = (
     "vehicle_core/process_resources.py",
     "vehicle_core/service_messages.py",
 )
+ROS_CALLEE_TARGETS = (
+    "ros2/src/senior_perception/senior_perception/scan_decode.py",
+    "ros2/src/senior_perception/senior_perception/startup_learning.py",
+    "ros2/src/senior_mapping/senior_mapping/active.py",
+    "ros2/src/senior_mapping/senior_mapping/archive.py",
+    "ros2/src/senior_mapping/senior_mapping/fixed_evidence.py",
+    "ros2/src/senior_mapping/senior_mapping/occupancy.py",
+    "ros2/src/senior_mapping/senior_mapping/references.py",
+    "ros2/src/senior_mapping/senior_mapping/shared_scan.py",
+    "ros2/src/senior_mapping/senior_mapping/store.py",
+    "ros2/src/senior_motion_control/senior_motion_control/control_inputs.py",
+    "ros2/src/senior_motion_control/senior_motion_control/final_command_frame.py",
+    "ros2/src/senior_motion_control/senior_motion_control/motion_output.py",
+    "ros2/src/senior_motion_control/senior_motion_control/vehicle_arbitration.py",
+    "ros2/src/senior_motion_control/senior_motion_control/vehicle_capabilities.py",
+    "ros2/src/senior_motion_control/senior_motion_control/vehicle_speed.py",
+    "ros2/src/senior_motion_estimation/senior_motion_estimation/motion_sensor_runtime.py",
+    "ros2/src/senior_perception/senior_perception/collision.py",
+    "ros2/src/senior_perception/senior_perception/learning_runtime.py",
+    "ros2/src/senior_perception/senior_perception/raw_safety_observation.py",
+    "ros2/src/senior_perception/senior_perception/scan_access.py",
+    "ros2/src/senior_perception/senior_perception/scan_gap_compensation.py",
+    "ros2/src/senior_sensor_ingress/senior_sensor_ingress/native_receipt.py",
+)
+ROS_OWNER_TARGETS = (*ROS_INITIAL_OWNER_TARGETS, *ROS_CALLEE_TARGETS)
 
 NEGATIVES = (
     "negative_missing_version.py",
@@ -207,6 +261,7 @@ def provenance(targets: tuple[str, ...]) -> None:
 
 
 def owners(targets: tuple[str, ...]) -> int:
+    sdk_configuration()
     provenance(targets)
     command = [
         sys.executable,
@@ -227,9 +282,32 @@ def owners(targets: tuple[str, ...]) -> int:
     return subprocess.run(command, cwd=ROOT, env=source_environment()).returncode
 
 
+def sdk_configuration() -> None:
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["mypy"]
+    modules = []
+    for override in config.get("overrides", []):
+        if override.get("ignore_missing_imports"):
+            if override == {"module": ["launch", "launch.*"], "ignore_missing_imports": True}:
+                continue  # Existing optional Launch resource tooling; not a new owner exception.
+            if set(override) != {"module", "ignore_missing_imports"}:
+                raise RuntimeError("SDK exceptions may only ignore missing external imports")
+            modules.extend(override["module"])
+    if sorted(modules) != sorted(SDK_UNTYPED_MODULES):
+        raise RuntimeError(f"SDK exception modules changed: {modules}")
+    if not config.get("strict") or not config.get("warn_unused_ignores", True):
+        raise RuntimeError("project strict checking and unused-ignore warnings are required")
+    print(f"sdk_import_exceptions={json.dumps(SDK_UNTYPED_MODULES)}", flush=True)
+
+
 def ros_sdk(install: Path) -> int:
     """Import every same-source generated interface and its real typesupport, without Nodes."""
     from rclpy.type_support import check_for_type_support
+
+    sdk_configuration()
 
     prefix = install.resolve(strict=True)
     cmake = ROOT / "ros2/src/senior_interfaces/CMakeLists.txt"
@@ -240,21 +318,22 @@ def ros_sdk(install: Path) -> int:
         raise RuntimeError("senior_interfaces service inventory changed from 8")
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     print(f"source_sha={sha}; idl_source={cmake}; install={prefix}", flush=True)
-    for name in (
-        "rclpy",
-        "ament_index_python",
-        "geometry_msgs.msg",
-        "nav_msgs.msg",
-        "sensor_msgs.msg",
-        "std_msgs.msg",
-        "diagnostic_msgs.msg",
-        "lifecycle_msgs.msg",
-        "lifecycle_msgs.srv",
-        "nav2_msgs.action",
-        "tf2_ros",
-    ):
+    distributions = importlib.metadata.packages_distributions()
+    for name in SDK_UNTYPED_MODULES:
         sdk = importlib.import_module(name)
-        print(f"sdk={name}; source={sdk.__file__}", flush=True)
+        package = importlib.import_module(name.split(".")[0])
+        markers = [
+            str(Path(directory) / "py.typed")
+            for directory in package.__path__
+            if (Path(directory) / "py.typed").exists()
+        ]
+        print(
+            f"sdk={name}; source={sdk.__file__}; "
+            f"distributions={distributions.get(name.split('.')[0], [])}; py_typed={markers}",
+            flush=True,
+        )
+        if markers:
+            raise RuntimeError(f"SDK typing provenance changed; review exception: {name}")
     for kind, name in interfaces:
         module = importlib.import_module(f"senior_interfaces.{kind}")
         interface = getattr(module, name)
@@ -264,6 +343,24 @@ def ros_sdk(install: Path) -> int:
             raise RuntimeError(f"{name} uses foreign generated source: {location}")
         check_for_type_support(interface)
         print(f"interface={kind}/{name}; generated={location}; typesupport=loaded", flush=True)
+    from rclpy.serialization import deserialize_message, serialize_message
+    from senior_interfaces.msg import DriveExecutionFeedback
+
+    original = DriveExecutionFeedback()
+    original.robot_id = "typing-probe"
+    original.owner_boot_id = "same-source"
+    original.sequence = 17
+    original.vx = 0.125
+    original.limited = True
+    original.reason = "sdk-codec-probe"
+    restored = deserialize_message(serialize_message(original), DriveExecutionFeedback)
+    if type(restored) is not DriveExecutionFeedback or restored != original:
+        raise RuntimeError("same-source generated SDK serialization roundtrip differs")
+    print(
+        "rclpy.serialization same-source DriveExecutionFeedback roundtrip: "
+        "fields/type matched; no Node started",
+        flush=True,
+    )
     return 0
 
 

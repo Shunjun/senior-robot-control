@@ -12,7 +12,7 @@ import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import IO, Protocol, cast
+from typing import IO, Protocol, runtime_checkable
 
 from senior_mapping.references import AnchorPose, SlamSnapshot
 from senior_mapping.store import MapReferenceStore
@@ -86,6 +86,7 @@ class PoseGraphSource(Protocol):
     async def reset(self) -> None: ...
 
 
+@runtime_checkable
 class ConsistentCapture(Protocol):
     """Capture graph and callback snapshot while both belong to one frozen generation.
 
@@ -98,6 +99,7 @@ class ConsistentCapture(Protocol):
     ) -> SlamSnapshot: ...
 
 
+@runtime_checkable
 class ConsistentSnapshotVerifier(Protocol):
     """Verify graph and snapshot have authoritative common-generation provenance.
 
@@ -151,13 +153,17 @@ class MapArchive:
                 raise DomainError(ErrorCode.CONFLICT, "pose graph and occupancy revisions differ")
             return await self._write_captured(snapshot, graph_files, destination, staging)
 
-    async def export_checkpoint(self, snapshot, graph_directory, destination):
+    async def export_checkpoint(
+        self, snapshot: SlamSnapshot, graph_directory: Path, destination: Path
+    ) -> BundleManifest:
         """Export a pinned immutable cut after the original graph verifier checks it."""
         files = await self._verified_graph_files(graph_directory, snapshot)
         with tempfile.TemporaryDirectory() as raw:
             return await self._write_captured(snapshot, files, destination, Path(raw))
 
-    async def _write_captured(self, snapshot, files, destination, staging):
+    async def _write_captured(
+        self, snapshot: SlamSnapshot, files: dict[str, bytes], destination: Path, staging: Path
+    ) -> BundleManifest:
         work = asyncio.create_task(
             asyncio.to_thread(self._export_captured, snapshot, files, destination, staging)
         )
@@ -169,7 +175,13 @@ class MapArchive:
             await work
             raise
 
-    def _export_captured(self, snapshot, graph_files, destination, staging):
+    def _export_captured(
+        self,
+        snapshot: SlamSnapshot,
+        graph_files: dict[str, bytes],
+        destination: Path,
+        staging: Path,
+    ) -> BundleManifest:
         map_ref = snapshot.map_ref
         georeference = self._georeference or Georeference("unreferenced")
         waypoints = tuple(
@@ -233,7 +245,7 @@ class MapArchive:
         self, store: MapReferenceStore, directory: Path, *, review_required: bool | None = None
     ) -> tuple[SlamSnapshot, dict[str, bytes]]:
         capture = getattr(self._pose_graph, "capture_consistent", None)
-        if not callable(capture):
+        if not callable(capture) or not isinstance(self._pose_graph, ConsistentCapture):
             raise DomainError(ErrorCode.UNAVAILABLE, "consistent map capture is unavailable")
         if self._capture_work is not None:
             raise DomainError(ErrorCode.CONFLICT, "prior map capture has not settled")
@@ -253,7 +265,7 @@ class MapArchive:
             snapshots.append(captured)
             return captured
 
-        backend = cast(ConsistentCapture, self._pose_graph)
+        backend = self._pose_graph
 
         async def capture_and_verify() -> tuple[SlamSnapshot, dict[str, bytes]]:
             captured = await backend.capture_consistent(directory, snapshot)
@@ -294,10 +306,12 @@ class MapArchive:
     async def _verified_graph_files(
         self, directory: Path, snapshot: SlamSnapshot
     ) -> dict[str, bytes]:
-        if not callable(getattr(self._pose_graph, "verify_consistent", None)):
+        if not callable(getattr(self._pose_graph, "verify_consistent", None)) or not isinstance(
+            self._pose_graph, ConsistentSnapshotVerifier
+        ):
             raise DomainError(ErrorCode.UNAVAILABLE, "map snapshot verification is unavailable")
         original = await asyncio.to_thread(_file_bytes, directory, self._max_uncompressed_bytes)
-        verifier = cast(ConsistentSnapshotVerifier, self._pose_graph)
+        verifier = self._pose_graph
         try:
             verified = await asyncio.wait_for(
                 verifier.verify_consistent(directory, snapshot),

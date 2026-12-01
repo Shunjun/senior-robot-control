@@ -1,13 +1,37 @@
 """Dedicated ROS reception/estimation process with one bounded snapshot slot."""
 
+from __future__ import annotations
+
 import multiprocessing as mp
 import os
+from multiprocessing.synchronize import Event
+from typing import TYPE_CHECKING
+
+from senior_motion_estimation.motion_sensor_runtime import (
+    MotionDecisionSnapshot,
+    MotionSensorRuntime,
+)
+from senior_motion_estimation.reference_messages import InputReference
+from senior_perception.raw_safety_observation import RawSafetyObservation
+
+if TYPE_CHECKING:
+    from senior_motion_control.safety_node import SafetyGate
 
 from vehicle_core.process_resources import LatestSnapshot, child_lifetime, stop_process
 from vehicle_core.ros_wiring import TOPICS
 
+ControlSnapshot = tuple[
+    MotionDecisionSnapshot, tuple[RawSafetyObservation, ...], bool, int, InputReference | None
+]
 
-def _receive(parameters, remaps, snapshots, stop, parent_pid):
+
+def _receive(
+    parameters: list[tuple[str, object]],
+    remaps: list[tuple[str, str]],
+    snapshots: LatestSnapshot[ControlSnapshot],
+    stop: Event,
+    parent_pid: int,
+) -> None:
     child_lifetime(parent_pid)
     import rclpy
     from rclpy.parameter import Parameter
@@ -38,9 +62,9 @@ def _receive(parameters, remaps, snapshots, stop, parent_pid):
 
 
 class ControlInputs:
-    def __init__(self, node):
+    def __init__(self, node: SafetyGate) -> None:
         context = mp.get_context("spawn")
-        self.slot = LatestSnapshot(context)
+        self.slot: LatestSnapshot[ControlSnapshot] = LatestSnapshot(context)
         self.stop = context.Event()
         self.version = 0
         # //Compatible: Humble exposes declared parameters through this prefix API.
@@ -67,7 +91,7 @@ class ControlInputs:
         self.process.start()
         self._closed = False
 
-    def update(self, node, sensors):
+    def update(self, node: SafetyGate, sensors: MotionSensorRuntime) -> None:
         row = self.slot.take(self.version)
         if row is None:
             return
@@ -79,7 +103,7 @@ class ControlInputs:
         node._input_scan_ready = scan_ready
         node._scan_generation = scan_generation
 
-    def close(self):
+    def close(self) -> None:
         if self._closed:
             return
         self._closed = True

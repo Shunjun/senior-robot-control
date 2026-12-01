@@ -99,7 +99,7 @@ class NativeNavigationBridge:
         self._fixed_watermark: FixedWatermark | None = None
         self._owner_coverage_reason: str | None = None
         self.contract: JsonObject | None = None
-        self.authorization_slot: ContractSlot | None = None
+        self.authorization_slot: ContractSlot[ReferenceAuthorization] | None = None
         self._owner_instance = uuid.uuid4().hex
         self._authority_epoch = self._domain_epoch = self._authorization_revision = 0
         self._selection: tuple[str, int] | None = None
@@ -169,7 +169,7 @@ class NativeNavigationBridge:
             reference_revision=0 if w is None else w.map_ref.reference_revision,
             reference_generation="" if w is None else w.reference_generation,
             backend_boot=self.boot,
-            source=None if w is None or w.source is None else dict(source_wire(w.source)),
+            source=None if w is None or w.source is None else source_wire(w.source),
             selection_token="" if self._selection is None else self._selection[0],
             selection_generation=0 if self._selection is None else self._selection[1],
             acceptance_floor=self._reference_floor,

@@ -1,21 +1,54 @@
 """Production motion composition and control tick scheduling."""
 
+from __future__ import annotations
+
 import os
 import time
 from contextlib import ExitStack
-from dataclasses import asdict
-from typing import Any
+from typing import TYPE_CHECKING
+
+from senior_contracts.json_types import JsonObject
+from senior_perception.learning_client import LearningClient
+from senior_perception.learning_record import LearningGeometry, LearningRecord, Phase
+from senior_perception.learning_wire import BeginAttempt
+from senior_perception.raw_safety_observation import RawSafetyObservation
+from senior_perception.self_filter import FilteredObservation
+from senior_perception.self_learning import SelfReturnModel
+from senior_perception.startup_learning import StartupLearning
+
+from senior_motion_control.contracts import MotionEventKind as K
+from senior_motion_control.contracts import MotionTarget
+from senior_motion_control.final_command_frame import CommandFrame, FramePayload
+from senior_motion_control.hardware_profile import HardwareMotionProfile
+from senior_motion_control.state_machine import MotionStateMachine
+from vehicle_core.diagnostics import RuntimeDiagnostics
+from vehicle_core.sensor_policy import Age
+
+if TYPE_CHECKING:
+    from senior_motion_control.diagnostic_pump import DiagnosticPump
+    from senior_motion_control.runtime_reports import RuntimeReports
+    from senior_motion_control.safety_node import SafetyGate
 from uuid import uuid4
 
 from senior_motion_estimation.motion_sensor_runtime import MotionSensorRuntime
 from senior_perception.collision import CollisionPrediction
-from senior_perception.learning_runtime import LearningControlInput, LearningPorts, LearningRuntime
-from senior_perception.scan_access import SensorAccess
+from senior_perception.learning_runtime import (
+    LearningControlInput,
+    LearningMotionRequest,
+    LearningPorts,
+    LearningRuntime,
+)
+from senior_perception.scan_access import ScanCacheEntry, ScanIdentity, SensorAccess
 
 from senior_motion_control.report_projection import StatusReport
 from senior_motion_control.vehicle_arbitration import ArbitrationPorts, CommandArbitration
 from senior_motion_control.vehicle_capabilities import VehicleCapabilities
-from senior_motion_control.vehicle_diagnostics import CoreDiagnostics
+from senior_motion_control.vehicle_diagnostics import (
+    ClearanceFact,
+    CoreDiagnostics,
+    TickBounds,
+    TickFacts,
+)
 from senior_motion_control.vehicle_speed import SpeedCalculation
 from vehicle_core.diagnostics import configure_diagnostics
 from vehicle_core.motion_state import MotionMode
@@ -25,12 +58,14 @@ _OUTPUT_BUDGET_S = 0.25
 
 
 class MotionCoreOutput:
-    def __init__(self, node: Any, profile: Any):
+    diagnostics: RuntimeDiagnostics
+    _last_tick: float | None
+
+    def __init__(self, node: SafetyGate, profile: HardwareMotionProfile) -> None:
         self.capabilities = VehicleCapabilities()
         self.collision = CollisionPrediction(profile)
         self.speed = SpeedCalculation(profile)
         self.sensor_access = SensorAccess(self)
-        self.diagnostics = None
         self.diagnostics_owner = CoreDiagnostics(self)
         self._resources = ExitStack()
         try:
@@ -78,45 +113,45 @@ class MotionCoreOutput:
             self._resources.close()
             raise
 
-    def _finish_recovery(self):
+    def _finish_recovery(self) -> None:
         self._recovery_pending = False
 
-    def _stop_output(self):
+    def _stop_output(self) -> None:
         self._output = Velocity(0, 0)
 
-    def _event(self, *args, **kwargs):
+    def _event(self, kind: K, now: float, source: str = "", revision: int = 0) -> None:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.arbitration._event(*args, **kwargs)
+        return self.arbitration._event(kind, now, source, revision)
 
-    def command(self, *args, **kwargs):
+    def command(self, msg: CommandFrame) -> bool:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.arbitration.command(*args, **kwargs)
+        return self.arbitration.command(msg)
 
-    def _apply_close(self, *args, **kwargs):
+    def _apply_close(self, msg: CommandFrame, reason: str, now: float) -> bool:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.arbitration._apply_close(*args, **kwargs)
+        return self.arbitration._apply_close(msg, reason, now)
 
     @staticmethod
-    def _task_retirement_key(msg):
+    def _task_retirement_key(msg: CommandFrame) -> tuple[str, str, int, str]:
         return CommandArbitration._task_retirement_key(msg)
 
-    def _remember_task_retirement(self, *args, **kwargs):
+    def _remember_task_retirement(self, msg: CommandFrame) -> None:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.arbitration._remember_task_retirement(*args, **kwargs)
+        return self.arbitration._remember_task_retirement(msg)
 
-    def retirement_epoch(self, *args, **kwargs):
+    def retirement_epoch(self, msg: CommandFrame) -> int | None:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.arbitration.retirement_epoch(*args, **kwargs)
+        return self.arbitration.retirement_epoch(msg)
 
-    def collect_terminal(self, *args, **kwargs):
+    def collect_terminal(self, msg: CommandFrame) -> bool:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.arbitration.collect_terminal(*args, **kwargs)
+        return self.arbitration.collect_terminal(msg)
 
-    def release_terminal(self, *args, **kwargs):
+    def release_terminal(self, msg: CommandFrame) -> bool:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.arbitration.release_terminal(*args, **kwargs)
+        return self.arbitration.release_terminal(msg)
 
-    def _learning_control_input(self):
+    def _learning_control_input(self) -> LearningControlInput:
         return LearningControlInput(
             output_boot_id=self.boot,
             input_boot_id=self.arbitration._input_boot,
@@ -130,47 +165,57 @@ class MotionCoreOutput:
             sequence=self.sequence,
         )
 
-    def _apply_learning_request(self, request, now):
-        if self.arbitration.apply_learning_request(request, now):
+    def _apply_learning_request(self, request: LearningMotionRequest | None, now: float) -> None:
+        if self.arbitration.apply_learning_request(request, now) and request is not None:
             self.learning.applied(request)
 
-    def _interrupt_learning(self, reason, now):
+    def _interrupt_learning(self, reason: str, now: float) -> None:
         request = self.learning._interrupt_learning(reason, now, self._learning_control_input())
         self._apply_learning_request(request, now)
 
-    def _learning_observation(self, now):
+    def _learning_observation(self, now: float) -> FilteredObservation | None:
         return self.learning._learning_observation(now, self._learning_control_input())
 
-    def _remember_learning_failure(self, now, error=None):
+    def _remember_learning_failure(self, now: float, error: Exception | None = None) -> None:
         return self.learning._remember_learning_failure(now, self._learning_control_input(), error)
 
-    def _scan_key(self, *args, **kwargs):
+    def _scan_key(self, raw: RawSafetyObservation) -> ScanIdentity | None:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.sensor_access._scan_key(*args, **kwargs)
+        return self.sensor_access._scan_key(raw)
 
-    def _filtered_scan(self, *args, **kwargs):
+    def _filtered_scan(
+        self, raw: RawSafetyObservation, *, avoidance: bool = False
+    ) -> FilteredObservation:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.learning._filtered_scan(*args, **kwargs)
+        return self.learning._filtered_scan(raw, avoidance=avoidance)
 
-    def _startup_target(self, now, observation):
+    def _startup_target(self, now: float, observation: FilteredObservation | None) -> None:
         request = self.learning._startup_target(now, observation, self._learning_control_input())
         self._apply_learning_request(request, now)
 
-    def revoke(self, *args, **kwargs):
+    def revoke(self, reason: str, *, now: float | None = None) -> None:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.arbitration.revoke(*args, **kwargs)
+        return self.arbitration.revoke(reason, now=now)
 
-    def _trace_mark(self, *args, **kwargs):
+    def _trace_mark(self, stage: str) -> None:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.diagnostics_owner._trace_mark(*args, **kwargs)
+        return self.diagnostics_owner._trace_mark(stage)
 
-    def _trace_target(self, *args, **kwargs):
+    def _trace_target(self, event: str, msg: CommandFrame, now: float) -> None:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.diagnostics_owner._trace_target(*args, **kwargs)
+        return self.diagnostics_owner._trace_target(event, msg, now)
 
-    def _trace_tick(self, *args, **kwargs):
+    def _trace_tick(
+        self,
+        now: float,
+        bounds: TickBounds,
+        candidate: Velocity,
+        output: Velocity,
+        reason: str,
+        facts: TickFacts,
+    ) -> None:
         # //Compatible: legacy ROS entry points delegate to the business owner.
-        return self.diagnostics_owner._trace_tick(*args, **kwargs)
+        return self.diagnostics_owner._trace_tick(now, bounds, candidate, output, reason, facts)
 
     def tick(self) -> None:
         now = time.monotonic()
@@ -179,7 +224,7 @@ class MotionCoreOutput:
         trace = getattr(self.node, "_output_transport", None)
         tracing = trace is not None and trace.trace_active()
         facts = (
-            dict(
+            TickFacts(
                 previous=(self._output.vx, self._output.wz),
                 state=self.arbitration.machine.state.mode.value,
                 target_expired=False,
@@ -191,12 +236,10 @@ class MotionCoreOutput:
         self._last_tick = now
         deadline = self.arbitration.target.deadline_steady
         if deadline is not None and now >= deadline:
-            if tracing:
-                facts.update(
-                    target_expired=True,
-                    expired_source=self.arbitration.target.source_id,
-                    expired_deadline=deadline,
-                )
+            if facts is not None:
+                facts["target_expired"] = True
+                facts["expired_source"] = self.arbitration.target.source_id
+                facts["expired_deadline"] = deadline
             self.revoke("expiry", now=now)
         try:
             filtered = self._learning_observation(now)
@@ -209,7 +252,7 @@ class MotionCoreOutput:
         self._startup_target(now, filtered)
         state = self.arbitration.machine.state
         output, reason, scan_deadline = Velocity(0, 0), state.reason, None
-        if tracing:
+        if facts is not None:
             facts["state"] = state.mode.value
             facts["zero_stage"] = (
                 "state" if state.mode in {MotionMode.ESTOP, MotionMode.EXECUTION_FAULT} else None
@@ -225,10 +268,16 @@ class MotionCoreOutput:
                     self.node._scans, now, filtered=control_filtered
                 )
                 self._trace_mark("clearance_end")
-                if tracing:
-                    facts["clearance"] = None if clearance is None else asdict(clearance)
+                if facts is not None:
+                    facts["clearance"] = (
+                        None
+                        if clearance is None
+                        else ClearanceFact(
+                            front=clearance.front, rear=clearance.rear, deadline=clearance.deadline
+                        )
+                    )
                 if clearance is None:
-                    if tracing:
+                    if facts is not None:
                         facts["zero_stage"] = "clearance"
                     reason = "scan_temporarily_unavailable"
                 else:
@@ -236,18 +285,16 @@ class MotionCoreOutput:
                     self._trace_mark("limit_begin")
                     output = self.speed.calculate(requested, self._output, current, clearance, dt)
                     self._trace_mark("limit_end")
-                    if tracing:
+                    if facts is not None:
                         facts["zero_stage"] = "limit" if output == Velocity(0, 0) else None
-                        facts.update(
-                            requested=(requested.vx, requested.wz),
-                            measured=current,
-                            dt=dt,
-                            limited=(output.vx, output.wz),
-                        )
+                        facts["requested"] = (requested.vx, requested.wz)
+                        facts["measured"] = current
+                        facts["dt"] = dt
+                        facts["limited"] = (output.vx, output.wz)
                     scan_deadline = clearance.deadline
                     reason = "directional_limit" if output != requested else "target"
             else:
-                if tracing:
+                if facts is not None:
                     facts["zero_stage"] = "target_zero"
                 reason = (
                     self.learning.startup.reason
@@ -257,16 +304,16 @@ class MotionCoreOutput:
                     )
                 )
         learning_output = self.arbitration.target.source == "startup_learning"
-        if tracing:
+        if facts is not None:
             facts["learning_output"] = learning_output
         if learning_output and output != Velocity(0, 0):
             self._trace_mark("prepare_action_begin")
             permitted = self.learning.startup.prepare_action()
             self._trace_mark("prepare_action_end")
-            if tracing:
+            if facts is not None:
                 facts["action_permitted"] = permitted
             if not permitted:
-                if tracing:
+                if facts is not None:
                     facts["zero_stage"] = "prepare_action"
                 output, reason = Velocity(0, 0), "learning_action_reservation_pending"
         if (
@@ -274,13 +321,13 @@ class MotionCoreOutput:
             and self.learning.startup.deadline is not None
             and time.monotonic() >= self.learning.startup.deadline
         ):
-            if tracing:
+            if facts is not None:
                 facts["zero_stage"] = "startup_deadline"
             output, reason = Velocity(0, 0), "learning_action_window_finished"
         self._output = output
         candidate = output
         bounds = (
-            dict(
+            TickBounds(
                 budget=now + _OUTPUT_BUDGET_S,
                 target=self.arbitration.target.deadline_steady,
                 scan=scan_deadline,
@@ -300,7 +347,7 @@ class MotionCoreOutput:
         )
         if learning_output and output != Velocity(0, 0) and time.monotonic() >= output_deadline:
             output = self._output = Velocity(0, 0)
-            if tracing:
+            if facts is not None:
                 facts["zero_stage"] = "pre_submit_deadline"
             reason = "learning_output_expired"
             # Discard this candidate only. The same live owner keeps its grant
@@ -314,14 +361,20 @@ class MotionCoreOutput:
             self.learning.startup.motion_emitted(submitted, deadline=output_deadline)
         else:
             self.learning.startup.output_stopped(submitted)
-        self.diagnostics.summary(
-            "startup_learning",
-            self.learning.summary(),
-        )
+        learning_summary = self.learning.summary()
+        summary: JsonObject = {
+            "state": learning_summary["state"],
+            "reason": learning_summary["reason"],
+            "action_elapsed_s": learning_summary["action_elapsed_s"],
+            "action_consumed": learning_summary["action_consumed"],
+            "classification": learning_summary["classification"],
+            "learned_local_returns": learning_summary["learned_local_returns"],
+        }
+        self.diagnostics.summary("startup_learning", summary)
         self._trace_mark("runtime_begin")
         self._publish_runtime(now, reason)
         self._trace_mark("runtime_end")
-        if tracing:
+        if facts is not None and bounds is not None:
             self._trace_tick(now, bounds, candidate, output, reason, facts)
         self.diagnostics.duration("control_compute", time.monotonic() - now)
 
@@ -339,171 +392,166 @@ class MotionCoreOutput:
         self._resources.close()
 
     @property
-    def machine(self):
+    def machine(self) -> MotionStateMachine:
         # //Compatible: legacy view; state is owned only by arbitration.
         return self.arbitration.machine
 
     @machine.setter
-    def machine(self, value):
+    def machine(self, value: MotionStateMachine) -> None:
         # //Compatible: historical caller delegates to the single arbitration owner.
         self.arbitration.machine = value
 
     @property
-    def target(self):
+    def target(self) -> MotionTarget:
         # //Compatible: legacy view; state is owned only by arbitration.
         return self.arbitration.target
 
     @target.setter
-    def target(self, value):
+    def target(self, value: MotionTarget) -> None:
         # //Compatible: historical caller delegates to the single arbitration owner.
         self.arbitration.target = value
 
     @property
-    def event_sequence(self):
+    def event_sequence(self) -> int:
         # //Compatible: legacy view; state is owned only by arbitration.
         return self.arbitration.event_sequence
 
     @event_sequence.setter
-    def event_sequence(self, value):
+    def event_sequence(self, value: int) -> None:
         # //Compatible: historical caller delegates to the single arbitration owner.
         self.arbitration.event_sequence = value
 
     @property
-    def output_generation(self):
+    def output_generation(self) -> int:
         # //Compatible: legacy view; state is owned only by arbitration.
         return self.arbitration.output_generation
 
     @output_generation.setter
-    def output_generation(self, value):
+    def output_generation(self, value: int) -> None:
         # //Compatible: historical caller delegates to the single arbitration owner.
         self.arbitration.output_generation = value
 
     @property
-    def _task_identity(self):
+    def _task_identity(self) -> tuple[str, int] | None:
         # //Compatible: legacy view; state is owned only by arbitration.
         return self.arbitration._task_identity
 
     @property
-    def _task_retirements(self):
+    def _task_retirements(self) -> dict[tuple[str, str, int, str], tuple[int, float, int]]:
         # //Compatible: legacy view; state is owned only by arbitration.
         return self.arbitration._task_retirements
 
     @property
-    def _terminal_released(self):
+    def _terminal_released(self) -> set[tuple[str, str, int, str]]:
         # //Compatible: legacy view; state is owned only by arbitration.
         return self.arbitration._terminal_released
 
     @property
-    def _input_boot(self):
+    def _input_boot(self) -> str:
         # //Compatible: legacy view; state is owned only by arbitration.
         return self.arbitration._input_boot
 
     @_input_boot.setter
-    def _input_boot(self, value):
+    def _input_boot(self, value: str) -> None:
         # //Compatible: historical caller delegates to the single arbitration owner.
         self.arbitration._input_boot = value
 
     @property
-    def _input_floor(self):
+    def _input_floor(self) -> int:
         # //Compatible: legacy view; state is owned only by arbitration.
         return self.arbitration._input_floor
 
     @property
-    def _barrier_key(self):
+    def _barrier_key(self) -> tuple[str, int, int] | None:
         # //Compatible: legacy view; state is owned only by arbitration.
         return self.arbitration._barrier_key
 
     @property
-    def _barrier_payload(self):
+    def _barrier_payload(self) -> FramePayload | None:
         # //Compatible: legacy view; state is owned only by arbitration.
         return self.arbitration._barrier_payload
 
     @property
-    def _barrier_complete(self):
+    def _barrier_complete(self) -> bool:
         # //Compatible: legacy view; state is owned only by arbitration.
         return self.arbitration._barrier_complete
 
     @property
-    def startup(self):
+    def startup(self) -> StartupLearning:
         # //Compatible: legacy view; state is owned only by learning.
         return self.learning.startup
 
     @property
-    def self_returns(self):
+    def self_returns(self) -> SelfReturnModel | None:
         # //Compatible: legacy view; state is owned only by learning.
         return self.learning.self_returns
 
     @property
-    def _learning_client(self):
+    def _learning_client(self) -> LearningClient | None:
         # //Compatible: legacy view; state is owned only by learning.
         return self.learning._learning_client
 
     @property
-    def _learning_geometry(self):
+    def _learning_geometry(self) -> LearningGeometry | None:
         # //Compatible: legacy view; state is owned only by learning.
         return self.learning._learning_geometry
 
     @property
-    def _retired_learning_owner(self):
+    def _retired_learning_owner(self) -> bool:
         # //Compatible: legacy view; state is owned only by learning.
         return self.learning._retired_learning_owner
 
     @property
-    def _old_learning_owner(self):
+    def _old_learning_owner(self) -> LearningRecord | None:
         # //Compatible: legacy view; state is owned only by learning.
         return self.learning._old_learning_owner
 
     @property
-    def _learning_stage(self):
+    def _learning_stage(self) -> str:
         # //Compatible: legacy view; state is owned only by learning.
         return self.learning._learning_stage
 
     @property
-    def _learning_age(self):
+    def _learning_age(self) -> Age | None:
         # //Compatible: legacy view; state is owned only by learning.
         return self.learning._learning_age
 
     @property
-    def _learning_record_phase(self):
+    def _learning_record_phase(self) -> Phase | None:
         # //Compatible: legacy view; state is owned only by learning.
         return self.learning._learning_record_phase
 
     @property
-    def _learning_failure(self):
+    def _learning_failure(self) -> str | None:
         # //Compatible: legacy view; state is owned only by learning.
         return self.learning._learning_failure
 
     @property
-    def _learning_attempt(self):
+    def _learning_attempt(self) -> str:
         # //Compatible: legacy view; state is owned only by learning.
         return self.learning._learning_attempt
 
     @property
-    def _manual_learning_request(self):
+    def _manual_learning_request(self) -> BeginAttempt:
         # //Compatible: legacy view; state is owned only by learning.
         return self.learning._manual_learning_request
 
     @property
-    def _scan_result_key(self):
+    def _scan_result_key(self) -> ScanIdentity | None:
         # //Compatible: legacy view; state is owned only by sensor_access.
         return self.sensor_access._scan_result_key
 
     @property
-    def _scan_results(self):
+    def _scan_results(self) -> list[ScanCacheEntry | None]:
         # //Compatible: legacy view; state is owned only by sensor_access.
         return self.sensor_access._scan_results
 
     @property
-    def _runtime(self):
+    def _runtime(self) -> RuntimeReports:
         # //Compatible: legacy view; state is owned only by diagnostics_owner.
         return self.diagnostics_owner._runtime
 
     @property
-    def _diagnostic_pump(self):
+    def _diagnostic_pump(self) -> DiagnosticPump:
         # //Compatible: legacy view; state is owned only by diagnostics_owner.
         return self.diagnostics_owner._diagnostic_pump
-
-    @property
-    def _runtime_type(self):
-        # //Compatible: legacy view; state is owned only by diagnostics_owner.
-        return self.diagnostics_owner._runtime_type

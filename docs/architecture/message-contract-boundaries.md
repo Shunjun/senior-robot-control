@@ -29,14 +29,20 @@ Hub 仅在已有 manual/settings/learning 权限及 epoch/session 分支通过�
 
 扫描覆盖共享模型、本地 DTO、LocalClient、relay/supervisor 和纯 ROS 消息投影；嵌在历史算法模块中的固定接口通过具体 qualified scope 指定，scope 消失会失败。它发现 Any、typing.cast、type:ignore、model_construct、固定 dict 验证、宽 kwargs、dump 展开、model_copy(update) 和宽公开字典接口。深复制后具体字段赋值及 memoryview.cast 不属于这些逃逸。扫描无法证明所有别名/间接动态值的数据流；mypy 和真实 producer/consumer 证据不可省略。
 
-## ROS 与历史类型债务
+## ROS owner 与外部 SDK
 
-完整 42 owner 检查始终执行 strict mypy 并原样返回失败。29 portable 通过不代表 Node 接线通过；223 个本地导入闭包也不是223个严格目标。完整42在本轮初次实际执行仍359条错误，后续局部别名修复仅补查双文件与精确fixture、不重跑全量，Task5函数级历史证据区分54条缺失SDK相关诊断和305条历史函数/未typed调用；不是所有错误都属于SDK。新Linux环境可能改变诊断种类和数量，不固定“359个允许错误”。
+`tools/check_message_types.py` 保留原 42 个 owner 目标和原 29 个 portable 目标，另把本轮实际修改的 22 个 callee 纳入显式目标，合计 64 个。严格检查直接检查这些文件，导入闭包数量不冒称严格目标数量。当前本机 Python 3.10/mypy 检查 64 个目标为零错误；本机缺少 Humble SDK，此结果包含下述外部动态例外，不能当作真实 ROS 接线运行通过。
 
-例如 HardwareReference._diagnose、MotionCoreOutput.tick、SafetyGate._on_timer 的历史算法/兼容转发仍有未typed定义和推断问题；CoreDiagnostics._publish_runtime 调用历史 stationary/wheel_linear，navigation_bridge 调用 offer/CostmapGeometry.of/close，ros_runtime 调用 subscribe 也仍有 no-untyped-call。该事实不许可这些函数中新增的固定 DTO 错误。SDK 安装后仍可能缺类型信息，必须如实记录，不能新造项目 .pyi、整包ignore或跳过Node。
+本轮补齐实际 caller/callee 签名、具体字段与容器。SCF3 decoder 返回既有布局的具名 `CommandFrame`；真实 wheel producer 的 `ReferencePose` 直接交给 motion ingestion 和 scan interpolation，历史字典仅在标明 Compatible 的输入边界适配。扫描 SDK view 借用原 ranges，接收 executor 不遍历或复制 rays；fixed store 的 support/tile/projection、CAS watermark、快照与归档输入保持具体类型。JSON codec 具名构造 canonical record，保留原容量、重复键、字段、有限值与截止检查；V2 数字收窄保留整数/浮点原表示，避免改变摘要字节。`ContractSlot` 以具体记录泛型保存候选，`RuntimeReports` 仍只接收具体 runtime DTO。
 
-`.github/workflows/ros-message-types.yml` 在真实 Humble SDK 上构建当前源码的 senior_interfaces，并检查26msg/8srv生成来源/typesupport，然后执行全部42目标；即使生成检查失败也尝试收集实际owner诊断，保留所有失败和artifact，不启动节点。该job首次真实运行尚待CI。PR保持Draft，不改变required检查或分支保护，不引入受控baseline。
+原生观察生产订阅直接调用 `_typed_callback`，以 timed/laser 两种具名 handler binding 保留各自参数签名和 bool 决策，receipt callback 使用 `NativeReceiptInfo`。原 `_callback` 仅是标明 Compatible 的旧 SDK 注册 facade，生产构造不走它。原 SDK 消息对象的未知字段仍只在观察 adapter 内读取并转换成项目值；这不证明第三方字段或 setter 已获静态验证，也不把 handler、sample sink、快照和回报改成动态业务接口。
 
-## 范围与交付
+配置与工具逐项记录 24 个准确外部模块：`action_msgs.msg`、`ament_index_python.packages`、`diagnostic_msgs.msg`、`geometry_msgs.msg`、`lifecycle_msgs.msg`、`lifecycle_msgs.srv`、`nav2_msgs.action`、`nav_msgs.msg`、`rclpy`、`rclpy.action`、`rclpy.clock`、`rclpy.executors`、`rclpy.node`、`rclpy.parameter`、`rclpy.qos`、`rclpy.serialization`、`rclpy.subscription`、`rclpy.time`、`rclpy.timer`、`senior_interfaces.msg`、`senior_interfaces.srv`、`sensor_msgs.msg`、`std_msgs.msg`、`tf2_ros`。原车端证据支持其中 23 个模块缺类型信息；新增的 `rclpy.serialization` 安装来源仍须在新 SHA 复核。仅这些模块使用 `ignore_missing_imports`，不扩大为 `rclpy.*` 或项目包；原 optional Launch override 保留。strict 与 `warn_unused_ignores` 保持启用，不设置 baseline 或 skip。
+
+仅三处真实 SDK Node 继承行允许 `type: ignore[misc]`：`command_node.CommandNode`、`safety_node.SafetyGate`、`navigation_adapter.create_navigation_node.NavigationNode`。每行说明 SDK Node 缺类型元数据。边界工具核对准确路径、qualified class、唯一直接 Node import、实际父节点、唯一 misc code 与说明；许可失效、重复、换父节点、多 code 或同文件其他 ignore 都失败。该例外不证明 SDK 内部类型正确；固定 DTO、回调、槽和项目值继续严格检查，不自造 SDK stub 或影子消息。
+
+原 mac 391→359、61pass1fail，以及原车端 360/14/42 与 309 非 import 的比较属于各自历史时点。旧完整车端 JSON/raw/哈希未能恢复，恢复目录仅有原回包与明确标为 partial 的 64 条片段，不能补造缺失条目。当前修改后本机检查独立记录；真实 Humble 新 SHA 复验仍待负责人审核提交后安排。`ros-sdk` 模式继续检查原 26msg/8srv 同源生成及 34 类 typesupport，另打印准确 SDK 路径/分发/py.typed 信息，并对真实生成的 `DriveExecutionFeedback` 做 serialize/deserialize 字段与类型往返，不启动 Node。CI required 与 PR Draft 状态不在本 worker 修改范围。
+
+## 范围与交付（原 Task6 检查点）
 
 功能主分支固定 feat/message-contracts，子分支正常merge，不cherry-pick。批准总预算192条去重路径；Task6最多21条（产品4、测试3、配置4、工具3、文档7），web/package.json现有脚本足够时不修改。未合入PR51的硬件恢复、雷达图层/body尺寸不纳入；不部署、不SSH、不启动开发服务。只补改动需要的验证，已有充分且代码未变的证据不重复运行。

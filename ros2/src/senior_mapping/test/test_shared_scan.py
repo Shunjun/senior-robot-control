@@ -4,6 +4,8 @@ import time
 from types import SimpleNamespace as NS
 
 from senior_localization.live_mapping_reference import LiveMappingReference
+from senior_mapping.backend_messages import BackendReferenceRequest
+from senior_mapping.messages import ReferenceGraph
 from senior_mapping.workspace import WorkspaceGrid
 
 from vehicle_core.values import MapRef, Pose2D
@@ -46,10 +48,7 @@ def install_synthetic_fixed(bridge, fields, *, fixed_revision=None):
     )
     anchors = tuple(
         sorted(
-            (
-                AnchorPose(str(a["id"]), Pose2D(a["x"], a["y"], a["yaw"]), True)
-                for a in graph["anchors"]
-            ),
+            (AnchorPose(str(a.id), Pose2D(a.x, a.y, a.yaw), True) for a in graph.anchors),
             key=lambda a: a.anchor_id.encode(),
         )
     )
@@ -65,7 +64,7 @@ def install_synthetic_fixed(bridge, fields, *, fixed_revision=None):
         bridge.boot,
         "host",
         None if bridge._last_key is None else SourceIdentity.from_key(bridge._last_key),
-        graph["sequence"],
+        graph.sequence,
         anchor_digest(fixed_anchor_records(anchors)),
         revision if fixed_revision is None else fixed_revision,
         None,
@@ -410,6 +409,7 @@ def test_adapter_uses_native_channel_without_rechecking_diagnostic_gid():
     backend.node, backend._scan_accepting, backend._boot = node, True, "backend"
     backend._qualified_gid, backend._learning_client = None, None
     backend._scan_profile, backend._host_boot_id = DeviceProfile(), "host"
+    backend._frames = {"lidar_frame": "laser", "odom_frame": "odom", "base_frame": "base_link"}
     backend._navigation = NativeNavigationBridge(node, reference(), None)
     backend._navigation.boot = "backend"
     outputs = []
@@ -447,8 +447,14 @@ def test_real_graph_install_uses_c3_digest_independent_of_keyframe_order():
                 keyframes=ordered,
             )
         )
-        original_anchors = [dict(row) for row in cut["anchors"]]
-        cut.update(keyframe_id=0, odom=[0.0, 0.0, 0.0])
+        original_anchors = [row.model_copy(deep=True) for row in cut.anchors]
+        cut = ReferenceGraph(
+            boot_id=cut.boot_id,
+            sequence=cut.sequence,
+            anchors=cut.anchors,
+            keyframe_id=0,
+            odom=[0.0, 0.0, 0.0],
+        )
         ref = reference()
         bridge = NativeNavigationBridge(NS(), ref, None)
         bridge.boot = "backend"
@@ -460,7 +466,7 @@ def test_real_graph_install_uses_c3_digest_independent_of_keyframe_order():
             install_reference=lambda basis, target=bases, **kw: target.append(basis),
             invalidate=lambda _: None,
         )
-        bridge.observe_cut(cut)
+        bridge.observe_cut(cut.model_dump(mode="json"))
         install_synthetic_fixed(
             bridge,
             dict(
@@ -483,7 +489,7 @@ def test_real_graph_install_uses_c3_digest_independent_of_keyframe_order():
             for f in ordered
         ]
         assert bases[0].anchor_digest == anchor_digest(records)
-        assert cut["anchors"] == original_anchors  # native graph/capture wire stays intact
+        assert cut.anchors == original_anchors  # native graph/capture wire stays intact
         digests.append(bases[0].anchor_digest)
     assert digests[0] == digests[1]
 
@@ -678,10 +684,10 @@ def test_bootstrap_selection_two_roles_and_original_expiry(monkeypatch, tmp_path
             ),
         )
         assert ref.qualified(MapRef("map", 1), "R1")
-        assert ref.state("idle", navigation_ready=True)["navigation_ready"]
+        assert ref.state("idle", navigation_ready=True).navigation_ready
         now = scan.valid_until_steady_ns
         assert not ref.qualified(MapRef("map", 1), "R1")
-        assert not ref.state("idle", navigation_ready=True)["navigation_ready"]
+        assert not ref.state("idle", navigation_ready=True).navigation_ready
     finally:
         slot.close()
 
@@ -732,10 +738,23 @@ def test_role_pins_and_cycles_survive_map_withdraw_begin(monkeypatch):
         first = message(1)
         first.backend_boot = boot
         bridge.observe_scan(decode(first), first.scan.capture)
-        fields = dict(sequence=1, map_id="map", reference_revision=1, generation=generation)
+        fields = dict(
+            active=True, sequence=1, map_id="map", reference_revision=1, generation=generation
+        )
         install_synthetic_fixed(bridge, fields)
         bridge.authorize_navigation(
-            dict(**fields, selection_token="selection-" + boot, selection_generation=1)
+            BackendReferenceRequest(
+                v=1,
+                type="map.backend.reference",
+                boot_id=boot,
+                active=True,
+                sequence=1,
+                map_id="map",
+                reference_revision=1,
+                generation=generation,
+                selection_token="selection-" + boot,
+                selection_generation=1,
+            )
         )
         now += 1
         fresh = message(2)
@@ -857,10 +876,21 @@ def test_real_bridge_authority_epochs_have_immutable_visible_identity(tmp_path, 
                 odom=[0.0, 0.0, 0.0],
             )
         )
-        fields = dict(sequence=1, map_id="map", reference_revision=1, generation="R1")
+        fields = dict(active=True, sequence=1, map_id="map", reference_revision=1, generation="R1")
         install_synthetic_fixed(bridge, fields)
         bridge.authorize_navigation(
-            dict(**fields, selection_token="selection", selection_generation=1)
+            BackendReferenceRequest(
+                v=1,
+                type="map.backend.reference",
+                boot_id="backend",
+                active=True,
+                sequence=1,
+                map_id="map",
+                reference_revision=1,
+                generation="R1",
+                selection_token="selection",
+                selection_generation=1,
+            )
         )
         assert visible[-1].status == "selected" and visible[-1].lease_until_steady_ns == 0
         fresh = message(1)
@@ -926,12 +956,18 @@ def test_initial_gate_waits_for_original_first_commit():
         backend = RosMappingBackend.__new__(RosMappingBackend)
         backend._lock = asyncio.Lock()
         backend._boot = "owned-boot"
+        backend._frames = {"odom_frame": "odom"}
+        backend._last_request_rejection = None
+        errors = []
+        backend.node = NS(get_logger=lambda: NS(error=errors.append))
         backend._input_deadline = asyncio.get_running_loop().time() + 10
         backend._prepare_services = lambda: None
         snapshots = iter(
             (
                 NS(
                     boot_id="owned-boot",
+                    odom_frame="odom",
+                    map_frame="map",
                     status=2,
                     OK=1,
                     graph_commit_watermark_valid=True,
@@ -940,6 +976,8 @@ def test_initial_gate_waits_for_original_first_commit():
                 ),
                 NS(
                     boot_id="owned-boot",
+                    odom_frame="odom",
+                    map_frame="map",
                     status=1,
                     OK=1,
                     graph_commit_watermark_valid=True,
@@ -948,6 +986,8 @@ def test_initial_gate_waits_for_original_first_commit():
                 ),
                 NS(
                     boot_id="owned-boot",
+                    odom_frame="odom",
+                    map_frame="map",
                     status=1,
                     OK=1,
                     graph_commit_watermark_valid=True,
@@ -983,6 +1023,10 @@ def test_initial_gate_does_not_reset_expired_start_budget():
         backend = RosMappingBackend.__new__(RosMappingBackend)
         backend._lock = asyncio.Lock()
         backend._boot = "owned-boot"
+        backend._frames = {"odom_frame": "odom"}
+        backend._last_request_rejection = None
+        errors = []
+        backend.node = NS(get_logger=lambda: NS(error=errors.append))
         backend._input_deadline = asyncio.get_running_loop().time() - 1
         deadline = backend._input_deadline
         backend._prepare_services = lambda: None
@@ -1011,6 +1055,10 @@ def test_initial_gate_rejects_a_different_native_boot():
         backend = RosMappingBackend.__new__(RosMappingBackend)
         backend._lock = asyncio.Lock()
         backend._boot = "owned-boot"
+        backend._frames = {"odom_frame": "odom"}
+        backend._last_request_rejection = None
+        errors = []
+        backend.node = NS(get_logger=lambda: NS(error=errors.append))
         backend._input_deadline = asyncio.get_running_loop().time() + 10
         backend._prepare_services = lambda: None
 

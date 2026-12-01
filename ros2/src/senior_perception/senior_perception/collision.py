@@ -5,7 +5,15 @@ plus sensor_error once. Learned self returns are excluded without pose/sweep exp
 """
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from senior_perception.raw_safety_observation import RawSafetyObservation
+from senior_perception.self_filter import FilteredObservation
+
+if TYPE_CHECKING:
+    from senior_motion_control.hardware_profile import HardwareMotionProfile
 
 from vehicle_core.sensor_policy import default_policy
 
@@ -17,7 +25,13 @@ class DirectionalClearance:
     deadline: float
 
 
-def directional_clearance(scans, profile, now, *, filtered=None):
+def directional_clearance(
+    scans: Sequence[RawSafetyObservation],
+    profile: "HardwareMotionProfile",
+    now: float,
+    *,
+    filtered: FilteredObservation | None = None,
+) -> DirectionalClearance | None:
     if not scans:
         return None
     raw = scans[-1]
@@ -76,8 +90,14 @@ def directional_clearance(scans, profile, now, *, filtered=None):
 
 
 class CollisionPrediction:
-    def __init__(self, profile):
+    def __init__(self, profile: "HardwareMotionProfile") -> None:
         self.profile = profile
 
-    def clearance(self, scans, now, *, filtered=None):
+    def clearance(
+        self,
+        scans: Sequence[RawSafetyObservation],
+        now: float,
+        *,
+        filtered: FilteredObservation | None = None,
+    ) -> DirectionalClearance | None:
         return directional_clearance(scans, self.profile, now, filtered=filtered)
