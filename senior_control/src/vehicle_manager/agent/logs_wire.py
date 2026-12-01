@@ -8,6 +8,7 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit, urlunsplit
 
@@ -21,6 +22,12 @@ from senior_contracts.logs import (
     LogDownloadData,
     LogPage,
     LogRequest,
+)
+from senior_contracts.recovery import (
+    ModuleRecoverySnapshot,
+    ModuleRestartBody,
+    ModuleRestartReceipt,
+    ModuleRestartResult,
 )
 
 from vehicle_manager.settings.models import Level
@@ -218,3 +225,134 @@ class AgentLogConnection:
             except Exception:
                 # Independent best effort logs never fail the control supervisor.
                 await asyncio.sleep(1)
+
+
+class ServiceModuleRecovery:
+    """Independent typed management port; the log socket remains read-only."""
+
+    def __init__(self, path: "Path") -> None:
+        self.path = path
+
+    async def status(self) -> ModuleRecoverySnapshot:
+        from vehicle_core.ipc import IpcClient, IpcError
+        from vehicle_core.ipc_models import IpcFailure
+        from vehicle_core.service_messages import ModuleStatusRequest, ServiceClient
+
+        client = ServiceClient(IpcClient(self.path, timeout_ms=1500))
+        try:
+            reply = await client.module_status(ModuleStatusRequest(v=1))
+            if isinstance(reply, IpcFailure):
+                raise IpcError("module management unavailable")
+            return reply.data
+        finally:
+            await client.transport.close()
+
+    async def restart(self, body: ModuleRestartBody) -> ModuleRestartReceipt:
+        from vehicle_core.ipc import IpcClient, IpcError
+        from vehicle_core.ipc_models import IpcFailure
+        from vehicle_core.service_messages import ModuleRestartRequest, ServiceClient
+
+        client = ServiceClient(IpcClient(self.path, timeout_ms=1500))
+        try:
+            reply = await client.module_restart(ModuleRestartRequest(v=1, body=body))
+            if isinstance(reply, IpcFailure):
+                raise IpcError("module management unavailable")
+            return reply.data
+        finally:
+            await client.transport.close()
+
+    async def result(self, restart_id: str) -> ModuleRestartResult:
+        from vehicle_core.ipc import IpcClient, IpcError
+        from vehicle_core.ipc_models import IpcFailure
+        from vehicle_core.service_messages import ModuleResultRequest, ServiceClient
+
+        client = ServiceClient(IpcClient(self.path, timeout_ms=1500))
+        try:
+            reply = await client.module_result(ModuleResultRequest(v=1, restart_id=restart_id))
+            if isinstance(reply, IpcFailure):
+                raise IpcError("module management unavailable")
+            return reply.data
+        finally:
+            await client.transport.close()
+
+
+async def monitor_camera_recovery(port: ServiceModuleRecovery) -> None:
+    """Observe actual frames only while capture is demanded; never acquire a lease."""
+    from senior_sensor_ingress.ros_video import RosCameraSource
+
+    from vehicle_core.image_frame import ImageFrame
+    from vehicle_core.ipc import IpcClient, IpcError
+    from vehicle_core.recovery_transport import ProviderRequest
+    from vehicle_manager.media.camera_demand import MODULE_IDS, CompressionHealthObserver
+
+    source = None
+    compression = None
+    sequence = 0
+
+    async def report(request: ProviderRequest) -> None:
+        client = IpcClient(port.path, timeout_ms=1000)
+        try:
+            await client.exchange(request)
+        finally:
+            await client.close()
+
+    try:
+        while True:
+            try:
+                snapshot = await port.status()
+                compressed = any(
+                    row.module_id in {"camera_jpeg", "camera_depth_compressed"}
+                    and row.phase in {"starting", "healthy"}
+                    for row in snapshot.modules
+                )
+                if compressed and compression is None:
+                    compression = CompressionHealthObserver()
+                elif not compressed and compression is not None:
+                    await compression.close()
+                    compression = None
+                if compression is not None:
+                    for sample in compression.take():
+                        await report(
+                            ProviderRequest(
+                                v=1,
+                                type="module.camera.frame",
+                                action="health",
+                                module_id=MODULE_IDS[sample.component],
+                                service_run_id=snapshot.service_run_id,
+                                claim="0" * 32,
+                                sampled_at=sample.sampled_at,
+                                sequence=sample.sequence,
+                            )
+                        )
+                capture = next(row for row in snapshot.modules if row.module_id == "camera_capture")
+                if capture.phase not in {"starting", "healthy"}:
+                    if source is not None:
+                        await source.close()
+                        source = None
+                    await asyncio.sleep(0.5)
+                    continue
+                if source is None:
+                    source = RosCameraSource("/camera/color/image_raw", frame_factory=ImageFrame)
+                frame = await source.next_frame(0.1)
+                if frame is None:
+                    continue
+                sequence += 1
+                await report(
+                    ProviderRequest(
+                        v=1,
+                        type="module.camera.frame",
+                        action="health",
+                        module_id="camera_capture",
+                        service_run_id=snapshot.service_run_id,
+                        claim="0" * 32,
+                        sampled_at=time.monotonic() - (time.time() - frame.stamp),
+                        sequence=sequence,
+                    )
+                )
+            except (OSError, IpcError, ValueError):
+                await asyncio.sleep(1)
+    finally:
+        if source is not None:
+            await source.close()
+        if compression is not None:
+            await compression.close()

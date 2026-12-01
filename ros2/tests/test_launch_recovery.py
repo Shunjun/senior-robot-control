@@ -873,7 +873,8 @@ def test_deleted_serial_owner_cleans_before_retry_even_after_exit_zero(
         return previous
 
     class Process:
-        def __init__(self, command, *, env, start_new_session):
+        def __init__(self, command, *, env, start_new_session, pass_fds):
+            assert pass_fds == ()  # This standalone prefix has no managed bootstrap lease.
             assert start_new_session and command == ["lslidar_driver_node"]
             if processes:
                 assert cleaned == [91], "replacement spawned before the old group settled"
@@ -915,8 +916,11 @@ def test_vendor_observer_is_lidar_only_and_camera_skip_remains(monkeypatch):
     for executable in ("lslidar_driver_node", "wheeltec_robot_node"):
         monkeypatch.setattr(vendor_launch.sys, "argv", ["prefix", "--", "/vendor/" + executable])
         assert vendor_launch.main() == 0
-    assert calls[0][1] == {"health_check": vendor_launch._deleted_serial}
-    assert calls[1][1] == {}
+    assert calls[0][1] == {
+        "health_check": vendor_launch._deleted_serial,
+        "module_id": "lidar_driver",
+    }
+    assert calls[1][1] == {"module_id": "chassis_driver"}
     monkeypatch.setattr(
         vendor_launch.sys,
         "argv",

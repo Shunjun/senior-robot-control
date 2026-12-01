@@ -321,6 +321,34 @@ def generate() -> str:
                 return values
         return []
 
+    recovery_requests = [s for s, _ in requests if s.name.startswith("module.")]
+    recovery_values = []
+    if recovery_requests:
+        status = next(s for s in recovery_requests if s.name == "module.status")
+        schema = status.success_model.model_json_schema(mode="validation")
+        definitions = schema.get("$defs", {})
+
+        def dereference(node):
+            while "$ref" in node:
+                node = definitions[node["$ref"].removeprefix("#/$defs/")]
+            return node
+
+        data = dereference(schema["properties"]["data"])
+        modules = dereference(data["properties"]["modules"])
+        state = dereference(modules["items"])["properties"]
+        for name, field in (
+            ("RECOVERY_MODULES", "module_id"),
+            ("RECOVERY_PHASES", "phase"),
+            ("RECOVERY_BLOCKS", "restart_block_reason"),
+        ):
+            values = choices(state[field], definitions)
+            if not values:
+                raise UnsupportedSchema(f"module.status: missing canonical enum {field}")
+            recovery_values.append((name, values))
+    recovery_values.append(("RECOVERY_REQUEST_TYPES", [s.name for s in recovery_requests]))
+    for name, values in recovery_values:
+        lines.append(f"export const {name} = " + json.dumps(values) + " as const;")
+
     failure = requests[0][0].failure_model.model_json_schema(mode="validation")
     success = requests[0][0].success_model.model_json_schema(mode="validation")
     envelope = requests[0][0].input_model.model_json_schema(mode="validation")

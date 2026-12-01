@@ -5,7 +5,7 @@ import json
 import logging
 import os
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, Protocol
 
 from pydantic import TypeAdapter
 from senior_contracts.json_types import JsonObject, JsonValue
@@ -187,7 +187,13 @@ def _launch_field(value: object, name: str) -> object:
     return getattr(value, name)
 
 
-def report_ros_exit(event: object, context: object) -> list[object]:
+class LaunchExitContext(Protocol):
+    @property
+    def is_shutdown(self) -> bool: ...
+    def emit_event_sync(self, event: object) -> None: ...
+
+
+def report_ros_exit(event: object, context: LaunchExitContext) -> list[object]:
     """Launch sees its own children; record facts without a global Shutdown event."""
     pid = _OPTIONAL_INT.validate_python(_launch_field(event, "pid"), strict=True)
     returncode = _OPTIONAL_INT.validate_python(_launch_field(event, "returncode"), strict=True)
@@ -196,6 +202,11 @@ def report_ros_exit(event: object, context: object) -> list[object]:
     raw = os.environ.get(WRITE_FD)
     if raw is not None:
         emit(int(raw), "ros_child", "exited", detail, pid=pid, returncode=returncode)
+    if os.environ.get("SENIOR_RECOVERY_BOUNDARY") == "motion_stack" and not context.is_shutdown:
+        from launch.events import Shutdown
+
+        # Leaf prefixes do not add retry budgets inside the service-owned stack.
+        context.emit_event_sync(Shutdown(reason="owned motion member exited"))
     return []
 
 

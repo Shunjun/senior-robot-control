@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DetectionOverlay, type Detection } from "./DetectionOverlay";
@@ -9,7 +9,7 @@ import { ControlStatusOutlet, ControlStatusProvider } from "../devices/ControlSt
 it("publishes video failure in one outlet and withdraws it when camera is off", async () => {
   const root = createRef<HTMLDivElement>();
   const scope = { mode: "manual", active: true };
-  const view = (camera: boolean) => <ControlStatusProvider scope={scope} items={[]}><div ref={root}><ControlStatusOutlet workspaceRef={root} />{camera && <VideoPanel compact />}</div></ControlStatusProvider>;
+  const view = (camera: boolean) => <ControlStatusProvider scope={scope} items={[]}><div ref={root}><ControlStatusOutlet workspaceRef={root} />{camera && <VideoPanel compact enabled />}</div></ControlStatusProvider>;
   const { container, rerender } = render(view(true));
   await screen.findByRole("alert");
   expect(container.querySelector(".video-unavailable")).toBeNull();
@@ -40,12 +40,12 @@ describe("video", () => {
 
   it("shows unavailable without a camera answer and labels inference honestly", () => {
     render(<VideoPanel />);
-    expect(screen.getByText("视频不可用")).toBeTruthy();
+    expect(screen.getByText("视频已关闭")).toBeTruthy();
     expect(screen.getByText("推理未启用")).toBeTruthy();
   });
 });
 
-it("starts signaling when the agent becomes live and sends the offer before trickle ICE", async () => {
+it("starts signaling only after explicit enable when the agent becomes live and sends the offer before trickle ICE", async () => {
   class Peer {
     onicecandidate: ((event: { candidate: { candidate: string } }) => void) | null = null;
 
@@ -69,6 +69,8 @@ it("starts signaling when the agent becomes live and sends the offer before tric
     expect(sendVideoSignal).not.toHaveBeenCalled();
 
     rerender(<VideoPanel link={link} live />);
+    expect(sendVideoSignal).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "开启视频" }));
     await waitFor(() =>
       expect(sendVideoSignal.mock.calls).toEqual([
         ["video.offer", { sdp: "offer" }],
@@ -103,6 +105,7 @@ it("releases hidden previews and resumes with a fresh peer across page lifecycle
     expect(peers).toHaveLength(0);
     visibility = "visible";
     document.dispatchEvent(new Event("visibilitychange"));
+    fireEvent.click(screen.getByRole("button", { name: "开启视频" }));
     await waitFor(() => expect(peers).toHaveLength(1));
     window.dispatchEvent(new Event("pagehide"));
     await waitFor(() => expect(peers[0]!.close).toHaveBeenCalledTimes(1));
@@ -122,4 +125,26 @@ it("releases hidden previews and resumes with a fresh peer across page lifecycle
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   }
+});
+
+it('cancels explicit video intent on real epoch or service run replacement', async () => {
+  class Peer { addTransceiver() {} close=vi.fn(); async createOffer(){return {type:'offer',sdp:'offer'};} async setLocalDescription(){} }
+  vi.stubGlobal('RTCPeerConnection', Peer);
+  const sendVideoSignal = vi.fn();
+  const link = {sendVideoSignal,subscribeVideo:()=>()=>{}};
+  try {
+    const {rerender} = render(<VideoPanel link={link} scopeKey="robot:3:run1" />);
+    expect(sendVideoSignal).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button',{name:'开启视频'}));
+    await waitFor(()=>expect(sendVideoSignal).toHaveBeenCalledWith('video.offer',{sdp:'offer'}));
+    rerender(<VideoPanel link={link} scopeKey="robot:4:run1" />);
+    expect(screen.getByRole('button',{name:'开启视频'})).toBeTruthy();
+    expect(sendVideoSignal.mock.calls.filter(([type])=>type==='video.offer')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button',{name:'开启视频'}));
+    await waitFor(()=>expect(sendVideoSignal.mock.calls.filter(([type])=>type==='video.offer')).toHaveLength(2));
+    rerender(<VideoPanel link={link} scopeKey="robot:4:run2" />);
+    expect(screen.getByRole('button',{name:'开启视频'})).toBeTruthy();
+    expect(sendVideoSignal.mock.calls.filter(([type])=>type==='video.offer')).toHaveLength(2);
+    expect(sendVideoSignal).toHaveBeenCalledWith('video.close',{});
+  } finally {vi.unstubAllGlobals();}
 });

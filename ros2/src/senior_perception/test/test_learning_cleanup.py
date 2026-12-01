@@ -161,6 +161,19 @@ async def test_hardware_cleanup_only_once_after_verified_live_agent_under_lock(
     tmp_path, monkeypatch, caplog, outcome
 ):
     import senior_robot.service_runtime as helper
+    from test_runtime_fault_isolation import FixtureProcesses
+    from vehicle_manager import service
+
+    import vehicle_core.owned_processes as owned
+
+    processes = FixtureProcesses()
+    agent = None
+    monkeypatch.setattr(service, "spawn_registered", processes.registered_spawn)
+    monkeypatch.setattr(service, "identity", processes.identity)
+    monkeypatch.setattr(service, "OwnedProcesses", processes.owned)
+    monkeypatch.setattr(service, "peer_identity", lambda: processes.identity(agent.pid))
+    monkeypatch.setattr(owned, "identity", processes.identity)
+    monkeypatch.setattr(owned, "group_active", processes.group_active)
 
     old = tmp_path / OLD
     old.touch()
@@ -181,8 +194,19 @@ async def test_hardware_cleanup_only_once_after_verified_live_agent_under_lock(
         return [1, 2, 3]
 
     async def spawn(*args, env, **kwargs):
+        nonlocal agent
         events.append(args[0])
-        child = Child(dead=outcome == "agent_exited" and args[0] == "agent")
+        child = processes.add(Child())
+        if args[0] == "agent":
+            agent = child
+            if outcome == "agent_exited":
+                # Prove the spawned Agent while alive, then exit before adapter
+                # verification. Do not invent /proc proof for an already reaped PID.
+                def exit_before_verification():
+                    child.returncode = 2
+                    child.done.set()
+
+                asyncio.get_running_loop().call_soon(exit_before_verification)
         if args[0] == "camera":
             stop.set()
         return child

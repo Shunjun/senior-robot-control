@@ -10,6 +10,11 @@ from senior_contracts.json_types import serialized_object
 from senior_contracts.learning import LearningStartReceipt, LearningStatus
 from senior_contracts.manual import PreparedAuthorityPayload
 from senior_contracts.mapping import MapCatalogData
+from senior_contracts.recovery import (
+    ModuleRecoverySnapshot,
+    ModuleRestartReceipt,
+    ModuleRestartResult,
+)
 from senior_contracts.settings import SettingsGetData, SettingsResultData
 from senior_contracts.tasks import TaskCommandReceiptPayload, TaskNavigationState
 from senior_contracts.transport import EnvelopeBase
@@ -58,6 +63,9 @@ RequestType = Literal[
     "map.manifest",
     "map.tile",
     "map.catalog",
+    "module.status",
+    "module.restart",
+    "module.restart.status",
 ]
 
 
@@ -276,8 +284,26 @@ class MapCatalogSuccess(SuccessFields):
     data: MapCatalogData
 
 
+class ModuleStatusSuccess(SuccessFields):
+    request_type: Literal["module.status"]
+    data: ModuleRecoverySnapshot
+
+
+class ModuleRestartSuccess(SuccessFields):
+    request_type: Literal["module.restart"]
+    data: ModuleRestartReceipt
+
+
+class ModuleRestartStatusSuccess(SuccessFields):
+    request_type: Literal["module.restart.status"]
+    data: ModuleRestartResult
+
+
 Success = (
-    ControlAcquireSuccess
+    ModuleStatusSuccess
+    | ModuleRestartSuccess
+    | ModuleRestartStatusSuccess
+    | ControlAcquireSuccess
     | ControlReleaseSuccess
     | DriveStopSuccess
     | SafetyEstopSuccess

@@ -36,7 +36,7 @@ import { MapManager } from "../mapping/MapManager";
 import { TaskList } from "../tasks/TaskList";
 import { VideoPanel } from "../video/VideoPanel";
 import { ControlStatusProvider, ControlStatusOutlet, useControlFeedback } from "./ControlStatusRegion";
-import { MAP_CAUSE, LOCALIZATION_CAUSE, operationFeedback, type ControlStatusItem, type ControlFeedback } from "./controlStatus";
+import { MAP_CAUSE, LOCALIZATION_CAUSE, operationFeedback, recoveryStatusItems, type RecoveryTarget, type ControlStatusItem, type ControlFeedback } from "./controlStatus";
 
 // Complete utility strings keep the finite presentation states visible to Tailwind.
 const ui = {
@@ -132,6 +132,8 @@ const ui = {
 
 export interface ControlSurfaceProps {
   robotId: string;
+  recoveryScope?: string;
+  onRecoveryLogs?: (target: RecoveryTarget) => void;
   link: RobotLink;
   snapshot: RobotSnapshot;
   active?: boolean;
@@ -193,7 +195,7 @@ export function ControlSurface({
   statusOpen = false,
   onStatusClose,
   cameraOn: controlledCamera,
-  onCameraChange,
+  onCameraChange, recoveryScope, onRecoveryLogs,
 }: ControlSurfaceProps): ReactElement {
   const workspaceElement = useRef<HTMLDivElement>(null);
   const operationsElement = useRef<HTMLDivElement>(null);
@@ -223,7 +225,9 @@ export function ControlSurface({
   const [statusTab, setStatusTab] = useState<"motion" | "performance">(
     "motion",
   );
-  const [localCamera, setLocalCamera] = useState(true);
+  const [localCamera, setLocalCamera] = useState(false);
+  useEffect(() => { setLocalCamera(false); }, [robotId, snapshot.display_order?.epoch, snapshot.module_recovery?.service_run_id]);
+  useEffect(() => { if (!snapshot.connected || snapshot.stale || !active) setLocalCamera(false); }, [snapshot.connected, snapshot.stale, active]);
   const cameraOn = controlledCamera ?? localCamera;
   const setCameraOn = onCameraChange ?? setLocalCamera;
   const {
@@ -484,7 +488,10 @@ export function ControlSurface({
     tasks: ListOrdered,
     mapping: MapIcon,
   };
-  const statusItems: ControlStatusItem[] = [];
+  const cameraRecovery = snapshot.module_recovery?.modules.find(row => row.module_id.startsWith("camera_") && row.failure_id && row.phase !== "healthy" && row.phase !== "idle");
+  const cameraFailure = snapshot.module_recovery?.modules.find(row => row.module_id.startsWith("camera_") && (row.phase === "exhausted" || row.phase === "cleanup_blocked"));
+  const recoveryScopeKey = recoveryScope ?? `${robotId}:${snapshot.display_order?.epoch ?? 0}:${snapshot.module_recovery?.service_run_id ?? ""}`;
+  const statusItems: ControlStatusItem[] = recoveryStatusItems(snapshot.module_recovery, recoveryScopeKey, onRecoveryLogs);
   if (availability !== "ready" && message) statusItems.push({ id: "map", source: "map", causeKey: availability === "waypoints_unavailable" ? "map:waypoints" : MAP_CAUSE, severity: availability === "loading" ? "progress" : availability === "raster_unavailable" || availability === "waypoints_unavailable" ? "error" : "warning", title: message, ...(availability === "missing_reference" ? { suggestion: "到地图管理新建或切换地图。" } : {}) });
   if (occupancy && !displayOnly && (!snapshot.localized || snapshot.robot_pose == null)) statusItems.push({ id: "localization", source: "navigation", causeKey: LOCALIZATION_CAUSE, severity: "warning", title: "等待车辆定位，可校准车辆位置" });
   if (mode === "navigation" && !directNavigation) {
@@ -492,6 +499,11 @@ export function ControlSurface({
     const fromMap = reason === "map or localization unavailable" || reason === "map or localization generation changed";
     const mapQualification = fromMap || (!activeMap && reason == null && snapshot.navigation_ready !== false);
     statusItems.push({ id: "navigation-ready", source: "navigation", causeKey: fromMap ? LOCALIZATION_CAUSE : "navigation:ready", ...(mapQualification && !activeMap ? { derivedFrom: MAP_CAUSE } : {}), severity: "warning", title: navigationUnavailableMessage(reason) });
+  }
+  const mapFailure = snapshot.module_recovery?.modules.find(row => row.module_id === "mapping_runtime" && row.failure_id && row.phase !== "healthy" && row.phase !== "idle");
+  if (mapFailure) {
+    const root = `recovery:${mapFailure.root_cause_module ?? mapFailure.module_id}:${mapFailure.failure_id}`;
+    for (const item of statusItems) if (item.id === "map" && availability === "raster_unavailable") item.derivedFrom = root;
   }
   for (const [kind, item] of Object.entries(feedbacks ?? {})) {
     if (item.refKey === refKey) statusItems.push({ id: kind, source: "navigation", causeKey: `${kind}:${item.details?.operationId ?? "feedback"}`, severity: item.severity ?? "info", title: item.note, ...(item.details ? { details: item.details } : {}), ...(item.suggestion ? { suggestion: item.suggestion } : {}) });
@@ -554,6 +566,7 @@ export function ControlSurface({
             <Switch
               label="摄像头"
               checked={cameraOn}
+              disabled={!!cameraFailure || !snapshot.connected || snapshot.stale}
               onChange={(next) => {
                 setCameraOn(next);
                 if (!next) setView("map");
@@ -577,6 +590,10 @@ export function ControlSurface({
                 link={link}
                 live={active && snapshot.connected && !snapshot.stale}
                 compact
+                enabled
+                scopeKey={recoveryScopeKey}
+                blocked={!!cameraFailure}
+                {...(cameraRecovery?.failure_id ? { recoveryCause: `recovery:${cameraRecovery.root_cause_module ?? cameraRecovery.module_id}:${cameraRecovery.failure_id}` } : {})}
               />
               {view === "map" && (
                 <div className={ui.swap}>

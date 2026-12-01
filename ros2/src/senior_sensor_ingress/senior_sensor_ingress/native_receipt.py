@@ -11,10 +11,12 @@ import os
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, TypeVar
@@ -23,6 +25,9 @@ if TYPE_CHECKING:
     from rclpy.node import Node
 
 from vehicle_core.diagnostics import DiagnosticDeque, QueueSnapshot, process_diagnostics
+from vehicle_core.owned_processes import OwnedCleanupBlocked, ProcessIdentity, identity
+from vehicle_core.recovery_transport import SERVICE_RUN, RecoveryProviderClient
+from vehicle_core.runtime_state import MotionRuntimeState
 from vehicle_core.sample_time import SampleTime
 from vehicle_core.sensor_policy import default_policy
 
@@ -158,8 +163,21 @@ class NativeReceiptGroup:
         self._failed = False
         self._failure_reason = ""
         self._closed = False
+        self._attempt_stopping = False
+        # //Compatible: standalone ROS consumers have no management recovery capability.
+        self._recovery = (
+            RecoveryProviderClient("motion_receiver")
+            if node.get_name() == "command_node" and os.environ.get(SERVICE_RUN)
+            else None
+        )
+        self._recovery_worker = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="native-rebuild"
+        )
+        self._recovery_future: Future[bool] | None = None
+        self._recovery_health_at = 0.0
         self._late_warning_at = float("-inf")
         self._process: subprocess.Popen[bytes] | None = None
+        self._process_identity: ProcessIdentity | None = None
         self._socket: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._timer = node.create_timer(
@@ -217,6 +235,8 @@ class NativeReceiptGroup:
         try:
             self._process = subprocess.Popen(arguments, pass_fds=(child.fileno(),), close_fds=True)
             self._boot_id = uuid.uuid4().hex  # Managed native child lifetime, not a sensor ID.
+            if sys.platform == "linux":
+                self._process_identity = identity(self._process.pid)
         except BaseException:
             parent.close()
             raise
@@ -233,7 +253,7 @@ class NativeReceiptGroup:
         assert self._socket is not None
         result = bytearray(size)
         offset = 0
-        while offset < size and not self._closed:
+        while offset < size and not self._closed and not self._attempt_stopping:
             try:
                 count = self._socket.recv_into(memoryview(result)[offset:])
             except TimeoutError:
@@ -243,6 +263,8 @@ class NativeReceiptGroup:
                 since = (
                     self._started_at if self._last_receipt == float("-inf") else self._last_receipt
                 )
+                if since is not None and time.monotonic() - since > 5:
+                    raise OSError("native channel did not advance within five seconds") from None
                 if since is None or time.monotonic() - since > limit:
                     # Silence from a living child withdraws every input. It is
                     # not an EOF or corrupt frame: preserve framing and queued
@@ -377,6 +399,16 @@ class NativeReceiptGroup:
         if self._closed:
             return
         if self._started_at is None:
+            recovery = self._recovery if hasattr(self, "_recovery") else None
+            if recovery is not None:
+                if self._recovery_future is None:
+                    self._recovery_future = self._recovery_worker.submit(self._permission)
+                    return
+                if not self._recovery_future.done():
+                    return
+                if not self._recovery_future.result() or self._closed:
+                    return
+                self._recovery_future = None
             try:
                 self._start()
             except (OSError, ValueError, LookupError) as exc:
@@ -395,13 +427,22 @@ class NativeReceiptGroup:
             self.inputs[key].invalidate()
         if failed:
             returncode = self._process.poll() if self._process is not None else None
-            self.close()
             self.node.get_logger().error(
                 "native DDS receipt failed; all dependent evidence revoked; "
                 f"reason={self._failure_reason}; child_exit={returncode}; "
                 f"child_exit_reason={_child_exit_reason(returncode)}; "
                 f"topics={[entry.topic for entry in self.inputs]}"
             )
+            recovery = self._recovery if hasattr(self, "_recovery") else None
+            if recovery is not None:
+                if self._recovery_future is None:
+                    self._recovery_future = self._recovery_worker.submit(self._recover)
+            else:
+                self.close()
+                # This entire input process is owned by ControlInputs. Its inner
+                # native group must never add a second independent retry budget.
+                if os.environ.get("SENIOR_RECOVERY_INPUT_CHILD") == "1":
+                    os._exit(10)
             return
         for key, packets in pending.items():
             while packets:
@@ -421,7 +462,29 @@ class NativeReceiptGroup:
                     message = deserialize_message(payload, entry.message_type)
                     if revoked:
                         continue
+                    recovery = self._recovery if hasattr(self, "_recovery") else None
+                    before: object = (
+                        self.node._motion_runtime.value if recovery is not None else None
+                    )
                     entry.callback(message, info)
+                    accepted: object = (
+                        self.node._motion_runtime.value if recovery is not None else None
+                    )
+                    now = time.monotonic()
+                    if (
+                        recovery is not None
+                        and isinstance(accepted, MotionRuntimeState)
+                        and accepted is not before
+                        and not revoked
+                        and 0 <= delivery_wait <= 0.1
+                        and now - self._recovery_health_at >= 0.05
+                    ):
+                        self._recovery_health_at = now
+                        recovery.submit(
+                            "health",
+                            sampled_at=accepted.sampled_steady,
+                            sequence=accepted.sequence,
+                        )
                 except (ValueError, TypeError, RuntimeError) as exc:
                     # An undecodable state could contain a latch edge. Do not
                     # skip it and let a later positive frame restore authority.
@@ -436,10 +499,39 @@ class NativeReceiptGroup:
                         self._invalid.update(range(len(self.inputs)))
                     return
 
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+    def _permission(self) -> bool:
+        recovery = self._recovery
+        if recovery is None:
+            raise RuntimeError("native recovery permission requires its registered provider")
+        while not self._closed:
+            future = recovery.submit("attempt")
+            if future is not None:
+                reply = future.result()
+                if reply.ok and reply.permit is not None and reply.permit.allowed:
+                    return not self._closed
+            time.sleep(0.2)
+        return False
+
+    def _recover(self) -> bool:
+        recovery = self._recovery
+        if recovery is None:
+            raise RuntimeError("native attempt recovery requires its registered provider")
+        reason = self._failure_reason
+        try:
+            self._cleanup_attempt()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            recovery.failure("cleanup unproven", cleanup_proven=False)
+            return False
+        if not recovery.failure(reason, cleanup_proven=True).ok:
+            return False
+        with self._lock:
+            self._failed = False
+            self._failure_reason = ""
+            self._started_at = None
+        return self._permission()
+
+    def _cleanup_attempt(self) -> None:
+        self._attempt_stopping = True
         if self._socket is not None:
             try:
                 self._socket.shutdown(socket.SHUT_RDWR)
@@ -447,6 +539,15 @@ class NativeReceiptGroup:
                 pass
             self._socket.close()
         if self._process is not None and self._process.poll() is None:
+            if sys.platform == "linux":
+                expected = self._process_identity
+                current = identity(self._process.pid)
+                if (
+                    expected is None
+                    or current.birth != expected.birth
+                    or current.uid != expected.uid
+                ):
+                    raise OwnedCleanupBlocked("native child identity changed")
             self._process.terminate()
             try:
                 self._process.wait(timeout=1)
@@ -455,6 +556,34 @@ class NativeReceiptGroup:
                 self._process.wait(timeout=1)
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=1)
+            if self._thread.is_alive():
+                raise RuntimeError("native reader remains alive")
+        with self._lock:
+            self._pending.clear()
+            self._queued_bytes = 0
+            self._invalid.update(range(len(self.inputs)))
+            self._boot_id = ""
+            self._last_receipt = float("-inf")
+            for entry in self.inputs:
+                entry.barrier += 1
+                entry.generation = 0
+                entry.sequence = 0
+        self._socket = None
+        self._process = None
+        self._process_identity = None
+        self._attempt_stopping = False
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        recovery = self._recovery if hasattr(self, "_recovery") else None
+        if recovery is not None:
+            recovery.close()
+        worker = self._recovery_worker if hasattr(self, "_recovery_worker") else None
+        if worker is not None:
+            worker.shutdown(wait=True, cancel_futures=True)
+        self._cleanup_attempt()
 
 
 def subscribe(

@@ -26,6 +26,10 @@ from senior_contracts.wire import (
     LearningStatusEnvelope,
     ManualIntentEnvelope,
     MapCatalogEnvelope,
+    ModuleRecoveryPort,
+    ModuleRestartEnvelope,
+    ModuleRestartStatusEnvelope,
+    ModuleStatusEnvelope,
     OperationRequest,
     PerformancePayload,
     RecoveryEnvelope,
@@ -35,7 +39,10 @@ from senior_contracts.wire import (
     SimpleEnvelope,
     SnapshotEnvelope,
     TaskExecutionEnvelope,
+    VideoCandidateEnvelope,
+    VideoCloseEnvelope,
     VideoEnvelope,
+    VideoSdpEnvelope,
     WorkspaceReadRequest,
 )
 from senior_contracts.wire import TypedSettingsEnvelope as SettingsEnvelope
@@ -117,6 +124,7 @@ def _snapshot_change_key(snapshot: RobotSnapshot) -> tuple[object, ...]:
         ),
         snapshot.navigation_block_reason,
         repr(snapshot.vehicle_ui),
+        snapshot.module_recovery,
     )
 
 
@@ -162,12 +170,18 @@ class Agent(Generic[ResultT]):
         clock: Clock | None = None,
         performance: Callable[[], PerformancePayload | None] = lambda: None,
         mapping_protocol_version: Literal[1, 2] | None = None,
+        module_recovery: ModuleRecoveryPort | None = None,
         wall_clock: Callable[[], float] = time.time,
     ) -> None:
         if not robot_id.strip():
             raise ValueError("robot id is required")
         self._mapping_protocol_version = mapping_protocol_version
         self._performance = performance
+        self._module_recovery = module_recovery
+        self._video_offer_generation = 0
+        self._video_admission: asyncio.Task[None] | None = None
+        self._pending_video_viewer: str | None = None
+        self._pending_video_candidates: list[VideoCandidateEnvelope] = []
         self._ports = ports
         self.robot_id = robot_id
         self._settings = settings
@@ -293,6 +307,11 @@ class Agent(Generic[ResultT]):
                     await self._disable_motion(supervisor)
         finally:
             await self._release()
+
+    def attach_module_recovery(self, port: ModuleRecoveryPort | None) -> None:
+        if self._link is not None:
+            raise RuntimeError("recovery port must be assembled before connecting")
+        self._module_recovery = port
 
     def report_runtime_event(self, event: ModuleFault) -> None:
         # Only reporting metadata. No event grants motion or changes the safety owner.
@@ -489,6 +508,44 @@ class Agent(Generic[ResultT]):
                             send=link.send_video,
                             make_session=self._video_session,
                         )
+                    # //Compatible: deployments without a management port retain legacy SDP.
+                    if (
+                        isinstance(frame, VideoSdpEnvelope)
+                        and frame.type == "video.offer"
+                        and self._module_recovery is not None
+                    ):
+                        self._video_offer_generation += 1
+                        if self._video_admission is not None and not self._video_admission.done():
+                            self._video_admission.cancel()
+                        self._pending_video_viewer = frame.session_id
+                        self._pending_video_candidates.clear()
+                        if len(self._inflight) < MAX_INFLIGHT:
+                            self._video_admission = self._spawn(
+                                self._admit_video_offer(
+                                    link, video, frame, self._video_offer_generation
+                                )
+                            )
+                        continue
+                    if (
+                        isinstance(frame, VideoCandidateEnvelope)
+                        and frame.session_id == self._pending_video_viewer
+                        and frame.connection_epoch == link.epoch
+                        and self._video_admission is not None
+                        and not self._video_admission.done()
+                    ):
+                        if len(self._pending_video_candidates) < 64:
+                            self._pending_video_candidates.append(frame)
+                        continue
+                    if (
+                        isinstance(frame, VideoCloseEnvelope)
+                        and frame.session_id == self._pending_video_viewer
+                        and frame.connection_epoch == link.epoch
+                    ):
+                        self._video_offer_generation += 1
+                        if self._video_admission is not None:
+                            self._video_admission.cancel()
+                        self._pending_video_viewer = None
+                        self._pending_video_candidates.clear()
                     video.submit(frame)
                 else:
                     await self._receive_command(link, frame)
@@ -500,6 +557,11 @@ class Agent(Generic[ResultT]):
             return received_heartbeat
         finally:
             epoch = link.epoch
+            self._video_offer_generation += 1
+            if self._video_admission is not None and not self._video_admission.done():
+                self._video_admission.cancel()
+            self._pending_video_viewer = None
+            self._pending_video_candidates.clear()
             if self._link is link:
                 self._invalidate_gate()
                 self._link, self._epoch = None, 0
@@ -518,6 +580,56 @@ class Agent(Generic[ResultT]):
             if video is not None:
                 await self._quietly(video.close())
             await self._quietly(link.close())
+
+    async def _admit_video_offer(
+        self, link: Link, video: Signaling, frame: VideoSdpEnvelope, generation: int
+    ) -> None:
+        try:
+            if (
+                frame.payload.service_run_id is None
+                or frame.connection_epoch != link.epoch
+                or frame.expires_at <= self._wall_clock()
+                or self._module_recovery is None
+            ):
+                await self._close_unbound_offer(link, frame)
+                return
+            # This bounded management read runs outside the command/heartbeat receive loop.
+            snapshot = await self._module_recovery.status()
+            if link is not self._link or generation != self._video_offer_generation:
+                return
+            if (
+                frame.payload.service_run_id != snapshot.service_run_id
+                or frame.expires_at <= self._wall_clock()
+            ):
+                await self._close_unbound_offer(link, frame)
+                return
+            video.submit(frame)
+            for candidate in self._pending_video_candidates:
+                video.submit(candidate)
+        except (OSError, ValueError, self._ports.ipc_error):
+            if generation == self._video_offer_generation:
+                await self._close_unbound_offer(link, frame)
+        finally:
+            if generation == self._video_offer_generation:
+                self._pending_video_viewer = None
+                self._pending_video_candidates.clear()
+
+    async def _close_unbound_offer(self, link: Link, frame: VideoSdpEnvelope) -> None:
+        if link is not self._link:
+            return
+        await link.send_video(
+            VideoCloseEnvelope(
+                v=1,
+                type="video.close",
+                robot_id=self.robot_id,
+                session_id=frame.session_id,
+                connection_epoch=link.epoch,
+                request_id=frame.request_id,
+                seq=frame.seq,
+                expires_at=frame.expires_at,
+                payload=EmptyPayload(),
+            )
+        )
 
     async def _keep_snapshot_fresh(self, link: Link) -> None:
         """Push on a state change, and at least every ``snapshot_seconds``.
@@ -630,6 +742,13 @@ class Agent(Generic[ResultT]):
         return False
 
     def _accept(self, link: Link, envelope: Envelope) -> None:
+        if isinstance(
+            envelope, (ModuleStatusEnvelope, ModuleRestartEnvelope, ModuleRestartStatusEnvelope)
+        ):
+            if len(self._inflight) >= MAX_INFLIGHT:
+                raise ConnectionError("agent management capacity exceeded")
+            self._spawn(self._answer_module(link, envelope))
+            return
         if isinstance(envelope, ResponseEnvelope):
             return
         if isinstance(envelope, (LearningStartEnvelope, LearningStatusEnvelope)):
@@ -865,6 +984,39 @@ class Agent(Generic[ResultT]):
                 await self.publish_snapshot(self.robot_id)
             except Exception:
                 logger.warning("snapshot after edit failed", exc_info=True)
+
+    async def _answer_module(
+        self,
+        link: Link,
+        envelope: ModuleStatusEnvelope | ModuleRestartEnvelope | ModuleRestartStatusEnvelope,
+    ) -> None:
+        try:
+            if (
+                self._module_recovery is None
+                or link is not self._link
+                or envelope.connection_epoch != self._epoch
+                or envelope.expires_at <= self._wall_clock()
+            ):
+                raise ValueError("module request unavailable or stale")
+            if isinstance(envelope, ModuleStatusEnvelope):
+                payload: responses.Success = responses.ModuleStatusSuccess(
+                    request_type="module.status", ok=True, data=await self._module_recovery.status()
+                )
+            elif isinstance(envelope, ModuleRestartEnvelope):
+                payload = responses.ModuleRestartSuccess(
+                    request_type="module.restart",
+                    ok=True,
+                    data=await self._module_recovery.restart(envelope.payload),
+                )
+            else:
+                payload = responses.ModuleRestartStatusSuccess(
+                    request_type="module.restart.status",
+                    ok=True,
+                    data=await self._module_recovery.result(envelope.payload.restart_id),
+                )
+            await self._send_response_payload(link, envelope, payload)
+        except (ValueError, OSError, self._ports.ipc_error):
+            await self._reply(link, envelope, error=ErrorCode.UNAVAILABLE)
 
     async def _answer_learning(
         self, link: Link, envelope: LearningStartEnvelope | LearningStatusEnvelope
@@ -1222,6 +1374,9 @@ class Agent(Generic[ResultT]):
                 SettingsGetEnvelope,
                 SettingsApplyEnvelope,
                 ResponseEnvelope,
+                ModuleStatusEnvelope,
+                ModuleRestartEnvelope,
+                ModuleRestartStatusEnvelope,
                 LearningStartEnvelope,
                 LearningStatusEnvelope,
                 SettingsResultEnvelope,
@@ -1458,7 +1613,14 @@ class Agent(Generic[ResultT]):
             layer.remaining_s = remaining if valid else 0.0
             layer.valid = valid
             layer.preview_count = len(points)
+        module_recovery = None
+        if self._module_recovery is not None:
+            try:
+                module_recovery = await self._module_recovery.status()
+            except (OSError, ValueError, self._ports.ipc_error):
+                pass  # Unsupported/unavailable never becomes a fabricated healthy state.
         snapshot = RobotSnapshot(
+            module_recovery=module_recovery,
             robot_id=self.robot_id,
             connected=self.connected,
             localized=live.localized,

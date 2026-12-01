@@ -27,6 +27,9 @@ from senior_contracts.wire import (
     LearningStatusEnvelope,
     ManualIntentEnvelope,
     MapCatalogEnvelope,
+    ModuleRestartEnvelope,
+    ModuleRestartStatusEnvelope,
+    ModuleStatusEnvelope,
     SettingsGetEnvelope,
     SettingsResultEnvelope,
     SimpleEnvelope,
@@ -217,6 +220,7 @@ class Connection:
     epoch: int = 0
     session_hash: str | None = None
     video_session_id: str | None = None
+    video_offer_request_id: str | None = None
     heartbeat_at: float | None = None
     started_at: float = 0.0
     highest_seq: int = 0
@@ -267,6 +271,7 @@ class Hub:
     def _stop_viewer_video(self, connection: Connection) -> None:
         """Tell the agent that this viewer's video is over; the media does not pass through here."""
         session_id, connection.video_session_id = connection.video_session_id, None
+        connection.video_offer_request_id = None
         if connection.role != "control" or session_id is None:
             return
         link = self._links.get(connection.robot_id)
@@ -568,15 +573,19 @@ class Hub:
             # which also carries stop and heartbeat replies, stays open.
             ending = envelope.type == "video.close"
             for controller in list(link.controllers):
-                if controller.video_session_id == envelope.session_id:
+                if controller.video_session_id == envelope.session_id and (
+                    isinstance(envelope, VideoCandidateEnvelope)
+                    or controller.video_offer_request_id == envelope.request_id
+                ):
                     controller.outbox.put(raw, VIDEO_CLOSE if ending else VIDEO)
                     if ending:
                         controller.video_session_id = None
+                        controller.video_offer_request_id = None
             return
         if not isinstance(envelope, ResponseEnvelope):
             connection.outbox.close(CLOSE_POLICY)
             return
-        if envelope.payload.request_type.startswith(("settings.", "learning.")):
+        if envelope.payload.request_type.startswith(("settings.", "learning.", "module.")):
             self._route_settings_reply(link, envelope)
             return
         if envelope.payload.request_type in WORKSPACE_REQUEST_TYPES:
@@ -633,11 +642,14 @@ class Hub:
         return False
 
     def _settle_discarded_command(self, link: _Link, kind: str, raw: bytes, robot_id: str) -> None:
-        if kind.startswith(("settings.", "learning.")):
+        if kind.startswith(("settings.", "learning.", "module.")):
             request = validate_frame(raw, robot_id)
             assert isinstance(
                 request,
                 (
+                    ModuleStatusEnvelope,
+                    ModuleRestartEnvelope,
+                    ModuleRestartStatusEnvelope,
                     SettingsGetEnvelope,
                     SettingsApplyEnvelope,
                     SettingsResultEnvelope,
@@ -802,6 +814,9 @@ class Hub:
         if isinstance(
             envelope,
             (
+                ModuleStatusEnvelope,
+                ModuleRestartEnvelope,
+                ModuleRestartStatusEnvelope,
                 SettingsGetEnvelope,
                 SettingsApplyEnvelope,
                 SettingsResultEnvelope,
@@ -826,6 +841,9 @@ class Hub:
         elif isinstance(
             envelope,
             (
+                ModuleStatusEnvelope,
+                ModuleRestartEnvelope,
+                ModuleRestartStatusEnvelope,
                 SettingsGetEnvelope,
                 SettingsApplyEnvelope,
                 SettingsResultEnvelope,
@@ -840,6 +858,7 @@ class Hub:
             )
         elif kind == VIDEO_CLOSE:
             connection.video_session_id = None
+            connection.video_offer_request_id = None
 
     @staticmethod
     def _claim_video(
@@ -856,6 +875,7 @@ class Hub:
             if taken:
                 return False
             connection.video_session_id = envelope.session_id
+            connection.video_offer_request_id = envelope.request_id
             return True
         return connection.video_session_id == envelope.session_id
 
@@ -895,7 +915,7 @@ def _settings_frame(raw: bytes) -> bool:
         kind = frame.get("type", "")
         if kind == "response":
             kind = frame.get("payload", {}).get("request_type", "")
-        return isinstance(kind, str) and kind.startswith("settings.")
+        return isinstance(kind, str) and kind.startswith(("settings.", "learning.", "module."))
     except (ValueError, AttributeError):
         return False
 

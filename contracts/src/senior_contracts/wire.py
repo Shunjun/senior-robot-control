@@ -63,6 +63,21 @@ from senior_contracts.mapping import MapSelectionPayload as MapSelectionPayload
 from senior_contracts.mapping import MapTargetBody as MapTargetBody
 from senior_contracts.mapping import parse_mapping_body as parse_mapping_body
 from senior_contracts.navigation import RouteProgress as RouteProgress
+from senior_contracts.recovery import ModuleRecoveryPort as ModuleRecoveryPort
+from senior_contracts.recovery import ModuleRecoverySnapshot as ModuleRecoverySnapshot
+from senior_contracts.recovery import ModuleRecoveryState as ModuleRecoveryState
+from senior_contracts.recovery import ModuleRestartBody as ModuleRestartBody
+from senior_contracts.recovery import ModuleRestartEnvelope as ModuleRestartEnvelope
+from senior_contracts.recovery import ModuleRestartQuery as ModuleRestartQuery
+from senior_contracts.recovery import ModuleRestartReceipt as ModuleRestartReceipt
+from senior_contracts.recovery import ModuleRestartResult as ModuleRestartResult
+from senior_contracts.recovery import ModuleRestartStatusEnvelope as ModuleRestartStatusEnvelope
+from senior_contracts.recovery import ModuleStatusBody as ModuleStatusBody
+from senior_contracts.recovery import ModuleStatusEnvelope as ModuleStatusEnvelope
+from senior_contracts.recovery import RecoveryBlockReason as RecoveryBlockReason
+from senior_contracts.recovery import RecoveryIdentity as RecoveryIdentity
+from senior_contracts.recovery import RecoveryModuleId as RecoveryModuleId
+from senior_contracts.recovery import RecoveryPhase as RecoveryPhase
 from senior_contracts.settings import SettingsEnvelopeBase as SettingsEnvelopeBase
 from senior_contracts.settings import SettingsGetEnvelope as SettingsGetEnvelope
 from senior_contracts.settings import SettingsGetPayload as SettingsGetPayload
@@ -229,6 +244,9 @@ class ResponsePayload(StrictModel):
     # //Compatible: legacy Frame parser only; new producers use responses.Success/Failure.
 
     request_type: Literal[
+        "module.status",
+        "module.restart",
+        "module.restart.status",
         "learning.start",
         "learning.status",
         "safety.estop.reset",
@@ -282,6 +300,9 @@ class ResponsePayload(StrictModel):
             raise ValueError("response success and error conflict")
         settings = self.request_type.startswith("settings.")
         learning = self.request_type.startswith("learning.")
+        module = self.request_type.startswith("module.")
+        if module and (self.data is not None) != self.ok:
+            raise ValueError("module_response_data")
         if learning and (self.data is not None) != self.ok:
             raise ValueError("learning_response_data")
         workspace = self.request_type in WORKSPACE_REQUEST_TYPES
@@ -297,10 +318,23 @@ class ResponsePayload(StrictModel):
         }
         if self.data is not None:
             if not self.ok or not (
-                workspace or task or optional_task or optional_manual or settings or learning
+                workspace
+                or task
+                or optional_task
+                or optional_manual
+                or settings
+                or learning
+                or module
             ):
                 raise ValueError("response data does not match its request")
-            if learning:
+            if module:
+                if self.request_type == "module.status":
+                    ModuleRecoverySnapshot.model_validate(self.data)
+                elif self.request_type == "module.restart":
+                    ModuleRestartReceipt.model_validate(self.data)
+                else:
+                    ModuleRestartResult.model_validate(self.data)
+            elif learning:
                 dto = (
                     LearningStartReceipt
                     if self.request_type == "learning.start"
@@ -365,7 +399,10 @@ WorkspaceReadRequest = (
 )
 TypedSettingsEnvelope = SettingsGetEnvelope | settings.SettingsApplyRequest | SettingsResultEnvelope
 Envelope = Annotated[
-    SimpleEnvelope
+    ModuleStatusEnvelope
+    | ModuleRestartEnvelope
+    | ModuleRestartStatusEnvelope
+    | SimpleEnvelope
     | TaskExecutionEnvelope
     | LearningStartEnvelope
     | LearningStatusEnvelope
@@ -401,7 +438,10 @@ Envelope = Annotated[
     Field(discriminator="type"),
 ]
 Frame = Annotated[
-    SimpleEnvelope
+    ModuleStatusEnvelope
+    | ModuleRestartEnvelope
+    | ModuleRestartStatusEnvelope
+    | SimpleEnvelope
     | TaskExecutionEnvelope
     | LearningStartEnvelope
     | LearningStatusEnvelope
@@ -535,6 +575,7 @@ _MANIFEST_DEFAULT_OMISSIONS: tuple[ConditionalOmission, ...] = (
 
 _SNAPSHOT_OMISSIONS: tuple[ConditionalOmission, ...] = (
     ConditionalOmission("payload.scan_layer", "none"),
+    ConditionalOmission("payload.module_recovery", "none"),
     ConditionalOmission("payload.performance", "none"),
     ConditionalOmission("payload.mapping_protocol_version", "none"),
     ConditionalOmission("payload.vehicle_ui", "none"),
@@ -681,12 +722,18 @@ _CONTRACT_SPECS: tuple[ContractSpec, ...] = (
         response_omissions=_ABSENT_RESPONSE_DATA + _MANIFEST_DEFAULT_OMISSIONS,
     ),
     _frame_request("map.tile", workspace.MapTileRequest, responses.MapTileSuccess),
-    _frame_request("video.offer", video.VideoOfferRequest, responses.VideoOfferSuccess),
+    _frame_request(
+        "video.offer",
+        video.VideoOfferRequest,
+        responses.VideoOfferSuccess,
+        output_omissions=(ConditionalOmission("payload.service_run_id", "none"),),
+    ),
     # Current wire direction; this metadata is not a sendVideo construction permission.
     _frame_request(
         "video.answer",
         video.VideoAnswerRequest,
         responses.VideoAnswerSuccess,
+        output_omissions=(ConditionalOmission("payload.service_run_id", "none"),),
         direction="agent_to_controller",
     ),
     ContractSpec(
@@ -727,6 +774,24 @@ _CONTRACT_SPECS: tuple[ContractSpec, ...] = (
         "learning.status",
         LearningStatusEnvelope,
         responses.LearningStatusSuccess,
+        output_omissions=_CONTROLLER_CONTEXT,
+    ),
+    _frame_request(
+        "module.status",
+        ModuleStatusEnvelope,
+        responses.ModuleStatusSuccess,
+        output_omissions=_CONTROLLER_CONTEXT,
+    ),
+    _frame_request(
+        "module.restart",
+        ModuleRestartEnvelope,
+        responses.ModuleRestartSuccess,
+        output_omissions=_CONTROLLER_CONTEXT,
+    ),
+    _frame_request(
+        "module.restart.status",
+        ModuleRestartStatusEnvelope,
+        responses.ModuleRestartStatusSuccess,
         output_omissions=_CONTROLLER_CONTEXT,
     ),
     _frame_request("task.execution.command", TaskExecutionEnvelope, responses.TaskExecutionSuccess),

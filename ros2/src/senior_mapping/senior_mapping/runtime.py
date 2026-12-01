@@ -1,7 +1,9 @@
 """One serial mapping lifecycle. Loading is a barrier, never a second live session."""
 
 import asyncio
-from typing import Literal, Protocol, overload
+import os
+import time
+from typing import Literal, Protocol, overload, runtime_checkable
 
 from senior_contracts.wire import (
     MapCalibrationBody,
@@ -11,11 +13,24 @@ from senior_contracts.wire import (
     MapTargetBody,
 )
 
-from senior_mapping.catalog import CatalogEntry, MapCatalog
+from senior_mapping.catalog import CatalogEntry, MapCatalog, MapSelection
 from senior_mapping.catalog_api import MapCommand
 from senior_mapping.workspace import WorkspaceGrid
 from vehicle_core.errors import DomainError, ErrorCode
+from vehicle_core.owned_processes import OwnedCleanupBlocked
+from vehicle_core.recovery_transport import SERVICE_RUN, RecoveryProviderClient
 from vehicle_core.values import Pose2D
+
+
+@runtime_checkable
+class RecoverySampleSession(Protocol):
+    @property
+    def recovery_sample(self) -> tuple[float, int] | None: ...
+
+
+@runtime_checkable
+class FaultClosingSession(Protocol):
+    async def close_failed(self) -> None: ...
 
 
 class MappingSession(Protocol):
@@ -50,6 +65,14 @@ class MappingRuntime:
         self._closing = False
         self._owns_reference = restore_required
         self.last_error: Exception | None = None
+        self._recovery = (
+            RecoveryProviderClient("mapping_runtime") if os.environ.get(SERVICE_RUN) else None
+        )
+        self._restore_selection: MapSelection | None = None
+        self._restore_permitted = False
+        self._restore_task: asyncio.Task[bool] | None = None
+        self._selection_intent = 0
+        self._dependency_check_at = float("-inf")
 
     @property
     def owns_reference(self) -> bool:
@@ -79,6 +102,15 @@ class MappingRuntime:
                 self.last_error = error
                 raise DomainError(ErrorCode.UNAVAILABLE, "automatic checkpoint failed") from error
             await self._session.ingest(observation)
+            # //Compatible: sessions without qualified observations cannot clear a budget.
+            if (
+                self._recovery is not None
+                and self._restore_permitted
+                and isinstance(self._session, RecoverySampleSession)
+            ):
+                sample = self._session.recovery_sample
+                if sample is not None:
+                    await self._recovery.request("health", sampled_at=sample[0], sequence=sample[1])
             return True
 
     @overload
@@ -101,6 +133,22 @@ class MappingRuntime:
     async def execute(
         self, kind: MapCommand, operation_id: str, body: MapCreateBody | MapTargetBody
     ) -> None:
+        current = await self.catalog.selection()
+        if current.generation != body.expected_generation:
+            raise DomainError(ErrorCode.CONFLICT, "map selection changed")
+        changes_owner = kind in {"map.create", "map.activate", "map.calibrate"} or (
+            kind == "map.delete"
+            and isinstance(body, MapTargetBody)
+            and current.map_ref is not None
+            and body.map_id == current.map_ref.map_id
+        )
+        if changes_owner:
+            self._selection_intent += 1
+            self._restore_selection = None
+            restoring = self._restore_task
+            if restoring is not None and not restoring.done():
+                restoring.cancel()
+                await asyncio.gather(restoring, return_exceptions=True)
         async with self._lifecycle:
             if self._closing:
                 raise DomainError(ErrorCode.UNAVAILABLE, "mapping is closing")
@@ -179,6 +227,18 @@ class MappingRuntime:
                         await self.backend.delete(target)
                         self.phase = "idle"
                         return
+                    if self._recovery is not None:
+                        dependencies = await self._recovery.request("dependencies")
+                        if not dependencies.ok or not dependencies.dependencies_ready:
+                            raise DomainError(ErrorCode.UNAVAILABLE, "mapping inputs are not ready")
+                        permission = await self._recovery.request("attempt")
+                        if (
+                            not permission.ok
+                            or permission.permit is None
+                            or not permission.permit.allowed
+                        ):
+                            raise DomainError(ErrorCode.UNAVAILABLE, "mapping recovery is stopped")
+                        self._restore_permitted = True
                     if kind == "map.create":
                         assert isinstance(body, MapCreateBody)
                         target = await self.catalog.create(operation_id, body.name)
@@ -210,35 +270,216 @@ class MappingRuntime:
                         activation.token, localized=session.localized
                     )
                     await session.activate()
+                    self._restore_selection = await self.catalog.selection()
                     self.phase = "mapping" if session.localized else "pending_calibration"
                     self.last_error = None
             except BaseException as exc:
                 self.phase = "failed"
                 if isinstance(exc, Exception):
                     self.last_error = exc
+                if self._recovery is not None and self._restore_permitted:
+                    await self._close_faulted()
+                    transient = isinstance(exc, (OSError, ConnectionError)) or (
+                        isinstance(exc, DomainError)
+                        and exc.code in {ErrorCode.UNAVAILABLE, ErrorCode.LOCALIZATION_UNAVAILABLE}
+                    )
+                    # A create/open without a selected complete checkpoint cannot be replayed.
+                    await self._recovery.request(
+                        "failed",
+                        reason=(
+                            "no complete checkpoint"
+                            if kind == "map.create"
+                            and target is not None
+                            and target.checkpoint_id is None
+                            else "explicit map attempt failed"
+                        ),
+                        cleanup_proven=True,
+                        permanent=not transient,
+                        automatic_replay=False,
+                    )
+                    self._restore_permitted = False
                 raise
 
     async def restore(self) -> None:
         selected = await self.catalog.selection()
+        self._restore_selection = selected if selected.map_ref is not None else None
         if selected.map_ref is not None:
-            await self.execute(
-                "map.activate",
-                "startup",
-                MapTargetBody(
-                    map_id=selected.map_ref.map_id,
-                    reference_revision=selected.map_ref.reference_revision,
-                    expected_generation=selected.generation,
-                ),
+            await self.recover_saved()
+
+    @property
+    def recovery_pending(self) -> bool:
+        return self._restore_selection is not None and self.phase in {"idle", "loading", "failed"}
+
+    async def recover_saved(self) -> bool:
+        if self._restore_task is not None and not self._restore_task.done():
+            return False
+        intent = self._selection_intent
+        task = asyncio.create_task(self._restore_once())
+        self._restore_task = task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if intent != self._selection_intent and not self._closing:
+                return False
+            raise
+        finally:
+            if self._restore_task is task:
+                self._restore_task = None
+
+    async def _restore_once(self) -> bool:
+        selected = self._restore_selection
+        if selected is None or selected.map_ref is None or self._closing:
+            return False
+        async with self._lifecycle:
+            if self._closing or await self.catalog.selection() != selected:
+                self._restore_selection = None
+                return False
+            target = next(
+                (row for row in await self.catalog.list() if row.map_ref == selected.map_ref), None
             )
+            if target is None or target.checkpoint_id is None:
+                self._restore_selection = None
+                raise DomainError(ErrorCode.CONFLICT, "no complete checkpoint for recovery")
+            if self._recovery is not None:
+                now = time.monotonic()
+                if now - self._dependency_check_at < 1:
+                    return False
+                self._dependency_check_at = now
+                dependencies = await self._recovery.request("dependencies")
+                if not dependencies.ok or not dependencies.dependencies_ready:
+                    await self._recovery.request("waiting", reason="waiting for input")
+                    return False
+            if not await self.backend.stopped():
+                if self._recovery is not None:
+                    await self._recovery.request("waiting", reason="waiting for stop")
+                return False
+            # A faulted session is closed without pretending flush succeeded. Normal
+            # external map switching continues to use _retire(), including its flush.
+            async with self._updates:
+                if self._session is not None:
+                    await self._close_faulted()
+                    self._session = None
+                if self._recovery is not None:
+                    permission = await self._recovery.request("attempt")
+                    if (
+                        not permission.ok
+                        or permission.permit is None
+                        or not permission.permit.allowed
+                    ):
+                        return False
+                    self._restore_permitted = True
+                self.phase = "loading"
+                try:
+                    session = await self.backend.open(target, restore=True)
+                    self._session = session
+                    if self._closing or await self.catalog.selection() != selected:
+                        await self._close_faulted()
+                        self._restore_selection = None
+                        return False
+                    self._session = session
+                    # Renew the existing catalog/source publication barrier for the
+                    # new backend boot. This is internal CAS, never external command replay.
+                    activation = await self.catalog.begin_activation(
+                        session.entry.map_ref, expected_generation=selected.generation
+                    )
+                    if activation.token is None:
+                        raise DomainError(ErrorCode.CONFLICT, "missing restore activation token")
+                    await self.catalog.finish_activation(
+                        activation.token, localized=session.localized
+                    )
+                    self._restore_selection = await self.catalog.selection()
+                    await session.activate()
+                    self.phase = "mapping" if session.localized else "pending_calibration"
+                    self.last_error = None
+                    return True
+                except BaseException as exc:
+                    self.phase = "failed"
+                    if isinstance(exc, Exception):
+                        self.last_error = exc
+                    if self._session is not None:
+                        await self._close_faulted()
+                        self._session = None
+                    if isinstance(exc, asyncio.CancelledError):
+                        if self._recovery is not None and self._restore_permitted:
+                            await self._recovery.request("retire", reason="selection canceled")
+                            self._restore_permitted = False
+                        raise
+                    transient = isinstance(exc, (OSError, ConnectionError)) or (
+                        isinstance(exc, DomainError)
+                        and exc.code in {ErrorCode.UNAVAILABLE, ErrorCode.LOCALIZATION_UNAVAILABLE}
+                    )
+                    if self._recovery is not None and self._restore_permitted:
+                        await self._recovery.request(
+                            "failed",
+                            reason="saved restore failed",
+                            cleanup_proven=not isinstance(exc, OwnedCleanupBlocked),
+                            permanent=not transient,
+                        )
+                        self._restore_permitted = False
+                    if not transient:
+                        self._restore_selection = None
+                    raise
+
+    async def _close_faulted(self) -> None:
+        session = self._session
+        if session is None:
+            return
+        try:
+            if isinstance(session, FaultClosingSession):
+                await session.close_failed()
+            else:
+                # //Compatible: external adapters retain their explicit close barrier.
+                await session.close()
+        except (OSError, RuntimeError, DomainError):
+            if self._recovery is not None and self._restore_permitted:
+                await self._recovery.request(
+                    "failed", reason="cleanup unproven", cleanup_proven=False
+                )
+                self._restore_permitted = False
+            raise
+        self._session = None
+
+    async def failed_session(self, error: Exception) -> None:
+        async with self._lifecycle:
+            async with self._updates:
+                self.phase = "failed"
+                self.last_error = error
+                if self._session is not None:
+                    await self._close_faulted()
+                    self._session = None
+                transient = isinstance(error, (OSError, ConnectionError)) or (
+                    isinstance(error, DomainError)
+                    and error.code in {ErrorCode.UNAVAILABLE, ErrorCode.LOCALIZATION_UNAVAILABLE}
+                )
+                if not transient:
+                    self._restore_selection = None
+                if self._recovery is not None and self._restore_permitted:
+                    await self._recovery.request(
+                        "failed",
+                        reason="mapping input failed",
+                        cleanup_proven=True,
+                        permanent=not transient,
+                    )
+                    self._restore_permitted = False
 
     async def _retire(self) -> None:
         if self._session is not None:
             await self._session.flush()
             await self._session.close()
             self._session = None
+        if self._recovery is not None and self._restore_permitted:
+            await self._recovery.request("retire", reason="map selection changed")
+            self._restore_permitted = False
 
     async def close(self) -> None:
         self._closing = True
+        self._restore_selection = None
+        restoring = self._restore_task
+        if restoring is not None and not restoring.done():
+            restoring.cancel()
+            await asyncio.gather(restoring, return_exceptions=True)
+        if self._recovery is not None:
+            self._recovery.close()
         async with self._lifecycle:
             self.phase = "loading"
             async with self._updates:

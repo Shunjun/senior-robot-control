@@ -799,9 +799,27 @@ async def test_production_assembly_continuously_saves_and_reopens_canonical_home
             ).model_dump(mode="json")
             assert manifest.get("display_only", False) is False
             assert manifest["waypoint_writes"] is True
-            state = (
-                await managed.state_requests(LocalClient(client)).state(StateRequest(v=1))
-            ).model_dump(mode="json")
+            # Checkpoint publication can withdraw coverage between these read RPCs.
+            for _ in range(200):
+                manifest = (
+                    await managed.manifest(
+                        ManifestRequest(
+                            v=1,
+                            map_id=first["map_ref"]["map_id"],
+                            reference_revision=first["map_ref"]["reference_revision"],
+                        )
+                    )
+                ).model_dump(mode="json")
+                state = (
+                    await managed.state_requests(LocalClient(client)).state(StateRequest(v=1))
+                ).model_dump(mode="json")
+                if (
+                    state.get("navigation_ready") is True
+                    and state.get("map_grid_id") == manifest["grid_id"]
+                    and state.get("map_generation") == state.get("localization_generation")
+                ):
+                    break
+                await asyncio.sleep(0.01)
             manifest_after = (
                 await managed.manifest(
                     ManifestRequest(
@@ -2089,3 +2107,211 @@ async def test_shared_owner_capacity_keeps_motion_revocation_through_following_f
     )
     assert states == [(seq, False, False) for seq in range(12, 19)]
     assert owner.graph.sequence == 1 and not owner._fixed_retired
+
+
+async def test_saved_restore_uses_internal_session_without_replaying_command():
+    from senior_mapping.catalog import MapSelection
+    from senior_mapping.runtime import MappingRuntime
+
+    from vehicle_core.values import MapRef
+
+    ref = MapRef("saved", 1)
+    selection = MapSelection(ref, "selection-token", 7, "ready")
+    entry = SimpleNamespace(map_ref=ref, checkpoint_id="complete")
+    calls = []
+
+    class Catalog:
+        async def selection(self):
+            return selection
+
+        async def list(self):
+            return [entry]
+
+        async def begin_activation(self, actual, *, expected_generation):
+            assert actual == ref and expected_generation == 7
+            calls.append("renew-source-barrier")
+            return MapSelection(ref, "new-owner-token", 8, "loading")
+
+        async def finish_activation(self, token, *, localized):
+            assert token == "new-owner-token" and localized
+            calls.append("finish-source-barrier")
+
+    class Session:
+        localized = True
+        entry = None
+
+        async def activate(self):
+            calls.append("activate-session")
+
+        async def close(self):
+            calls.append("close-session")
+
+    class Backend:
+        async def stopped(self):
+            return True
+
+        async def open(self, actual, *, restore):
+            assert actual is entry and restore
+            calls.append("open")
+            session = Session()
+            session.entry = entry
+            return session
+
+    runtime = MappingRuntime(Catalog(), Backend(), restore_required=True)
+    await runtime.restore()
+    assert calls == ["open", "renew-source-barrier", "finish-source-barrier", "activate-session"]
+    assert runtime.phase == "mapping"
+
+
+async def test_saved_restore_discards_session_if_selection_changes_during_open():
+    from senior_mapping.catalog import MapSelection
+    from senior_mapping.runtime import MappingRuntime
+
+    from vehicle_core.values import MapRef
+
+    ref = MapRef("saved", 1)
+    selected = MapSelection(ref, "token", 7, "ready")
+    entry = SimpleNamespace(map_ref=ref, checkpoint_id="complete")
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    class Catalog:
+        async def selection(self):
+            return selected
+
+        async def list(self):
+            return [entry]
+
+    class Session:
+        localized = True
+
+        async def close_failed(self):
+            calls.append("fault-close")
+
+        async def activate(self):
+            calls.append("activate")
+
+    class Backend:
+        async def stopped(self):
+            return True
+
+        async def open(self, actual, *, restore):
+            entered.set()
+            await release.wait()
+            return Session()
+
+    runtime = MappingRuntime(Catalog(), Backend(), restore_required=True)
+    restoring = asyncio.create_task(runtime.restore())
+    await entered.wait()
+    selected = MapSelection(MapRef("other", 1), "other", 8, "ready")
+    release.set()
+    await restoring
+    assert calls == ["fault-close"]
+    assert runtime._session is None and not runtime.recovery_pending
+
+
+async def test_stale_map_command_cannot_cancel_current_restore_flight():
+    from senior_contracts.wire import MapTargetBody
+    from senior_mapping.catalog import MapSelection
+    from senior_mapping.runtime import MappingRuntime
+
+    from vehicle_core.errors import DomainError
+    from vehicle_core.values import MapRef
+
+    selected = MapSelection(MapRef("saved", 1), "token", 7, "ready")
+
+    class Catalog:
+        async def selection(self):
+            return selected
+
+    runtime = MappingRuntime(Catalog(), SimpleNamespace())
+    hold = asyncio.Event()
+    flight = asyncio.create_task(hold.wait())
+    runtime._restore_task = flight
+    runtime._restore_selection = selected
+    try:
+        with pytest.raises(DomainError, match="selection changed"):
+            await runtime.execute(
+                "map.activate",
+                "stale",
+                MapTargetBody(map_id="saved", reference_revision=1, expected_generation=6),
+            )
+        assert not flight.cancelled() and runtime._restore_selection == selected
+    finally:
+        hold.set()
+        await flight
+
+
+async def test_fault_checkpoint_shutdown_finishes_when_rpc_translates_cancellation():
+    import senior_mapping.native_session as native
+
+    assert hasattr(native, "_SessionCheckpointWorker")
+    entered = asyncio.Event()
+
+    async def save(sequence):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("IPC translated cancellation") from None
+
+    worker = native._SessionCheckpointWorker(save, idle=lambda: True, max_delay_s=0.01)
+    worker.changed(1)
+    task = asyncio.create_task(worker.run())
+    await entered.wait()
+    worker.stop_without_flush()
+    task.cancel()
+    await asyncio.wait_for(task, 1)
+    assert task.done() and worker.saved_sequence == 0
+
+
+async def test_mapping_owner_shutdown_does_not_turn_cancellation_into_recovery():
+    from vehicle_manager.agent.mapping_catalog import ProductionMappingRequests
+
+    from vehicle_core.ipc import IpcError
+    from vehicle_core.map_messages import BackendStopRequest
+
+    entered = asyncio.Event()
+
+    class Backend:
+        async def stopped(self):
+            return True
+
+    class Runtime:
+        phase = "idle"
+        recovery_pending = False
+        failed_calls = 0
+        closed = False
+        backend = Backend()
+
+        async def restore(self):
+            pass
+
+        async def ingest(self, observation):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise IpcError("RPC translated cancellation") from None
+
+        async def failed_session(self, error):
+            self.failed_calls += 1
+            raise AssertionError("shutdown must not start a fault recovery")
+
+        async def close(self):
+            self.closed = True
+
+    class Endpoint:
+        async def backend_stop(self, request: BackendStopRequest) -> IpcSuccess:
+            return IpcSuccess(v=1)
+
+    runtime = Runtime()
+    owner = ProductionMappingRequests(Endpoint(), runtime, Endpoint(), Endpoint(), None)
+    task = asyncio.create_task(owner.run())
+    await entered.wait()
+    task.cancel()
+    result = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
+    assert isinstance(result[0], asyncio.CancelledError)
+    assert runtime.failed_calls == 0
+    await owner.close()
+    assert runtime.closed

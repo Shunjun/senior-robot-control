@@ -24,6 +24,7 @@ import time
 from collections.abc import AsyncIterator, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -523,3 +524,121 @@ async def test_learning_reply_is_private_and_controller_generation_is_relay_owne
     result = validate_envelope(await browser.receive(), robot)
     assert result.controller_generation is None and result.request_id == "calibration"
     assert await other.receive() is None
+
+
+async def test_module_management_reply_is_private_and_generation_is_relay_owned(cloud):
+    from senior_contracts.wire import ModuleStatusEnvelope
+
+    csrf = await cloud.login()
+    robot, token = await cloud.pair(csrf)
+    browser, other = await cloud.control(robot), await cloud.control(robot)
+    assert await browser.connect() and await other.connect()
+    agent = await cloud.agent(token)
+    assert await agent.connect()
+    epoch = json.loads(await browser.receive())["connection_epoch"]
+    await other.receive()
+    command = ModuleStatusEnvelope(
+        v=1,
+        type="module.status",
+        robot_id=robot,
+        session_id="operator",
+        connection_epoch=epoch,
+        request_id="modules",
+        seq=1,
+        expires_at=time.time() + 5,
+        payload={},
+    )
+    await browser.send(serialize_envelope(command))
+    received = validate_envelope(await agent.receive(), robot)
+    assert received.controller_generation is not None
+    reply = ResponseEnvelope(
+        **received.model_dump(exclude={"type", "payload"}),
+        type="response",
+        payload=ResponsePayload(
+            request_type="module.status",
+            ok=True,
+            data={"service_run_id": "a" * 32, "capability": "module.recovery.v1", "modules": []},
+        ),
+    )
+    await agent.send(serialize_envelope(reply))
+    result = validate_envelope(await browser.receive(), robot)
+    assert result.controller_generation is None and result.request_id == "modules"
+    assert await other.receive() is None
+
+
+async def test_module_frame_revoked_before_send_never_reaches_vehicle():
+    from cloud.relay import _pump_out
+
+    sent, closed = [], []
+
+    class Socket:
+        async def send_text(self, data):
+            sent.append(data)
+
+        async def close(self, code):
+            closed.append(code)
+
+    class Outbox:
+        async def get(self):
+            return b'{"type":"module.restart"}'
+
+    async def revoked():
+        return False
+
+    await _pump_out(Socket(), SimpleNamespace(outbox=Outbox()), revoked)
+    assert not sent and closed == [1008]
+
+
+async def test_late_video_scope_refusal_cannot_retire_a_newer_offer(cloud):
+    from senior_contracts.wire import (
+        SdpPayload,
+        VideoCloseEnvelope,
+        VideoSdpEnvelope,
+        validate_frame,
+    )
+
+    csrf = await cloud.login()
+    robot, token = await cloud.pair(csrf)
+    browser = await cloud.control(robot)
+    assert await browser.connect()
+    agent = await cloud.agent(token)
+    assert await agent.connect()
+    epoch = json.loads(await browser.receive())["connection_epoch"]
+
+    def offer(request_id):
+        return VideoSdpEnvelope(
+            v=1,
+            type="video.offer",
+            robot_id=robot,
+            session_id="viewer",
+            request_id=request_id,
+            seq=1 if request_id == "old" else 2,
+            connection_epoch=epoch,
+            expires_at=time.time() + 5,
+            payload=SdpPayload(sdp="offer"),
+        )
+
+    old, current = offer("old"), offer("current")
+    await browser.send(serialize_envelope(old))
+    await agent.receive()
+    await browser.send(serialize_envelope(current))
+    await agent.receive()
+    await agent.send(
+        serialize_envelope(
+            VideoCloseEnvelope(
+                **old.model_dump(exclude={"type", "payload"}), type="video.close", payload={}
+            )
+        )
+    )
+    assert await browser.receive() is None
+    await agent.send(
+        serialize_envelope(
+            VideoSdpEnvelope(
+                **current.model_dump(exclude={"type", "payload"}),
+                type="video.answer",
+                payload=SdpPayload(sdp="answer"),
+            )
+        )
+    )
+    reply = validate_frame(await browser.receive(), robot)
+    assert reply.type == "video.answer" and reply.request_id == "current"

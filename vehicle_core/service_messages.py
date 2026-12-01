@@ -4,6 +4,13 @@ from typing import Annotated, Literal, Protocol, TypeVar
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from senior_contracts.json_types import JsonObject
+from senior_contracts.recovery import (
+    ModuleRecoverySnapshot,
+    ModuleRestartBody,
+    ModuleRestartReceipt,
+    ModuleRestartResult,
+    RecoveryIdentity,
+)
 
 from vehicle_core.ipc import IpcError
 from vehicle_core.ipc_models import IpcFailure, IpcRequest, IpcSuccess
@@ -33,6 +40,32 @@ class CameraRenewRequest(IpcRequest):
 class CameraReleaseRequest(IpcRequest):
     type: Literal["camera.release"] = "camera.release"
     token: str
+
+
+class ModuleStatusRequest(IpcRequest):
+    type: Literal["module.status"] = "module.status"
+
+
+class ModuleRestartRequest(IpcRequest):
+    type: Literal["module.restart"] = "module.restart"
+    body: ModuleRestartBody
+
+
+class ModuleResultRequest(IpcRequest):
+    type: Literal["module.restart.status"] = "module.restart.status"
+    restart_id: RecoveryIdentity
+
+
+class ModuleStatusReply(IpcSuccess):
+    data: ModuleRecoverySnapshot
+
+
+class ModuleRestartReply(IpcSuccess):
+    data: ModuleRestartReceipt
+
+
+class ModuleResultReply(IpcSuccess):
+    data: ModuleRestartResult
 
 
 CameraRequest = CameraAcquireRequest | CameraRenewRequest | CameraReleaseRequest
@@ -99,6 +132,17 @@ def _decode(model: type[_ReplyT], value: object) -> _ReplyT | IpcFailure:
 class ServiceClient:
     def __init__(self, transport: ServiceTransport) -> None:
         self.transport = transport
+
+    async def module_status(self, request: ModuleStatusRequest) -> ModuleStatusReply | IpcFailure:
+        return _decode(ModuleStatusReply, await self.transport.exchange(request))
+
+    async def module_restart(
+        self, request: ModuleRestartRequest
+    ) -> ModuleRestartReply | IpcFailure:
+        return _decode(ModuleRestartReply, await self.transport.exchange(request))
+
+    async def module_result(self, request: ModuleResultRequest) -> ModuleResultReply | IpcFailure:
+        return _decode(ModuleResultReply, await self.transport.exchange(request))
 
     async def status(self, request: ServiceStatusRequest) -> ServiceStatusReply | IpcFailure:
         return _decode(ServiceStatusReply, await self.transport.exchange(request))

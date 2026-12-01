@@ -15,6 +15,7 @@ from senior_contracts.base import OpenBody, ShortText, StrictModel
 from senior_contracts.json_types import JsonObject, serialized_object
 from senior_contracts.mapping import MapRefPayload
 from senior_contracts.navigation import RouteProgress
+from senior_contracts.recovery import ModuleRecoverySnapshot
 from senior_contracts.tasks import TaskSummaryPayload
 from senior_contracts.transport import EnvelopeBase
 
@@ -191,6 +192,8 @@ class PerformancePayload(StrictModel):
 class SnapshotPayload(StrictModel):
     """The robot's own view of itself, pushed on connect and after each change."""
 
+    module_recovery: ModuleRecoverySnapshot | None = None
+
     # //Compatible: older vehicles omit resource telemetry.
     performance: PerformancePayload | None = None
     # //Compatible: older managers do not understand lifecycle catalog commands.
@@ -237,6 +240,7 @@ class SnapshotPayload(StrictModel):
         result: dict[str, object] = serialized_object(handler(self))
         for optional in (
             "scan_layer",
+            "module_recovery",
             "performance",
             "mapping_protocol_version",
             "vehicle_ui",

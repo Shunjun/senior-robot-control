@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import select
 import shlex
 import signal
 import subprocess
@@ -19,7 +20,16 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypedDict
 
+from senior_contracts.wire import RecoveryModuleId
+
+from vehicle_core.owned_processes import RELEASE_FD, OwnedCleanupBlocked, OwnedProcesses, identity
 from vehicle_core.process_resources import child_lifetime
+from vehicle_core.recovery_transport import (
+    SERVICE_PATH,
+    SERVICE_RUN,
+    RecoveryProviderClient,
+    ResourceProof,
+)
 
 _LOG = logging.getLogger(__name__)
 _RETRY_DELAY = 2.0
@@ -58,7 +68,12 @@ def _clean_group(process: subprocess.Popen[bytes], stop_signal: int) -> None:
     raise RuntimeError(f"old process group {process.pid} still exists; replacement refused")
 
 
-def run_node(command: list[str], *, health_check: Callable[[int], str | None] | None = None) -> int:
+def run_node(
+    command: list[str],
+    *,
+    health_check: Callable[[int], str | None] | None = None,
+    module_id: RecoveryModuleId | None = None,
+) -> int:
     """One retry owner; explicit health failures also retry after complete group cleanup."""
     if not command:
         raise ValueError("launch recovery requires a node command")
@@ -73,12 +88,55 @@ def run_node(command: list[str], *, health_check: Callable[[int], str | None] | 
 
     previous = {number: signal.signal(number, stop) for number in (signal.SIGINT, signal.SIGTERM)}
     process = None
+    owned = None
     attempt = 0
+    managed = bool(os.environ.get(SERVICE_PATH) and os.environ.get(SERVICE_RUN))
+    # //Compatible: a legacy direct vendor launch gets one attempt, never a hidden retry loop.
+    recovery = RecoveryProviderClient(module_id) if module_id is not None and managed else None
+    single_attempt = (module_id is not None and not managed) or (
+        module_id is None
+        and os.environ.get("SENIOR_RECOVERY_BOUNDARY") in {"camera", "motion_stack"}
+    )
+    parent_modules: dict[str, RecoveryModuleId] = {
+        "motion_stack": "motion_stack",
+        "adapter": "adapter",
+        "camera_capture": "camera_capture",
+        "camera_jpeg": "camera_jpeg",
+        "camera_depth_compressed": "camera_depth_compressed",
+    }
+    parent_module = parent_modules.get(os.environ.get("SENIOR_RECOVERY_RESOURCE_MODULE", ""))
+    resource_client = recovery or (
+        RecoveryProviderClient(parent_module) if managed and parent_module is not None else None
+    )
+    # A leaf inherited from the adapter/map owner only registers resources;
+    # it must never introduce a second retry loop below that owner.
+    single_attempt = single_attempt or (managed and module_id is None and parent_module is not None)
+
+    def release_resource() -> bool:
+        if recovery is None:
+            return True
+        future = recovery.submit("release", cleanup_proven=True)
+        return future is not None and future.result().ok
+
+    def permission() -> bool:
+        if recovery is None:
+            return True
+        while not stopping.is_set():
+            future = recovery.submit("attempt")
+            if future is not None:
+                reply = future.result()
+                if reply.ok and reply.permit is not None and reply.permit.allowed:
+                    return not stopping.is_set()
+            stopping.wait(0.2)
+        return False
+
     try:
         # Reuse the existing Linux parent-death safeguard: a dead launch owner
         # cancels this prefix and cleans its node instead of leaving a retry loop.
         child_lifetime(parent_pid)
         while not stopping.is_set():
+            if not permission() or stopping.is_set():
+                break
             environment = dict(os.environ)
             # The marker belongs to this owner, not to a recovered ancestor.
             environment.pop("SENIOR_LAUNCH_RECOVERED", None)
@@ -86,14 +144,87 @@ def run_node(command: list[str], *, health_check: Callable[[int], str | None] | 
                 environment["SENIOR_LAUNCH_RECOVERED"] = "1"
             if stopping.is_set():
                 break
-            process = subprocess.Popen(command, env=environment, start_new_session=True)
+            reader = writer = -1
+            launch_command = command
+            if resource_client is not None and sys.platform == "linux":
+                reader, writer = os.pipe()
+                environment[RELEASE_FD] = str(reader)
+                launch_command = owner_command(command)
+            try:
+                process = subprocess.Popen(
+                    launch_command,
+                    env=environment,
+                    start_new_session=True,
+                    pass_fds=(reader,) if reader >= 0 else (),
+                )
+            except OSError:
+                if writer >= 0:
+                    os.close(writer)
+                if recovery is None:
+                    raise
+                recovery.failure("driver spawn failed", cleanup_proven=True)
+                continue
+            finally:
+                if reader >= 0:
+                    os.close(reader)
+                    reader = -1
+            owned = None
+            if (resource_client is not None or single_attempt) and sys.platform == "linux":
+                try:
+                    owned = OwnedProcesses(
+                        identity(process.pid),
+                        run_id=resource_client.run_id
+                        if resource_client is not None
+                        else os.environ.get("SENIOR_RECOVERY_RUN", "managed"),
+                        lease=module_id or "managed_leaf",
+                    )
+                except (OSError, ValueError, IndexError) as exc:
+                    if recovery is not None:
+                        recovery.failure("owner birth unproven", cleanup_proven=False)
+                    process = None  # Unknown resources are never signaled by a guessed PGID.
+                    raise OwnedCleanupBlocked("driver owner birth unproven") from exc
+            if writer >= 0:
+                assert owned is not None and resource_client is not None
+                proof = owned.root
+                future = resource_client.submit(
+                    "resource" if recovery is not None else "owned",
+                    resource=ResourceProof(pid=proof.pid, birth=proof.birth, group=proof.pid),
+                )
+                registered = future is not None and future.result().ok
+                if not registered or stopping.is_set():
+                    os.close(writer)
+                    writer = -1
+                    owned.stop_blocking()
+                    process.wait()
+                    process = None
+                    if recovery is not None:
+                        cleanup = release_resource()
+                        recovery.failure("resource registration", cleanup_proven=cleanup)
+                    if single_attempt or stopping.is_set():
+                        return 1 if not registered else 0
+                    continue
+                os.write(writer, b"1")
+                os.close(writer)
+                writer = -1
             attempt += 1
             _LOG.info("started pid=%s attempt=%s", process.pid, attempt)
             # A cancellation between the pre-spawn check and Popen must clean
             # the just-created group without handing it to another retry.
             forced_restart = False
             next_health_check = 0.0
+            next_data_poll = 0.0
             while process.poll() is None and not stopping.wait(0.05):
+                if owned is not None:
+                    owned.discover()
+                if recovery is not None and time.monotonic() >= next_data_poll:
+                    next_data_poll = time.monotonic() + 1
+                    future = recovery.submit("poll")
+                    if future is not None:
+                        reply = future.result()
+                        if reply.ok and reply.data_deadline_exceeded:
+                            forced_restart = True
+                            _LOG.warning("driver has no advancing admitted data for 30 seconds")
+                            break
                 if health_check is not None and time.monotonic() >= next_health_check:
                     next_health_check = time.monotonic() + 1.0
                     reason = health_check(process.pid)
@@ -108,17 +239,44 @@ def run_node(command: list[str], *, health_check: Callable[[int], str | None] | 
                 )
             finished = process
             process = None
-            _clean_group(finished, stop_signal)
+            try:
+                if owned is not None:
+                    owned.stop_blocking()
+                    finished.wait()
+                    owned = None
+                else:
+                    _clean_group(finished, stop_signal)
+            except RuntimeError:
+                if recovery is not None:
+                    future = recovery.submit("failed", reason="cleanup unproven")
+                    if future is not None:
+                        future.result()
+                raise
+            if recovery is not None and not stopping.is_set():
+                cleanup = release_resource()
+                future = recovery.submit("failed", reason="driver exited", cleanup_proven=cleanup)
+                if future is not None:
+                    future.result()
             if stopping.is_set() or (returncode == 0 and not forced_restart):
                 return 0
+            if single_attempt:
+                return returncode if returncode not in (None, 0) else 1
             if stopping.wait(_RETRY_DELAY):
                 return 0
         return 0
     finally:
         try:
             if process is not None:
-                _clean_group(process, stop_signal)
+                if owned is not None:
+                    owned.stop_blocking()
+                    process.wait()
+                else:
+                    _clean_group(process, stop_signal)
         finally:
+            if resource_client is not None and resource_client is not recovery:
+                resource_client.close()
+            if recovery is not None:
+                recovery.close()
             for number, handler in previous.items():
                 signal.signal(number, handler)
 
@@ -193,6 +351,15 @@ def _exec_owner(command: list[str], parent_pid: int) -> None:
     # //Compatible: keep a launch child that already has its own process group.
     if os.getpgrp() != os.getpid():
         os.setsid()
+    release = os.environ.pop(RELEASE_FD, None)
+    if release is not None:
+        descriptor = int(release)
+        try:
+            ready, _, _ = select.select([descriptor], [], [], 10)
+            if not ready or os.read(descriptor, 1) != b"1":
+                raise SystemExit(1)
+        finally:
+            os.close(descriptor)
     # //Compatible: restore optional POSIX ignored signals as subprocess does.
     for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
         number = getattr(signal, name, None)
@@ -302,6 +469,8 @@ async def _run_lifecycle_group(packet: LifecycleLaunch) -> int:
                 return 1
             if stopped.is_set() or owner.normal or not owner.failed:
                 return 0 if stopped.is_set() else result
+            if os.environ.get("SENIOR_RECOVERY_BOUNDARY") == "motion_stack":
+                return result or 1
             try:
                 await asyncio.wait_for(stopped.wait(), _RETRY_DELAY)
             except asyncio.TimeoutError:

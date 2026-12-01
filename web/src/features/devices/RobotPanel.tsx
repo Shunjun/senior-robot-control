@@ -1,9 +1,10 @@
-import { useLayoutEffect, useRef, useState, type ReactElement } from "react";
+import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactElement } from "react";
 
 import type { RobotLink } from "../../api/client";
 import type { RobotSnapshot, RobotSummary } from "../../api/protocol";
 import type { WorkspacePage } from "./useWorkspaceView";
 import { Button } from "../../components/ui/Button";
+import type { RecoveryTarget } from "./controlStatus";
 import { VehicleTools } from "./VehicleTools";
 import { ControlSurface } from "./ControlSurface";
 
@@ -102,7 +103,17 @@ export function RobotPanel({
     };
   }, [link, robot.id, attempt]);
 
-  const [cameraOn, setCameraOn] = useState(true);
+  const recoveryView = useSyncExternalStore(link.recovery?.subscribe ?? noSubscribe, link.recovery?.getSnapshot ?? noRecovery);
+  const [target, setTarget] = useState<RecoveryTarget | null>(null);
+  //Compatible: old injected links lack a recovery port; transport display identity remains authoritative.
+  const scopeKey = recoveryView?.scope ?? `${robot.id}:${snapshot?.display_order?.generation ?? 0}:${snapshot?.display_order?.epoch ?? 0}`;
+  const [cameraIntent, setCameraIntent] = useState({ scope: scopeKey, enabled: false });
+  const cameraOn = cameraIntent.scope === scopeKey && cameraIntent.enabled && linkState === "open" && !!snapshot?.connected && !snapshot.stale;
+  const setCameraOn = (enabled: boolean) => setCameraIntent({ scope: scopeKey, enabled });
+  useLayoutEffect(() => { setCameraIntent({ scope: scopeKey, enabled: false }); setTarget(null); }, [scopeKey, robot.id]);
+  useLayoutEffect(() => { if (recoveryView?.connected === false || !snapshot?.connected || snapshot.stale || page !== "control") setCameraIntent({ scope: scopeKey, enabled: false }); }, [recoveryView?.connected, snapshot?.connected, snapshot?.stale, scopeKey, page]);
+  const displaySnapshot = snapshot && recoveryView?.snapshot ? { ...snapshot, module_recovery: recoveryView.snapshot } : snapshot;
+  const openLogs = (next: RecoveryTarget) => { if (next.scope !== scopeKey) return; setTarget(next); onPageChange?.("logs"); };
   return (
     <div
       className={ui.robot}
@@ -138,12 +149,14 @@ export function RobotPanel({
           <ControlSurface
             robotId={robot.id}
             link={link}
-            snapshot={snapshot}
+            snapshot={displaySnapshot ?? snapshot}
             active={page === "control"}
             statusOpen={statusOpen}
             onStatusClose={onStatusClose}
             cameraOn={cameraOn}
             onCameraChange={setCameraOn}
+            onRecoveryLogs={openLogs}
+            recoveryScope={scopeKey}
           />
         )}
         {snapshot !== null &&
@@ -164,6 +177,10 @@ export function RobotPanel({
         key={`tools-${robot.id}`}
         {...(link.vehicle ? { port: link.vehicle } : {})}
         page={page}
+        recovery={link.recovery}
+        scopeKey={scopeKey}
+        target={target?.scope === scopeKey ? target : null}
+        managementConnected={recoveryView?.connected ?? false}
         onLogout={onLogout}
         loggingOut={loggingOut}
         onBack={() => onPageChange?.("control")}
@@ -173,3 +190,6 @@ export function RobotPanel({
     </div>
   );
 }
+
+const noSubscribe = () => () => {};
+const noRecovery = () => null;

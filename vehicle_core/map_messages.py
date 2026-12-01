@@ -7,6 +7,7 @@ from senior_contracts.base import ShortText, StrictModel
 from senior_contracts.json_types import serialized_object
 from senior_contracts.mapping import MapRefPayload
 from senior_contracts.workspace import MapOrigin
+from typing_extensions import NotRequired, TypedDict
 
 from vehicle_core.ipc_models import IpcRequest, IpcSuccess
 from vehicle_core.workspace_limits import MAX_GRID_SIDE, TILE_SIZE
@@ -155,5 +156,20 @@ MapWriteRequest = (
 )
 
 
+class _BackendStopWire(TypedDict):
+    v: Literal[1]
+    type: Literal["map.backend.stop"]
+    boot_id: NotRequired[str | None]
+
+
 class BackendStopRequest(IpcRequest):
     type: Literal["map.backend.stop"] = "map.backend.stop"
+    boot_id: str | None = None
+
+    @model_serializer
+    def serialize(self) -> _BackendStopWire:
+        # //Compatible: the original management handshake omitted boot_id entirely.
+        value = _BackendStopWire(v=self.v, type=self.type)
+        if "boot_id" in self.model_fields_set:
+            value["boot_id"] = self.boot_id
+        return value

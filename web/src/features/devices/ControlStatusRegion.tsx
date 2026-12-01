@@ -156,13 +156,21 @@ const detailLabels = { errorCode: "错误码", status: "状态", operationKind: 
 
 export function ControlStatusRegion({ items, announce = false, descriptionId }: { items: readonly ControlStatusItem[]; announce?: boolean; descriptionId?: string }): ReactElement | null {
   const id = useId();
-  const selected = selectControlStatus(items);
-  const first = selected[0];
+  const all = selectControlStatus(items);
+  const recovery = all.filter(item => item.source === "recovery");
+  const selected = all.filter(item => item.source !== "recovery");
+  const recoverySummary = recovery[0];
+  const first = selected[0] ?? recoverySummary;
   if (!first) return null;
   const Icon = icons[first.severity] ?? Info;
   return (
     <section aria-label="控制页状态" className="pointer-events-auto min-w-0 text-xs text-ink">
-      <details className={`group rounded-md border bg-graphite-900/95 shadow-workspace-toast ${tones[first.severity]}`}>
+      {recoverySummary && <button type="button" onClick={recoverySummary.onActivate} className={`flex w-full min-w-0 items-center gap-2 rounded-md border bg-graphite-900/95 px-3 py-2 text-left ${tones[recoverySummary.severity]}`}>
+        <AlertTriangle size={15} className="shrink-0" aria-hidden="true" />
+        <span className="truncate">{recoverySummary.title}</span>
+        {recovery.length > 1 && <span className="shrink-0">另 {recovery.length - 1} 项</span>}
+      </button>}
+      {selected.length > 0 && <details className={`group rounded-md border bg-graphite-900/95 shadow-workspace-toast ${tones[first.severity]}`}>
         <summary id={descriptionId} className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 [&::-webkit-details-marker]:hidden" aria-controls={id}>
           <Icon size={15} className="shrink-0" aria-hidden="true" />
           <span className="sr-only">{labels[first.severity]}：</span>
@@ -175,7 +183,7 @@ export function ControlStatusRegion({ items, announce = false, descriptionId }: 
         <div id={id} className="max-h-[min(22vh,220px)] overflow-y-auto overscroll-contain border-t border-line px-3 [@media(max-height:500px)]:max-h-[80px]">
           {selected.map(item => (
             <article key={item.causeKey} className="border-b border-line-soft py-2.5 last:border-0">
-              <p className="m-0 break-words leading-relaxed text-ink">{item.title}</p>
+              <p className="m-0 break-words leading-relaxed text-ink">{item.onActivate ? <button type="button" className="cursor-pointer text-left underline" onClick={item.onActivate}>{item.title}</button> : item.title}</p>
               {item.suggestion && <p className="m-0 mt-1 break-words leading-relaxed text-ink-dim">{item.suggestion}</p>}
               {item.related?.map(related => <p key={related.id} className="m-0 mt-1 text-ink-dim">{related.title}</p>)}
               {[item, ...(item.related ?? [])].filter(value => value.details).map(value => <dl key={value.id} className="m-0 mt-2 flex flex-wrap gap-x-4 gap-y-1 text-ink-dim">
@@ -186,7 +194,7 @@ export function ControlStatusRegion({ items, announce = false, descriptionId }: 
             </article>
           ))}
         </div>
-      </details>
+      </details>}
       {/* //Compatible: independent consumers retain a single local announcement. */}
       {announce && <span className="sr-only" role={first.severity === "error" ? "alert" : "status"} aria-atomic="true">{first.title}</span>}
     </section>
