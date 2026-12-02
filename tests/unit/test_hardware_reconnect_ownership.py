@@ -266,15 +266,19 @@ def test_invalid_storage_projects_blocked_without_overwriting_evidence(tmp_path)
     assert path.read_text() == "broken"
 
 
-def test_cleanup_unproven_never_grants_replacement_or_manual_reset(tmp_path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_cleanup_unproven_never_grants_replacement_or_manual_reset(tmp_path, version):
     from senior_contracts.wire import ModuleRestartBody
 
     from vehicle_core.module_recovery import RecoveryLedger
 
     ledger = RecoveryLedger(tmp_path / "recovery.json", run_id="a" * 32)
+    modules = ("motion_receiver", "sensor_receiver")
+    for module in modules:
+        assert ledger.attempt(module, "owner", now=0).allowed
+        ledger.failed(module, "owner", "provider exited", now=0, cleanup_proven=False)
+
     module = "motion_receiver"
-    assert ledger.attempt(module, "owner", now=0).allowed
-    ledger.failed(module, "owner", "old child alive", now=0, cleanup_proven=False)
     state = ledger.state(module)
     assert not ledger.attempt(module, "new", now=100).allowed
     with pytest.raises(ValueError, match="unavailable"):
@@ -287,17 +291,49 @@ def test_cleanup_unproven_never_grants_replacement_or_manual_reset(tmp_path):
                 expected_state_revision=state.state_revision,
             )
         )
-    assert json.loads(ledger.path.read_text()) == {
+    records = {
         "version": 2,
         "restarts": [],
         "resources": [],
-        "unconfirmed_cleanup": [module],
+        "unconfirmed_cleanup": list(modules),
     }
+    assert json.loads(ledger.path.read_text()) == records
+    if version == 1:
+        ledger.path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "resource_tracking": True,
+                    "modules": [
+                        {
+                            "state": state.model_dump(mode="json"),
+                            "started": state.module_id in modules,
+                            "retry_required": state.module_id in modules,
+                            "blocked_phase": "backoff" if state.module_id in modules else None,
+                        }
+                        for state in ledger.snapshot().modules
+                    ],
+                }
+            )
+        )
     restored = RecoveryLedger(ledger.path, run_id="b" * 32)
-    assert restored.state(module).restart_block_reason == "cleanup_unproven"
-    assert restored.state(module).retries_used == 0
-    assert not restored.scope_ready(("adapter", module), now=0)
-    assert not restored.attempt(module, "new", now=0).allowed
+    assert json.loads(ledger.path.read_text()) == records
+    adapter_scope = ("adapter", "motion_receiver", "mapping_runtime")
+    motion_scope = ("motion_stack", "chassis_driver", "lidar_driver", "sensor_receiver")
+    assert restored.scope_ready(adapter_scope, now=0)
+    assert restored.scope_ready(motion_scope, now=0)
+    for ready in ("adapter", "motion_stack", "chassis_driver", "lidar_driver"):
+        assert restored.attempt(ready, "new", now=0).allowed
+        assert restored.state(ready).retries_used == 0
+    for module in modules:
+        assert restored.state(module).restart_block_reason == "cleanup_unproven"
+        assert restored.state(module).retries_used == 0
+        assert not restored.attempt(module, "new", now=0).allowed
+
+    restored.failed("adapter", "new", "provider exited", now=0, cleanup_proven=False)
+    next_run = RecoveryLedger(ledger.path, run_id="c" * 32)
+    assert next_run.scope_ready(adapter_scope, now=0)
+    assert not next_run.attempt("adapter", "replacement", now=0).allowed
 
 
 def test_owned_registry_never_signals_reused_or_foreign_pid(monkeypatch):
@@ -648,8 +684,11 @@ def test_prior_run_independent_owned_session_blocks_new_spawn_until_exit(monkeyp
     assert ledger.state("chassis_driver").retries_used == 3
     live = {2000: owned.ProcessIdentity(2000, 22, 1, os.getuid(), group=2000)}
     groups = {2000}
+    unreadable = set()
 
     def identity(pid):
+        if pid in unreadable:
+            raise PermissionError(pid)
         if pid not in live:
             raise FileNotFoundError
         return live[pid]
@@ -669,8 +708,11 @@ def test_prior_run_independent_owned_session_blocks_new_spawn_until_exit(monkeyp
     live[2000] = owned.ProcessIdentity(2000, 33, 1, os.getuid(), group=3000)
     assert not restored.scope_ready(scope, now=now + 1)
     groups.clear()
-    assert restored.scope_ready(scope, now=now + 2)
-    permit = restored.attempt("chassis_driver", "replacement", now=now + 2)
+    unreadable.add(2000)
+    assert not restored.scope_ready(scope, now=now + 2)
+    unreadable.clear()
+    assert restored.scope_ready(scope, now=now + 3)
+    permit = restored.attempt("chassis_driver", "replacement", now=now + 3)
     assert permit.allowed and permit.owner_epoch == 1
     assert restored.state("chassis_driver").retries_used == 0
     assert json.loads(path.read_text())["resources"] == []

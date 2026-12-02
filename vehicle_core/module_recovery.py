@@ -550,16 +550,10 @@ class RecoveryLedger:
         return keep
 
     def scope_ready(self, modules: tuple[RecoveryModuleId, ...], *, now: float) -> bool:
+        """Check registered resources across the group. Attempt gates each module."""
         with self._lock:
             for module in modules:
                 self.refresh_resources(module, now=now)
-            # A prior cleanup gap may have no resource left to verify.
-            if any(
-                module in self._data.unconfirmed_cleanup
-                and self._budget(module).blocked_phase is None
-                for module in modules
-            ):
-                return False
             return not any(
                 row.module_id in modules
                 and (
