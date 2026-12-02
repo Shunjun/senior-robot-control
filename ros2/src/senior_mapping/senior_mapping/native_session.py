@@ -712,16 +712,17 @@ class NativeSession(Generic[HomeT]):
             path = self._scan_path.parent / "fixed.json"
         else:
             raise DomainError(ErrorCode.CONFLICT, "scan channel unavailable")
-        payload = encode_fixed_snapshot(cut, transfer=True)
 
-        def write() -> None:
+        def write() -> str:
+            payload = encode_fixed_snapshot(cut, transfer=True)
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as stream:
                 os.fchmod(stream.fileno(), 0o600)
                 stream.write(payload)
+            return hashlib.sha256(payload).hexdigest()
 
-        await asyncio.to_thread(write)
+        digest = await asyncio.to_thread(write)
         try:
             ack = await exchange_backend(
                 self.graph.client,
@@ -729,7 +730,7 @@ class NativeSession(Generic[HomeT]):
                     v=1,
                     boot_id=self.graph.boot,
                     path=str(path),
-                    sha256=hashlib.sha256(payload).hexdigest(),
+                    sha256=digest,
                     acceptance_floor_steady_ns=self._reference_floor_ns,
                     map_id=self.entry.map_ref.map_id,
                     reference_revision=self.entry.map_ref.reference_revision,

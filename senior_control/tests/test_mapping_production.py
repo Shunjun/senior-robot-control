@@ -1475,7 +1475,9 @@ async def test_shared_owner_invalid_envelope_fences_old_file_and_recovers(
     assert owner.active.fixed_snapshot(owner.source).supports == cut.supports
 
 
-async def test_scan_expiring_before_c3_publish_keeps_mapping_and_recovers(tmp_path, monkeypatch):
+async def test_fresh_scan_still_commits_if_c3_preparation_crosses_live_deadline(
+    tmp_path, monkeypatch
+):
     from senior_mapping.runtime import MappingRuntime
     from test_scan_geometry import episode_frame
 
@@ -1485,7 +1487,6 @@ async def test_scan_expiring_before_c3_publish_keeps_mapping_and_recovers(tmp_pa
     runtime._session, runtime.phase = owner, "mapping"
     for sequence in (2, 3):
         before = await offer_owner_scan(owner, clock, sequence, ingest=runtime.ingest)
-    grid = runtime.grid()
     store = owner.active._store
     prepare = store._prepare_fixed_delta
     staged_ids = []
@@ -1495,28 +1496,29 @@ async def test_scan_expiring_before_c3_publish_keeps_mapping_and_recovers(tmp_pa
         assert delta.key.sequence == 4
         staged_ids.extend(item.support_id for item in delta.upsert_supports)
         assert staged_ids and set(staged_ids) <= store._fixed_issued
-        # accept_scan and C3's entry check saw the original fresh sample. Only
-        # preparation crosses its unchanged deadline, before the final publish check.
+        # The original fresh sample crosses its live deadline while C3 prepares.
         clock["now"] = episode_frame(4).valid_until_steady_ns
         return result
 
     monkeypatch.setattr(store, "_prepare_fixed_delta", expire_after_preparation)
-    rejected = await offer_owner_scan(owner, clock, 4, ingest=runtime.ingest)
+    committed = await offer_owner_scan(owner, clock, 4, ingest=runtime.ingest)
     expired_row = json.loads(owner._scan_path.read_text())
-    assert rejected == before and runtime.grid() == grid
+    assert committed.watermark.evidence_revision > before.watermark.evidence_revision
+    assert committed.watermark.evidence_key.sequence == 4
+    assert committed.supports and runtime.grid() is not None
     assert runtime.phase == "mapping" and runtime.last_error is None
     assert owner.localized and not owner._fixed_retired
     assert owner._last_scan_capture == episode_frame(4).capture.time
     assert owner._scan_revision == expired_row["revision"]
     assert not store._fixed_issued
-    assert owner._evidence.tracker._previous is None and not owner._evidence.free.cells
+    assert owner._evidence.tracker._previous.key.sequence == 4
 
     monkeypatch.setattr(store, "_prepare_fixed_delta", prepare)
     # Advance the original capture, rather than rewinding the clock or renewing frame 4.
     updated = await offer_owner_scan(owner, clock, 10, ingest=runtime.ingest)
     fresh_capture = owner._last_scan_capture
     assert fresh_capture == episode_frame(10).capture.time
-    assert updated.watermark.evidence_revision > before.watermark.evidence_revision
+    assert updated.watermark.evidence_revision > committed.watermark.evidence_revision
     assert updated.watermark.evidence_key.sequence == 10
     assert runtime.phase == "mapping" and not owner._fixed_retired and runtime.grid() is not None
     # Even a new mailbox revision cannot turn the expired acquisition into new evidence.
@@ -2318,3 +2320,52 @@ async def test_mapping_owner_shutdown_does_not_turn_cancellation_into_recovery()
     assert runtime.failed_calls == 0
     await owner.close()
     assert runtime.closed
+
+
+async def test_fixed_map_install_renders_transfer_only_off_adapter_loop(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+
+    from senior_mapping import navigation_bridge, references
+    from senior_mapping.backend_messages import BackendInstallReply, BackendInstallRequest
+    from senior_mapping.ros_runtime import RosMappingBackend
+
+    owner, native, clock = shared_owner(tmp_path, monkeypatch)
+    native.pending_graph = True
+    fixed = await offer_owner_scan(owner, clock, 2)
+    path = tmp_path / "verified-fixed.json"
+    payload = references.encode_fixed_snapshot(fixed, transfer=True)
+    path.write_bytes(payload)
+    path.chmod(0o600)
+    tmp_path.chmod(0o700)
+    real_validate = references.validate_fixed_snapshot
+    adapter_thread = threading.get_ident()
+    raster_checks = []
+
+    def validate(cut, *, render=True):
+        if render:
+            raster_checks.append(threading.get_ident())
+        return real_validate(cut, render=render)
+
+    monkeypatch.setattr(references, "validate_fixed_snapshot", validate)
+    monkeypatch.setattr(navigation_bridge, "validate_fixed_snapshot", validate)
+    adapter = object.__new__(RosMappingBackend)
+    adapter._lock = asyncio.Lock()
+    adapter._prepare_services = lambda: None
+    adapter._boot = native.boot
+    adapter._navigation = native.navigation
+    reply = await adapter.backend(
+        BackendInstallRequest(
+            v=1,
+            boot_id=native.boot,
+            path=str(path),
+            sha256=hashlib.sha256(payload).hexdigest(),
+            acceptance_floor_steady_ns=native.navigation._owner_floor_ns,
+            map_id=fixed.watermark.map_ref.map_id,
+            reference_revision=fixed.watermark.map_ref.reference_revision,
+            generation=fixed.watermark.reference_generation,
+        )
+    )
+    assert isinstance(reply, BackendInstallReply)
+    assert reply.grid_id == fixed.grid.grid_id
+    assert len(raster_checks) == 1 and raster_checks[0] != adapter_thread

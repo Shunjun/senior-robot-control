@@ -323,7 +323,12 @@ class RosMappingBackend:
                     )
                     if request.acceptance_floor_steady_ns != self._navigation._owner_floor_ns:
                         raise DomainError(ErrorCode.CONFLICT, "fixed reference floor changed")
-                    ack = self._navigation.install_fixed(fixed_cut, graph_cut=self._navigation._cut)
+                    # The transfer decoder already re-rendered the immutable cut.
+                    ack = self._navigation.install_fixed(
+                        fixed_cut,
+                        graph_cut=self._navigation._cut,
+                        raster_already_validated=True,
+                    )
                     if request.coverage_reason == "coverage_limit":
                         self._navigation.authorize(
                             BackendReferenceRequest(
