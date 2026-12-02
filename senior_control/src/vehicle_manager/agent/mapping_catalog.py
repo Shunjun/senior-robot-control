@@ -384,31 +384,51 @@ class ProductionMappingRequests:
             self._runtime.last_error = exc
             self._runtime.phase = "failed"
             log_failure("restore", exc, previous_phase)
+        loop = asyncio.get_running_loop()
         checked_at = 0.0
+        stage = "backend_status"
+
+        async def update() -> None:
+            nonlocal checked_at, stage
+            stage = "backend_status"
+            now = loop.time()
+            if now - checked_at >= 1:
+                await self._runtime.backend.stopped()
+                checked_at = now
+            stage = "ingest"
+            if self._runtime.recovery_pending:
+                await self._runtime.recover_saved()
+            else:
+                await self._runtime.ingest(None)
+
         while True:
             if self._stopping or revoked.is_set():
                 raise asyncio.CancelledError
-            stage = "backend_status"
+            operation = asyncio.create_task(update())
             try:
-                now = asyncio.get_running_loop().time()
-                if now - checked_at >= 1:
-                    await self._runtime.backend.stopped()
-                    checked_at = now
-                stage = "ingest"
-                if self._runtime.recovery_pending:
-                    await self._runtime.recover_saved()
-                else:
-                    await self._runtime.ingest(None)
-                if revoked.is_set():
-                    raise asyncio.CancelledError
-                self._runtime.report_progress(asyncio.get_running_loop().time())
+                while True:
+                    done, _ = await asyncio.wait((operation,), timeout=0.2)
+                    if revoked.is_set():
+                        raise asyncio.CancelledError
+                    if done:
+                        operation.result()
+                    # Waits for ROS and checkpoint I/O do not block the catalog loop.
+                    self._runtime.report_progress(loop.time())
+                    if done:
+                        break
                 last_failure = None
             except (IpcError, OSError, DomainError) as exc:
                 if self._stopping or revoked.is_set():
                     raise asyncio.CancelledError from exc
                 previous_phase = self._runtime.phase
+                operation.cancel()
+                await asyncio.gather(operation, return_exceptions=True)
                 await self._runtime.failed_session(exc)
                 log_failure(stage, exc, previous_phase)
+            finally:
+                if not operation.done():
+                    operation.cancel()
+                    await asyncio.gather(operation, return_exceptions=True)
             await asyncio.sleep(0.05)
 
     async def close(self) -> None:

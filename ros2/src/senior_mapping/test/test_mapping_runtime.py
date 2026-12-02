@@ -193,6 +193,54 @@ async def test_probe_delivery_only_ingestion_can_answer(health_mapping, monkeypa
         await asyncio.gather(task, return_exceptions=True)
 
 
+async def test_catalog_answers_probe_while_waiting_for_map_io(health_mapping, monkeypatch):
+    from vehicle_manager.agent.mapping_catalog import ProductionMappingRequests
+
+    runtime, session, recovery, _ = health_mapping
+    entered, answered = asyncio.Event(), asyncio.Event()
+    probe_delivered = False
+    request = recovery.request
+
+    async def restore():
+        runtime.phase = "mapping"
+
+    async def ingest(_observation):
+        entered.set()
+        await asyncio.Future()
+
+    async def backend_stop(_request):
+        return None
+
+    async def deliver(action, **kwargs):
+        nonlocal probe_delivered
+        if action == "probe.wait":
+            if probe_delivered:
+                await asyncio.Future()
+            probe_delivered = True
+            await entered.wait()
+            return ProviderReply(ok=True, probe_token=7)
+        reply = await request(action, **kwargs)
+        if action == "health" and kwargs["probe_token"] == 7:
+            answered.set()
+        return reply
+
+    monkeypatch.setattr(runtime, "restore", restore)
+    monkeypatch.setattr(session, "ingest", ingest)
+    monkeypatch.setattr(recovery, "request", deliver)
+    catalog = ProductionMappingRequests.__new__(ProductionMappingRequests)
+    catalog._runtime = runtime
+    catalog._writes = SimpleNamespace(backend_stop=backend_stop)
+    catalog._stopping = False
+    task = asyncio.create_task(catalog.run())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(answered.wait(), 1)
+        assert runtime.phase == "mapping" and runtime._session is session
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.parametrize("changed", ["epoch", "selection", "report"])
 async def test_old_probe_failure_cannot_close_current_session(health_mapping, changed):
     runtime, session, recovery, _ = health_mapping
