@@ -1,4 +1,4 @@
-"""Service-owned durable retry accounting. Resource owners only consume permits."""
+"""Service-owned retry accounting and durable recovery evidence."""
 
 import math
 import os
@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, get_args
 
-from pydantic import Field, model_validator
+from pydantic import Field, TypeAdapter, model_validator
 from senior_contracts.wire import (
     ModuleRecoverySnapshot,
     ModuleRecoveryState,
@@ -35,14 +35,23 @@ class AttemptPermit(StrictModel):
     retry_after: float = 0.0
 
 
-class _Budget(StrictModel):
+@dataclass
+class _Budget:
+    state: ModuleRecoveryState
+    retry_required: bool = False
+    # Resume this same-run phase if the failed owner's cleanup is later confirmed.
+    blocked_phase: RecoveryPhase | None = None
+
+
+# //Compatible: validate v1 module rows before extracting cleanup evidence.
+class _LegacyBudget(StrictModel):
     state: ModuleRecoveryState
     started: bool = False
     retry_required: bool = False
     blocked_phase: RecoveryPhase | None = None
 
     @model_validator(mode="after")
-    def consistent_budget(self) -> "_Budget":
+    def consistent_budget(self) -> "_LegacyBudget":
         state = self.state
         if state.retries_used and not self.started:
             raise ValueError("retry budget lacks a first attempt")
@@ -79,12 +88,44 @@ class OwnedResource(StrictModel):
 
 
 class _Durable(StrictModel):
+    version: Literal[2]
+    restarts: list[_Restart] = Field(max_length=32)
+    resources: list[OwnedResource] = Field(max_length=128)
+    unconfirmed_cleanup: list[RecoveryModuleId] = Field(max_length=10)
+
+
+# //Compatible: v1 tracked runtime state and could predate owned resource tracking.
+class _LegacyDurable(StrictModel):
     version: Literal[1] = 1
-    modules: list[_Budget] = Field(max_length=10)
+    modules: list[_LegacyBudget] = Field(max_length=10)
     restarts: list[_Restart] = Field(default_factory=list, max_length=32)
     resources: list[OwnedResource] = Field(default_factory=list, max_length=128)
     # //Compatible: old ledger schemas have no proof that their resource roots were tracked.
     resource_tracking: bool = False
+
+    def migrate(self) -> _Durable:
+        if {row.state.module_id for row in self.modules} != set(MODULES):
+            raise ValueError("incomplete ledger")
+        tracked = {row.module_id for row in self.resources}
+        return _Durable(
+            version=2,
+            restarts=self.restarts,
+            resources=self.resources,
+            unconfirmed_cleanup=[
+                row.state.module_id
+                for row in self.modules
+                if row.state.phase == "cleanup_blocked"
+                or (
+                    not self.resource_tracking
+                    and row.started
+                    and row.state.module_id not in tracked
+                )
+            ],
+        )
+
+
+# //Compatible: read both formats and persist v2 after successful validation.
+_RECOVERY_RECORDS = TypeAdapter(_Durable | _LegacyDurable)
 
 
 @dataclass(frozen=True)
@@ -98,8 +139,8 @@ class ServiceProgress:
 class RecoveryLedger:
     """Called only by the service's serialized management worker, never ROS ticks.
 
-    Monotonic evidence, permits and provider identities are deliberately NOT restored.
-    Durable started/budget bits prevent an outer owner or service restart washing attempts.
+    Modules share retry budgets throughout one service run. Only restart receipts
+    and resource cleanup evidence survive service replacement.
     """
 
     def __init__(self, path: Path, *, run_id: str, tolerate_corruption: bool = False) -> None:
@@ -111,6 +152,21 @@ class RecoveryLedger:
         self._inflight: set[RecoveryModuleId] = set()
         self._started_at: dict[RecoveryModuleId, float] = {}
         self._resource_checked: dict[RecoveryModuleId, float] = {}
+        self._budgets = {
+            module: _Budget(
+                state=ModuleRecoveryState(
+                    module_id=module,
+                    phase="idle",
+                    retries_used=0,
+                    owner_epoch=0,
+                    state_revision=0,
+                    can_restart=False,
+                    restart_block_reason="not_failed",
+                )
+            )
+            for module in MODULES
+        }
+        self._data = _Durable(version=2, restarts=[], resources=[], unconfirmed_cleanup=[])
         self.unavailable = False
         try:
             self._load()
@@ -120,85 +176,48 @@ class RecoveryLedger:
             # Keep management alive while preserving the bad ledger for diagnosis.
             # This projection is a real storage failure, never a fresh retry budget.
             self.unavailable = True
-            self._data = _Durable(
-                modules=[
-                    _Budget(
-                        started=True,
-                        retry_required=True,
-                        state=ModuleRecoveryState(
-                            module_id=module,
-                            phase="cleanup_blocked",
-                            retries_used=3,
-                            owner_epoch=0,
-                            state_revision=0,
-                            can_restart=False,
-                            reason="recovery ledger invalid",
-                            restart_block_reason="ledger_unavailable",
-                        ),
-                    )
-                    for module in MODULES
-                ]
-            )
+            for module in MODULES:
+                self._change(
+                    module,
+                    phase="cleanup_blocked",
+                    retries_used=3,
+                    reason="recovery ledger invalid",
+                    restart_block_reason="ledger_unavailable",
+                )
+        self.begin_resource_tracking()
 
     def _load(self) -> None:
         path = self.path
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         except FileNotFoundError:
-            self._data = _Durable(
-                modules=[
-                    _Budget(
-                        state=ModuleRecoveryState(
-                            module_id=m,
-                            phase="idle",
-                            retries_used=0,
-                            owner_epoch=0,
-                            state_revision=0,
-                            can_restart=False,
-                            restart_block_reason="not_failed",
-                        )
-                    )
-                    for m in MODULES
-                ]
-            )
-            self._persist()
+            self._persist(self._data)
+            return
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError("unsafe recovery ledger")
+            try:
+                raw = stream.read(65537)
+                if len(raw) > 65536:
+                    raise ValueError("oversize ledger")
+                loaded = _RECOVERY_RECORDS.validate_json(raw)
+                # //Compatible: validate and convert before the atomic replacement.
+                records = loaded.migrate() if isinstance(loaded, _LegacyDurable) else loaded
+            except ValueError as exc:
+                raise ValueError("invalid recovery ledger") from exc
+        restarts = [
+            row.model_copy(update={"status": "canceled"}) if row.status == "pending" else row
+            for row in records.restarts
+        ]
+        # //Compatible: rewrite any valid v1 file even when it has no pending receipts.
+        if isinstance(loaded, _LegacyDurable) or restarts != records.restarts:
+            self._persist(records.model_copy(update={"restarts": restarts}))
         else:
-            with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != os.getuid()
-                    or info.st_mode & 0o077
-                ):
-                    raise ValueError("unsafe recovery ledger")
-                try:
-                    raw = stream.read(65537)
-                    if len(raw) > 65536:
-                        raise ValueError("oversize ledger")
-                    self._data = _Durable.model_validate_json(raw)
-                    if {b.state.module_id for b in self._data.modules} != set(MODULES):
-                        raise ValueError("incomplete ledger")
-                except ValueError as exc:
-                    raise ValueError("invalid recovery ledger; refusing fresh budget") from exc
-            for budget in self._data.modules:
-                state = budget.state
-                # No old run's healthy sample or permit survives service replacement.
-                budget.retry_required = budget.started
-                if budget.started and state.phase not in {"exhausted", "cleanup_blocked", "failed"}:
-                    self._change(
-                        state.module_id,
-                        phase="backoff",
-                        can_restart=False,
-                        restart_block_reason="provider_unavailable",
-                    )
-                    self._retry_at[state.module_id] = time.monotonic() + 2
-            for restart in self._data.restarts:
-                if restart.status == "pending":
-                    restart.status = "canceled"
-            self._persist()
+            self._data = records
 
     def _budget(self, module: RecoveryModuleId) -> _Budget:
-        return next(b for b in self._data.modules if b.state.module_id == module)
+        return self._budgets[module]
 
     def state(self, module: RecoveryModuleId) -> ModuleRecoveryState:
         with self._lock:
@@ -245,7 +264,7 @@ class RecoveryLedger:
             restart_block_reason=restart_block_reason,
         )
 
-    def _persist(self) -> None:
+    def _persist(self, records: _Durable) -> None:
         if self.unavailable:
             raise ValueError("recovery ledger unavailable")
         # The service holds its exclusive lifetime lock. Never follow a ledger symlink.
@@ -255,7 +274,7 @@ class RecoveryLedger:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
             with os.fdopen(fd, "wb") as stream:
-                stream.write(self._data.model_dump_json().encode())
+                stream.write(records.model_dump_json().encode())
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, self.path)
@@ -266,6 +285,7 @@ class RecoveryLedger:
                 os.close(directory)
         finally:
             temporary.unlink(missing_ok=True)
+        self._data = records
 
     def attempt(self, module: RecoveryModuleId, owner: str, *, now: float) -> AttemptPermit:
         with self._lock:
@@ -295,7 +315,6 @@ class RecoveryLedger:
                     self._inflight.add(module)
                     self._started_at[module] = now
                     self._progress.pop(module, None)
-                    budget.started = True
                     self._change(
                         module,
                         phase="starting",
@@ -304,7 +323,6 @@ class RecoveryLedger:
                         can_restart=False,
                         restart_block_reason="in_progress",
                     )
-                self._persist()  # Persist consumption BEFORE handing out permission to spawn.
             state = self.state(module)
             return AttemptPermit(
                 allowed=allowed,
@@ -365,14 +383,22 @@ class RecoveryLedger:
                 restart_block_reason=block,
             )
             self._retry_at[module] = now + 2
-            if phase in {"exhausted", "cleanup_blocked", "failed"}:
-                if phase == "cleanup_blocked":
-                    self._finish(module, "cleanup_blocked")
-                elif phase == "failed":
-                    self._finish(module, "canceled")
-                else:
-                    self._finish(module, "exhausted")
-            self._persist()
+            cleanup = self._data.unconfirmed_cleanup
+            restarts = self._data.restarts
+            if phase == "cleanup_blocked":
+                if module not in cleanup:
+                    cleanup = [*cleanup, module]
+                restarts = self._finished_restarts(module, "cleanup_blocked")
+            elif phase == "failed":
+                restarts = self._finished_restarts(module, "canceled")
+            elif phase == "exhausted":
+                restarts = self._finished_restarts(module, "exhausted")
+            if cleanup != self._data.unconfirmed_cleanup or restarts != self._data.restarts:
+                self._persist(
+                    self._data.model_copy(
+                        update={"restarts": restarts, "unconfirmed_cleanup": cleanup}
+                    )
+                )
 
     def healthy(
         self,
@@ -404,6 +430,9 @@ class RecoveryLedger:
 
     def _confirm_stable(self, module: RecoveryModuleId) -> bool:
         if self.state(module).phase != "healthy":
+            restarts = self._finished_restarts(module, "recovered")
+            if restarts != self._data.restarts:
+                self._persist(self._data.model_copy(update={"restarts": restarts}))
             self._budget(module).retry_required = False
             self._change(
                 module,
@@ -413,8 +442,6 @@ class RecoveryLedger:
                 can_restart=False,
                 restart_block_reason="not_failed",
             )
-            self._finish(module, "recovered")
-            self._persist()
         return True
 
     def ready(self, module: RecoveryModuleId, owner: str, *, now: float) -> None:
@@ -474,36 +501,34 @@ class RecoveryLedger:
                     if previous.service_run_id != self.run_id:
                         raise ValueError("resource lease already belongs to another owner")
                     return
-            if len(self._data.resources) >= 120:
-                self._prune_resources()
-            if len(self._data.resources) >= 128:
+            resources = self._data.resources
+            if len(resources) >= 120:
+                resources = self._prune_resources()
+            if len(resources) >= 128:
                 raise ValueError("owned resource registry capacity reached")
-            self._data.resources.append(resource)
-            self._persist()
+            self._persist(self._data.model_copy(update={"resources": [*resources, resource]}))
 
     def begin_resource_tracking(self) -> None:
+        """Project saved cleanup evidence into the new service's live state."""
         with self._lock:
-            if self.unavailable or self._data.resource_tracking:
-                return
-            for budget in self._data.modules:
-                if budget.started and not any(
-                    row.module_id == budget.state.module_id for row in self._data.resources
-                ):
+            for module in self._data.unconfirmed_cleanup:
+                if self._budget(module).state.phase == "idle":
                     self._change(
-                        budget.state.module_id,
+                        module,
                         phase="cleanup_blocked",
-                        reason="untracked previous owner",
+                        reason="prior cleanup unproven",
                         can_restart=False,
                         restart_block_reason="cleanup_unproven",
                     )
-            self._data.resource_tracking = True
-            self._persist()
 
-    def _prune_resources(self) -> None:
+    def _prune_resources(self) -> list[OwnedResource]:
         from vehicle_core.owned_processes import group_active, identity
 
         keep = []
         for row in self._data.resources:
+            if self._budget(row.module_id).state.phase == "cleanup_blocked":
+                keep.append(row)
+                continue
             try:
                 current = identity(row.pid)
             except FileNotFoundError:
@@ -515,22 +540,27 @@ class RecoveryLedger:
                 keep.append(row)
                 continue
             covered = row.pid != row.group and any(
-                root.pid == row.group and root.module_id == row.module_id
+                root.pid == row.group
+                and root.module_id == row.module_id
+                and root.service_run_id == row.service_run_id
                 for root in self._data.resources
             )
             if not covered and group_active(row.group):
                 keep.append(row)
-        self._data.resources = keep
+        return keep
 
     def scope_ready(self, modules: tuple[RecoveryModuleId, ...], *, now: float) -> bool:
         with self._lock:
-            had_old_proof = any(
-                row.module_id in modules and row.service_run_id != self.run_id
-                for row in self._data.resources
-            )
             for module in modules:
                 self.refresh_resources(module, now=now)
-            blocked = any(
+            # A prior cleanup gap may have no resource left to verify.
+            if any(
+                module in self._data.unconfirmed_cleanup
+                and self._budget(module).blocked_phase is None
+                for module in modules
+            ):
+                return False
+            return not any(
                 row.module_id in modules
                 and (
                     row.service_run_id != self.run_id
@@ -538,10 +568,6 @@ class RecoveryLedger:
                 )
                 for row in self._data.resources
             )
-            if not blocked and had_old_proof:
-                for module in modules:
-                    self.provider_lost(module, cleanup_proven=True)
-            return not blocked
 
     def resources_for(self, modules: tuple[RecoveryModuleId, ...]) -> tuple[OwnedResource, ...]:
         with self._lock:
@@ -552,43 +578,35 @@ class RecoveryLedger:
             )
 
     def release_resource(self, module: RecoveryModuleId, pid: int, birth: int) -> None:
-        from vehicle_core.owned_processes import OwnedCleanupBlocked, group_active, identity
-
         with self._lock:
-            rows = [
-                row
-                for row in self._data.resources
-                if row.module_id == module and row.pid == pid and row.birth == birth
-            ]
-            for row in rows:
-                try:
-                    current = identity(row.pid)
-                except FileNotFoundError:
-                    current = None
-                if current is not None and current.birth == row.birth and not current.zombie:
-                    raise OwnedCleanupBlocked("registered resource remains alive")
-                if group_active(row.group):
-                    raise OwnedCleanupBlocked("registered process group remains alive")
-            self._data.resources = [row for row in self._data.resources if row not in rows]
-            self._persist()
+            self._release_resources(
+                [
+                    row
+                    for row in self._data.resources
+                    if row.module_id == module and row.pid == pid and row.birth == birth
+                ]
+            )
 
     def release_resources(self, module: RecoveryModuleId) -> None:
+        with self._lock:
+            rows = [row for row in self._data.resources if row.module_id == module]
+            self._release_resources(rows)
+
+    def _release_resources(self, rows: list[OwnedResource]) -> None:
         from vehicle_core.owned_processes import OwnedCleanupBlocked, group_active, identity
 
-        with self._lock:
-            for row in self._data.resources:
-                if row.module_id != module:
-                    continue
-                try:
-                    current = identity(row.pid)
-                except FileNotFoundError:
-                    current = None
-                if current is not None and current.birth == row.birth and not current.zombie:
-                    raise OwnedCleanupBlocked("registered resource remains alive")
-                if group_active(row.group):
-                    raise OwnedCleanupBlocked("registered process group remains alive")
-            self._data.resources = [row for row in self._data.resources if row.module_id != module]
-            self._persist()
+        for row in rows:
+            try:
+                current = identity(row.pid)
+            except FileNotFoundError:
+                current = None
+            if current is not None and current.birth == row.birth and not current.zombie:
+                raise OwnedCleanupBlocked("registered resource remains alive")
+            if group_active(row.group):
+                raise OwnedCleanupBlocked("registered process group remains alive")
+        if rows:
+            resources = [row for row in self._data.resources if row not in rows]
+            self._persist(self._data.model_copy(update={"resources": resources}))
 
     def refresh_resources(self, module: RecoveryModuleId, *, now: float) -> None:
         with self._lock:
@@ -610,7 +628,6 @@ class RecoveryLedger:
                 return
             if now - self._resource_checked.get(module, float("-inf")) < 1:
                 return
-            self._resource_checked[module] = now
             remaining = False
             for row in old:
                 try:
@@ -626,10 +643,9 @@ class RecoveryLedger:
                 if group_active(row.group):
                     remaining = True
                     break
-            budget = self._budget(module)
             if remaining:
-                if budget.blocked_phase is None:
-                    budget.blocked_phase = budget.state.phase
+                self._resource_checked[module] = now
+                if budget.state.phase != "cleanup_blocked":
                     self._change(
                         module,
                         phase="cleanup_blocked",
@@ -637,9 +653,16 @@ class RecoveryLedger:
                         can_restart=False,
                         restart_block_reason="cleanup_unproven",
                     )
-                    self._persist()
                 return
-            self._data.resources = [row for row in self._data.resources if row not in old]
+            self._persist(
+                self._data.model_copy(
+                    update={
+                        "resources": [row for row in self._data.resources if row not in old],
+                        "unconfirmed_cleanup": self._without_unconfirmed_cleanup(module),
+                    }
+                )
+            )
+            self._resource_checked.pop(module, None)
             previous = budget.blocked_phase
             budget.blocked_phase = None
             if previous is not None:
@@ -654,7 +677,13 @@ class RecoveryLedger:
                     restart_block_reason=None if phase == "exhausted" else "in_progress",
                 )
                 self._retry_at[module] = now + 2
-            self._persist()
+            elif budget.state.phase == "cleanup_blocked":
+                self._change(
+                    module,
+                    phase="idle",
+                    reason="",
+                    restart_block_reason="not_failed",
+                )
 
     def observed(
         self, module: RecoveryModuleId, *, now: float, reported_at: float, sequence: int
@@ -680,7 +709,6 @@ class RecoveryLedger:
                 can_restart=False,
                 restart_block_reason="not_failed",
             )
-            self._persist()
 
     def provider_lost(self, module: RecoveryModuleId, *, cleanup_proven: bool) -> None:
         with self._lock:
@@ -696,6 +724,11 @@ class RecoveryLedger:
                 budget = self._budget(module)
                 phase = budget.blocked_phase
                 if budget.state.phase == "cleanup_blocked" and phase is not None:
+                    if module in self._data.unconfirmed_cleanup:
+                        cleanup = self._without_unconfirmed_cleanup(module)
+                        self._persist(
+                            self._data.model_copy(update={"unconfirmed_cleanup": cleanup})
+                        )
                     budget.blocked_phase = None
                     self._change(
                         module,
@@ -704,7 +737,6 @@ class RecoveryLedger:
                         reason="parent cleanup confirmed",
                         restart_block_reason=None if phase == "exhausted" else "in_progress",
                     )
-                    self._persist()
 
     def waiting(self, module: RecoveryModuleId, reason: str) -> None:
         with self._lock:
@@ -718,7 +750,6 @@ class RecoveryLedger:
             if state.phase == "waiting" and state.reason == reason[:24]:
                 return
             self._change(module, phase="waiting", reason=reason[:24])
-            self._persist()
 
     def restart(self, body: ModuleRestartBody) -> ModuleRestartReceipt:
         with self._lock:
@@ -741,6 +772,16 @@ class RecoveryLedger:
                 raise ValueError("restart unavailable")
             if len(self._data.restarts) >= 32:
                 raise ValueError("restart receipt capacity; operator intervention required")
+            receipt = ModuleRestartReceipt(
+                restart_id=body.restart_id,
+                module_id=body.module_id,
+                service_run_id=self.run_id,
+                state_revision=state.state_revision + 1,
+            )
+            restart = _Restart(body=body, receipt=receipt)
+            restarts = [*self._data.restarts, restart]
+            self._persist(self._data.model_copy(update={"restarts": restarts}))
+            # Manual restart spends a retry on its next attempt in this service run.
             self._budget(body.module_id).retry_required = True
             self._change(
                 body.module_id,
@@ -749,21 +790,18 @@ class RecoveryLedger:
                 can_restart=False,
                 restart_block_reason="in_progress",
             )
-            # started stays true: manual restart NEVER receives another free initial attempt.
-            receipt = ModuleRestartReceipt(
-                restart_id=body.restart_id,
-                module_id=body.module_id,
-                service_run_id=self.run_id,
-                state_revision=self.state(body.module_id).state_revision,
-            )
-            self._data.restarts.append(_Restart(body=body, receipt=receipt))
-            self._persist()
             return receipt
 
-    def _finish(self, module: RecoveryModuleId, status: RestartStatus) -> None:
-        for row in self._data.restarts:
-            if row.body.module_id == module and row.status == "pending":
-                row.status = status
+    def _without_unconfirmed_cleanup(self, module: RecoveryModuleId) -> list[RecoveryModuleId]:
+        return [item for item in self._data.unconfirmed_cleanup if item != module]
+
+    def _finished_restarts(self, module: RecoveryModuleId, status: RestartStatus) -> list[_Restart]:
+        return [
+            row.model_copy(update={"status": status})
+            if row.body.module_id == module and row.status == "pending"
+            else row
+            for row in self._data.restarts
+        ]
 
     def result(self, restart_id: str) -> ModuleRestartResult:
         with self._lock:

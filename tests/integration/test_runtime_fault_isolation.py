@@ -376,26 +376,23 @@ async def test_supervise_local_fault_keeps_actual_agent_and_log_transport(
             assert spawn_calls.count("agent") == 1
             if kind == "real":
                 # At this observation point the fault may have crossed a 2s
-                # backoff. Every motion attempt must match the same ledger;
-                # reporting must not acquire another free initial attempt.
-                durable = json.loads((root / "module-recovery.json").read_text())
-                budget = next(
-                    row for row in durable["modules"] if row["state"]["module_id"] == "motion_stack"
-                )
-                attempts = spawn_calls.count("motion")
-                assert attempts == budget["state"]["retries_used"] + 1
-                assert attempts == budget["state"]["owner_epoch"]
-                assert 1 <= attempts <= 4
-            else:
-                assert spawn_calls.count("ros") == 1
-            if kind == "real":
+                # backoff. Every motion attempt must match the live budget.
                 client = IpcClient(root / "service.sock")
                 try:
+                    snapshot = (await client.request("module.status"))["data"]
+                    state = next(
+                        row for row in snapshot["modules"] if row["module_id"] == "motion_stack"
+                    )
+                    attempts = spawn_calls.count("motion")
+                    assert attempts == state["retries_used"] + 1
+                    assert attempts == state["owner_epoch"]
+                    assert 1 <= attempts <= 4
                     assert (await client.request("status"))["running"]
                     assert (await client.request("stop"))["ok"]
                 finally:
                     await client.close()
             else:
+                assert spawn_calls.count("ros") == 1
                 # Same callback as SIGTERM without sending a signal to pytest.
                 asyncio.get_running_loop()._signal_handlers[15]._run()
             assert await asyncio.wait_for(runner, 4) == 0
@@ -852,8 +849,7 @@ async def test_service_private_provider_rejects_foreign_run_and_epoch(
                         grants.append(reply["permit"])
                         if len(grants) == 1:
                             if lost_reply == "async":
-                                # Exercise the regular timeout path too: the grant
-                                # is durable while this response exceeds the 1s RPC limit.
+                                # Exercise a live grant whose response exceeds the RPC limit.
                                 await asyncio.sleep(1.1)
                             raise IpcError("grant committed; reply deliberately lost")
                     return reply

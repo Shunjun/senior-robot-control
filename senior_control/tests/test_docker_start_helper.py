@@ -13,6 +13,30 @@ import pytest
 
 from vehicle_core.ipc import IpcClient
 
+_PUBLISH_MODULE_STATUS = """
+async def publish_module_status(client, root):
+    if (root / 'request-module-status').exists() and not (root / 'module-status.json').exists():
+        import json
+        reply = await client.request('module.status')
+        pending = root / 'module-status.pending'
+        pending.write_text(json.dumps(reply))
+        pending.replace(root / 'module-status.json')
+"""
+
+
+async def read_agent_module_status(root, task):
+    # The service accepts module.status only from its current management Agent.
+    (root / "request-module-status").touch()
+    path = root / "module-status.json"
+    for _ in range(200):
+        assert not task.done()
+        if path.exists():
+            reply = json.loads(path.read_text())
+            assert reply["ok"], reply
+            return {row["module_id"]: row for row in reply["data"]["modules"]}
+        await asyncio.sleep(0.01)
+    pytest.fail("management Agent did not publish module status")
+
 
 @pytest.fixture
 def service_root():
@@ -129,7 +153,9 @@ finally:
             child.terminate()
         child.wait(timeout=5)
 """
-    agent_code = """
+    agent_code = (
+        _PUBLISH_MODULE_STATUS
+        + """
 import asyncio, os, sys
 from pathlib import Path
 from vehicle_core.ipc import IpcClient
@@ -164,10 +190,12 @@ async def main():
             await asyncio.sleep(0.5)
             if target == 'camera':
                 assert (await client.request('camera.renew', token='short-child'))['ok']
+            await publish_module_status(client, root)
     finally:
         await client.close()
 asyncio.run(main())
 """
+    )
 
     def command(name):
         return [sys.executable, "-c", owner_code, str(service_root), name, boundary]
@@ -267,10 +295,9 @@ asyncio.run(main())
             )
             == 1
         )
+        states = await read_agent_module_status(service_root, task)
         for target in ("motion_stack", "adapter", module):
-            state = next(
-                row["state"] for row in ledger["modules"] if row["state"]["module_id"] == target
-            )
+            state = states[target]
             assert state["owner_epoch"] == 1 and state["retries_used"] == 0
         client = IpcClient(service_root / "service.sock")
         try:
@@ -507,6 +534,7 @@ async def test_matching_robot_id_does_not_establish_process_ownership(service_ro
         assert not path.with_suffix(".owner.json").exists()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires real Linux Unix peer credentials")
 async def test_camera_leaf_recovers_without_restarting_helper_owners(service_root, monkeypatch):
     """Real helper/children; only ROS sourcing and readiness are substituted."""
     import senior_robot.service_runtime as helper
@@ -520,7 +548,9 @@ Path(sys.argv[1]).write_text(json.dumps([os.getpid(), os.environ['SENIOR_STARTUP
 time.sleep(60)
 """
 
-    agent = """
+    agent = (
+        _PUBLISH_MODULE_STATUS
+        + """
 import asyncio, json, os, sys
 from pathlib import Path
 from vehicle_core.ipc import IpcClient
@@ -536,10 +566,12 @@ async def main():
         while True:
             await asyncio.sleep(1)
             assert (await client.request('camera.renew', token='recovery-test'))['ok']
+            await publish_module_status(client, root)
     finally:
         await client.close()
 asyncio.run(main())
 """
+    )
 
     def child(name):
         code = agent if name == "agent" else sleeper
@@ -640,12 +672,7 @@ raise SystemExit(subprocess.call([*prefix, sys.executable, '-c', LEAF_CODE, str(
         # Managed leaves have no nested retry owner: CameraDemand replaces the
         # failed capture tree once; service/Agent/motion/adapter owners stay put.
         assert len((service_root / "launch-attempts").read_text().splitlines()) == 2
-        ledger = json.loads((service_root / "module-recovery.json").read_text())
-        state = next(
-            row["state"]
-            for row in ledger["modules"]
-            if row["state"]["module_id"] == "camera_capture"
-        )
+        state = (await read_agent_module_status(service_root, task))["camera_capture"]
         assert state["owner_epoch"] == 2 and state["retries_used"] == 1
         assert not task.done()
         client = IpcClient(service_root / "service.sock")

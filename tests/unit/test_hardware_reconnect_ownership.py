@@ -1,23 +1,84 @@
-"""Real durable recovery transitions; clocks advance without waiting on hardware."""
+"""Recovery transitions with controllable clocks and durable resource evidence."""
+
+import json
 
 import pytest
 
 
-def test_budget_survives_owner_rebuild_and_only_fresh_health_clears(tmp_path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_budget_survives_owner_rebuild_but_resets_with_service(tmp_path, monkeypatch, version):
+    import os
+
     from vehicle_core.module_recovery import RecoveryLedger
 
-    ledger = RecoveryLedger(tmp_path / "recovery.json", run_id="a" * 32)
+    path = tmp_path / "recovery.json"
+    ledger = RecoveryLedger(path, run_id="a" * 32)
+    initial_file = path.stat()
     module = "motion_receiver"
-    assert ledger.attempt(module, "owner", now=0).allowed
-    for n in range(3):
-        ledger.failed(module, "owner", "exit", now=n * 2)
-        assert not ledger.attempt(module, "owner", now=n * 2 + 1).allowed
-        assert ledger.attempt(module, "owner", now=n * 2 + 2).allowed
-    ledger.failed(module, "owner", "exit", now=7)
+    for n in range(4):
+        owner = f"owner-{n}"
+        assert ledger.attempt(module, owner, now=n * 2).allowed
+        assert ledger.state(module).retries_used == n
+        ledger.failed(module, owner, "exit", now=n * 2)
+        ledger.provider_lost(module, cleanup_proven=True)
+        assert not ledger.attempt(module, "replacement", now=n * 2 + 1).allowed
     assert ledger.state(module).phase == "exhausted"
-    reloaded = RecoveryLedger(tmp_path / "recovery.json", run_id="b" * 32)
-    assert not reloaded.attempt(module, "replacement", now=10).allowed
-    assert reloaded.state(module).retries_used == 3
+    assert not ledger.attempt(module, "replacement", now=100).allowed
+    assert ledger.attempt("adapter", "adapter", now=0).allowed
+    ledger.failed("adapter", "adapter", "identity", now=0, permanent=True)
+    assert ledger.attempt("mapping_runtime", "mapping", now=0).allowed
+    ledger.failed("mapping_runtime", "mapping", "input lost", now=0)
+    assert ledger.state("adapter").phase == "failed"
+    assert ledger.state("mapping_runtime").phase == "backoff"
+    assert path.stat().st_ino == initial_file.st_ino
+    assert path.stat().st_mtime_ns == initial_file.st_mtime_ns
+    expected_records = {"version": 2, "restarts": [], "resources": [], "unconfirmed_cleanup": []}
+    assert json.loads(path.read_text()) == expected_records
+    if version == 1:
+        prior_states = ledger.snapshot().modules
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "resource_tracking": True,
+                    "modules": [
+                        {
+                            "state": state.model_dump(mode="json"),
+                            "started": state.owner_epoch > 0,
+                            "retry_required": state.owner_epoch > 0,
+                        }
+                        for state in prior_states
+                    ],
+                }
+            )
+        )
+        legacy_file = path.read_bytes()
+
+        def fail_replace(*args):
+            raise OSError("migration interrupted before replacement")
+
+        with monkeypatch.context() as migration:
+            migration.setattr(os, "replace", fail_replace)
+            blocked = RecoveryLedger(path, run_id="b" * 32, tolerate_corruption=True)
+            assert blocked.unavailable and not blocked.attempt(module, "replacement", now=0).allowed
+        assert path.read_bytes() == legacy_file
+        assert list(tmp_path.iterdir()) == [path]
+
+    before_reload = path.stat()
+    reloaded = RecoveryLedger(path, run_id="b" * 32)
+    assert all(state.phase == "idle" for state in reloaded.snapshot().modules)
+    reloaded.waiting("mapping_runtime", "waiting for input")
+    assert reloaded.state("mapping_runtime").owner_epoch == 0
+    assert reloaded.state("mapping_runtime").phase == "waiting"
+    for target in (module, "adapter", "mapping_runtime"):
+        permit = reloaded.attempt(target, "replacement", now=0)
+        assert permit.allowed and permit.owner_epoch == 1
+        assert permit.service_run_id != ledger.run_id
+        assert reloaded.state(target).retries_used == 0
+    assert json.loads(path.read_text()) == expected_records
+    if version == 2:
+        assert path.stat().st_ino == before_reload.st_ino
+        assert path.stat().st_mtime_ns == before_reload.st_mtime_ns
 
 
 def test_bad_ledger_does_not_become_free_initial_attempt(tmp_path):
@@ -142,10 +203,22 @@ def test_manual_restart_idempotent_and_no_new_free_initial(tmp_path):
     receipt = ledger.restart(body)
     assert ledger.restart(body) == receipt
     assert ledger.result("r1").status == "pending"
-    assert ledger.attempt("adapter", "new-owner", now=20).allowed
+    permit = ledger.attempt("adapter", "new-owner", now=20)
+    assert permit.allowed
     assert ledger.state("adapter").retries_used == 1
     with pytest.raises(ValueError, match="foreign"):
         ledger.healthy("adapter", "owner", now=20, reported_at=20, sequence=1)
+
+    restored = RecoveryLedger(ledger.path, run_id="b" * 32)
+    assert restored.result("r1").status == "canceled"
+    assert restored.restart(body) == receipt
+    assert restored.state("adapter").phase == "idle"
+    assert not restored.owner_active("adapter", "new-owner", permit.owner_epoch)
+    with pytest.raises(ValueError, match="stale recovery state"):
+        restored.restart(body.model_copy(update={"restart_id": "r2"}))
+    assert restored.attempt("adapter", "fresh", now=0).allowed
+    assert restored.state("adapter").retries_used == 0
+    assert restored.result("r1").status == "canceled"
 
 
 def test_worst_utf8_snapshot_fits_private_ipc(tmp_path):
@@ -199,20 +272,32 @@ def test_cleanup_unproven_never_grants_replacement_or_manual_reset(tmp_path):
     from vehicle_core.module_recovery import RecoveryLedger
 
     ledger = RecoveryLedger(tmp_path / "recovery.json", run_id="a" * 32)
-    assert ledger.attempt("motion_receiver", "owner", now=0).allowed
-    ledger.failed("motion_receiver", "owner", "old child alive", now=0, cleanup_proven=False)
-    state = ledger.state("motion_receiver")
-    assert not ledger.attempt("motion_receiver", "new", now=100).allowed
+    module = "motion_receiver"
+    assert ledger.attempt(module, "owner", now=0).allowed
+    ledger.failed(module, "owner", "old child alive", now=0, cleanup_proven=False)
+    state = ledger.state(module)
+    assert not ledger.attempt(module, "new", now=100).allowed
     with pytest.raises(ValueError, match="unavailable"):
         ledger.restart(
             ModuleRestartBody(
-                module_id="motion_receiver",
+                module_id=module,
                 restart_id="r1",
                 expected_service_run_id="a" * 32,
                 expected_owner_epoch=state.owner_epoch,
                 expected_state_revision=state.state_revision,
             )
         )
+    assert json.loads(ledger.path.read_text()) == {
+        "version": 2,
+        "restarts": [],
+        "resources": [],
+        "unconfirmed_cleanup": [module],
+    }
+    restored = RecoveryLedger(ledger.path, run_id="b" * 32)
+    assert restored.state(module).restart_block_reason == "cleanup_unproven"
+    assert restored.state(module).retries_used == 0
+    assert not restored.scope_ready(("adapter", module), now=0)
+    assert not restored.attempt(module, "new", now=0).allowed
 
 
 def test_owned_registry_never_signals_reused_or_foreign_pid(monkeypatch):
@@ -553,10 +638,16 @@ def test_prior_run_independent_owned_session_blocks_new_spawn_until_exit(monkeyp
     path = tmp_path / "recovery.json"
     ledger = RecoveryLedger(path, run_id="a" * 32)
     ledger.attempt("motion_stack", "parent", now=0)
-    ledger.attempt("chassis_driver", "prefix", now=0)
+    for retry in range(4):
+        assert ledger.attempt("chassis_driver", "prefix", now=retry * 2).allowed
+        if retry < 3:
+            ledger.failed("chassis_driver", "prefix", "driver exited", now=retry * 2)
     ledger.register_resource("motion_stack", 1000, 11, os.getuid(), 1000)
     ledger.register_resource("chassis_driver", 2000, 22, os.getuid(), 2000)
+    ledger.failed("chassis_driver", "prefix", "cleanup unknown", now=7, cleanup_proven=False)
+    assert ledger.state("chassis_driver").retries_used == 3
     live = {2000: owned.ProcessIdentity(2000, 22, 1, os.getuid(), group=2000)}
+    groups = {2000}
 
     def identity(pid):
         if pid not in live:
@@ -564,17 +655,26 @@ def test_prior_run_independent_owned_session_blocks_new_spawn_until_exit(monkeyp
         return live[pid]
 
     monkeypatch.setattr(owned, "identity", identity)
-    monkeypatch.setattr(owned, "group_active", lambda group: group in live)
+    monkeypatch.setattr(owned, "group_active", groups.__contains__)
     restored = RecoveryLedger(path, run_id="b" * 32)
-    now = time.monotonic() + 3
+    now = time.monotonic()
     scope = ("motion_stack", "chassis_driver")
     assert not restored.scope_ready(scope, now=now)
+    ledger_with_old_owner = path.read_bytes()
     assert not restored.attempt("chassis_driver", "replacement", now=now).allowed
     assert restored.state("chassis_driver").phase == "cleanup_blocked"
-    live.clear()
-    assert restored.scope_ready(scope, now=now + 1)
-    assert restored.attempt("chassis_driver", "replacement", now=now + 4).allowed
-    assert restored.state("chassis_driver").retries_used == 1
+    assert restored.state("chassis_driver").retries_used == 0
+    assert path.read_bytes() == ledger_with_old_owner
+    # The recorded PID has been recycled but the old group can still contain descendants.
+    live[2000] = owned.ProcessIdentity(2000, 33, 1, os.getuid(), group=3000)
+    assert not restored.scope_ready(scope, now=now + 1)
+    groups.clear()
+    assert restored.scope_ready(scope, now=now + 2)
+    permit = restored.attempt("chassis_driver", "replacement", now=now + 2)
+    assert permit.allowed and permit.owner_epoch == 1
+    assert restored.state("chassis_driver").retries_used == 0
+    assert json.loads(path.read_text())["resources"] == []
+    assert json.loads(path.read_text())["unconfirmed_cleanup"] == []
 
 
 def test_ledger_serializes_concurrent_attempt_requests(tmp_path):
