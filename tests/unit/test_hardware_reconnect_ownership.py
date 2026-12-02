@@ -1012,3 +1012,45 @@ def test_owned_cleanup_accepts_exit_between_scan_and_signal(monkeypatch, async_o
     else:
         tree.stop_blocking()
     assert checks == 3
+
+
+def test_cleanup_waits_for_shared_snapshot_after_a_delayed_publication(monkeypatch, tmp_path):
+    import os
+    import time
+
+    import vehicle_core.owned_processes as owned
+    from vehicle_core.process_snapshot import ProcessSnapshotCollector, ProcessSnapshotReader
+
+    uid = os.getuid()
+    service = owned.ProcessIdentity(100, 1, 1, uid)
+    root = owned.ProcessIdentity(101, 2, 100, uid, group=101)
+    live = {row.pid: row for row in (service, root)}
+    path = tmp_path / "processes"
+    now = 1_000_000_000
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now)
+    monkeypatch.setattr(owned, "collect_process_table", lambda **_: live.copy())
+
+    def identity(pid):
+        if pid not in live:
+            raise FileNotFoundError(pid)
+        return live[pid]
+
+    monkeypatch.setattr(owned, "identity", identity)
+    monkeypatch.setattr(os, "kill", lambda pid, _: live.pop(pid))
+    source = ProcessSnapshotCollector(service, "run", path)
+    source.collect()
+    tree = owned.OwnedProcesses(
+        root, run_id="run", lease="mapping", source=ProcessSnapshotReader("run", path)
+    )
+
+    def publish_after_delay(_):
+        nonlocal now
+        now += 50_000_000
+        source.collect()
+
+    monkeypatch.setattr(time, "sleep", publish_after_delay)
+    now += 300_000_000
+    assert not tree.discover()
+    tree.stop_blocking()
+    assert not tree.remaining()
+    assert tree.discover()

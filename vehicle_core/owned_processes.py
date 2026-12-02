@@ -215,45 +215,46 @@ class OwnedProcesses:
         except OSError:
             pass
 
-    def _cleanup_complete(self, discovery_proven: bool, stopping_at: int) -> bool:
+    def _cleanup_complete(self, stopping_at: int) -> bool:
         if self.remaining():
             return False
         if self.source is not None:
-            if not self.discover() or not discovery_proven:
-                raise ProcessDiscoveryUnproven("process snapshot unavailable; cleanup unproven")
-            return self._sampled_at >= stopping_at and not self.remaining()
+            return self.discover() and self._sampled_at >= stopping_at and not self.remaining()
         return True
+
+    def _raise_incomplete_cleanup(self) -> None:
+        if self.source is not None and not self.remaining():
+            raise ProcessDiscoveryUnproven("process snapshot unavailable; cleanup unproven")
+        raise OwnedCleanupBlocked("owned descendants remain; replacement refused")
 
     def stop_blocking(self) -> None:
         """Stop a synchronous owner; never called by a ROS callback."""
         stopping_at = time.monotonic_ns()
-        discovery_proven = self.discover() or self.source is None
-        if not discovery_proven:
+        if not self.discover():
             self._rescan_for_cleanup()
         for number, timeout in ((signal.SIGINT, 1.5), (signal.SIGTERM, 1.5), (signal.SIGKILL, 2.0)):
             for row in reversed(self.remaining()):
                 self._signal_if_current(row, number)
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
-                if self._cleanup_complete(discovery_proven, stopping_at):
+                if self._cleanup_complete(stopping_at):
                     return
                 time.sleep(0.02)
-        raise OwnedCleanupBlocked("owned descendants remain; replacement refused")
+        self._raise_incomplete_cleanup()
 
     async def stop(self) -> None:
         stopping_at = time.monotonic_ns()
-        discovery_proven = self.discover() or self.source is None
-        if not discovery_proven:
+        if not self.discover():
             await asyncio.to_thread(self._rescan_for_cleanup)
         for number, timeout in ((signal.SIGINT, 1.5), (signal.SIGTERM, 1.5), (signal.SIGKILL, 2.0)):
             for row in reversed(self.remaining()):
                 self._signal_if_current(row, number)
             deadline = asyncio.get_running_loop().time() + timeout
             while asyncio.get_running_loop().time() < deadline:
-                if self._cleanup_complete(discovery_proven, stopping_at):
+                if self._cleanup_complete(stopping_at):
                     return
                 await asyncio.sleep(0.02)
-        raise OwnedCleanupBlocked("owned descendants remain; replacement refused")
+        self._raise_incomplete_cleanup()
 
 
 class ResourceRegistrar(Protocol):

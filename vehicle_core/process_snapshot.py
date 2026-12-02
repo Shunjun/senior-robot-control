@@ -67,8 +67,6 @@ class ProcessSnapshotCollector:
 
     def collect(self) -> None:
         sampled_at = time.monotonic_ns()
-        if self._current is not None and not self._current.fresh():
-            self._last_gap = sampled_at
         try:
             rows = owned_processes.collect_process_table(strict=True)
             current_root = rows.get(self._root.pid)
