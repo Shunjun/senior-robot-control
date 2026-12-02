@@ -55,6 +55,7 @@ export interface PoseHint {
 export interface PosePickerProps {
   /** The robot's own snapshot: what is live, localized and which map it is on. */
   snapshot: RobotSnapshot;
+  connected?: boolean;
   /** The map on screen. Its reference must match the robot's. */
   map: OccupancySnapshot;
   draft: Pose | null;
@@ -132,6 +133,7 @@ function blockReason(
   snapshot: RobotSnapshot,
   map: OccupancySnapshot,
   mode: Mode,
+  connected: boolean,
 ): string | null {
   const what =
     mode === "home"
@@ -139,7 +141,7 @@ function blockReason(
       : mode === "goal"
         ? "下达目标"
         : "提交定位提示";
-  if (snapshot.stale || !snapshot.connected) {
+  if (!connected) {
     return `缓存地图，不能${what}。车端恢复实时前不要据此操作。`;
   }
   if (snapshot.map_ref === null || map.map_ref === null) {
@@ -158,6 +160,8 @@ function blockReason(
 
 export function PosePicker({
   snapshot,
+  //Compatible: standalone callers supply the snapshot connection flag.
+  connected = snapshot.connected,
   map,
   draft,
   onDraftChange,
@@ -195,7 +199,7 @@ export function PosePicker({
   }
 
   const pose = parseFields(fields);
-  const reason = blockReason(snapshot, map, mode);
+  const reason = blockReason(snapshot, map, mode, connected);
   const invalid = pose === null;
   const blocked = reason !== null || invalid || pending || !orientationReady;
   const mapRef = map.map_ref;

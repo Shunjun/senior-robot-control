@@ -382,6 +382,7 @@ export class RobotClient implements RobotLink {
   private readonly pending = new Map<string, Pending>();
   private readonly displayClient = {};
   private snapshotSequence = 0;
+  private snapshotFromRelayCache = false;
   private videoOfferId: string | null = null;
   private generation = 0;
   private socket: SocketLike | null = null;
@@ -482,7 +483,6 @@ export class RobotClient implements RobotLink {
   }
   connect(robotId: string): Promise<void> {
     this.teardown();
-    if (this.robotId !== robotId) this.vehicle.reset();
     const generation = ++this.generation;
     this.robotId = robotId;
     this.sessionId = `web-${newId()}`;
@@ -546,12 +546,11 @@ export class RobotClient implements RobotLink {
     const [type, payload, requestId = newId()] = args;
     if (!isRequestType(type) && !VEHICLE_REQUEST_TYPES.includes(type)) return Promise.reject(new CommandError("validation", "unsupported request type"));
     const recovery = RECOVERY_REQUEST_TYPES.some(kind => kind === type);
-    const manual = type === "control.acquire" || type === "control.release";
     const urgent = type === "safety.estop" || type === "drive.stop";
-    const safety = urgent || type === "control.release";
     const socket = this.socket, robotId = this.robotId;
     if (socket === null || robotId === null || socket.readyState !== SOCKET_OPEN) return Promise.reject(new CommandError("offline", "control socket is not open"));
-    if (!urgent && (this.epoch < 1 || (!recovery && !manual && (this.latest === null || (!safety && (this.latest.stale || !this.latest.connected)))))) return Promise.reject(new CommandError("offline", "no live vehicle snapshot"));
+    const authenticated = this.epoch > 0;
+    if (!urgent && !authenticated) return Promise.reject(new CommandError("offline", "control connection is not authenticated"));
     if (recovery && type !== "module.status" && (!this.recoveryView.connected || this.recoveryView.snapshot?.capability !== "module.recovery.v1")) return Promise.reject(new CommandError("offline", "恢复管理通道未连接"));
     const required = type.startsWith("learning.") ? "learning.v1" : type.startsWith("settings.") ? "settings.v1" : type === "task.execution.command" ? "task.execution.v1" : type === "safety.estop.reset" || type === "safety.fault.recover" ? "runtime.v1" : null;
     const vehicle = this.vehicle.getSnapshot();
@@ -677,7 +676,8 @@ export class RobotClient implements RobotLink {
     this.videoOfferId = null;
     this.browserLogs.close();
     this.generation++;
-    this.vehicle.setConnection(false);
+    this.vehicle.fenceManual();
+    this.vehicle.reset();
     this.publishRecovery(null, false);
     const socket = this.socket;
     this.socket = null;
@@ -691,17 +691,20 @@ export class RobotClient implements RobotLink {
     this.abortConnect = null;
     this.failPending();
   }
-  private failPending(): void {
-    for (const entry of this.pending.values()) {
+  private failPending(replacedEpoch = false): void {
+    for (const [id, entry] of this.pending) {
+      // Urgent stops may have been sent through the relay before agent authentication.
+      if (replacedEpoch && (entry.type === "safety.estop" || entry.type === "drive.stop")) continue;
       clearTimeout(entry.timer);
-      entry.reject(new CommandError("offline", "control socket closed"));
+      this.pending.delete(id);
+      entry.reject(new CommandError("offline", replacedEpoch ? "connection replaced" : "control socket closed"));
     }
-    this.pending.clear();
   }
   private onClosed(code: number): void {
     this.videoOfferId = null;
     this.publishRecovery(null, false);
-    this.vehicle.setConnection(false);
+    this.vehicle.fenceManual();
+    this.vehicle.reset();
     this.failPending();
     this.markStale();
     this.setStatus({ state: "closed", robotId: this.robotId, closeCode: code });
@@ -745,50 +748,85 @@ export class RobotClient implements RobotLink {
     if (changed) {
       this.videoOfferId = null;
       this.vehicle.fenceManual();
+      this.failPending(true);
+      this.vehicle.reset();
       this.snapshotSequence = 0;
-      if (this.latest?.scan_layer !== undefined) {
-        this.latest = { ...this.latest, scan_points: [], scan_layer: {
-          ...this.latest.scan_layer, valid: false, remaining_s: 0, preview_count: 0,
-        } };
-        this.snapshotListeners.forEach(listener => listener(this.latest as RobotSnapshot));
-      }
     }
     this.epoch = incomingEpoch;
     // Management identity belongs to the authenticated control scope, independently of motion reports.
-    if (changed) this.publishRecovery(null);
+    if (changed) {
+      this.publishRecovery(null);
+      this.clearStaleTimer();
+      const previous = this.latest;
+      if (previous !== null) {
+        this.latest = {
+          ...previous,
+          connected: false,
+          stale: true,
+          navigation_ready: false,
+          scan_points: [],
+          ...(previous.scan_layer === undefined ? {} : {
+            scan_layer: { ...previous.scan_layer, valid: false, remaining_s: 0, preview_count: 0 },
+          }),
+          display_order: { client: this.displayClient, generation: this.generation, epoch: this.epoch, sequence: 0 },
+        };
+        const cached = this.latest;
+        this.snapshotListeners.forEach(listener => listener(cached));
+      }
+    }
     this.vehicle.setManualConnection(incomingEpoch > 0);
   }
   private onSnapshot(envelope: SnapshotEnvelope): void {
     // Runtime report timing cannot grant or retire the transport's manual identity.
     if (envelope.connection_epoch !== this.epoch) return;
     if (envelope.seq < this.snapshotSequence) return;
-    // //Compatible: unordered legacy scalar reports cannot establish or replace Q.
+    //Compatible: unordered legacy scalar reports cannot establish or replace Q.
     if (envelope.seq === 0 && (this.snapshotSequence > 0 || envelope.payload.scan_layer?.valid)) return;
-    if (envelope.seq > 0 && envelope.seq === this.snapshotSequence && this.latest !== null) {
+    const previous = this.latest;
+    const sameReport = envelope.seq > 0 && envelope.seq === this.snapshotSequence && previous !== null;
+    if (sameReport) {
       const identity = (value: SnapshotEnvelope["payload"]) => JSON.stringify([
         value.map_ref, value.map_generation, value.scan_layer?.backend_boot,
         value.scan_layer?.source_id, value.scan_layer?.sequence,
         value.scan_layer?.sampled_at, value.scan_layer?.expires_at,
       ]);
-      if (identity(envelope.payload) !== identity(this.latest)) return;
+      if (identity(envelope.payload) !== identity(previous)) return;
     }
+    // The relay does not replace a stored positive sequence. Only its stale view
+    // of that exact report can mask a previously confirmed true.
+    const fromRelayCache = envelope.session_id === "cloud-cache" && envelope.request_id === "cloud-cache";
+    const keepReadiness = sameReport && fromRelayCache && this.snapshotFromRelayCache &&
+      envelope.payload.stale && envelope.payload.navigation_ready === false &&
+      previous.navigation_ready === true &&
+      envelope.payload.map_grid_id === previous.map_grid_id &&
+      envelope.payload.last_synced_at === previous.last_synced_at &&
+      envelope.payload.collected_at === previous.collected_at;
     this.snapshotSequence = envelope.seq;
-    const payload = envelope.connection_epoch === 0
-      ? { ...envelope.payload, stale: true, connected: false }
-      : envelope.payload;
+    this.snapshotFromRelayCache = fromRelayCache;
+    // The relay sends the previous session's cache with sequence zero when attaching an agent.
+    const scopeConfirmed = envelope.connection_epoch > 0 && envelope.seq > 0;
+    const payload = !scopeConfirmed
+      ? {
+          ...envelope.payload, stale: true, connected: false,
+          //Compatible: legacy snapshots with no readiness field use manifest eligibility.
+          ...(envelope.payload.navigation_ready === undefined ? {} : { navigation_ready: false }),
+        }
+      : keepReadiness ? { ...envelope.payload, navigation_ready: true } : envelope.payload;
     this.latest = { robot_id: envelope.robot_id, ...payload, display_order: {
       client: this.displayClient, generation: this.generation,
       epoch: this.epoch, sequence: envelope.seq,
     } };
     //Compatible: a confirmed status-only capability survives snapshots without its optional projection.
     // Connection/epoch retirement already clears this independent store.
-    this.publishRecovery(this.latest.module_recovery ?? this.recoveryView.snapshot);
+    if (scopeConfirmed) this.publishRecovery(this.latest.module_recovery ?? this.recoveryView.snapshot);
     this.clearStaleTimer();
     if (!this.latest.stale) {
       this.staleTimer = setTimeout(() => this.markStale(), this.staleAfterMs);
     }
-    if (this.latest.vehicle_ui !== undefined) this.vehicle.update(this.latest.vehicle_ui, !this.latest.stale && this.latest.connected);
-    else this.vehicle.setUnsupportedConnection(!this.latest.stale && this.latest.connected);
+    const connected = this.epoch > 0 && this.socket?.readyState === SOCKET_OPEN;
+    if (scopeConfirmed && this.latest.vehicle_ui !== undefined) this.vehicle.update(this.latest.vehicle_ui, connected);
+    //Compatible: a stale cache may omit the optional projection without revoking a confirmed capability.
+    else if ((scopeConfirmed && !this.latest.stale) || this.vehicle.getSnapshot().frame === null) this.vehicle.setUnsupportedConnection(connected);
     this.snapshotListeners.forEach((listener) => listener(this.latest as RobotSnapshot));
   }
 
@@ -798,7 +836,6 @@ export class RobotClient implements RobotLink {
     const current = this.latest;
     if (current === null || current.stale) return;
     this.latest = { ...current, connected: false, stale: true };
-    this.vehicle.markReportStale();
     this.snapshotListeners.forEach((listener) => listener(this.latest as RobotSnapshot));
   }
 

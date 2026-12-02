@@ -586,7 +586,7 @@ it('keeps authenticated recovery live with no snapshot and after motion snapshot
     await expect(restart).resolves.toMatchObject({status:'accepted'});
     socket.receive(snapshot());
     await vi.advanceTimersByTimeAsync(101);
-    expect(client.vehicle.getSnapshot().connected).toBe(false);
+    expect(client.vehicle.getSnapshot()).toMatchObject({ connected: true, available: true });
     expect(client.recovery.getSnapshot().connected).toBe(true);
     expect(client.recovery.getSnapshot().snapshot?.service_run_id).toBe('run1');
     const afterExpiry=client.recovery.status();

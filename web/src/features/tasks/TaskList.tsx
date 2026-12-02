@@ -1,3 +1,4 @@
+import { useControlConnected, useVehicleView } from "../devices/useVehicleView";
 import { useControlFeedback, useControlStatusSource } from "../devices/ControlStatusRegion";
 import { MAP_CAUSE, type ControlFeedback, type ControlStatusItem } from "../devices/controlStatus";
 import { useCurrentScan } from "../map/useCurrentScan";
@@ -215,7 +216,7 @@ export function TaskList({
     workspace.map.map_ref.reference_revision === ref.reference_revision &&
     ((snapshot.map_grid_id ?? snapshot.map_generation) === undefined ||
       workspace.grid_id === (snapshot.map_grid_id ?? snapshot.map_generation));
-  const live = snapshot.connected && !snapshot.stale;
+  const connected = useControlConnected(link.vehicle, snapshot.connected);
   const scope = JSON.stringify([
     snapshot.robot_id,
     ref?.map_id,
@@ -223,7 +224,9 @@ export function TaskList({
     (snapshot.map_grid_id === undefined
       ? (snapshot.map_generation ?? workspace?.grid_id)
       : snapshot.map_generation) ?? null,
-    live,
+    connected,
+    snapshot.display_order?.generation,
+    snapshot.display_order?.epoch,
   ]);
   return (
     <TaskEditor
@@ -231,7 +234,7 @@ export function TaskList({
       currentScan={currentScan}
       snapshot={snapshot}
       link={link}
-      workspace={live && matches ? workspace : undefined}
+      workspace={connected && matches ? workspace : undefined}
       unavailable={unavailable}
       mapIssue={mapIssue}
       map={map}
@@ -255,6 +258,7 @@ function TaskEditor({
   mapCanvasProps,
   renderWorkspace, onPickStart,
 }: TaskEditorProps): ReactElement {
+  const connected = useControlConnected(link.vehicle, snapshot.connected);
   //Compatible: standalone task editor callers retain their combined list/editor layout.
   const [stage, setStage] = useState<"list" | "editor">(
     renderWorkspace ? "list" : "editor",
@@ -265,8 +269,7 @@ function TaskEditor({
     if (
       !renderWorkspace ||
       !workspace ||
-      !snapshot.connected ||
-      snapshot.stale ||
+      !connected ||
       !snapshot.map_ref
     )
       return;
@@ -292,7 +295,7 @@ function TaskEditor({
           /* A list may still be used without a readable definition. */
         });
     }
-  }, [snapshot.tasks, workspace, link, renderWorkspace]);
+  }, [snapshot.tasks, workspace, link, renderWorkspace, connected]);
   const [draft, setDraft] = useState<TaskDraft>(newTaskDraft);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [planEnabled, setPlanEnabled] = useState(true);
@@ -315,7 +318,7 @@ function TaskEditor({
   const [selected, setSelected] = useState("");
   const [highlight, setHighlight] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
-  const [taskFeedback, setTaskFeedback] = useControlFeedback<ControlFeedback | null>(null, [link, snapshot.robot_id, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id, snapshot.connected, snapshot.stale]);
+  const [taskFeedback, setTaskFeedback] = useControlFeedback<ControlFeedback | null>(null, [link, snapshot.robot_id, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id, connected]);
   const message = taskFeedback?.title ?? null;
   function setMessage(title: string | null, severity: ControlStatusItem["severity"] = "error"): void { setTaskFeedback(title === null ? null : { title, severity }); }
   const [conflict, setConflict] = useState(false);
@@ -330,8 +333,12 @@ function TaskEditor({
   } | null>(null);
   useEffect(() => () => saveWaypointOperation.current?.abort(), [link]);
 
-  const namesSupported =
-    snapshot.vehicle_ui?.capabilities.includes("task.names.v1") === true;
+  const vehicle = useVehicleView(link.vehicle);
+  //Compatible: standalone task links still advertise capabilities in their snapshot.
+  const capabilities = link.vehicle
+    ? (vehicle.available ? vehicle.frame?.capabilities : undefined)
+    : snapshot.vehicle_ui?.capabilities;
+  const namesSupported = capabilities?.includes("task.names.v1") === true;
   function taskLabel(task: { task_id: string; name?: string }): string {
     //Compatible: an old vehicle always displays its stable ID.
     return namesSupported ? (task.name ?? task.task_id) : task.task_id;
@@ -363,7 +370,7 @@ function TaskEditor({
   const schedule = draftSchedule(draft);
   const normalizedName = normalizeTaskName(draft.name);
   const canSubmit =
-    live &&
+    connected &&
     workspace !== undefined &&
     schedule !== null &&
     draft.task_id.trim() !== "" &&
@@ -388,7 +395,7 @@ function TaskEditor({
     const id = waypointName.trim();
     if (
       pending ||
-      !live ||
+      !connected ||
       !workspace?.waypointWrites ||
       ref === null ||
       waypointDraft === null ||
@@ -493,7 +500,7 @@ function TaskEditor({
     mode: "edit" | "view" = "edit",
   ): Promise<void> {
     if (
-      !live ||
+      !connected ||
       pending ||
       workspace === undefined ||
       snapshot.map_ref === null
@@ -713,7 +720,7 @@ function TaskEditor({
     task: TaskSummary,
     action: "disable" | "enable" | "delete",
   ): Promise<void> {
-    if (!live || pending) return;
+    if (!connected || pending) return;
     setPending(true);
     setMessage("等待车端确认变更…", "progress");
     try {
@@ -731,7 +738,7 @@ function TaskEditor({
     }
   }
 
-  const displayedMap = live ? (workspace?.map ?? map) : undefined;
+  const displayedMap = connected ? (workspace?.map ?? map) : undefined;
   const liveMapTelemetry =
     live &&
     snapshot.localized &&
@@ -761,6 +768,7 @@ function TaskEditor({
             ])}
             map={displayedMap}
             stale={!live}
+            interactionsEnabled={connected && workspace !== undefined}
             compact
             robot={liveMapTelemetry ? (snapshot.robot_pose ?? null) : null}
             scanPoints={liveMapTelemetry ? currentScan : []}
@@ -916,7 +924,7 @@ function TaskEditor({
                       compact
                       label={task.enabled ? "停用计划" : "启用计划"}
                       checked={task.enabled}
-                      disabled={!live || pending}
+                      disabled={!connected || pending}
                       onChange={(enabled) =>
                         void changeTask(task, enabled ? "enable" : "disable")
                       }
@@ -967,7 +975,7 @@ function TaskEditor({
                       {task.task_id} · r{task.revision}
                     </code>
                     <Button
-                      disabled={!live || pending}
+                      disabled={!connected || pending}
                       onClick={() => void changeTask(task, "delete")}
                     >
                       删除
@@ -999,8 +1007,8 @@ function TaskEditor({
         )}
         {!aggregated && workspace === undefined && (
           <p className={ui.warning}>
-            {!live
-              ? "快照已过期或车辆断开，路线编辑已锁定。"
+            {!connected
+              ? "车辆断开，路线编辑已锁定。"
               : (unavailable ??
                 "当前地图与版本不匹配或缺少航点目录，路线查看与编辑已锁定。")}
           </p>

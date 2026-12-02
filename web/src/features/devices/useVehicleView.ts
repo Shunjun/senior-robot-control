@@ -7,6 +7,11 @@ export function useVehicleView(port: VehiclePort | undefined): VehicleView {
   return useSyncExternalStore(port?.subscribe ?? none, port?.getSnapshot ?? empty, empty);
 }
 
+export function useControlConnected(port: VehiclePort | undefined, fallback: boolean): boolean {
+  //Compatible: standalone links without a vehicle port retain their explicit connection flag.
+  return useSyncExternalStore(port?.subscribe ?? none, () => port?.getSnapshot().manual_connected ?? fallback, () => false);
+}
+
 /** Display freshness follows the existing relay's 5s report deadline, never RTT or render time.
  * It does not affect the independently fenced manual transport/authority. */
 export function useMeasuredSpeed(view: VehicleView): number | null {
