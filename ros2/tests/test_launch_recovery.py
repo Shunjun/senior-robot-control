@@ -114,6 +114,51 @@ raise SystemExit(9)
     assert not (tmp_path / "second").exists()
 
 
+def test_managed_driver_clean_exit_retries_until_owner_stop(monkeypatch):
+    from concurrent.futures import Future
+
+    from vehicle_core import launch_recovery as launch
+    from vehicle_core.module_recovery import AttemptPermit
+    from vehicle_core.recovery_transport import SERVICE_PATH, SERVICE_RUN, ProviderReply
+
+    actions = []
+    handlers = {}
+
+    def signal_handler(number, handler):
+        return handlers.setdefault(number, handler)
+
+    class Provider:
+        run_id = "a" * 32
+
+        def submit(self, action, **kwargs):
+            actions.append(action)
+            reply = ProviderReply(ok=True)
+            if action == "attempt":
+                epoch = actions.count(action)
+                reply.permit = AttemptPermit(
+                    allowed=True,
+                    service_run_id=self.run_id,
+                    owner_epoch=epoch,
+                    state_revision=epoch,
+                )
+            if action == "failed" and actions.count(action) == 2:
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+            future = Future()
+            future.set_result(reply)
+            return future
+
+        def close(self):
+            pass
+
+    monkeypatch.setenv(SERVICE_PATH, "/unused-by-fake-provider.sock")
+    monkeypatch.setenv(SERVICE_RUN, Provider.run_id)
+    monkeypatch.setattr(launch.signal, "signal", signal_handler)
+    monkeypatch.setattr(launch, "RecoveryProviderClient", lambda _: Provider())
+    monkeypatch.setattr(launch, "_RETRY_DELAY", 0)
+    assert launch.run_node([sys.executable, "-c", "pass"], module_id="lidar_driver") == 0
+    assert actions.count("attempt") == actions.count("failed") == 2
+
+
 def test_old_descendant_exits_before_replacement_and_stop_reaps_new_group(tmp_path):
     code = """
 import os, subprocess, sys, time

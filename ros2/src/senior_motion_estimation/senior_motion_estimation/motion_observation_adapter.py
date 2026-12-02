@@ -508,6 +508,8 @@ class NativeObservationRosBridge:
         )
         self._message_type = String
         self._warn_at = 0.0
+        self.wheel_progress: tuple[int, float] | None = None
+        self._wheel_frontier: tuple[str, int, int] | None = None
         self._subscriptions = []
         from senior_sensor_ingress.native_receipt import subscribe
 
@@ -696,6 +698,12 @@ class NativeObservationRosBridge:
                     accepted = handler.call(msg, origin, ros_now, now)
                 else:
                     sample = received_sample(info)
+                    generation = int(info["receipt_generation"])
+                    sequence = int(info["receipt_sequence"])
+                    if topic == "/wheel/odom" and native_checked:
+                        self._record_wheel_progress(
+                            info["receipt_boot_id"], generation, sequence, sample.received_steady_ns
+                        )
                     self.core.receipt_ros = sample.received_ros_ns / 1e9
                     accepted = handler.call(
                         msg,
@@ -703,8 +711,8 @@ class NativeObservationRosBridge:
                         ros_now,
                         now,
                         timing=sample,
-                        generation=int(info["receipt_generation"]),
-                        sequence=int(info["receipt_sequence"]),
+                        generation=generation,
+                        sequence=sequence,
                     )
                 if accepted and topic == TOPICS.motion_scan:
                     self._publish(laser_update=True)
@@ -735,6 +743,21 @@ class NativeObservationRosBridge:
         from senior_sensor_ingress.native_receipt import with_dds_info
 
         return with_dds_info(receive)
+
+    def _record_wheel_progress(
+        self, boot: str, generation: int, sequence: int, received_ns: int
+    ) -> None:
+        if not boot or generation <= 0 or sequence <= 0 or received_ns <= 0:
+            return
+        if self.wheel_progress is not None and received_ns <= self.wheel_progress[0]:
+            return
+        previous = self._wheel_frontier
+        if previous is not None and boot == previous[0]:
+            if generation < previous[1] or sequence <= previous[2]:
+                return
+        # Native sample sequences count incoming packets, not device clock labels.
+        self._wheel_frontier = (boot, generation, sequence)
+        self.wheel_progress = (received_ns, received_ns / 1e9)
 
     def _laser(
         self, msg: Any, gid: bytes | PublisherOrigin, now_ros: float, received: float

@@ -80,7 +80,7 @@ async def test_ipc_geometry_is_hidden_on_reference_generation_mismatch():
                 "navigation_block_reason": "map or localization generation changed",
             }
 
-    state = await IpcState(LocalClient(Client()), clock=lambda: 10.1).read()
+    state = await IpcState(LocalClient(Client())).read()
     assert state.robot_pose is None
     assert state.scan_points == ()
     assert state.navigation_block_reason == "map or localization generation changed"

@@ -39,7 +39,6 @@ class RuntimeState:
     manual_authority: ManualAuthority | None = None
     task_lifecycle_version: int = 0
     task_evidence_ready: bool = False
-    valid_until: float | None = None
     # //Compatible: absent on legacy state sources; reference nonce remains independent.
     map_grid_id: str | None = None
 
@@ -55,7 +54,6 @@ class RuntimeState:
             map_generation=self.map_generation,
             localization_generation=self.localization_generation,
             pose_ref=self.robot_pose.model_dump_json() if self.robot_pose else None,
-            valid_until=self.valid_until,
             task_lifecycle_version=self.task_lifecycle_version,
             admission_ready=admission,
             motion_halt_reason=None,

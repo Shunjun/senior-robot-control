@@ -1,10 +1,12 @@
 """Service-owned durable retry accounting. Resource owners only consume permits."""
 
+import math
 import os
 import stat
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -85,6 +87,14 @@ class _Durable(StrictModel):
     resource_tracking: bool = False
 
 
+@dataclass(frozen=True)
+class ServiceProgress:
+    reported_at: float
+    received_at: float
+    sequence: int
+    online_since: float
+
+
 class RecoveryLedger:
     """Called only by the service's serialized management worker, never ROS ticks.
 
@@ -97,10 +107,9 @@ class RecoveryLedger:
         self.path, self.run_id = path, run_id
         self._owners: dict[RecoveryModuleId, str] = {}
         self._retry_at: dict[RecoveryModuleId, float] = {}
-        self._health: dict[RecoveryModuleId, tuple[float, float, int]] = {}
+        self._progress: dict[RecoveryModuleId, ServiceProgress] = {}
         self._inflight: set[RecoveryModuleId] = set()
         self._started_at: dict[RecoveryModuleId, float] = {}
-        self._last_data: dict[RecoveryModuleId, float] = {}
         self._resource_checked: dict[RecoveryModuleId, float] = {}
         self.unavailable = False
         try:
@@ -285,8 +294,7 @@ class RecoveryLedger:
                     self._owners[module] = owner
                     self._inflight.add(module)
                     self._started_at[module] = now
-                    self._last_data.pop(module, None)
-                    self._health.pop(module, None)
+                    self._progress.pop(module, None)
                     budget.started = True
                     self._change(
                         module,
@@ -325,7 +333,7 @@ class RecoveryLedger:
             self._require(module, owner)
             self._budget(module).retry_required = True
             self._inflight.discard(module)
-            self._health.pop(module, None)
+            self._progress.pop(module, None)
             exhausted = self.state(module).retries_used == 3
             phase: RecoveryPhase
             block: RecoveryBlockReason | None
@@ -367,37 +375,87 @@ class RecoveryLedger:
             self._persist()
 
     def healthy(
-        self, module: RecoveryModuleId, owner: str, *, now: float, sampled_at: float, sequence: int
+        self,
+        module: RecoveryModuleId,
+        owner: str,
+        *,
+        now: float,
+        reported_at: float,
+        sequence: int,
+        confirms_probe: bool = False,
     ) -> bool:
+        """Account for this instance's report, independently of algorithm sample validity."""
         with self._lock:
             self._require(module, owner)
-            if sampled_at > now:
-                self._health.pop(module, None)
+            if not math.isfinite(reported_at) or not 0 <= reported_at <= now:
                 return False
-            previous = self._health.get(module)
-            if previous and (sequence <= previous[2] or sampled_at <= previous[1]):
+            previous = self._progress.get(module)
+            if previous and (sequence <= previous.sequence or reported_at <= previous.reported_at):
                 return False
-            if now - sampled_at > 0.1:
-                self._health.pop(module, None)
+            online_since = (
+                previous.online_since
+                if previous is not None and (confirms_probe or now - previous.received_at < 1)
+                else now
+            )
+            self._progress[module] = ServiceProgress(reported_at, now, sequence, online_since)
+            if now - online_since < 5:
                 return False
-            start = previous[0] if previous and sampled_at - previous[1] <= 0.25 else now
-            self._health[module] = (start, sampled_at, sequence)
-            self._last_data[module] = sampled_at
-            if now - start < 5:
-                return False
-            if self.state(module).phase != "healthy":
-                self._budget(module).retry_required = False
-                self._change(
-                    module,
-                    phase="healthy",
-                    retries_used=0,
-                    reason="",
-                    can_restart=False,
-                    restart_block_reason="not_failed",
-                )
-                self._finish(module, "recovered")
-                self._persist()
-            return True
+            return self._confirm_stable(module)
+
+    def _confirm_stable(self, module: RecoveryModuleId) -> bool:
+        if self.state(module).phase != "healthy":
+            self._budget(module).retry_required = False
+            self._change(
+                module,
+                phase="healthy",
+                retries_used=0,
+                reason="",
+                can_restart=False,
+                restart_block_reason="not_failed",
+            )
+            self._finish(module, "recovered")
+            self._persist()
+        return True
+
+    def ready(self, module: RecoveryModuleId, owner: str, *, now: float) -> None:
+        """Start supervision at a real ready/handshake event, including a lost first report."""
+        with self._lock:
+            self._require(module, owner)
+            if module not in self._progress:
+                self._progress[module] = ServiceProgress(float("-inf"), now, -1, now)
+
+    def confirmed_response(self, module: RecoveryModuleId, owner: str, *, now: float) -> None:
+        """A target service reply confirms online time without inventing a data sequence."""
+        with self._lock:
+            self._require(module, owner)
+            previous = self._progress.get(module)
+            if previous is None:
+                self.ready(module, owner, now=now)
+                return
+            self._progress[module] = ServiceProgress(
+                previous.reported_at, now, previous.sequence, previous.online_since
+            )
+            if now - previous.online_since >= 5:
+                self._confirm_stable(module)
+
+    def progress(self, module: RecoveryModuleId) -> ServiceProgress | None:
+        with self._lock:
+            return self._progress.get(module)
+
+    def owner_active(self, module: RecoveryModuleId, owner: str, epoch: int) -> bool:
+        with self._lock:
+            return (
+                self._owners.get(module) == owner
+                and module in self._inflight
+                and self.state(module).owner_epoch == epoch
+            )
+
+    def probe_required(self, module: RecoveryModuleId, owner: str, *, now: float) -> bool:
+        """A silence hint, never proof of failure or permission to replace an owner."""
+        with self._lock:
+            self._require(module, owner)
+            progress = self._progress.get(module)
+            return progress is not None and now - progress.received_at >= 1
 
     def register_resource(
         self, module: RecoveryModuleId, pid: int, birth: int, uid: int, group: int
@@ -598,45 +656,23 @@ class RecoveryLedger:
                 self._retry_at[module] = now + 2
             self._persist()
 
-    def mapping_dependencies_ready(self, *, now: float) -> bool:
-        with self._lock:
-            return all(
-                0 <= now - self._last_data.get(module, float("-inf")) <= 0.25
-                for module in ("chassis_driver", "lidar_driver", "motion_stack", "adapter")
-            )
-
     def observed(
-        self, module: RecoveryModuleId, *, now: float, sampled_at: float, sequence: int
+        self, module: RecoveryModuleId, *, now: float, reported_at: float, sequence: int
     ) -> None:
         with self._lock:
             owner = self._owners.get(module)
-            if owner is not None and module in self._inflight:
-                self.healthy(module, owner, now=now, sampled_at=sampled_at, sequence=sequence)
-
-    def data_deadline_exceeded(self, module: RecoveryModuleId, owner: str, *, now: float) -> bool:
-        with self._lock:
-            self._require(module, owner)
-            since = self._last_data.get(module, self._started_at[module])
-            if now - since > 0.25 and self.state(module).phase == "healthy":
-                self._health.pop(module, None)
-                self._change(
-                    module,
-                    phase="waiting",
-                    reason="no fresh input",
-                    last_error_at=time.time(),
-                    failure_id=uuid.uuid4().hex,
-                    root_cause_module=module,
-                    can_restart=False,
-                    restart_block_reason="in_progress",
-                )
-                self._persist()
-            return now - since >= 30
+            if (
+                owner is not None
+                and module in self._inflight
+                and reported_at >= self._started_at[module]
+            ):
+                self.healthy(module, owner, now=now, reported_at=reported_at, sequence=sequence)
 
     def idle(self, module: RecoveryModuleId, owner: str, reason: str = "waiting for video") -> None:
         with self._lock:
             self._require(module, owner)
             self._inflight.discard(module)
-            self._health.pop(module, None)
+            self._progress.pop(module, None)
             self._change(
                 module,
                 phase="waiting",
@@ -675,6 +711,7 @@ class RecoveryLedger:
             if module in self._inflight or self.state(module).phase in {
                 "exhausted",
                 "cleanup_blocked",
+                "failed",
             }:
                 return
             state = self.state(module)

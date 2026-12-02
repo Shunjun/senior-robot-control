@@ -11,6 +11,7 @@ wheel transform to relabel a scan into the body frame.
 
 from __future__ import annotations
 
+import importlib
 import json
 import math
 import os
@@ -19,7 +20,7 @@ import subprocess
 import time
 from collections import deque
 from contextlib import ExitStack
-from typing import TYPE_CHECKING, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from rclpy.clock import Clock as RosClock
 from rclpy.clock import ClockType
@@ -30,6 +31,7 @@ from rclpy.time import Time
 from senior_contracts.json_types import JsonObject
 from senior_interfaces.msg import (
     BoundedDepthEvidence,
+    BoundedRawLaserScan,
     FencedDepthEvidence,
     FencedSafetyScan,
 )
@@ -47,16 +49,16 @@ from senior_perception.vision.egress_receipt import (
 )
 from senior_perception.vision.raw_capture import RawCaptureAdmission, capture_from_message
 from senior_perception.vision.runtime_evidence import DepthAdmission, DepthHeader
-from senior_sensor_ingress.ros_lifecycle import MotionExecutor, run
+from senior_sensor_ingress.ros_lifecycle import MotionExecutor, run, with_dds_info
 
 from senior_motion_control.arbiter import FinalCommandFence
-from senior_motion_control.control_inputs import ControlSnapshot
+from senior_motion_control.control_inputs import ControlSnapshot, DriverProgress
 from senior_motion_control.final_command_frame import CommandFrame
 from senior_motion_control.native import native_executable
 from senior_motion_control.report_projection import StatusReport
 from senior_motion_control.source_fences import ProducerTopology, SourceEpochFence
 from vehicle_core.process_resources import LatestSnapshot
-from vehicle_core.ros_wiring import TOPICS, publisher
+from vehicle_core.ros_wiring import TOPICS, matching_publisher, publisher
 from vehicle_core.sensor_policy import default_policy
 from vehicle_core.values import Velocity
 
@@ -68,6 +70,10 @@ if TYPE_CHECKING:
 
 class Closeable(Protocol):
     def close(self) -> None: ...
+
+
+class ProbeResponse(Protocol):
+    success: bool
 
 
 ResourceT = TypeVar("ResourceT", bound=Closeable)
@@ -256,6 +262,16 @@ class SafetyGate(Node):  # type: ignore[misc]  # Humble SDK Node has no static t
                 source_invalidated=self._input_sensors.invalidate,
                 publish=False,
             )
+            self._lidar_progress: tuple[int, float] | None = None
+            self._lidar_bridge_gid = ""
+            self._lidar_frontier: tuple[str, str, int, int] | None = None
+            self._lidar_receipt_ns = 0
+            self.create_subscription(
+                BoundedRawLaserScan,
+                self._raw_scan_topic,
+                self._on_raw_scan_progress,
+                qos_profile_sensor_data,
+            )
             self._optional_inputs = None
             if candidate_profile.gps_input is not None or candidate_profile.rgbd_input is not None:
                 from senior_motion_estimation.optional_motion_inputs import OptionalMotionInputs
@@ -280,6 +296,8 @@ class SafetyGate(Node):  # type: ignore[misc]  # Humble SDK Node has no static t
             from senior_motion_control.control_inputs import ControlInputs
             from senior_motion_control.motion_core_output import MotionCoreOutput
 
+            trigger = importlib.import_module("std_srvs.srv").Trigger
+            self.create_service(trigger, "~/liveness", self._respond_to_probe)
             self._start_command_guard()
             self._resources.callback(self._stop_guard)
             self._motion_core = self._own(MotionCoreOutput(self, candidate_profile))
@@ -305,6 +323,7 @@ class SafetyGate(Node):  # type: ignore[misc]  # Humble SDK Node has no static t
             # Optional motion estimation cannot suppress the independent scan snapshot.
             reference = None
             sensors.independent = sensors.tracking = None
+        self._refresh_lidar_bridge()
         ready = self._scan_topology_ready()
         if self._scans:
             # Odometry may arrive after scan admission; retry only this current raw identity.
@@ -327,7 +346,22 @@ class SafetyGate(Node):  # type: ignore[misc]  # Humble SDK Node has no static t
         channel = self._input_channel
         if channel is None:
             raise RuntimeError("input publication requires the reception role")
-        channel.put((state, tuple(self._scans)[-1:], ready, self._scan_generation, reference))
+        progress: list[DriverProgress] = []
+        wheel = self._input_bridge.wheel_progress
+        if wheel is not None:
+            progress.append(("chassis_driver", *wheel))
+        if self._lidar_progress is not None:
+            progress.append(("lidar_driver", *self._lidar_progress))
+        channel.put(
+            (
+                state,
+                tuple(self._scans)[-1:],
+                ready,
+                self._scan_generation,
+                reference,
+                tuple(progress),
+            )
+        )
 
     def _clock_ok(self, now: float) -> bool:
         # Control clock anomalies are separate from the ROS/TF timestamp label.
@@ -501,6 +535,57 @@ class SafetyGate(Node):  # type: ignore[misc]  # Humble SDK Node has no static t
             self._scan_source = ""
             self._clear_scan()
         return ready
+
+    @staticmethod
+    def _respond_to_probe(_request: object, response: ProbeResponse) -> ProbeResponse:
+        response.success = True
+        return response
+
+    def _refresh_lidar_bridge(self) -> None:
+        # Refresh on the existing reception tick, not from each DDS sample.
+        expected = publisher("scan_receipt")
+        endpoint = matching_publisher(
+            self.get_publishers_info_by_topic(self._raw_scan_topic),
+            expected.name,
+            expected.namespace,
+        )
+        gid = bytes(endpoint.endpoint_gid).hex() if endpoint is not None else ""
+        if gid != self._lidar_bridge_gid:
+            self._lidar_bridge_gid = gid
+            self._lidar_progress = None
+
+    @with_dds_info
+    def _on_raw_scan_progress(self, msg: BoundedRawLaserScan, info: dict[str, Any]) -> None:
+        gid = bytes(info.get("publisher_gid", b"")).hex()
+        capture = msg.capture
+        if not gid or gid != self._lidar_bridge_gid or capture.bridge_gid != gid:
+            return
+        boot, generation, sequence = (
+            capture.bridge_boot_id,
+            capture.capture_generation,
+            capture.sequence,
+        )
+        if not boot or generation <= 0 or sequence <= 0:
+            return
+        previous = self._lidar_frontier
+        if (
+            previous is not None
+            and gid == previous[0]
+            and (boot != previous[1] or generation < previous[2] or sequence <= previous[3])
+        ):
+            return
+        if not capture.valid:
+            # Revocations carry their own bridge sequence, sometimes with the
+            # raw packet's receipt time. Fence older frames without renewing health.
+            self._lidar_frontier = (gid, boot, generation, sequence)
+            self._lidar_progress = None
+            return
+        received_ns = capture.received_steady_ns
+        if not capture.raw_gid or not self._lidar_receipt_ns < received_ns <= time.monotonic_ns():
+            return
+        self._lidar_frontier = (gid, boot, generation, sequence)
+        self._lidar_receipt_ns = received_ns
+        self._lidar_progress = (received_ns, received_ns / 1e9)
 
     def _on_scan(self, envelope: FencedSafetyScan) -> None:
         if (

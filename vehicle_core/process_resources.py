@@ -20,6 +20,40 @@ ResultT = TypeVar("ResultT")
 WorkerReply: TypeAlias = tuple[Literal[True], ResultT] | tuple[Literal[False], str]
 
 
+class LoopProbe:
+    """One tiny request/reply slot belonging to one spawned incarnation."""
+
+    def __init__(self, context: BaseContext) -> None:
+        self._request = context.RawValue(ctypes.c_ulonglong, 0)
+        self._response = context.RawValue(ctypes.c_ulonglong, 0)
+        self._lock = context.Lock()
+
+    def request(self) -> int | None:
+        if not self._lock.acquire(False):
+            return None
+        try:
+            self._request.value += 1
+            return self._request.value
+        finally:
+            self._lock.release()
+
+    def respond(self) -> None:
+        if not self._lock.acquire(False):
+            return
+        try:
+            self._response.value = self._request.value
+        finally:
+            self._lock.release()
+
+    def answered(self, token: int) -> bool:
+        if not self._lock.acquire(False):
+            return False
+        try:
+            return self._response.value == token
+        finally:
+            self._lock.release()
+
+
 class LatestSnapshot(Generic[SnapshotT]):
     """One serialized immutable value, never a queue or a blocking busy-lock wait.
 

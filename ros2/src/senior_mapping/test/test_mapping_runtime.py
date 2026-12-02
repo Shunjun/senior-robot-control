@@ -31,7 +31,6 @@ async def health_mapping(tmp_path):
         class Session:
             localized = True
             map_generation = "same-graph"
-            recovery_sample = None
 
             def __init__(self, entry):
                 self.entry = entry
@@ -41,7 +40,6 @@ async def health_mapping(tmp_path):
 
             async def ingest(self, observation):
                 events.append(("ingest", observation))
-                self.recovery_sample = observation
 
             async def flush(self):
                 events.append(("flush",))
@@ -63,11 +61,10 @@ async def health_mapping(tmp_path):
 
         class Recovery:
             error = None
+            epoch = 1
 
             async def request(self, action, **kwargs):
                 events.append((action, kwargs))
-                if action == "dependencies":
-                    return ProviderReply(ok=True, dependencies_ready=True)
                 if action == "attempt":
                     return ProviderReply(
                         ok=True,
@@ -78,11 +75,14 @@ async def health_mapping(tmp_path):
                             state_revision=1,
                         ),
                     )
-                if action == "health" and self.error is not None:
-                    raise self.error
                 if action == "failed":
                     raise AssertionError("health delivery must not report input failure")
+                if action == "health" and self.error is not None:
+                    raise self.error
                 return ProviderReply(ok=True)
+
+            def submit(self, action, **kwargs):
+                events.append((action, kwargs))
 
             def close(self):
                 pass
@@ -103,22 +103,20 @@ async def health_mapping(tmp_path):
     "timeout_type", [TimeoutError, asyncio.TimeoutError], ids=["builtin", "asyncio"]
 )
 async def test_health_delivery_timeout_keeps_successful_mapping(
-    health_mapping, caplog, monkeypatch, timeout_type
+    health_mapping, caplog, timeout_type
 ):
     runtime, session, recovery, events = health_mapping
     selection = await runtime.catalog.selection()
     error = IpcError("ipc request failed: ProviderRequest")
     error.__cause__ = timeout_type()
     recovery.error = error
-    clock = [10.0]
-    monkeypatch.setattr("senior_mapping.runtime.time", SimpleNamespace(monotonic=lambda: clock[0]))
-
-    for sample in ((9.95, 1), (9.98, 2)):
+    for now, sample in ((10.0, (9.95, 1)), (10.05, (9.98, 2)), (15.05, (14.95, 3))):
         assert await runtime.ingest(sample)
-    clock[0] = 15.0
-    assert await runtime.ingest((14.95, 3))
+        runtime.report_progress(now)
+        await asyncio.sleep(0)
     recovery.error = None
     assert await runtime.ingest((14.98, 4))
+    runtime.report_progress(15.1)
 
     assert runtime.phase == "mapping" and runtime._session is session
     assert runtime.map_generation == "same-graph" and runtime._restore_permitted
@@ -132,12 +130,10 @@ async def test_health_delivery_timeout_keeps_successful_mapping(
         ("ingest", (14.98, 4)),
     ]
     assert [event for event in events if event[0] != "ingest"] == [
-        ("dependencies", {}),
         ("attempt", {}),
-        ("health", {"sampled_at": 9.95, "sequence": 1}),
-        ("health", {"sampled_at": 9.98, "sequence": 2}),
-        ("health", {"sampled_at": 14.95, "sequence": 3}),
-        ("health", {"sampled_at": 14.98, "sequence": 4}),
+        ("ready", {}),
+        ("health", {"reported_at": 10.0, "sequence": 1, "probe_token": 0, "reason": ""}),
+        ("health", {"reported_at": 15.05, "sequence": 2, "probe_token": 0, "reason": ""}),
     ]
     assert [record.message for record in caplog.records] == [
         "mapping health delivery timeout",
@@ -151,15 +147,93 @@ async def test_health_delivery_non_timeout_ipc_error_propagates(health_mapping):
     error.__cause__ = ConnectionError("connection closed")
     recovery.error = error
 
+    assert await runtime.ingest((9.95, 1))
+    runtime.report_progress(10.0)
+    await asyncio.sleep(0)
     with pytest.raises(IpcError) as raised:
-        await runtime.ingest((9.95, 1))
+        runtime.report_progress(10.05)
 
     assert raised.value is error
     assert runtime._session is session
     assert events[-2:] == [
         ("ingest", (9.95, 1)),
-        ("health", {"sampled_at": 9.95, "sequence": 1}),
+        ("health", {"reported_at": 10.0, "sequence": 1, "probe_token": 0, "reason": ""}),
     ]
+
+
+async def test_probe_delivery_only_ingestion_can_answer(health_mapping, monkeypatch):
+    runtime, _, recovery, events = health_mapping
+    called, release = asyncio.Event(), asyncio.Event()
+
+    request = recovery.request
+
+    async def deliver(action, **kwargs):
+        if action != "probe.wait":
+            return await request(action, **kwargs)
+        if called.is_set():
+            await asyncio.Future()
+        called.set()
+        await release.wait()
+        return ProviderReply(ok=True, probe_token=7)
+
+    monkeypatch.setattr(recovery, "request", deliver)
+    task = asyncio.create_task(runtime.watch_probe())
+    try:
+        await called.wait()
+        release.set()
+        await asyncio.sleep(0)
+        assert runtime._probe_token == 7
+        assert all(action != "health" for action, _ in events)
+        assert await runtime.ingest(None)
+        runtime.report_progress(10.0)
+        await asyncio.sleep(0)
+        assert events[-1][1]["probe_token"] == 7
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("changed", ["epoch", "selection", "report"])
+async def test_old_probe_failure_cannot_close_current_session(health_mapping, changed):
+    runtime, session, recovery, _ = health_mapping
+    failure = (recovery.epoch, runtime._selection_intent, runtime._report_sequence)
+    if changed == "epoch":
+        recovery.epoch += 1
+    elif changed == "selection":
+        runtime._selection_intent += 1
+    else:
+        runtime.report_progress(10.0)
+    await runtime.failed_session(ConnectionError("old probe"), probe=failure)
+    assert runtime._session is session and runtime.phase == "mapping"
+
+
+async def test_catalog_revokes_ingestion_even_when_ipc_consumes_cancellation(monkeypatch):
+    from vehicle_manager.agent.mapping_catalog import ProductionMappingRequests
+
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def ingestion(_self, revoked):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            # Model an IPC reply winning the wait_for cancellation race.
+            if revoked.is_set():
+                stopped.set()
+
+    async def watch():
+        await asyncio.Future()
+
+    catalog = ProductionMappingRequests.__new__(ProductionMappingRequests)
+    catalog._runtime = SimpleNamespace(watch_probe=watch)
+    catalog._stopping = False
+    monkeypatch.setattr(ProductionMappingRequests, "_run_ingestion", ingestion)
+    task = asyncio.create_task(catalog.run())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stopped.is_set()
 
 
 async def test_switch_drops_loading_input_and_waits_for_old_save_before_new_backend(tmp_path):

@@ -65,7 +65,7 @@ def group_active(group: int) -> bool:
             if path.name.isdigit():
                 try:
                     current = identity(int(path.name))
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     continue
                 if current.group == group and not current.zombie:
                     return True
@@ -116,7 +116,7 @@ class OwnedProcesses:
     def include(self, pid: int, birth: int, uid: int) -> None:
         try:
             current = identity(pid)
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return
         if current.birth != birth:
             return  # The registered lifetime has exited; never signal its reused PID.
@@ -129,7 +129,7 @@ class OwnedProcesses:
         for expected in self.members.values():
             try:
                 current = identity(expected.pid)
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 continue
             if current.birth != expected.birth or current.uid != expected.uid:
                 raise OwnedCleanupBlocked("ownership changed; cleanup unproven")
@@ -137,18 +137,26 @@ class OwnedProcesses:
                 result.append(current)
         return result
 
+    @staticmethod
+    def _signal_if_current(row: ProcessIdentity, number: int) -> None:
+        # The process may exit after remaining() discovers it.
+        try:
+            current = identity(row.pid)
+        except (FileNotFoundError, ProcessLookupError):
+            return
+        if current.birth != row.birth or current.uid != row.uid:
+            raise OwnedCleanupBlocked("ownership changed; cleanup unproven")
+        try:
+            os.kill(row.pid, number)
+        except ProcessLookupError:
+            return
+
     def stop_blocking(self) -> None:
         """For standalone prefix owners; never called by a ROS callback."""
         self.discover()
         for number, timeout in ((signal.SIGINT, 1.5), (signal.SIGTERM, 1.5), (signal.SIGKILL, 2.0)):
             for row in reversed(self.remaining()):
-                current = identity(row.pid)
-                if current.birth != row.birth or current.uid != row.uid:
-                    raise OwnedCleanupBlocked("ownership changed; cleanup unproven")
-                try:
-                    os.kill(row.pid, number)
-                except ProcessLookupError:
-                    pass
+                self._signal_if_current(row, number)
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 if not self.remaining():
@@ -160,14 +168,7 @@ class OwnedProcesses:
         self.discover()
         for number, timeout in ((signal.SIGINT, 1.5), (signal.SIGTERM, 1.5), (signal.SIGKILL, 2.0)):
             for row in reversed(self.remaining()):
-                # Re-check directly before signaling; never signal by name/group guess.
-                current = identity(row.pid)
-                if current.birth != row.birth or current.uid != row.uid:
-                    raise OwnedCleanupBlocked("ownership changed; cleanup unproven")
-                try:
-                    os.kill(row.pid, number)
-                except ProcessLookupError:
-                    pass
+                self._signal_if_current(row, number)
             deadline = asyncio.get_running_loop().time() + timeout
             while asyncio.get_running_loop().time() < deadline:
                 if not self.remaining():

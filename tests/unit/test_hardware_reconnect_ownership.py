@@ -30,17 +30,18 @@ def test_bad_ledger_does_not_become_free_initial_attempt(tmp_path):
         RecoveryLedger(path, run_id="a" * 32)
 
 
-def test_five_seconds_of_advancing_fresh_data_not_pid_clears_budget(tmp_path):
+def test_five_seconds_online_clears_budget_without_sample_age_gate(tmp_path):
     from vehicle_core.module_recovery import RecoveryLedger
 
     ledger = RecoveryLedger(tmp_path / "recovery.json", run_id="a" * 32)
     ledger.attempt("adapter", "owner", now=0)
     ledger.failed("adapter", "owner", "exit", now=0)
     ledger.attempt("adapter", "owner", now=2)
-    assert not ledger.healthy("adapter", "owner", now=3, sampled_at=0, sequence=1)
-    for n in range(101):
-        now = 3 + n * 0.05
-        ledger.healthy("adapter", "owner", now=now, sampled_at=now, sequence=n + 2)
+    # Report generation time is independent of any old algorithm sample.
+    for n in range(26):
+        now = 3 + n * 0.2
+        stable = ledger.healthy("adapter", "owner", now=now, reported_at=now, sequence=n + 1)
+        assert stable == (n == 25)
     assert ledger.state("adapter").phase == "healthy"
     assert ledger.state("adapter").retries_used == 0
 
@@ -57,56 +58,68 @@ def recovering_mapping_ledger(tmp_path):
     return ledger
 
 
-def test_expired_duplicate_keeps_advancing_health_window(recovering_mapping_ledger):
+def test_duplicate_report_does_not_renew_received_progress(recovering_mapping_ledger):
     ledger = recovering_mapping_ledger
-    for n in range(40):
-        sampled_at = 3 + n * 0.125
-        assert not ledger.healthy(
-            "mapping_runtime", "owner", now=sampled_at, sampled_at=sampled_at, sequence=n + 1
-        )
-        assert not ledger.healthy(
-            "mapping_runtime",
-            "owner",
-            now=sampled_at + 0.110,
-            sampled_at=sampled_at,
-            sequence=n + 1,
-        )
-        assert ledger._last_data["mapping_runtime"] == sampled_at
+    assert not ledger.probe_required("mapping_runtime", "owner", now=20)  # starting
+    assert not ledger.healthy("mapping_runtime", "owner", now=3, reported_at=3, sequence=1)
+    assert not ledger.healthy("mapping_runtime", "owner", now=3.9, reported_at=3, sequence=1)
+    assert not ledger.probe_required("mapping_runtime", "owner", now=3.99)
+    assert ledger.probe_required("mapping_runtime", "owner", now=4)
+    assert ledger._progress["mapping_runtime"].received_at == 3
     assert ledger.state("mapping_runtime").retries_used == 1
-    assert ledger.healthy("mapping_runtime", "owner", now=8, sampled_at=8, sequence=41)
-    assert ledger.state("mapping_runtime").phase == "healthy"
-    assert ledger.state("mapping_runtime").retries_used == 0
 
 
-@pytest.mark.parametrize(
-    "sampled_at,sequence",
-    [(7.875, 40), (8.25, 39)],
-    ids=["advancing-stale", "duplicate-sequence-future"],
-)
-def test_invalid_new_sample_restarts_full_health_window(
-    recovering_mapping_ledger, sampled_at, sequence
+@pytest.mark.parametrize("reported_at,sequence", [(3.5, 1), (4.25, 2)], ids=["duplicate", "future"])
+def test_invalid_report_does_not_renew_online_progress(
+    recovering_mapping_ledger, reported_at, sequence
 ):
     ledger = recovering_mapping_ledger
-    for n in range(39):
-        fresh_at = 3 + n * 0.125
-        assert not ledger.healthy(
-            "mapping_runtime", "owner", now=fresh_at, sampled_at=fresh_at, sequence=n + 1
-        )
+    ledger.healthy("mapping_runtime", "owner", now=3, reported_at=3, sequence=1)
     assert not ledger.healthy(
-        "mapping_runtime", "owner", now=7.99, sampled_at=sampled_at, sequence=sequence
+        "mapping_runtime", "owner", now=4, reported_at=reported_at, sequence=sequence
     )
-    assert ledger._last_data["mapping_runtime"] == 7.75
-    # The next fresh sample is only 250ms after the last accepted one. It must
-    # start over because the invalid report interrupted the five-second window.
-    for n in range(40):
-        fresh_at = 8 + n * 0.125
-        assert not ledger.healthy(
-            "mapping_runtime", "owner", now=fresh_at, sampled_at=fresh_at, sequence=n + 41
-        )
-        assert ledger.state("mapping_runtime").retries_used == 1
-    assert ledger.healthy("mapping_runtime", "owner", now=13, sampled_at=13, sequence=81)
-    assert ledger.state("mapping_runtime").phase == "healthy"
-    assert ledger.state("mapping_runtime").retries_used == 0
+    assert ledger._progress["mapping_runtime"].received_at == 3
+    assert ledger.probe_required("mapping_runtime", "owner", now=4)
+    assert ledger.state("mapping_runtime").retries_used == 1
+
+
+def test_probe_response_confirms_stable_online_without_inventing_data(recovering_mapping_ledger):
+    ledger = recovering_mapping_ledger
+    module, owner = "mapping_runtime", "owner"
+    ledger.healthy(module, owner, now=3, reported_at=3, sequence=1)
+    assert ledger.probe_required(module, owner, now=4)
+    assert ledger.state(module).retries_used == 1
+    for now in range(4, 9):
+        ledger.confirmed_response(module, owner, now=now)
+    progress = ledger.progress(module)
+    assert (progress.received_at, progress.reported_at, progress.sequence) == (8, 3, 1)
+    assert ledger.state(module).phase == "healthy"
+    assert ledger.state(module).retries_used == 0
+
+
+def test_late_source_report_from_previous_attempt_cannot_start_new_owner(tmp_path):
+    from vehicle_core.module_recovery import RecoveryLedger
+
+    ledger = RecoveryLedger(tmp_path / "recovery.json", run_id="a" * 32)
+    module, owner = "chassis_driver", "same-wrapper"
+    first = ledger.attempt(module, owner, now=1)
+    ledger.failed(module, owner, "exit", now=2)
+    second = ledger.attempt(module, owner, now=4)
+    assert not ledger.owner_active(module, owner, first.owner_epoch)
+    assert ledger.owner_active(module, owner, second.owner_epoch)
+    ledger.observed(module, now=5, reported_at=1.5, sequence=100)
+    assert ledger.progress(module) is None
+    ledger.observed(module, now=5, reported_at=4.5, sequence=1)
+    assert ledger.progress(module).sequence == 1
+
+
+def test_idle_report_does_not_unlock_nonreplayable_mapping_attempt(recovering_mapping_ledger):
+    ledger = recovering_mapping_ledger
+    module, owner = "mapping_runtime", "owner"
+    ledger.failed(module, owner, "no checkpoint", now=3, automatic=False)
+    ledger.waiting(module, "idle")
+    assert ledger.state(module).phase == "failed"
+    assert not ledger.attempt(module, owner, now=10).allowed
 
 
 def test_manual_restart_idempotent_and_no_new_free_initial(tmp_path):
@@ -132,7 +145,7 @@ def test_manual_restart_idempotent_and_no_new_free_initial(tmp_path):
     assert ledger.attempt("adapter", "new-owner", now=20).allowed
     assert ledger.state("adapter").retries_used == 1
     with pytest.raises(ValueError, match="foreign"):
-        ledger.healthy("adapter", "owner", now=20, sampled_at=20, sequence=1)
+        ledger.healthy("adapter", "owner", now=20, reported_at=20, sequence=1)
 
 
 def test_worst_utf8_snapshot_fits_private_ipc(tmp_path):
@@ -641,3 +654,37 @@ def test_adapter_inherited_prefix_registers_before_exec_and_runs_only_once(monke
             if child.poll() is None:
                 child.terminate()
             child.wait(timeout=2)
+
+
+@pytest.mark.parametrize("async_owner", [False, True])
+def test_owned_cleanup_accepts_exit_between_scan_and_signal(monkeypatch, async_owner):
+    import asyncio
+    import os
+
+    import vehicle_core.owned_processes as owned
+
+    root = owned.ProcessIdentity(1000, 1, 1, os.getuid())
+    tree = owned.OwnedProcesses(root, run_id="a", lease="stable-device")
+    monkeypatch.setattr(tree, "discover", lambda: None)
+    checks = 0
+
+    def identity(pid):
+        nonlocal checks
+        assert pid == root.pid
+        checks += 1
+        if checks == 1:
+            return root
+        if checks == 2:
+            raise ProcessLookupError(3, "No such process")
+        raise FileNotFoundError(pid)
+
+    def unexpected_signal(*args):
+        pytest.fail(f"signaled an exited process: {args}")
+
+    monkeypatch.setattr(owned, "identity", identity)
+    monkeypatch.setattr(os, "kill", unexpected_signal)
+    if async_owner:
+        asyncio.run(tree.stop())
+    else:
+        tree.stop_blocking()
+    assert checks == 3

@@ -179,16 +179,12 @@ async def test_authenticated_settings_apply_read_result_and_reopen(
         await reopened.close()
 
 
-@pytest.mark.parametrize("boundary", ["stale", "future", "released_not_still", "prepared", "task"])
-async def test_real_runtime_gate_rejects_unsafe_write(tmp_path: Path, boundary: str) -> None:
+@pytest.mark.parametrize("boundary", ["released_not_still", "prepared", "task"])
+async def test_real_runtime_gate_blocks_unsafe_driving_write(tmp_path: Path, boundary: str) -> None:
     async with Database(tmp_path / "vehicle.db") as database:
-        service, observer, source = await settings_rig(database, "robot")
+        service, _, source = await settings_rig(database, "robot")
         now = time.monotonic()
-        if boundary == "stale":
-            source.value = replace(source.value, motion_runtime=runtime(now - 1))
-        elif boundary == "future":
-            source.value = replace(source.value, motion_runtime=runtime(now + 1))
-        elif boundary == "released_not_still":
+        if boundary == "released_not_still":
             source.value = replace(source.value, motion_runtime=runtime(now, stationary=False))
         elif boundary == "prepared":
             source.value = replace(
@@ -358,7 +354,7 @@ async def test_settings_gate_uses_real_framed_ipc_and_durable_task_phase(
     from vehicle_manager.agent.local_adapters import IpcState
     from vehicle_manager.tasks.lifecycle import Command
 
-    sample = {"expired": False}
+    report_offset_s = 0.0
 
     async def state_reply(request: dict[str, Any]) -> dict[str, Any]:
         assert request["type"] == "state.get"
@@ -373,7 +369,7 @@ async def test_settings_gate_uses_real_framed_ipc_and_durable_task_phase(
             "map_id": None,
             "reference_revision": None,
             "execution_status": "idle",
-            "motion_runtime": runtime(now - 1 if sample["expired"] else now).model_dump(),
+            "motion_runtime": runtime(now + report_offset_s).model_dump(),
             "motion_runtime_version": 1,
             "manual_protocol_version": 1,
         }
@@ -402,16 +398,19 @@ async def test_settings_gate_uses_real_framed_ipc_and_durable_task_phase(
             )
 
         assert (await write("idle", 0)).reason == "applied"
-        sample["expired"] = True
-        assert (await write("expired", 1)).reason == "stop_required"
-        sample["expired"] = False
+        # Remove the old age cutoff without accepting a report from the future.
+        report_offset_s = 1.0
+        assert (await write("future-report", 1)).reason == "stop_required"
+        report_offset_s = -1.0
+        assert (await write("old-report", 1)).reason == "applied"
+        report_offset_s = 0.0
         await activate(lifecycle, task)
-        assert (await write("running", 1)).reason == "stop_required"
+        assert (await write("running", 2)).reason == "stop_required"
         before = await lifecycle.load("execution")
         stopped = await lifecycle.command(
             Command("pause", "pause", "execution"), lambda: CONTEXT, expected_version=before.version
         )
-        assert (await write("revoking", 1)).reason == "stop_required"
+        assert (await write("revoking", 2)).reason == "stop_required"
         effect = stopped.effects[0]
         await lifecycle.claim_effect("execution", effect.effect_id)
         paused = await lifecycle.acknowledge(
@@ -423,7 +422,7 @@ async def test_settings_gate_uses_real_framed_ipc_and_durable_task_phase(
             expected_version=stopped.state.version,
         )
         assert paused.state.phase == "paused"
-        assert (await write("paused", 1)).reason == "applied"
+        assert (await write("paused", 2)).reason == "applied"
         assert (await lifecycle.load("execution")).phase == "paused"
         await service.close()
 

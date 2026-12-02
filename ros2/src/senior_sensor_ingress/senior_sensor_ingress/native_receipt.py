@@ -26,7 +26,12 @@ if TYPE_CHECKING:
 
 from vehicle_core.diagnostics import DiagnosticDeque, QueueSnapshot, process_diagnostics
 from vehicle_core.owned_processes import OwnedCleanupBlocked, ProcessIdentity, identity
-from vehicle_core.recovery_transport import SERVICE_RUN, RecoveryProviderClient
+from vehicle_core.recovery_transport import (
+    PROVIDER_TIMEOUT_S,
+    SERVICE_RUN,
+    RecoveryProviderClient,
+    SourceReport,
+)
 from vehicle_core.runtime_state import MotionRuntimeState
 from vehicle_core.sample_time import SampleTime
 from vehicle_core.sensor_policy import default_policy
@@ -158,6 +163,12 @@ class NativeReceiptGroup:
         self._queued_bytes = 0
         self._invalid: set[int] = set()
         self._last_receipt = float("-inf")
+        self._last_loop_at = float("-inf")
+        self._loop_sequence = 0
+        self._loop_sent = 0
+        self._probe_token = 0
+        self._probe_pending: tuple[int, float] | None = None
+        self._motion_report: SourceReport | None = None
         self._started_at: float | None = None
         self._boot_id = ""
         self._failed = False
@@ -263,8 +274,20 @@ class NativeReceiptGroup:
                 since = (
                     self._started_at if self._last_receipt == float("-inf") else self._last_receipt
                 )
-                if since is not None and time.monotonic() - since > 5:
-                    raise OSError("native channel did not advance within five seconds") from None
+                if self._last_receipt == float("-inf"):
+                    if since is not None and time.monotonic() - since > 5:
+                        raise OSError("native channel startup did not complete") from None
+                elif time.monotonic() - self._last_loop_at >= 1:
+                    if self._probe_pending is None:
+                        self._probe_token += 1
+                        packet = struct.pack("!4sQ", b"SDP1", self._probe_token)
+                        self._socket.sendall(packet)
+                        self._probe_pending = (
+                            self._probe_token,
+                            time.monotonic() + PROVIDER_TIMEOUT_S,
+                        )
+                    elif time.monotonic() >= self._probe_pending[1]:
+                        raise OSError("native service did not respond") from None
                 if since is None or time.monotonic() - since > limit:
                     # Silence from a living child withdraws every input. It is
                     # not an EOF or corrupt frame: preserve framing and queued
@@ -284,6 +307,15 @@ class NativeReceiptGroup:
     def _receive(self) -> None:
         try:
             while not self._closed:
+                magic_prefix = self._read(4)
+                if magic_prefix == b"SDP1":
+                    token = struct.unpack("!Q", self._read(8))[0]
+                    with self._lock:
+                        if self._probe_pending is not None and token == self._probe_pending[0]:
+                            self._probe_pending = None
+                            self._last_loop_at = time.monotonic()
+                            self._loop_sequence += 1
+                    continue
                 (
                     magic,
                     kind,
@@ -301,7 +333,7 @@ class NativeReceiptGroup:
                     sample_steady_ns,
                     clock_generation,
                     size,
-                ) = _HEADER.unpack(self._read(_HEADER.size))
+                ) = _HEADER.unpack(magic_prefix + self._read(_HEADER.size - 4))
                 if (
                     magic != b"SDR2"
                     or kind not in (0, 1, 2)
@@ -337,7 +369,11 @@ class NativeReceiptGroup:
                         self._invalid.add(key)
                         entry.barrier += 1
                     entry.generation = generation
-                    self._last_receipt = stamp
+                    if stamp > self._last_loop_at:
+                        self._loop_sequence += 1
+                        self._last_loop_at = stamp
+                        self._probe_pending = None
+                    self._last_receipt = max(self._last_receipt, stamp)
                     if kind != 1 and age > _MAX_TRANSPORT_AGE:
                         # Late revocation still revokes. A late positive heartbeat
                         # cannot qualify anything, but neither corrupts the stream.
@@ -423,6 +459,7 @@ class NativeReceiptGroup:
             pending, self._pending = self._pending, {}
             self._queued_bytes = 0
             failed = self._failed
+            loop_sequence = self._loop_sequence
         for key in sorted(invalid):
             self.inputs[key].invalidate()
         if failed:
@@ -470,19 +507,15 @@ class NativeReceiptGroup:
                     accepted: object = (
                         self.node._motion_runtime.value if recovery is not None else None
                     )
-                    now = time.monotonic()
                     if (
                         recovery is not None
                         and isinstance(accepted, MotionRuntimeState)
                         and accepted is not before
                         and not revoked
-                        and 0 <= delivery_wait <= 0.1
-                        and now - self._recovery_health_at >= 0.05
                     ):
-                        self._recovery_health_at = now
-                        recovery.submit(
-                            "health",
-                            sampled_at=accepted.sampled_steady,
+                        self._motion_report = SourceReport(
+                            module_id="motion_stack",
+                            reported_at=accepted.sampled_steady,
                             sequence=accepted.sequence,
                         )
                 except (ValueError, TypeError, RuntimeError) as exc:
@@ -498,6 +531,17 @@ class NativeReceiptGroup:
                         self._queued_bytes = 0
                         self._invalid.update(range(len(self.inputs)))
                     return
+
+        recovery = self._recovery
+        if recovery is not None and loop_sequence > self._loop_sent:
+            result = recovery.submit(
+                "health",
+                reported_at=time.monotonic(),
+                sequence=loop_sequence,
+                sources=[] if self._motion_report is None else [self._motion_report],
+            )
+            if result is not None:
+                self._loop_sent = loop_sequence
 
     def _permission(self) -> bool:
         recovery = self._recovery
@@ -564,6 +608,10 @@ class NativeReceiptGroup:
             self._invalid.update(range(len(self.inputs)))
             self._boot_id = ""
             self._last_receipt = float("-inf")
+            self._last_loop_at = float("-inf")
+            self._loop_sequence = self._loop_sent = 0
+            self._probe_pending = None
+            self._motion_report = None
             for entry in self.inputs:
                 entry.barrier += 1
                 entry.generation = 0

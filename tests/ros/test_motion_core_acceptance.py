@@ -186,13 +186,7 @@ async def test_motion_core_normal(case):
         until = time.monotonic() + 25
         while time.monotonic() < until:
             await sample()
-            if (
-                runtime
-                and runtime.evidence_deadline_steady is not None
-                and runtime.evidence_deadline_steady > time.monotonic()
-                and runtime.healthy
-                and runtime.stationary
-            ):
+            if runtime and runtime.healthy and runtime.stationary:
                 break
         assert runtime and runtime.healthy and runtime.stationary, (
             "no real fresh healthy/still state"

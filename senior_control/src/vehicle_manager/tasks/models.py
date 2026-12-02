@@ -53,7 +53,6 @@ class ExecutionContext:
     map_generation: str | None = None
     localization_generation: str | None = None
     pose_ref: str | None = None
-    valid_until: float | None = None
     task_lifecycle_version: int = 0
     admission_ready: bool = True
     motion_halt_reason: Literal["fault", "estop", "feedback_lost"] | None = None

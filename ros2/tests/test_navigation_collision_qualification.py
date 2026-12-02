@@ -221,7 +221,6 @@ def test_state_polling_does_not_log_running_route_qualification_loss(
         "senior_navigation.navigation_adapter",
         RouteService=Routes,
         create_nav2_adapter=lambda _: None,
-        create_planner_readiness=lambda _: lambda: True,
     )
     lifecycle = sys.modules["senior_sensor_ingress.ros_lifecycle"]
     lifecycle.MotionExecutor = object

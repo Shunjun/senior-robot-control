@@ -27,6 +27,8 @@ from vehicle_core.service_messages import ModuleRestartRequest as ModuleRestartR
 from vehicle_core.service_messages import ModuleResultRequest as ModuleResultRequest
 from vehicle_core.service_messages import ModuleStatusRequest as ModuleStatusRequest
 
+PROVIDER_TIMEOUT_S = 1.0
+
 SERVICE_PATH = "SENIOR_RECOVERY_SOCKET"
 SERVICE_RUN = "SENIOR_RECOVERY_RUN"
 _peer: contextvars.ContextVar[ProcessIdentity | None] = contextvars.ContextVar(
@@ -93,7 +95,7 @@ def provider_entry_allowed(module: RecoveryModuleId, peer: ProcessIdentity) -> b
     names = {Path(word).name for word in words}
     if module == "sensor_receiver":
         return "safety_node" in names
-    if module == "motion_receiver":
+    if module in {"motion_receiver", "adapter"}:
         return (
             "senior_robot.agent_adapter" in words
             or "agent_adapter" in names
@@ -123,11 +125,13 @@ ProviderAction = Literal[
     "attempt",
     "failed",
     "health",
+    "progress",
+    "ready",
+    "responsive",
     "waiting",
-    "observed",
     "poll",
+    "probe.wait",
     "retire",
-    "dependencies",
     "claim",
     "settle",
     "resource",
@@ -143,6 +147,12 @@ class ResourceProof(StrictModel):
     group: int = Field(ge=1, le=2**31 - 1)
 
 
+class SourceReport(StrictModel):
+    module_id: Literal["chassis_driver", "lidar_driver", "motion_stack"]
+    reported_at: float
+    sequence: int = Field(ge=0)
+
+
 class ProviderRequest(IpcRequest):
     type: Literal["module.provider", "module.camera.frame"] = "module.provider"
     action: ProviderAction
@@ -155,18 +165,19 @@ class ProviderRequest(IpcRequest):
     cleanup_proven: bool = False
     permanent: bool = False
     automatic_replay: bool = True
-    sampled_at: float = 0.0
+    reported_at: float = 0.0
     sequence: int = Field(default=0, ge=0)
+    probe_token: int = Field(default=0, ge=0, le=2**53 - 1)
+    sources: list[SourceReport] = Field(default_factory=list, max_length=2)
     resource: ResourceProof | None = None
-    observed_module: Literal["chassis_driver", "lidar_driver"] | None = None
 
 
 class ProviderReply(StrictModel):
     v: Literal[1] = 1
     ok: bool
     permit: AttemptPermit | None = None
-    dependencies_ready: bool = False
-    data_deadline_exceeded: bool = False
+    probe_token: int = Field(default=0, ge=0, le=2**53 - 1)
+    probe_failed: bool = False
     error: str | None = Field(default=None, max_length=64)
 
 
@@ -231,7 +242,7 @@ class RecoveryProviderClient:
 
     async def _exchange(self, body: ProviderRequest) -> ProviderReply:
         assert self.path is not None
-        client = IpcClient(self.path, timeout_ms=1000)
+        client = IpcClient(self.path, timeout_ms=int(PROVIDER_TIMEOUT_S * 1000))
         try:
             return ProviderReply.model_validate(await client.exchange(body))
         finally:
@@ -252,9 +263,9 @@ class RecoveryProviderClient:
         cleanup_proven: bool = False,
         permanent: bool = False,
         automatic_replay: bool = True,
-        sampled_at: float = 0.0,
+        reported_at: float = 0.0,
         sequence: int = 0,
-        observed_module: Literal["chassis_driver", "lidar_driver"] | None = None,
+        probe_token: int = 0,
         resource: ResourceProof | None = None,
     ) -> ProviderReply:
         if action == "attempt" and not self._attempt_lock.acquire(blocking=False):
@@ -266,9 +277,9 @@ class RecoveryProviderClient:
                 cleanup_proven=cleanup_proven,
                 permanent=permanent,
                 automatic_replay=automatic_replay,
-                sampled_at=sampled_at,
+                reported_at=reported_at,
                 sequence=sequence,
-                observed_module=observed_module,
+                probe_token=probe_token,
                 resource=resource,
             )
         finally:
@@ -283,9 +294,9 @@ class RecoveryProviderClient:
         cleanup_proven: bool = False,
         permanent: bool = False,
         automatic_replay: bool = True,
-        sampled_at: float = 0.0,
+        reported_at: float = 0.0,
         sequence: int = 0,
-        observed_module: Literal["chassis_driver", "lidar_driver"] | None = None,
+        probe_token: int = 0,
         resource: ResourceProof | None = None,
     ) -> ProviderReply:
         if self._closed or self.path is None or not self.run_id:
@@ -306,45 +317,42 @@ class RecoveryProviderClient:
             cleanup_proven=cleanup_proven,
             permanent=permanent,
             automatic_replay=automatic_replay,
-            sampled_at=sampled_at,
+            reported_at=reported_at,
             sequence=sequence,
-            observed_module=observed_module,
+            probe_token=probe_token,
             resource=resource,
         )
 
-        if action == "attempt":
-            self._unsettled = body
+        if action != "attempt":
+            return await self._exchange(body)
+        self._unsettled = body
         operation = asyncio.create_task(self._exchange(body))
         try:
             reply = await asyncio.shield(operation)
         except asyncio.CancelledError:
-            if action == "attempt":
-                # Never deliver this permit to a canceled owner. Join the exchange,
-                # then settle the precise grant (or tombstone a request not yet seen).
-                try:
-                    await operation
-                except (OSError, IpcError, ValueError):
-                    pass
-                await self._settle()
+            # Never deliver this permit to a canceled owner. Join the exchange,
+            # then settle the precise grant (or tombstone a request not yet seen).
+            try:
+                await operation
+            except (OSError, IpcError, ValueError):
+                pass
+            await self._settle()
             raise
         except (OSError, IpcError, ValueError):
-            if action != "attempt":
-                raise
             await self._settle()
             return ProviderReply(ok=False, error="attempt reply unavailable")
-        if action == "attempt":
-            if not reply.ok or reply.permit is None or self._closed:
-                await self._settle()
-                return ProviderReply(ok=False, error="attempt reply unavailable")
-            self._unsettled = None
-        if reply.permit is not None and reply.permit.allowed and not self._closed:
+        if not reply.ok or reply.permit is None or self._closed:
+            await self._settle()
+            return ProviderReply(ok=False, error="attempt reply unavailable")
+        self._unsettled = None
+        if reply.permit.allowed:
             self.epoch = reply.permit.owner_epoch
         return reply
 
     def _exchange_blocking(self, request: ProviderRequest) -> ProviderReply:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            deadline = time.monotonic() + 1
-            connection.settimeout(1.0)
+            deadline = time.monotonic() + PROVIDER_TIMEOUT_S
+            connection.settimeout(PROVIDER_TIMEOUT_S)
             connection.connect(str(self.path))
             connection.settimeout(max(0.001, deadline - time.monotonic()))
             raw = request.model_dump_json().encode()
@@ -380,14 +388,17 @@ class RecoveryProviderClient:
         *,
         reason: str = "",
         cleanup_proven: bool = False,
-        sampled_at: float = 0.0,
+        reported_at: float = 0.0,
         sequence: int = 0,
-        observed_module: Literal["chassis_driver", "lidar_driver"] | None = None,
+        probe_token: int = 0,
         resource: ResourceProof | None = None,
+        sources: list[SourceReport] | None = None,
     ) -> Future[ProviderReply] | None:
         with self._lock:
             if self._closed or (self._pending is not None and not self._pending.done()):
                 return None
+
+            epoch = self.epoch
 
             def run() -> ProviderReply:
                 if self.path is None or not self.run_id or self._closed:
@@ -402,14 +413,15 @@ class RecoveryProviderClient:
                     module_id=self.module,
                     claim=self.claim,
                     service_run_id=self.run_id,
-                    owner_epoch=self.epoch,
+                    owner_epoch=epoch,
                     attempt_sequence=self._sequence if action == "attempt" else 0,
                     reason=reason[:24],
                     cleanup_proven=cleanup_proven,
-                    sampled_at=sampled_at,
+                    reported_at=reported_at,
                     sequence=sequence,
-                    observed_module=observed_module,
+                    probe_token=probe_token,
                     resource=resource,
+                    sources=[] if sources is None else sources,
                 )
                 if action == "attempt":
                     self._unsettled = request

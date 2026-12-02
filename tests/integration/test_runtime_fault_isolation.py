@@ -964,6 +964,43 @@ async def test_service_private_provider_rejects_foreign_run_and_epoch(
         assert permission["permit"]["allowed"]
         with pytest.raises(ValueError, match="stale provider epoch"):
             await handle({**body.model_dump(), "action": "health", "owner_epoch": 99})
+        current = {
+            **body.model_dump(),
+            "attempt_sequence": 0,
+            "owner_epoch": permission["permit"]["owner_epoch"],
+        }
+
+        async def provider(action, **fields):
+            return await handle({**current, "action": action, **fields})
+
+        async def token():
+            until = asyncio.get_running_loop().time() + 3
+            while asyncio.get_running_loop().time() < until:
+                reply = await provider("probe.wait")
+                assert not reply["probe_failed"]
+                if reply["probe_token"]:
+                    return reply["probe_token"]
+            pytest.fail("mapping silence did not deliver a probe token")
+
+        assert (await provider("health", sequence=1, reported_at=time.monotonic()))["ok"]
+        first = await token()
+        assert (
+            await provider("health", sequence=1, reported_at=time.monotonic(), probe_token=first)
+        )["ok"]
+        assert (await provider("probe.wait"))["probe_token"] == first, "duplicate answered probe"
+        assert (await provider("health", sequence=2, reported_at=time.monotonic()))["ok"]
+        assert (await provider("probe.wait"))["probe_token"] == 0, "real progress did not end probe"
+        second = await token()
+        assert second != first
+        assert (
+            await provider("health", sequence=3, reported_at=time.monotonic(), probe_token=second)
+        )["ok"]
+        assert (await provider("probe.wait"))["probe_token"] == 0
+        await token()
+        assert (await provider("retire"))["ok"]
+        with pytest.raises(ValueError, match="stale probe listener"):
+            await provider("probe.wait")
+        assert child.returncode is None
         peer = ProcessIdentity(os.getpid(), 123, 1, os.getuid())
         with pytest.raises(ValueError, match="foreign"):
             await handle(body.model_dump())

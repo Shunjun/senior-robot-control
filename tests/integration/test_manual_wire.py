@@ -65,8 +65,6 @@ def runtime(now: float, sequence: int = 1, **changes: Any) -> MotionRuntimeState
             "reason": "standby",
             "stationary": True,
             "healthy": True,
-            "evidence_stamp_steady": now,
-            "evidence_deadline_steady": now + 0.25,
             "estop_revision": 0,
             "fault_revision": 0,
             "confirmed_estop_status": "clear",
@@ -328,7 +326,7 @@ async def test_real_authenticated_relay_agent_ipc_and_native_owner(
         motion.settings = settings
         agent: Agent
         snapshots = SnapshotState(
-            IpcState(client, clock=lambda: node.clock.now),
+            IpcState(client),
             store,
             waypoints,
             connected=lambda: agent.connected,

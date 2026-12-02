@@ -85,6 +85,7 @@ class NativeReceipt : public rclcpp::Node {
       else throw std::invalid_argument("unsupported receipt type");
     }
     timer_ = create_wall_timer(20ms, [this]() {
+      answer_probe();
       if (!observe_clock(get_clock()->now().nanoseconds(), senior_sensor_ingress::time::monotonic_ns())) return;
       for (size_t id = 0; id < inputs_.size(); ++id) {
         topology(id); frame(id, inputs_[id].valid ? 2 : 0, senior_sensor_ingress::time::monotonic_ns(), nullptr, nullptr);
@@ -106,6 +107,24 @@ class NativeReceipt : public rclcpp::Node {
   std::vector<rclcpp::SubscriptionBase::SharedPtr> subscriptions_;
   rclcpp::TimerBase::SharedPtr timer_;
 
+  std::array<uint8_t, 12> probe_{};
+  size_t probe_size_ = 0;
+  void answer_probe() {
+    // Private parent socket; parse one bounded request only on this ROS executor.
+    const auto n = ::recv(fd_, probe_.data() + probe_size_, probe_.size() - probe_size_, MSG_DONTWAIT);
+    if (n < 0) {
+      if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+        _exit(static_cast<int>(ExitCode::send_failure));
+      return;
+    }
+    if (n == 0) _exit(static_cast<int>(ExitCode::send_failure));
+    probe_size_ += static_cast<size_t>(n);
+    if (probe_size_ != probe_.size()) return;
+    if (std::memcmp(probe_.data(), "SDP1", 4) != 0)
+      _exit(static_cast<int>(ExitCode::invalid_arguments));
+    write_all(probe_.data(), probe_.size(), senior_sensor_ingress::time::monotonic_ns() + 100000000ULL);
+    probe_size_ = 0;
+  }
   void write_all(const uint8_t *p, size_t size, uint64_t deadline) {
     while (size) {
       if (senior_sensor_ingress::time::monotonic_ns() >= deadline) _exit(static_cast<int>(ExitCode::write_deadline));

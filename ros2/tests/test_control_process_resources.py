@@ -1,16 +1,122 @@
 """Real spawn/mailbox behavior without ROS, services or output transport."""
 
+import ast
 import gc
 import multiprocessing as mp
 import os
+import threading
 import time
 from functools import partial
+from pathlib import Path
+from types import SimpleNamespace as N
 
 import pytest
 from control_process_test_support import generic_motion_profile
 from senior_motion_control.cadence import ControlCadence
 
 from vehicle_core.process_resources import LatestSnapshot, ProcessWorker
+
+
+def test_lidar_progress_follows_bridge_receipts_and_rejects_revocation():
+    from senior_perception.vision.raw_capture import capture_from_message
+
+    from vehicle_core.ros_wiring import matching_publisher, publisher
+
+    path = Path("ros2/src/senior_motion_control/senior_motion_control/safety_node.py")
+    tree = ast.parse(path.read_text())
+    gate_class = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SafetyGate"
+    )
+    scope = {
+        "with_dds_info": lambda callback: callback,
+        "capture_from_message": capture_from_message,
+        "publisher": publisher,
+        "matching_publisher": matching_publisher,
+        "time": time,
+    }
+    future = ast.parse("from __future__ import annotations").body
+    methods = [
+        node
+        for node in gate_class.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name in {"_on_raw_scan_progress", "_refresh_lidar_bridge"}
+    ]
+    exec(compile(ast.Module(body=[*future, *methods], type_ignores=[]), str(path), "exec"), scope)
+    role = publisher("scan_receipt")
+    gid = b"bridge"
+    endpoints = [N(node_name=role.name, node_namespace=role.namespace, endpoint_gid=gid)]
+    queries = []
+
+    def publishers(topic):
+        queries.append(topic)
+        return endpoints
+
+    gate = N(
+        _raw_scan_topic="/scan/raw",
+        _lidar_bridge_gid=gid.hex(),
+        _lidar_progress=None,
+        _lidar_frontier=None,
+        _lidar_receipt_ns=0,
+        get_publishers_info_by_topic=publishers,
+    )
+
+    def receive(
+        stamp, received, generation, sequence, *, boot="boot", raw="raw", valid=True, writer=gid
+    ):
+        capture = N(
+            stamp=N(sec=0, nanosec=stamp),
+            received_ros=N(sec=0, nanosec=1000),
+            received_steady_ns=received,
+            sample_steady_ns=received - (1000 - stamp),
+            clock_generation=generation,
+            frame_id="laser",
+            bridge_gid=writer.hex(),
+            bridge_boot_id=boot,
+            capture_generation=generation,
+            sequence=sequence,
+            source_epoch="source",
+            raw_gid=raw,
+            valid=valid,
+            reason="" if valid else "raw_topology_unavailable",
+        )
+        scope["_on_raw_scan_progress"](gate, N(capture=capture), {"publisher_gid": writer})
+
+    for stamp, received, generation, sequence in (
+        (999, 10_000, 1, 1),
+        (999, 11_000, 1, 2),
+        (900, 12_000, 2, 3),
+    ):
+        receive(stamp, received, generation, sequence)
+        assert gate._lidar_progress[1] == received / 1e9
+    receive(900, 12_000, 2, 3)  # Duplicate.
+    receive(999, 11_000, 1, 2)  # Old generation.
+    receive(901, 12_100, 2, 3)  # Duplicate sequence with a newer timestamp.
+    receive(901, 12_200, 1, 8)  # Old generation with a larger sequence.
+    receive(999, 13_000, 2, 4, writer=b"unconfigured")
+    assert gate._lidar_progress == (12_000, 12_000 / 1e9)
+
+    receive(900, 13_000, 2, 5, valid=False)  # Revocation can carry a real receipt.
+    receive(900, 12_500, 2, 4)  # Delayed before the revocation.
+    assert gate._lidar_progress is None
+    receive(900, 14_000, 2, 6, raw="replacement-raw")
+    assert gate._lidar_progress == (14_000, 14_000 / 1e9)
+    assert queries == []
+
+    endpoints.clear()
+    scope["_refresh_lidar_bridge"](gate)
+    assert gate._lidar_progress is None
+    receive(900, 15_000, 2, 7)  # The previous bridge is no longer configured.
+    assert gate._lidar_progress is None
+    replacement = b"replacement"
+    endpoints.append(
+        N(node_name=role.name, node_namespace=role.namespace, endpoint_gid=replacement)
+    )
+    scope["_refresh_lidar_bridge"](gate)
+    receive(900, 13_000, 1, 1, boot="replacement", writer=replacement)  # Old cache.
+    assert gate._lidar_progress is None
+    receive(899, 16_000, 1, 2, boot="replacement", writer=replacement)
+    assert gate._lidar_progress == (16_000, 16_000 / 1e9)
+    assert queries == ["/scan/raw", "/scan/raw"]
 
 
 @pytest.fixture(autouse=True)
@@ -223,13 +329,20 @@ def test_reception_child_inherits_typed_sensor_remaps_without_twist_or_untyped_f
 
     captured = {}
 
+    started = threading.Event()
+
+    def start():
+        captured["started"] = True
+        started.set()
+
     def process(**kwargs):
         captured.update(kwargs)
-        return N(start=lambda: captured.update(started=True))
+        return N(start=start, pid=None, is_alive=lambda: False)
 
     context = N(Event=lambda: object(), Process=process)
     monkeypatch.setattr(control_inputs.mp, "get_context", lambda _: context)
     monkeypatch.setattr(control_inputs, "LatestSnapshot", lambda _: object())
+    monkeypatch.setattr(control_inputs, "LoopProbe", lambda _: N(request=lambda: 1))
     names = []
     node = N(
         _motion_core=N(profile=generic_motion_profile()),
@@ -237,6 +350,8 @@ def test_reception_child_inherits_typed_sensor_remaps_without_twist_or_untyped_f
         resolve_topic_name=lambda topic: names.append(topic) or "/isolated" + topic,
     )
     channel = control_inputs.ControlInputs(node)
+    assert started.wait(1)
+    channel.close()
     mappings = dict(captured["args"][1])
     assert captured["started"]
     assert mappings["/wheel/odom"] == "/isolated/wheel/odom"
@@ -244,7 +359,7 @@ def test_reception_child_inherits_typed_sensor_remaps_without_twist_or_untyped_f
     assert channel.slot is captured["args"][2]
 
 
-def test_reception_health_uses_original_wheel_sample_time(monkeypatch):
+def test_reception_health_preserves_original_wheel_sample_time(monkeypatch):
     from collections import deque
     from types import SimpleNamespace as N
 
@@ -293,20 +408,23 @@ def test_reception_health_uses_original_wheel_sample_time(monkeypatch):
     channel.version = 0
     channel.process = object()  # Active offline mailbox owner; no SDK/process is started.
     channel._closed = False
-    channel._health_sequence = 0
     channel._recovery = Provider()
     receiver = MotionSensorRuntime(profile, RuntimeDiagnostics())
     node = N(_scans=deque(), _input_scan_ready=False, _scan_generation=0)
     now = 10.05
     monkeypatch.setattr(control_inputs, "time", N(monotonic=lambda: now))
-    assert channel.slot.put((snapshot, (), False, 0, None))
+    sources = (("chassis_driver", 1, 10.02),)
+    assert channel.slot.put((snapshot, (), False, 0, None, sources))
     channel.update(node, receiver)
     assert receiver.raw_wheel == snapshot.raw_wheel
-    assert observed == [
-        ("observed", {"observed_module": "chassis_driver", "sampled_at": 10.0, "sequence": 1})
-    ]
+    assert observed[0][0] == "health"
+    assert observed[0][1]["reported_at"] == 10.05
     now = 10.101
-    assert channel.slot.put((snapshot, (), False, 0, None))
+    assert channel.slot.put((snapshot, (), False, 0, None, sources))
     channel.update(node, receiver)
     assert receiver.raw_wheel.measured_steady == 10.0
-    assert len(observed) == 1  # Re-delivery past 0.1s cannot refresh acquisition health.
+    assert receiver.raw_wheel == snapshot.raw_wheel
+    assert [fields["sequence"] for _, fields in observed] == [1, 2]
+    assert observed[1][1]["sources"] == observed[0][1]["sources"]
+    channel.update(node, receiver)
+    assert len(observed) == 2  # The unchanged slot is not new receiver progress.

@@ -2287,6 +2287,9 @@ async def test_mapping_owner_shutdown_does_not_turn_cancellation_into_recovery()
         async def restore(self):
             pass
 
+        async def watch_probe(self):
+            await asyncio.Future()
+
         async def ingest(self, observation):
             entered.set()
             try:

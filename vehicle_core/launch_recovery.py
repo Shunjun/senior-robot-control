@@ -213,19 +213,30 @@ def run_node(
             # the just-created group without handing it to another retry.
             forced_restart = False
             next_health_check = 0.0
-            next_data_poll = 0.0
+            next_progress_check = 0.0
+            poll = None
             while process.poll() is None and not stopping.wait(0.05):
                 if owned is not None:
                     owned.discover()
-                if recovery is not None and time.monotonic() >= next_data_poll:
-                    next_data_poll = time.monotonic() + 1
-                    future = recovery.submit("poll")
-                    if future is not None:
-                        reply = future.result()
-                        if reply.ok and reply.data_deadline_exceeded:
-                            forced_restart = True
-                            _LOG.warning("driver has no advancing admitted data for 30 seconds")
-                            break
+                if poll is not None and poll.done():
+                    reply = poll.result()
+                    poll = None
+                    if (
+                        reply.ok
+                        and reply.probe_failed
+                        and process.poll() is None
+                        and not stopping.is_set()
+                    ):
+                        forced_restart = True
+                        _LOG.warning("target service did not respond")
+                        break
+                if (
+                    recovery is not None
+                    and poll is None
+                    and time.monotonic() >= next_progress_check
+                ):
+                    next_progress_check = time.monotonic() + 1
+                    poll = recovery.submit("poll")
                 if health_check is not None and time.monotonic() >= next_health_check:
                     next_health_check = time.monotonic() + 1.0
                     reason = health_check(process.pid)
@@ -254,14 +265,26 @@ def run_node(
                         future.result()
                 raise
             if recovery is not None and not stopping.is_set():
+                if poll is not None:
+                    # Reap the finished child first, then free the single IPC slot
+                    # before writing cleanup proof. Ignore the obsolete probe result.
+                    poll.result()
                 cleanup = release_resource()
                 if not cleanup and not stopping.is_set():
                     _LOG.warning("resource release unconfirmed; making final confirmation")
                     cleanup = release_resource()
-                future = recovery.submit("failed", reason="driver exited", cleanup_proven=cleanup)
+                future = recovery.submit(
+                    "failed",
+                    reason="service did not respond"
+                    if forced_restart and returncode is None
+                    else "driver exited",
+                    cleanup_proven=cleanup,
+                )
                 if future is not None:
                     future.result()
-            if stopping.is_set() or (returncode == 0 and not forced_restart):
+            # //Compatible: an unmanaged clean exit remains intentional. A managed
+            # driver quits its recovery loop only after the owner requests stop.
+            if stopping.is_set() or (recovery is None and returncode == 0 and not forced_restart):
                 return 0
             if single_attempt:
                 return returncode if returncode not in (None, 0) else 1

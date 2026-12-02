@@ -48,7 +48,7 @@ async def test_reporting_without_motion_evidence(node, cloud, monkeypatch):  # n
 
     async with ipc_pair(state, monkeypatch) as client:
         snapshots = SnapshotState(
-            IpcState(LocalClient(client), clock=lambda: node.clock.now),
+            IpcState(LocalClient(client)),
             tasks,
             waypoints,
             clock=lambda: node.clock.now,
@@ -152,7 +152,15 @@ async def test_ipc_failure_still_reports():
 def test_report_heartbeat_does_not_extend_motion_evidence():
     from senior_motion_control.manual_control import vehicle_frame
 
-    sample = runtime(10, evidence_deadline_steady=10.05)
+    sample = runtime(
+        10,
+        body_reference={
+            "average": {"vx": 0.1, "vy": 0.0, "wz": 0.0},
+            "source": "wheel",
+            "computed_steady": 10.0,
+            "valid_until_steady": 10.05,
+        },
+    )
     frame = vehicle_frame(
         sample,
         sequence=1,
@@ -169,5 +177,7 @@ def test_report_heartbeat_does_not_extend_motion_evidence():
     assert frame["observation"]["status"] == "current"
     assert frame["mode"] == "idle"
     assert frame["allowed_actions"] == ["acquire"]
-    assert sample.evidence_deadline_steady == 10.05
+    assert sample.body_reference is not None
+    assert sample.body_reference.valid_until_steady == 10.05
+    assert frame["body_reference"]["stale"] is True
     assert not hasattr(sample, "valid_until")

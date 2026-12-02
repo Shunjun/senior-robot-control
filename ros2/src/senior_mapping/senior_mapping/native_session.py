@@ -359,7 +359,6 @@ class NativeSession(Generic[HomeT]):
         self._fixed_retired = False
         self._scan_revision = 0
         self._last_scan_capture: SampleTime | None = None
-        self.recovery_sample: tuple[float, int] | None = None
         self._scan_path: Path | None = None
         self._scan_nonce = self._host_boot_id = ""
         self._odom_frame = self._lidar_frame = ""
@@ -652,7 +651,6 @@ class NativeSession(Generic[HomeT]):
             self.active.accept_scan(self.source, row.scan, verified)
             self._last_scan_capture = current
             self._evidence.consume(self.active, self.source, row.scan, verified)
-            self.recovery_sample = (current.received_steady_ns / 1e9, row.revision)
         except FixedScanExpired:
             # The consumer has rolled back uncommitted support IDs. Keep both
             # replay watermarks while discarding this frame's continuous evidence.
@@ -1078,7 +1076,6 @@ class NativeSession(Generic[HomeT]):
         """Retire a bad attempt without claiming its unsaved increment was flushed."""
         self._paused = True
         self._activated = False
-        self.recovery_sample = None
         self._retire_fixed()
         self._worker.stop_without_flush()
         if self._task is not None:

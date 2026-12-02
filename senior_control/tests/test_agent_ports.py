@@ -245,7 +245,7 @@ async def test_ipc_grid_id_is_optional_and_does_not_grant_localization():
             assert kind == "state.get"
             return dict(raw)
 
-    ipc = IpcState(_client(Client()), clock=lambda: 10.1)
+    ipc = IpcState(_client(Client()))
     assert (await ipc.read()).map_grid_id is None
     for grid_id in ("grid-a", "x" * 128):
         raw["map_grid_id"] = grid_id
@@ -264,5 +264,4 @@ async def test_ipc_grid_id_is_optional_and_does_not_grant_localization():
     assert "map_grid_id" not in legacy.model_dump()
     assert '"map_grid_id"' not in legacy.model_dump_json()
     raw["sampled_at"] = 9.0
-    with pytest.raises(DomainError):
-        await ipc.read()
+    assert not (await ipc.read()).localized

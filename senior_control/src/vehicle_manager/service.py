@@ -23,10 +23,10 @@ from senior_contracts.wire import (
     RecoveryModuleId,
 )
 
-from vehicle_core.control_messages import IdentityRequest
+from vehicle_core.control_messages import IdentityRequest, PingRequest, RosCallReply, RosCallRequest
 from vehicle_core.ipc_models import IpcFailure, IpcSuccess
 from vehicle_core.lifecycle_events import ResourceProcesses
-from vehicle_core.module_recovery import AttemptPermit, RecoveryLedger
+from vehicle_core.module_recovery import AttemptPermit, RecoveryLedger, ServiceProgress
 from vehicle_core.owned_processes import (
     OwnedCleanupBlocked,
     OwnedProcesses,
@@ -36,6 +36,7 @@ from vehicle_core.owned_processes import (
     spawn_registered,
 )
 from vehicle_core.recovery_transport import (
+    PROVIDER_TIMEOUT_S,
     SERVICE_PATH,
     SERVICE_RUN,
     ModuleRestartRequest,
@@ -234,6 +235,71 @@ async def supervise(
         # One high-water sequence per module prevents late/replayed undelivered
         # requests from granting after their cancellation was acknowledged.
         provider_attempts: dict[str, _ProviderAttempt] = {}
+        mapping_owner: tuple[int, int, str, int] | None = None
+        mapping_token = 0
+        mapping_delivery: asyncio.Future[int] | None = None
+        mapping_response: asyncio.Future[None] | None = None
+        mapping_failed = False
+
+        def clear_mapping_probe() -> None:
+            nonlocal mapping_owner, mapping_delivery, mapping_response, mapping_failed
+            mapping_owner = None
+            if mapping_delivery is not None and not mapping_delivery.done():
+                mapping_delivery.set_result(0)
+            if mapping_response is not None and not mapping_response.done():
+                mapping_response.set_result(None)
+            mapping_delivery = mapping_response = None
+            mapping_failed = False
+
+        async def check_mapping_owner() -> None:
+            nonlocal mapping_token, mapping_response, mapping_failed
+            prior = provider_owners.get("mapping_runtime")
+            if (
+                prior is None
+                or prior != mapping_owner
+                or mapping_failed
+                or mapping_response is not None
+                or process is None
+                or process.returncode is not None
+                or stopping.is_set()
+            ):
+                return
+            owner = f"{prior[0]}:{prior[1]}:{prior[2]}"
+            if not recovery.owner_active(
+                "mapping_runtime", owner, prior[3]
+            ) or not recovery.probe_required("mapping_runtime", owner, now=time.monotonic()):
+                return
+            baseline = recovery.progress("mapping_runtime")
+            mapping_token = mapping_token % (2**53 - 1) + 1
+            response = mapping_response = asyncio.get_running_loop().create_future()
+            if mapping_delivery is not None and not mapping_delivery.done():
+                mapping_delivery.set_result(mapping_token)
+            try:
+                await asyncio.wait_for(asyncio.shield(response), PROVIDER_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                async with recovery_lock:
+                    if (
+                        not response.done()
+                        and not stopping.is_set()
+                        and process.returncode is None
+                        and prior == mapping_owner == provider_owners.get("mapping_runtime")
+                        and recovery.owner_active("mapping_runtime", owner, prior[3])
+                        and recovery.progress("mapping_runtime") is baseline
+                    ):
+                        mapping_failed = True
+                        if mapping_delivery is not None and not mapping_delivery.done():
+                            mapping_delivery.set_result(0)
+            finally:
+                if mapping_response is response:
+                    mapping_response = None
+                if not response.done():
+                    response.cancel()
+
+        async def supervise_mapping() -> None:
+            while not stopping.is_set():
+                await check_mapping_owner()
+                await asyncio.sleep(0.1)
+
         group_roots: dict[str, int] = {}
         group_proofs: dict[str, ProcessIdentity] = {}
         group_tasks: list[asyncio.Task[None]] = []
@@ -263,6 +329,54 @@ async def supervise(
             environment["SENIOR_EXPECTED_ROS_DOMAIN"] = str(profile.ros_domain)
             environment["ROS_DOMAIN_ID"] = str(profile.ros_domain)
         events = ports.events() if profile is not None else None
+
+        async def probe_target(module: RecoveryModuleId) -> bool | None:
+            # Only the registered adapter may carry a request to a target ROS service.
+            # If that carrier is unavailable, do not blame every downstream target.
+            if adapter is None or adapter.returncode is not None or adapter_identity is None:
+                return None
+            carrier = adapter
+            expected = tuple(adapter_identity)
+            path = root / "agent.sock"
+            try:
+                current = await ports.verify_adapter_peer(path, carrier.pid)
+            except (ports.error, OSError, ValueError, asyncio.TimeoutError):
+                return None
+            if tuple(current) != expected:
+                return None
+
+            def current_carrier() -> bool:
+                try:
+                    return (
+                        adapter is carrier
+                        and carrier.returncode is None
+                        and tuple(ports.identity(path)) == expected
+                    )
+                except (OSError, ValueError):
+                    return False
+
+            client = ports.client(path, timeout_ms=800)
+            try:
+                local = LocalClient(client)
+                result = (
+                    await local.ping(PingRequest(v=1))
+                    if module == "adapter"
+                    else await local.ros_call(RosCallRequest(v=1, name=module))
+                )
+                if not current_carrier():
+                    return None
+                if isinstance(result, IpcFailure):
+                    return None
+                if module == "adapter":
+                    return True
+                if isinstance(result, RosCallReply) and isinstance(result.result, bool):
+                    return result.result
+                return None
+            except (ports.error, OSError, ValueError):
+                # A missing carrier reply does not identify a downstream fault.
+                return False if module == "adapter" and current_carrier() else None
+            finally:
+                await client.close()
 
         camera_trees: dict[int, OwnedProcesses] = {}
         camera_watchers: dict[int, asyncio.Task[None]] = {}
@@ -348,7 +462,11 @@ async def supervise(
             video_resources.exited(child.pid)
 
         camera = CameraDemand(
-            start=start_camera, stop=stop_camera, ready=camera_ready, recovery=recovery
+            start=start_camera,
+            stop=stop_camera,
+            ready=camera_ready,
+            recovery=recovery,
+            probe=probe_target,
         )
 
         async def handle_base(value: object) -> IpcSuccess | IpcFailure:
@@ -377,7 +495,10 @@ async def supervise(
                 return IpcSuccess(v=1)
             return IpcFailure(v=1, error="unsupported")
 
+        provider_probes: set[RecoveryModuleId] = set()
+
         async def handle(value: object) -> IpcSuccess | IpcFailure | ProviderReply:
+            nonlocal mapping_owner, mapping_delivery, mapping_failed
             try:
                 request = _JSON_OBJECT.validate_python(value)
             except ValidationError:
@@ -444,7 +565,7 @@ async def supervise(
                     return ProviderReply(ok=True)
                 role = (
                     "adapter"
-                    if body.module_id == "motion_receiver"
+                    if body.module_id in {"motion_receiver", "adapter"}
                     else "motion_stack"
                     if body.module_id in {"chassis_driver", "lidar_driver", "sensor_receiver"}
                     else "agent"
@@ -458,6 +579,15 @@ async def supervise(
                     ancestor is None
                     or not descendant(peer.pid, ancestor)
                     or (role == "agent" and peer.pid != ancestor)
+                    or (
+                        role == "agent"
+                        and sys.platform == "linux"
+                        and (
+                            agent_proof is None
+                            or peer.birth != agent_proof.birth
+                            or peer.uid != agent_proof.uid
+                        )
+                    )
                 ):
                     raise ValueError("foreign recovery provider")
                 if role != "agent" and not provider_entry_allowed(body.module_id, peer):
@@ -465,6 +595,90 @@ async def supervise(
                 if role == "agent" and body.module_id != "mapping_runtime":
                     raise ValueError("unapproved provider module")
                 owner = f"{peer.pid}:{peer.birth}:{body.claim}"
+                if body.action == "probe.wait":
+                    if body.module_id != "mapping_runtime":
+                        raise ValueError("unapproved probe listener")
+                    prior = provider_owners.get(body.module_id)
+                    binding = (peer.pid, peer.birth, body.claim, body.owner_epoch)
+                    if prior != binding or not recovery.owner_active(
+                        body.module_id, owner, binding[3]
+                    ):
+                        raise ValueError("stale probe listener")
+                    if mapping_owner != binding:
+                        clear_mapping_probe()
+                        mapping_owner = binding
+                    if mapping_failed:
+                        return ProviderReply(ok=True, probe_failed=True)
+                    if mapping_response is not None and not mapping_response.done():
+                        return ProviderReply(ok=True, probe_token=mapping_token)
+                    if mapping_delivery is not None and not mapping_delivery.done():
+                        return ProviderReply(ok=False, error="probe listener already pending")
+                    delivery = mapping_delivery = asyncio.get_running_loop().create_future()
+                    try:
+                        # Leave room for framing within the existing provider RPC deadline.
+                        token = await asyncio.wait_for(
+                            asyncio.shield(delivery), PROVIDER_TIMEOUT_S / 2
+                        )
+                        return ProviderReply(
+                            ok=True, probe_token=token, probe_failed=mapping_failed
+                        )
+                    except asyncio.TimeoutError:
+                        return ProviderReply(ok=True)
+                    finally:
+                        if mapping_delivery is delivery:
+                            mapping_delivery = None
+                        if not delivery.done():
+                            delivery.cancel()
+                if body.action == "progress":
+                    async with recovery_lock:
+                        if body.module_id != "adapter" or not recovery.owner_active(
+                            "adapter", "service:adapter", body.owner_epoch
+                        ):
+                            raise ValueError("stale group progress")
+                        await asyncio.to_thread(
+                            recovery.healthy,
+                            "adapter",
+                            "service:adapter",
+                            now=time.monotonic(),
+                            reported_at=body.reported_at,
+                            sequence=body.sequence,
+                        )
+                    return ProviderReply(ok=True)
+                if body.action == "poll":
+                    binding = (peer.pid, peer.birth, body.claim, body.owner_epoch)
+                    if body.module_id not in {"chassis_driver", "lidar_driver"}:
+                        raise ValueError("unapproved driver poll")
+                    if provider_owners.get(body.module_id) != binding or not recovery.owner_active(
+                        body.module_id, owner, body.owner_epoch
+                    ):
+                        raise ValueError("stale provider epoch")
+                    baseline = recovery.progress(body.module_id)
+                    required = recovery.probe_required(body.module_id, owner, now=time.monotonic())
+                    # An initial positive service response is a real ready event;
+                    # absent SDK startup response alone is not a failure.
+                    if (required or baseline is None) and body.module_id not in provider_probes:
+                        provider_probes.add(body.module_id)
+                        try:
+                            responsive = await probe_target(body.module_id)
+                            async with recovery_lock:
+                                if provider_owners.get(
+                                    body.module_id
+                                ) != binding or not recovery.owner_active(
+                                    body.module_id, owner, body.owner_epoch
+                                ):
+                                    raise ValueError("provider changed during probe")
+                                if recovery.progress(body.module_id) is not baseline:
+                                    return ProviderReply(ok=True)
+                                if responsive:
+                                    recovery.confirmed_response(
+                                        body.module_id, owner, now=time.monotonic()
+                                    )
+                                return ProviderReply(
+                                    ok=True, probe_failed=required and responsive is False
+                                )
+                        finally:
+                            provider_probes.discard(body.module_id)
+                    return ProviderReply(ok=True)
                 async with recovery_lock:
                     prior = provider_owners.get(body.module_id)
                     if prior is not None and prior[:3] != (peer.pid, peer.birth, body.claim):
@@ -535,15 +749,6 @@ async def supervise(
                                 state_revision=state.state_revision,
                             ),
                         )
-                    if body.action == "dependencies":
-                        if body.module_id != "mapping_runtime":
-                            raise ValueError("unapproved dependency query")
-                        return ProviderReply(
-                            ok=True,
-                            dependencies_ready=recovery.mapping_dependencies_ready(
-                                now=time.monotonic()
-                            ),
-                        )
                     if body.action == "waiting" and body.module_id == "mapping_runtime":
                         await asyncio.to_thread(recovery.waiting, body.module_id, body.reason)
                         return ProviderReply(ok=True)
@@ -576,6 +781,8 @@ async def supervise(
                         last_attempt.epoch = permit.owner_epoch if permit.allowed else None
                         last_attempt.settled = not permit.allowed
                         if permit.allowed:
+                            if body.module_id == "mapping_runtime":
+                                clear_mapping_probe()
                             provider_owners[body.module_id] = (
                                 peer.pid,
                                 peer.birth,
@@ -585,6 +792,8 @@ async def supervise(
                         return ProviderReply(ok=True, permit=permit)
                     if prior != (peer.pid, peer.birth, body.claim, body.owner_epoch):
                         raise ValueError("stale provider epoch")
+                    if body.module_id == "mapping_runtime" and body.action in {"failed", "retire"}:
+                        clear_mapping_probe()
                     if body.action == "resource":
                         if body.resource is None:
                             raise ValueError("resource proof missing")
@@ -621,53 +830,50 @@ async def supervise(
                         )
                     elif body.action == "retire":
                         await asyncio.to_thread(recovery.idle, body.module_id, owner, body.reason)
-                    elif body.action == "poll":
-                        exceeded = recovery.data_deadline_exceeded(
-                            body.module_id, owner, now=time.monotonic()
-                        )
-                        return ProviderReply(ok=True, data_deadline_exceeded=exceeded)
-                    elif body.action == "observed":
-                        if body.module_id != "sensor_receiver" or body.observed_module is None:
-                            raise ValueError("unapproved sensor observation")
-                        await asyncio.to_thread(
-                            recovery.healthy,
-                            body.module_id,
-                            owner,
-                            now=time.monotonic(),
-                            sampled_at=body.sampled_at,
-                            sequence=body.sequence,
-                        )
-                        await asyncio.to_thread(
-                            recovery.observed,
-                            body.observed_module,
-                            now=time.monotonic(),
-                            sampled_at=body.sampled_at,
-                            sequence=body.sequence,
-                        )
-                        await asyncio.to_thread(
-                            recovery.observed,
-                            "motion_stack",
-                            now=time.monotonic(),
-                            sampled_at=body.sampled_at,
-                            sequence=body.sequence,
-                        )
+                    elif body.action == "ready":
+                        recovery.ready(body.module_id, owner, now=time.monotonic())
+                    elif body.action == "responsive":
+                        if body.module_id != "sensor_receiver":
+                            raise ValueError("unapproved loop response")
+                        recovery.confirmed_response(body.module_id, owner, now=time.monotonic())
                     elif body.action == "health":
+                        previous_progress = recovery.progress(body.module_id)
+                        confirms_probe = (
+                            body.module_id == "mapping_runtime"
+                            and mapping_owner == prior
+                            and mapping_response is not None
+                            and not mapping_response.done()
+                            and body.probe_token == mapping_token
+                        )
                         await asyncio.to_thread(
                             recovery.healthy,
                             body.module_id,
                             owner,
                             now=time.monotonic(),
-                            sampled_at=body.sampled_at,
+                            reported_at=body.reported_at,
                             sequence=body.sequence,
+                            confirms_probe=confirms_probe,
                         )
-                        if body.module_id == "motion_receiver":
-                            await asyncio.to_thread(
-                                recovery.observed,
-                                "adapter",
-                                now=time.monotonic(),
-                                sampled_at=body.sampled_at,
-                                sequence=body.sequence,
-                            )
+                        if body.module_id == "mapping_runtime" and mapping_owner == prior:
+                            if recovery.progress(body.module_id) is not previous_progress:
+                                mapping_failed = False
+                                if mapping_response is not None and not mapping_response.done():
+                                    # A fresh report from this same owner also ends the probe.
+                                    mapping_response.set_result(None)
+                        if body.sources:
+                            if body.module_id not in {"sensor_receiver", "motion_receiver"}:
+                                raise ValueError("unapproved source reports")
+                            for source in body.sources:
+                                if (body.module_id == "sensor_receiver") != (
+                                    source.module_id in {"chassis_driver", "lidar_driver"}
+                                ):
+                                    raise ValueError("unapproved source report")
+                                recovery.observed(
+                                    source.module_id,
+                                    now=time.monotonic(),
+                                    reported_at=source.reported_at,
+                                    sequence=source.sequence,
+                                )
                     else:
                         await asyncio.to_thread(recovery.waiting, body.module_id, body.reason)
                     if body.action in {"failed", "retire"} and last_attempt is not None:
@@ -702,7 +908,12 @@ async def supervise(
                             "camera_jpeg": "jpeg",
                             "camera_depth_compressed": "depth_compressed",
                         }[frame.module_id]
-                        camera.record_frame(frame.sampled_at, frame.sequence, component)
+                        camera.record_frame(
+                            frame.reported_at,
+                            frame.sequence,
+                            component,
+                            owner_epoch=frame.owner_epoch,
+                        )
                         return IpcSuccess(v=1)
                     if kind == "module.status":
                         ModuleStatusRequest.model_validate(request)
@@ -785,6 +996,8 @@ async def supervise(
                     continue
                 child = None
                 owned = None
+                target_probe: asyncio.Task[bool | None] | None = None
+                probe_baseline: ServiceProgress | None = None
                 reason = "process exited"
                 permanent = False
                 start_blocked = False
@@ -800,6 +1013,7 @@ async def supervise(
                                 **environment,
                                 "SENIOR_RECOVERY_BOUNDARY": name,
                                 "SENIOR_RECOVERY_RESOURCE_MODULE": module,
+                                "SENIOR_RECOVERY_GROUP_EPOCH": str(permit.owner_epoch),
                             }
                         ),
                         module=module,
@@ -837,6 +1051,8 @@ async def supervise(
                                     environment["SENIOR_STARTUP_LEARNING_CLAIM"],
                                     peer_lock_name=".senior-simulator.lock",
                                 )
+                        if adapter_identity is not None:
+                            recovery.ready(module, owner, now=time.monotonic())
                         camera_ready.set()
                     else:
                         motion_stack = child
@@ -855,6 +1071,27 @@ async def supervise(
                                         proof.group,
                                     )
                                     known.add(proof.pid)
+                        baseline = recovery.progress(module)
+                        if target_probe is None and (
+                            baseline is None
+                            or recovery.probe_required(module, owner, now=time.monotonic())
+                        ):
+                            probe_baseline = baseline
+                            target_probe = asyncio.create_task(probe_target(module))
+                        elif target_probe is not None and target_probe.done():
+                            responsive = target_probe.result()
+                            target_probe = None
+                            if (
+                                baseline is probe_baseline
+                                and not stopping.is_set()
+                                and child.returncode is None
+                                and recovery.owner_active(module, owner, permit.owner_epoch)
+                            ):
+                                if responsive:
+                                    recovery.confirmed_response(module, owner, now=time.monotonic())
+                                elif baseline is not None and responsive is False:
+                                    reason = "service did not respond"
+                                    break
                         await asyncio.sleep(0.1)
                     if not stopping.is_set():
                         events.report(event_name, "exited", returncode=child.returncode)
@@ -867,6 +1104,11 @@ async def supervise(
                     permanent = isinstance(exc, ValueError) and "identity" in str(exc)
                     events.report(event_name, "unavailable", reason)
                 finally:
+                    if target_probe is not None:
+                        target_probe.cancel()
+                        await asyncio.gather(target_probe, return_exceptions=True)
+                    if name == "adapter":
+                        clear_mapping_probe()
                     cleanup = False
                     try:
                         if start_blocked:
@@ -921,6 +1163,7 @@ async def supervise(
                 group_tasks.append(asyncio.create_task(supervise_group(name)))
 
         camera_task = asyncio.create_task(camera.run())
+        mapping_check = asyncio.create_task(supervise_mapping())
         try:
             await learning_service.start()
             await ports.prepare_socket(root / "service.sock")
@@ -969,6 +1212,8 @@ async def supervise(
                         adapter = None
         finally:
             stopping.set()
+            mapping_check.cancel()
+            await asyncio.gather(mapping_check, return_exceptions=True)
             await asyncio.gather(*group_tasks, return_exceptions=True)
             if startup is not None and not startup.done():
                 startup.cancel()

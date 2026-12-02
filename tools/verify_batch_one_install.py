@@ -832,8 +832,6 @@ for name in ('vehicle_manager.agent.frame_projection', 'vehicle_manager.agent.st
             "reason": "standby",
             "stationary": True,
             "healthy": True,
-            "evidence_stamp_steady": 10.0,
-            "evidence_deadline_steady": 10.05,
             "estop_revision": 0,
             "fault_revision": 0,
             "confirmed_estop_status": "clear",
@@ -859,7 +857,7 @@ for name in ('vehicle_manager.agent.frame_projection', 'vehicle_manager.agent.st
     projected = vehicle_frame(sample, **arguments)
     assert projected.mode == "idle" and projected.allowed_actions == ["acquire"]
     assert projected.observation is not None and projected.observation.status == "current"
-    assert sample.model_dump() == before and sample.evidence_deadline_steady == 10.05
+    assert sample.model_dump() == before
 
     async def verify(directory):
         live = RuntimeState(
@@ -1726,31 +1724,31 @@ def verify_local_ipc(*, compatible: bool = False) -> None:
         transport = AsyncMock(spec=LocalTransport)
         client = LocalClient(transport)
         transport.exchange.return_value = packet
-        state = local_adapters.IpcState(client, clock=lambda: 10.5)
+        state = local_adapters.IpcState(client)
         value = await state.read()
         transport.exchange.assert_awaited_once_with(StateRequest(v=1))
         assert type(value) is RuntimeState and value.map_ref == MapRef("yard", 1)
-        assert value.valid_until == 10.5 and value.scan_points == ()
+        assert value.scan_points == ()
         context = value.for_tasks(True)
         assert type(context) is ExecutionContext and context.connected
-        assert context.admission_ready and context.valid_until == 10.5
-        for now, change, cause in (
-            (10.500001, {}, ValueError),
-            (9.9, {}, ValueError),
-            (10.0, {"map_id": None}, ValueError),
-            (10.0, {"localized": "true"}, IpcError),
-            (10.0, {"unknown": 1}, IpcError),
+        assert context.admission_ready
+        transport.exchange.return_value = {**packet, "sampled_at": 0.0}
+        assert (await state.read()).for_tasks(True).admission_ready
+        for change, cause in (
+            ({"map_id": None}, ValueError),
+            ({"localized": "true"}, IpcError),
+            ({"unknown": 1}, IpcError),
         ):
             transport.exchange.return_value = {**packet, **change}
             try:
-                await local_adapters.IpcState(client, clock=lambda now=now: now).read()
+                await state.read()
             except DomainError as exc:
                 assert exc.code is ErrorCode.UNAVAILABLE and type(exc.__cause__) is cause
                 if cause is IpcError:
                     assert str(exc.__cause__) == "invalid local IPC reply"
                     assert isinstance(exc.__cause__.__cause__, ValidationError)
             else:
-                raise AssertionError((now, change))
+                raise AssertionError(change)
         failure = IpcError("installed local transport failure")
         transport.exchange.side_effect = failure
         for operation in (
@@ -1917,7 +1915,7 @@ def verify_local_ipc(*, compatible: bool = False) -> None:
             for name in sys.modules
         )
     print(
-        "installed concrete local IPC bindings, 0.5s parser/error dispatch and MRO: PASS",
+        "installed concrete local IPC bindings, parser/error dispatch and MRO: PASS",
         compatible,
     )
 

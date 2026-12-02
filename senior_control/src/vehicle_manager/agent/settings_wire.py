@@ -47,12 +47,7 @@ class SettingsRuntime:
         live = self.live
         now = time.monotonic()
         runtime = live.motion_runtime if live else None
-        if (
-            runtime is None
-            or runtime.evidence_stamp_steady is None
-            or runtime.evidence_deadline_steady is None
-            or not runtime.evidence_stamp_steady <= now < runtime.evidence_deadline_steady
-        ):
+        if runtime is None or runtime.sampled_steady > now:
             return RuntimeCheck()
         assert live is not None
         authority = live.manual_authority

@@ -11,12 +11,13 @@ keep their local execution lifetime. This adapter never writes an actuator veloc
 
 import asyncio
 import fcntl
+import importlib
 import json
 import os
 import re
 import stat
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, Protocol, get_args
@@ -57,6 +58,7 @@ from vehicle_core.control_messages import (
     ManualReply,
     ManualRequest,
     PingRequest,
+    RosCallReply,
     RosCallRequest,
     SafetyRequest,
 )
@@ -170,6 +172,7 @@ class AdapterCore:
         routes: "RouteService | None" = None,
         navigation_ready: Callable[[], bool] | None = None,
         ros_domain: int | None = None,
+        service_probe: Callable[[str], Awaitable[bool | None]] | None = None,
         manual: Callable[
             [ManualRequest | ManualIntentRequest | LearningRequest],
             ManualReply | LearningAdmission | IpcFailure,
@@ -180,6 +183,7 @@ class AdapterCore:
         self._robot_id = robot_id
         self._manual = manual
         self._ros_domain = ros_domain
+        self._service_probe = service_probe
         self._submit = submit
         self._disconnect = disconnect
         self._request_exit = request_exit
@@ -376,7 +380,13 @@ class AdapterCore:
         if isinstance(request, SafetyRequest):
             return self._send(request)
         if isinstance(request, RosCallRequest):
-            return IpcFailure(v=1, error="unsupported")
+            if self._service_probe is None:
+                return IpcFailure(v=1, error="unsupported")
+            try:
+                result = await asyncio.wait_for(self._service_probe(request.name), 0.6)
+            except asyncio.TimeoutError:
+                result = False
+            return RosCallReply(v=1, result=result)
         return IpcFailure(v=1, error="unknown_type")
 
     async def _learning(self, request: LearningRequest) -> LearningReply | IpcFailure:
@@ -833,10 +843,8 @@ def main() -> None:
             from senior_navigation.dedicated_controller import DedicatedController
             from senior_navigation.navigation_adapter import (
                 create_nav2_adapter,
-                create_planner_readiness,
             )
 
-            planner_active = create_planner_readiness(node)
             controller = DedicatedController(
                 node,
                 Path(nav_params),
@@ -857,7 +865,7 @@ def main() -> None:
                     or not reference.qualified(ref, generation)
                 ):
                     failure = "map or localization generation changed"
-                elif not planner_active() or not controller.available():
+                elif not controller.available():
                     failure = "planner state unavailable"
                 elif not node.task_motion_allowed(continuing=continuing):
                     failure = (
@@ -957,6 +965,48 @@ def main() -> None:
             contract=contract,
             prepare_live=prepare_live,
         )
+
+        async def service_probe(module: str) -> bool | None:
+            targets = {
+                "motion_stack": "/safety_gate",
+                "chassis_driver": "/wheeltec_robot",
+                "lidar_driver": "/x10/lslidar_driver_node",
+                "camera_capture": "/camera/camera",
+                "camera_jpeg": "/republish_color_compressed",
+                "camera_depth_compressed": "/republish_depth_compressed",
+            }
+            target = targets.get(module)
+            if target is None:
+                return None
+            # Missing or ambiguous discovery is not evidence of an unresponsive SDK.
+            names = [
+                ns.rstrip("/") + "/" + name for name, ns in node.get_node_names_and_namespaces()
+            ]
+            if names.count(target) != 1:
+                return None
+            if module == "motion_stack":
+                service_type = importlib.import_module("std_srvs.srv").Trigger
+                service_name = target + "/liveness"
+                request = service_type.Request()
+            else:
+                service_type = importlib.import_module("rcl_interfaces.srv").GetParameters
+                service_name = target + "/get_parameters"
+                request = service_type.Request(names=[])
+            client = node.create_client(service_type, service_name)
+            future = None
+            try:
+                if not client.service_is_ready():
+                    return None
+                future = client.call_async(request)
+                while not future.done():
+                    await asyncio.sleep(0.005)
+                reply = future.result()
+                return reply is not None and (module != "motion_stack" or reply.success is True)
+            finally:
+                if future is not None and not future.done():
+                    future.cancel()
+                node.destroy_client(client)
+
         core = AdapterCore(
             robot_id=robot_id,
             mapping=mapping_backend,
@@ -970,6 +1020,7 @@ def main() -> None:
             routes=routes,
             navigation_ready=navigation_ready,
             manual=node.manual,
+            service_probe=service_probe,
             ros_domain=node.context.get_domain_id(),
         )
 
@@ -1035,6 +1086,16 @@ def main() -> None:
                 executor.add_node(node)
                 if controller is not None:
                     warmer = asyncio.create_task(warm_controller())
+                from vehicle_core.recovery_transport import SERVICE_RUN, RecoveryProviderClient
+
+                progress = (
+                    RecoveryProviderClient("adapter") if os.environ.get(SERVICE_RUN) else None
+                )
+                if progress is not None:
+                    progress.epoch = int(os.environ["SENIOR_RECOVERY_GROUP_EPOCH"])
+                    ownership.callback(progress.close)
+                progress_sequence = 0
+                reported_at = float("-inf")
                 yielded_at = time.monotonic()
                 last_stall_log = float("-inf")
                 while rclpy.ok() and not exiting and not should_stop():
@@ -1056,6 +1117,12 @@ def main() -> None:
                             f"callback_cpu={callback_cpu:.6f} "
                             f"resume_delay={resume_delay:.6f}"
                         )
+                    if progress is not None and finished_at - reported_at >= 0.2:
+                        progress_sequence += 1
+                        progress.submit(
+                            "progress", reported_at=finished_at, sequence=progress_sequence
+                        )
+                        reported_at = finished_at
                     yielded_at = finished_at
                     await asyncio.sleep(0.005)
                 if routes is not None and routes.current is not None:

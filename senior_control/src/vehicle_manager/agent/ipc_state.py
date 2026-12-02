@@ -1,7 +1,4 @@
-"""Qualified state/freshness projection over the original caller-owned IPC values."""
-
-import time
-from collections.abc import Callable
+"""Project caller-owned IPC state while fencing geometry by localization identity."""
 
 from pydantic import ValidationError
 from senior_contracts.errors import ErrorCode
@@ -16,9 +13,8 @@ from vehicle_manager.agent.local_state import RuntimeState
 
 
 class IpcState:
-    def __init__(self, client: LocalClient, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, client: LocalClient) -> None:
         self._client = client
-        self._clock = clock
 
     async def read(self) -> RuntimeState:
         try:
@@ -26,9 +22,6 @@ class IpcState:
             if isinstance(raw, IpcFailure):
                 raise IpcError("state unavailable")
             state = raw
-            age = self._clock() - state.sampled_at
-            if not 0 <= age <= 0.5:
-                raise ValueError("state is stale")
             if (state.map_id is None) != (state.reference_revision is None):
                 raise ValueError("incomplete map reference")
             map_ref = (
@@ -65,7 +58,6 @@ class IpcState:
                 manual_authority=state.manual_authority,
                 task_lifecycle_version=state.task_lifecycle_version,
                 task_evidence_ready=state.task_evidence_ready,
-                valid_until=state.sampled_at + 0.5,
             )
         except (IpcError, OSError, ValueError, ValidationError) as exc:
             raise DomainError(ErrorCode.UNAVAILABLE, "ROS state unavailable") from exc
