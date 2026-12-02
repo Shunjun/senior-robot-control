@@ -77,6 +77,8 @@ def _adapter_command(profile: RuntimeProfile, robot_id: str) -> list[str]:
         "-p",
         "native_writer_receipts:=true",
         "-p",
+        f"hardware_motion_profile:={profile.motion_profile}",
+        "-p",
         f"robot_id:={robot_id}",
         "-p",
         "ipc_replace_existing_socket:=false",

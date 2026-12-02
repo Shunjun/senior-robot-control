@@ -6,7 +6,7 @@ from pydantic import Field, SerializerFunctionWrapHandler, model_serializer
 from senior_contracts.base import ShortText, StrictModel
 from senior_contracts.json_types import serialized_object
 from senior_contracts.mapping import MapRefPayload
-from senior_contracts.workspace import MapOrigin
+from senior_contracts.workspace import MapOrigin, RasterPage, RasterRead, RasterReadOwner
 from typing_extensions import NotRequired, TypedDict
 
 from vehicle_core.ipc_models import IpcRequest, IpcSuccess
@@ -17,19 +17,35 @@ class ActiveMapRequest(IpcRequest):
     type: Literal["map.active"] = "map.active"
 
 
-class ManifestRequest(IpcRequest):
+class RasterRequest(IpcRequest):
+    raster_owner: RasterReadOwner | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        # //Compatible: earlier adapters receive the original IPC payload.
+        return {
+            field: value
+            for field, value in serialized_object(handler(self)).items()
+            if value is not None
+        }
+
+
+class ManifestRequest(RasterRequest):
     type: Literal["map.manifest"] = "map.manifest"
     map_id: ShortText
     reference_revision: int = Field(ge=0)
+    raster_capability: Literal[1] | None = None
+    raster_read: RasterRead | None = None
 
 
-class TileRequest(IpcRequest):
+class TileRequest(RasterRequest):
     type: Literal["map.tile"] = "map.tile"
     map_id: ShortText
     reference_revision: int = Field(ge=0)
     grid_id: ShortText
     tile_x: int = Field(ge=0)
     tile_y: int = Field(ge=0)
+    read_id: ShortText | None = None
 
 
 class ActiveMapData(StrictModel):
@@ -46,6 +62,8 @@ class ManifestData(ActiveMapData):
     display_only: bool = False
     waypoint_writes: bool = False
     navigation_ready: bool = False
+    raster_version: Literal[1] | None = None
+    raster_page: RasterPage | None = None
 
 
 class TileData(ActiveMapData):
@@ -66,6 +84,9 @@ class VersionedManifestReply(ManifestData, IpcSuccess):
         value = serialized_object(handler(self))
         for name in ("display_only", "waypoint_writes", "navigation_ready"):
             if value.get(name) is False:
+                value.pop(name, None)
+        for name in ("raster_version", "raster_page"):
+            if value.get(name) is None:
                 value.pop(name, None)
         return value
 

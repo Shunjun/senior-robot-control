@@ -18,7 +18,8 @@ class IpcState:
 
     async def read(self) -> RuntimeState:
         try:
-            raw = await self._client.state(StateRequest(v=1))
+            # //Compatible: older adapters ignore the optional request flag.
+            raw = await self._client.state(StateRequest(v=1, local_observations=True))
             if isinstance(raw, IpcFailure):
                 raise IpcError("state unavailable")
             state = raw
@@ -49,6 +50,7 @@ class IpcState:
                 robot_pose=state.robot_pose if geometry_live else None,
                 scan_points=tuple(state.scan_points) if geometry_live else (),
                 scan_layer=state.scan_layer if geometry_live else None,
+                local_observations=state.local_observations,
                 current_coverage_reason=state.current_coverage_reason,
                 navigation_block_reason=state.navigation_block_reason,
                 runtime_observation=state.runtime_observation,

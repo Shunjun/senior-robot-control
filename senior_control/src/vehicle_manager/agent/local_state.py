@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from senior_contracts.navigation import RouteProgress
+from senior_contracts.snapshot import LocalObservations
 from senior_contracts.wire import RobotPosePayload, ScanLayerPayload, ScanPointPayload
 
 from vehicle_core.control_messages import ManualAuthority
@@ -41,6 +42,7 @@ class RuntimeState:
     task_evidence_ready: bool = False
     # //Compatible: absent on legacy state sources; reference nonce remains independent.
     map_grid_id: str | None = None
+    local_observations: LocalObservations | None = None
 
     def for_tasks(self, connected: bool) -> ExecutionContext:
         healthy = self.task_evidence_ready

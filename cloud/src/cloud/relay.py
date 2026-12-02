@@ -42,6 +42,7 @@ from senior_contracts.wire import (
     serialize_envelope,
     validate_frame,
 )
+from senior_contracts.workspace import MapManifestRequest, MapTileRequest, RasterReadOwner
 
 from cloud.limits import CloudLimits
 from cloud.ports import DequeFactory, FrameQueue
@@ -253,6 +254,7 @@ class _Link:
     workspace_request: _WorkspaceRequest | None = None
     reconnect_until: float = 0.0
     controller_generation: int = 0
+    raster_sequence: int = 0
 
 
 class Hub:
@@ -688,8 +690,8 @@ class Hub:
             claimed = data["robot_id"]
             if not isinstance(claimed, str):
                 raise ValueError("robot_id must be text")
-            if "controller_generation" in data:
-                raise ValueError("controller generation is relay-owned")
+            if "controller_generation" in data or "raster_owner" in data:
+                raise ValueError("controller identity is relay-owned")
             envelope = validate_frame(raw, claimed)
         except (ValueError, KeyError, TypeError):
             connection.outbox.close(CLOSE_BAD_FRAME)
@@ -791,14 +793,30 @@ class Hub:
             return
         if isinstance(envelope, (WorkspaceReadRequest, MapCatalogEnvelope)):
             pending_read = link.workspace_request
-            if (
-                envelope.connection_epoch != agent.epoch
-                or (pending_read is not None and time.monotonic() < pending_read.deadline)
-                or not agent.outbox.put(raw, WORKSPACE)
+            if envelope.connection_epoch != agent.epoch or (
+                pending_read is not None and time.monotonic() < pending_read.deadline
             ):
                 self._reject(connection, envelope, ErrorCode.CONFLICT)
-            else:
-                link.workspace_request = _WorkspaceRequest(connection, envelope)
+                return
+            if (
+                isinstance(envelope, MapManifestRequest)
+                and envelope.payload.raster_read is not None
+            ) or (isinstance(envelope, MapTileRequest) and envelope.payload.read_id is not None):
+                link.raster_sequence += 1
+                envelope.raster_owner = RasterReadOwner(
+                    epoch=agent.epoch,
+                    controller_generation=connection.controller_generation,
+                    active_controllers=sorted(
+                        peer.controller_generation for peer in link.controllers
+                    ),
+                    sequence=link.raster_sequence,
+                )
+                raw = serialize_envelope(envelope)
+            # //Compatible: legacy workspace frames still pass through unchanged.
+            if not agent.outbox.put(raw, WORKSPACE):
+                self._reject(connection, envelope, ErrorCode.CONFLICT)
+                return
+            link.workspace_request = _WorkspaceRequest(connection, envelope)
             return
         if envelope.type in SAFETY_TYPES:
             if any(

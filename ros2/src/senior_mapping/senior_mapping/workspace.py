@@ -3,14 +3,17 @@
 import hashlib
 import json
 import math
+from base64 import b64encode
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from functools import cached_property
 from typing import Literal, TypeAlias, overload
+from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 from senior_contracts.json_types import JsonValue
 from senior_contracts.mapping import MapRefPayload
-from senior_contracts.workspace import MapOrigin
+from senior_contracts.workspace import MapOrigin, RasterPage, RasterReadOwner
 
 from senior_mapping.evidence import (
     FIXED_PIXELS,
@@ -22,6 +25,7 @@ from senior_mapping.evidence import (
     fixed_uint,
 )
 from senior_mapping.references import AnchorPose, GridExtent, LegacyBase
+from vehicle_core.ipc import MAX_FRAME
 from vehicle_core.ipc_models import IpcFailure
 from vehicle_core.map_messages import (
     ActiveMapRequest,
@@ -37,6 +41,9 @@ from vehicle_core.values import MapRef, Pose2D
 from vehicle_core.workspace_limits import MAX_GRID_CELLS as MAX_GRID_CELLS
 from vehicle_core.workspace_limits import MAX_GRID_SIDE as MAX_GRID_SIDE
 from vehicle_core.workspace_limits import TILE_SIZE as TILE_SIZE
+
+_HASHES_PER_PAGE = 128
+_HASH_BYTES = 32
 
 
 @dataclass(frozen=True)
@@ -72,6 +79,27 @@ class WorkspaceGrid:
             )
         ):
             raise ValueError("invalid occupancy grid")
+
+    def tile_rows(self, tile_x: int, tile_y: int) -> Iterator[tuple[int, ...] | bytes]:
+        x, y = tile_x * TILE_SIZE, tile_y * TILE_SIZE
+        width = min(TILE_SIZE, self.width - x)
+        for row in range(y, min(y + TILE_SIZE, self.height)):
+            start = row * self.width + x
+            yield self.cells[start : start + width]
+
+    @cached_property
+    def tile_hashes(self) -> tuple[bytes, ...]:
+        hashes = []
+        for y in range(0, self.height, TILE_SIZE):
+            for x in range(0, self.width, TILE_SIZE):
+                width = min(TILE_SIZE, self.width - x)
+                height = min(TILE_SIZE, self.height - y)
+                digest = hashlib.sha256(bytes((width, height)))
+                for row in self.tile_rows(x // TILE_SIZE, y // TILE_SIZE):
+                    payload = row if isinstance(row, bytes) else bytes(cell & 255 for cell in row)
+                    digest.update(payload)
+                hashes.append(digest.digest())
+        return tuple(hashes)
 
 
 # //Compatible: C3 absolute materialization uses the original public grid class.
@@ -113,17 +141,80 @@ def render_stable_grid(
     )
 
 
+@dataclass(frozen=True)
+class RasterCut:
+    read_id: str
+    grid: WorkspaceGrid
+
+
 class WorkspaceMap:
     """Serve a trusted map cut. Never infer a reference from an untagged ROS topic."""
 
-    def __init__(self, active_grid: Callable[[], WorkspaceGrid | None]) -> None:
+    def __init__(
+        self,
+        active_grid: Callable[[], WorkspaceGrid | None],
+        generation: Callable[[], str | None] = lambda: None,
+    ) -> None:
         self._active_grid = active_grid
+        self._generation = generation
+        self._scope: tuple[MapRef, str | None] | None = None
+        self._epoch = 0
+        self._sequence = 0
+        self._cuts: dict[int, RasterCut] = {}
+
+    def _current_grid(self) -> WorkspaceGrid | None:
+        grid = self._active_grid()
+        scope = None if grid is None else (grid.map_ref, self._generation())
+        if scope != self._scope:
+            self._cuts.clear()
+            self._scope = scope
+        return grid
+
+    def _read_cut(
+        self,
+        owner: RasterReadOwner | None,
+        grid: WorkspaceGrid,
+        read_id: str | None,
+        *,
+        release: bool = False,
+    ) -> RasterCut | None:
+        if owner is None or owner.epoch < self._epoch:
+            return None
+        if owner.epoch > self._epoch:
+            self._cuts.clear()
+            self._epoch, self._sequence = owner.epoch, 0
+        if (
+            self._sequence < 0
+            or owner.sequence <= self._sequence
+            or owner.controller_generation not in owner.active_controllers
+        ):
+            return None
+        self._sequence = owner.sequence
+        active = set(owner.active_controllers)
+        for retired in self._cuts.keys() - active:
+            del self._cuts[retired]
+        controller = owner.controller_generation
+        if read_id is None:
+            opened = RasterCut(uuid4().hex, grid)
+            self._cuts[controller] = opened
+            return opened
+        cut = self._cuts.get(controller)
+        if cut is None or cut.read_id != read_id:
+            return None
+        if release:
+            del self._cuts[controller]
+        return cut
+
+    def retire_epoch(self, epoch: int) -> None:
+        if epoch >= self._epoch:
+            self._cuts.clear()
+            self._epoch, self._sequence = epoch, -1
 
     def active(self, request: ActiveMapRequest) -> VersionedActiveMapReply | IpcFailure:
         return self._active()
 
     def _active(self) -> VersionedActiveMapReply | IpcFailure:
-        grid = self._active_grid()
+        grid = self._current_grid()
         if grid is None:
             return IpcFailure(v=1, error="unavailable")
         return VersionedActiveMapReply(
@@ -138,7 +229,7 @@ class WorkspaceMap:
         return self._manifest(request)
 
     def _manifest(self, request: ManifestRequest) -> VersionedManifestReply | IpcFailure:
-        grid = self._active_grid()
+        grid = self._current_grid()
         if grid is None:
             return IpcFailure(v=1, error="unavailable")
         if (
@@ -146,7 +237,14 @@ class WorkspaceMap:
             or request.reference_revision != grid.map_ref.reference_revision
         ):
             return IpcFailure(v=1, error="conflict")
-        return VersionedManifestReply(
+        cut = None
+        read = request.raster_read
+        if read is not None:
+            cut = self._read_cut(request.raster_owner, grid, read.read_id, release=read.release)
+            if cut is None:
+                return IpcFailure(v=1, error="conflict")
+            grid = cut.grid
+        reply = VersionedManifestReply(
             v=1,
             map_ref=MapRefPayload(
                 map_id=grid.map_ref.map_id, reference_revision=grid.map_ref.reference_revision
@@ -159,20 +257,69 @@ class WorkspaceMap:
             tile_size=32,
             display_only=grid.display_only,
             waypoint_writes=grid.waypoint_writes,
+            # //Compatible: IPC clients that do not probe retain the original manifest shape.
+            raster_version=1 if request.raster_capability == 1 or read is not None else None,
         )
+        if cut is not None and read is not None and not read.release:
+            if not self._attach_hash_page(reply, cut, read.offset):
+                return IpcFailure(v=1, error="validation")
+        return reply
+
+    def _attach_hash_page(
+        self,
+        reply: VersionedManifestReply,
+        cut: RasterCut,
+        offset: int,
+    ) -> bool:
+        hashes = cut.grid.tile_hashes
+        if offset >= len(hashes):
+            return False
+        page = RasterPage(
+            read_id=cut.read_id,
+            map_generation=self._scope[1] if self._scope is not None else None,
+            offset=offset,
+            hashes="x",
+            next_offset=max(len(hashes), 1000),  # Reserve at least the length of JSON null.
+        )
+        reply.raster_page = page
+        # Use the IPC encoder's JSON representation, including escaped Unicode identity fields.
+        overhead = (
+            len(
+                json.dumps(
+                    reply.model_dump(mode="json"),
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ).encode()
+            )
+            - 1
+        )
+        capacity = (MAX_FRAME - overhead) // 4 * 3 // _HASH_BYTES
+        if capacity <= 0:
+            return False
+        end = min(offset + min(capacity, _HASHES_PER_PAGE), len(hashes))
+        page.hashes = b64encode(b"".join(hashes[offset:end])).decode("ascii")
+        page.next_offset = end if end < len(hashes) else None
+        return True
 
     def tile(self, request: TileRequest) -> VersionedTileReply | IpcFailure:
         return self._tile(request)
 
     def _tile(self, request: TileRequest) -> VersionedTileReply | IpcFailure:
-        grid = self._active_grid()
+        grid = self._current_grid()
         if grid is None:
             return IpcFailure(v=1, error="unavailable")
         if (
             request.map_id != grid.map_ref.map_id
             or request.reference_revision != grid.map_ref.reference_revision
-            or request.grid_id != grid.grid_id
         ):
+            return IpcFailure(v=1, error="conflict")
+        if request.read_id is not None:
+            cut = self._read_cut(request.raster_owner, grid, request.read_id)
+            if cut is None:
+                return IpcFailure(v=1, error="conflict")
+            grid = cut.grid
+        # //Compatible: requests without a read ID still check the current raster.
+        if request.grid_id != grid.grid_id:
             return IpcFailure(v=1, error="conflict")
         tx, ty = request.tile_x, request.tile_y
         if (
@@ -184,11 +331,7 @@ class WorkspaceMap:
             return IpcFailure(v=1, error="validation")
         x, y = tx * TILE_SIZE, ty * TILE_SIZE
         width, height = min(TILE_SIZE, grid.width - x), min(TILE_SIZE, grid.height - y)
-        cells = [
-            -1 if cell == 255 else cell
-            for row in range(y, y + height)
-            for cell in grid.cells[row * grid.width + x : row * grid.width + x + width]
-        ]
+        cells = [-1 if cell == 255 else cell for row in grid.tile_rows(tx, ty) for cell in row]
         return VersionedTileReply(
             v=1,
             map_ref=MapRefPayload(
@@ -221,7 +364,12 @@ class WorkspaceMap:
         if kind == "map.tile" and fields.get("grid_id") != grid.grid_id:
             return IpcFailure(v=1, error="conflict").model_dump(exclude={"v"})
         model = ManifestRequest if kind == "map.manifest" else TileRequest
-        raw = {key: value for key, value in fields.items() if key in model.model_fields}
+        raw = {
+            key: value
+            for key, value in fields.items()
+            if key in model.model_fields
+            and key not in {"raster_capability", "raster_read", "raster_owner", "read_id"}
+        }
         try:
             request = TypeAdapter(ManifestRequest | TileRequest).validate_python(
                 {**raw, "v": 1, "type": kind}
@@ -231,7 +379,7 @@ class WorkspaceMap:
         reply = (
             self._manifest(request) if isinstance(request, ManifestRequest) else self._tile(request)
         )
-        return reply.model_dump(mode="json", exclude={"v"})
+        return reply.model_dump(mode="json", exclude={"v", "raster_version"})
 
 
 # C3 projection and incremental cache. The authoritative members remain in store.

@@ -12,6 +12,7 @@ from pydantic import (
 )
 from senior_contracts.json_types import serialized_object
 from senior_contracts.navigation import RouteProgress
+from senior_contracts.snapshot import LocalObservations
 from senior_contracts.wire import RobotPosePayload, ScanLayerPayload, ScanPointPayload, ShortText
 
 from vehicle_core.control_messages import ManualAuthority
@@ -21,6 +22,15 @@ from vehicle_core.runtime_state import MotionRuntimeState, RuntimeObservation
 
 class StateRequest(IpcRequest):
     type: Literal["state.get"] = "state.get"
+    # //Compatible: old agents see the original replies unless they opt in.
+    local_observations: Literal[True] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        result = serialized_object(handler(self))
+        if self.local_observations is None:
+            result.pop("local_observations", None)
+        return result
 
 
 class PoseRequest(IpcRequest):
@@ -59,6 +69,7 @@ class StateReply(BaseModel):
     scan_points: list[ScanPointPayload] = Field(default_factory=list, max_length=96)
     # //Compatible: old adapters have no qualified display observation or internal reason.
     scan_layer: ScanLayerPayload | None = None
+    local_observations: LocalObservations | None = None
     current_coverage_reason: ShortText | None = None
 
     @model_validator(mode="after")
@@ -71,7 +82,7 @@ class StateReply(BaseModel):
     def serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
         result = serialized_object(handler(self))
         # //Compatible: preserve the omitted-field wire shape of legacy replies.
-        for optional in ("scan_layer", "current_coverage_reason"):
+        for optional in ("scan_layer", "local_observations", "current_coverage_reason"):
             if getattr(self, optional) is None:
                 result.pop(optional, None)
         if self.map_grid_id is None:

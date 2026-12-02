@@ -25,6 +25,7 @@ from typing import Any, Protocol, get_args
 from pydantic import TypeAdapter, ValidationError
 from senior_contracts.json_types import JsonObject
 from senior_contracts.learning import LearningStatus
+from senior_contracts.snapshot import LocalObservations
 from senior_contracts.wire import SimpleEnvelope, validate_envelope
 from senior_mapping.backend_messages import (
     BackendCaptureRequest,
@@ -62,7 +63,7 @@ from vehicle_core.control_messages import (
     RosCallRequest,
     SafetyRequest,
 )
-from vehicle_core.ipc import VersionedReply
+from vehicle_core.ipc import MAX_FRAME, VersionedReply
 from vehicle_core.ipc_models import IpcFailure, IpcRequest, IpcSuccess
 from vehicle_core.map_messages import (
     ActiveMapRequest,
@@ -106,6 +107,17 @@ def _spin_ready_callbacks(executor: Any, *, clock: Callable[[], float] = time.mo
         executor.spin_once(timeout_sec=0.0)
         if clock() >= deadline:
             break
+
+
+def _encoded_state_size(state: StateReply) -> int:
+    return len(
+        json.dumps(
+            state.model_dump(mode="json"),
+            separators=(",", ":"),
+            allow_nan=False,
+            ensure_ascii=True,
+        ).encode()
+    )
 
 
 class MappingRequests(Protocol):
@@ -169,6 +181,7 @@ class AdapterCore:
         state_provider: Callable[[], StateReply | IpcFailure] | None = None,
         pose_provider: Callable[[], PoseReply | IpcFailure] | None = None,
         state_preview: Callable[[StateReply, int], None] | None = None,
+        local_observations: Callable[[], LocalObservations | None] | None = None,
         routes: "RouteService | None" = None,
         navigation_ready: Callable[[], bool] | None = None,
         ros_domain: int | None = None,
@@ -191,6 +204,7 @@ class AdapterCore:
         self._state_provider = state_provider
         self._pose_provider = pose_provider
         self._state_preview = state_preview
+        self._local_observations = local_observations
         self._routes = routes
         self._settled_sequence = 0
         self._task_effect_sequences: dict[str, int] = {}
@@ -206,6 +220,38 @@ class AdapterCore:
         epoch, self._connection_epoch = self._connection_epoch, None
         if epoch is not None:
             self._disconnect(epoch)
+
+    def _fit_state_previews(self, state: StateReply) -> None:
+        resize_map = self._state_preview if state.scan_layer is not None else None
+        local = state.local_observations
+        if local is None:
+            # //Compatible: preserve the legacy map-preview selection.
+            if resize_map is not None:
+                for budget in range(96, -1, -1):
+                    resize_map(state, budget)
+                    if _encoded_state_size(state) <= MAX_FRAME:
+                        break
+            return
+
+        lidar = local.lidar
+        if resize_map is None and lidar is None:
+            return
+        size = _encoded_state_size(state)
+        if size <= MAX_FRAME:
+            return
+        # The estimate only selects a preview size. Actual encoding still
+        # checks the frame cap, and the last attempt keeps both lanes present.
+        budget = max(1, 96 * MAX_FRAME // size)
+        for kept in dict.fromkeys((budget, max(1, budget // 2), 1)):
+            if resize_map is not None:
+                resize_map(state, kept)
+            if lidar is not None and len(lidar.points) > kept:
+                points = [lidar.points[i * len(lidar.points) // kept] for i in range(kept)]
+                state.local_observations = local.model_copy(
+                    update={"lidar": lidar.model_copy(update={"points": points})}
+                )
+            if _encoded_state_size(state) <= MAX_FRAME:
+                return
 
     async def handle(self, message: object) -> VersionedReply:
         """Decode unknown IPC JSON once, then construct every reply at its owner."""
@@ -331,17 +377,13 @@ class AdapterCore:
                 return state
             state.manual_protocol_version = 1 if self._manual is not None else 0
             state.task_lifecycle_version = 2 if self._routes is not None else 0
-            if state.scan_layer is not None and self._state_preview is not None:
-                for budget in range(96, -1, -1):
-                    self._state_preview(state, budget)
-                    body = json.dumps(
-                        state.model_dump(mode="json"),
-                        separators=(",", ":"),
-                        allow_nan=False,
-                        ensure_ascii=True,
-                    ).encode()
-                    if len(body) <= 8192:
-                        break
+            # //Compatible: only opted-in agents get the additional fields.
+            state.local_observations = (
+                self._local_observations()
+                if request.local_observations and self._local_observations is not None
+                else None
+            )
+            self._fit_state_previews(state)
             return state
         if isinstance(request, PoseRequest):
             if self._pose_provider is None or self._exiting:
@@ -370,6 +412,8 @@ class AdapterCore:
                 return IpcSuccess(v=1)
             self._disabled_through_epoch = epoch
             self._connection_epoch = None
+            if self._workspace_map is not None:
+                self._workspace_map.retire_epoch(epoch)
             self._disconnect(epoch)
             return IpcSuccess(v=1)
         if isinstance(request, ExitRequest):
@@ -795,6 +839,21 @@ def main() -> None:
         from senior_localization.live_mapping_reference import LiveMappingReference
 
         reference = LiveMappingReference(node, fallback_reference)
+        node.declare_parameter("hardware_motion_profile", "")
+        motion_profile = str(node.get_parameter("hardware_motion_profile").value)
+        observations = None
+        if motion_profile and node.get_parameter("native_writer_receipts").value:
+            from senior_motion_control.hardware_profile import load_hardware_profile
+
+            from senior_robot.local_observations import bind_local_observations
+
+            hardware = load_hardware_profile(Path(motion_profile))
+            observations = bind_local_observations(
+                node,
+                wheel_topic=hardware.wheel_topic,
+                wheel_writer=hardware.wheel_publisher,
+                wheel_namespace=hardware.source_namespace,
+            )
         exiting = False
 
         def state() -> StateReply:
@@ -1013,9 +1072,10 @@ def main() -> None:
             submit=node.submit,
             disconnect=node.disconnect,
             request_exit=request_exit,
-            workspace_map=WorkspaceMap(reference.grid) if reference is not None else None,
+            workspace_map=WorkspaceMap(reference.grid, lambda: reference.map_generation),
             state_provider=state,
             state_preview=reference.resize_preview,
+            local_observations=observations.current if observations is not None else None,
             pose_provider=reference.pose_reply if reference is not None else None,
             routes=routes,
             navigation_ready=navigation_ready,

@@ -253,11 +253,14 @@ class ProductionMappingRequests:
         writes: LocalClient,
         home: MappingHome,
     ) -> None:
+        from senior_mapping.workspace import WorkspaceMap
+
         self._endpoint, self._runtime = endpoint, runtime
         self._reads, self._writes = reads, writes
         self._home = home
         self._runtime.phase = "unavailable"
         self._stopping = False
+        self._workspace_map = WorkspaceMap(runtime.grid, lambda: runtime.map_generation)
 
     def coordinate_home(self, port: HomePort) -> HomePort:
         coordinator = self._home
@@ -475,24 +478,18 @@ class ProductionMappingRequests:
         return await self._endpoint.map_write(request)
 
     async def active(self, request: ActiveMapRequest) -> VersionedActiveMapReply | IpcFailure:
-        from senior_mapping.workspace import WorkspaceMap
-
         if self._runtime.owns_reference:
-            return WorkspaceMap(self._runtime.grid).active(request)
+            return self._workspace_map.active(request)
         return await self._reads.active(request)
 
     async def manifest(self, request: ManifestRequest) -> VersionedManifestReply | IpcFailure:
-        from senior_mapping.workspace import WorkspaceMap
-
         if self._runtime.owns_reference:
-            return WorkspaceMap(self._runtime.grid).manifest(request)
+            return self._workspace_map.manifest(request)
         return await self._reads.manifest(request)
 
     async def tile(self, request: TileRequest) -> VersionedTileReply | IpcFailure:
-        from senior_mapping.workspace import WorkspaceMap
-
         if self._runtime.owns_reference:
-            return WorkspaceMap(self._runtime.grid).tile(request)
+            return self._workspace_map.tile(request)
         return await self._reads.tile(request)
 
     def state_requests(self, client: LocalClient) -> LocalClient:

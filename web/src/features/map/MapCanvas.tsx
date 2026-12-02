@@ -183,6 +183,11 @@ export interface OccupancyGrid {
   width: number;
   height: number;
   values: Int8Array;
+  tiles?: {
+    size: number;
+    hashes: readonly string[];
+    scope: object;
+  };
 }
 
 export interface OccupancySnapshot {
@@ -191,6 +196,86 @@ export interface OccupancySnapshot {
   resolution: number;
   cells: readonly CellEvidence[];
   grid?: OccupancyGrid;
+}
+
+interface OccupancyImage {
+  canvas: HTMLCanvasElement;
+  context: CanvasRenderingContext2D;
+  map: OccupancySnapshot;
+  grid: OccupancyGrid;
+}
+
+interface GridRectangle {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function paintGridRectangle(context: CanvasRenderingContext2D, grid: OccupancyGrid, rectangle: GridRectangle): void {
+  const { x, y, width, height } = rectangle;
+  const pixels = context.createImageData(width, height);
+  for (let row = 0; row < height; row += 1) {
+    const start = (y + row) * grid.width + x;
+    for (let column = 0; column < width; column += 1) {
+      const cell = grid.values[start + column]!;
+      const color =
+        cell === -1
+          ? [66, 68, 73]
+          : cell === 0
+            ? [216, 211, 203]
+            : cell >= 50
+              ? [85, 87, 91]
+              : [174, 170, 166];
+      const offset = (row * width + column) * 4;
+      pixels.data[offset] = color[0]!;
+      pixels.data[offset + 1] = color[1]!;
+      pixels.data[offset + 2] = color[2]!;
+      pixels.data[offset + 3] = 255;
+    }
+  }
+  context.putImageData(pixels, x, y);
+}
+
+function paintOccupancyImage(previous: OccupancyImage | null, map: OccupancySnapshot): OccupancyImage | null {
+  const grid = map.grid;
+  if (grid === undefined) return null;
+  const compatible = previous !== null &&
+    previous.map.map_ref?.map_id === map.map_ref?.map_id &&
+    previous.map.map_ref?.reference_revision === map.map_ref?.reference_revision &&
+    previous.map.resolution === map.resolution &&
+    previous.map.origin.x === map.origin.x &&
+    previous.map.origin.y === map.origin.y &&
+    previous.map.origin.yaw === map.origin.yaw &&
+    previous.grid.width === grid.width && previous.grid.height === grid.height;
+  if (compatible && previous.grid === grid) return previous;
+
+  const tiles = grid.tiles;
+  const paintedTiles = previous?.grid.tiles;
+  if (compatible && map.map_ref !== null && tiles !== undefined &&
+      paintedTiles?.scope === tiles.scope && paintedTiles.size === tiles.size &&
+      paintedTiles.hashes.length === tiles.hashes.length) {
+    const { size, hashes } = tiles;
+    const columns = Math.ceil(grid.width / size);
+    hashes.forEach((hash, index) => {
+      if (paintedTiles.hashes[index] === hash) return;
+      const x = (index % columns) * size;
+      const y = Math.floor(index / columns) * size;
+      paintGridRectangle(previous.context, grid, {
+        x, y, width: Math.min(size, grid.width - x), height: Math.min(size, grid.height - y),
+      });
+    });
+    return { canvas: previous.canvas, context: previous.context, map, grid };
+  }
+
+  //Compatible: without tile identities, rebuild the complete occupancy image.
+  const canvas = document.createElement("canvas");
+  canvas.width = grid.width;
+  canvas.height = grid.height;
+  const context = canvas.getContext("2d");
+  if (context === null) return null;
+  paintGridRectangle(context, grid, { x: 0, y: 0, width: grid.width, height: grid.height });
+  return { canvas, context, map, grid };
 }
 
 export interface SafetyZone {
@@ -452,6 +537,7 @@ export function MapCanvas({
   const hintId = useId();
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const occupancyImage = useRef<OccupancyImage | null>(null);
   const gestureRef = useRef<Gesture | null>(null);
   const [size, setSize] = useState({
     width: initialView?.width ?? DEFAULT_WIDTH,
@@ -506,34 +592,6 @@ export function MapCanvas({
     return () => observer.disconnect();
   }, [initialView, map]);
 
-  const occupancyImage = useMemo(() => {
-    const grid = map.grid;
-    if (grid === undefined) return null;
-    const image = document.createElement("canvas");
-    image.width = grid.width;
-    image.height = grid.height;
-    const context = image.getContext("2d");
-    if (context === null) return null;
-    const pixels = context.createImageData(grid.width, grid.height);
-    grid.values.forEach((cell, index) => {
-      const color =
-        cell === -1
-          ? [66, 68, 73]
-          : cell === 0
-            ? [216, 211, 203]
-            : cell >= 50
-              ? [85, 87, 91]
-              : [174, 170, 166];
-      const offset = index * 4;
-      pixels.data[offset] = color[0]!;
-      pixels.data[offset + 1] = color[1]!;
-      pixels.data[offset + 2] = color[2]!;
-      pixels.data[offset + 3] = 255;
-    });
-    context.putImageData(pixels, 0, 0);
-    return image;
-  }, [map.grid]);
-
   const counts = useMemo(() => {
     let raw = 0;
     let filtered = 0;
@@ -570,9 +628,12 @@ export function MapCanvas({
       p0.x * ratio,
       p0.y * ratio,
     );
-    if (occupancyImage !== null) {
+    // Only committed drawing updates the hashes used by the next composite.
+    const raster = paintOccupancyImage(occupancyImage.current, map);
+    occupancyImage.current = raster;
+    if (raster !== null) {
       context.imageSmoothingEnabled = false;
-      context.drawImage(occupancyImage, 0, 0);
+      context.drawImage(raster.canvas, 0, 0);
       return;
     }
     for (const entry of map.cells) {
@@ -587,7 +648,7 @@ export function MapCanvas({
       context.fillStyle = color;
       context.fillRect(entry.cell[0], entry.cell[1], 1, 1);
     }
-  }, [map, view, layer, occupancyImage, size.width, size.height]);
+  }, [map, view, layer, size.width, size.height]);
 
   // Wheel zoom about the cursor. React attaches wheel listeners as passive, so this is native.
   useEffect(() => {

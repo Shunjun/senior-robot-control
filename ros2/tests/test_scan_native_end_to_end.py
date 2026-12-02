@@ -13,6 +13,130 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def test_native_display_observations_without_slam(native_scan_process):
+    import asyncio
+
+    rclpy = pytest.importorskip("rclpy")
+    from nav_msgs.msg import Odometry
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.qos import qos_profile_sensor_data
+    from senior_robot.agent_adapter import AdapterCore
+    from senior_robot.local_observations import bind_local_observations
+    from sensor_msgs.msg import LaserScan
+    from test_scan_epoch_live import _room_scan
+
+    from vehicle_core.state_messages import StateReply
+
+    rclpy.init()
+    producer = rclpy.create_node("actual_raw_fixture")
+    reader = rclpy.create_node("local_display_fixture")
+    foreign = rclpy.create_node("foreign_odometry_fixture")
+    executor = SingleThreadedExecutor()
+    try:
+        if not reader.has_parameter("use_sim_time"):
+            reader.declare_parameter("use_sim_time", False)
+        executor.add_node(producer)
+        executor.add_node(reader)
+        executor.add_node(foreign)
+        laser = producer.create_publisher(LaserScan, "/scan", qos_profile_sensor_data)
+        wheel = producer.create_publisher(Odometry, "/display/odom", qos_profile_sensor_data)
+        samples = bind_local_observations(
+            reader,
+            wheel_topic="/display/odom",
+            wheel_writer="actual_raw_fixture",
+            wheel_namespace="/",
+        )
+        scan = _room_scan()
+        odom = Odometry()
+        odom.header.frame_id, odom.child_frame_id = "odom_combined", "base_footprint"
+        odom.pose.pose.position.x = 1.25
+        odom.pose.pose.orientation.w = 1.0
+
+        def spin(wheel_publisher):
+            assert native_scan_process.poll() is None
+            scan.header.stamp = producer.get_clock().now().to_msg()
+            laser.publish(scan)
+            if wheel_publisher is not None:
+                odom.header.stamp = producer.get_clock().now().to_msg()
+                wheel_publisher.publish(odom)
+            for _ in range(6):
+                executor.spin_once(timeout_sec=0.01)
+
+        timeout = time.monotonic() + 10
+        while time.monotonic() < timeout:
+            spin(wheel)
+            current = samples.current()
+            if current is not None and current.odometry is not None and current.lidar is not None:
+                break
+        else:
+            raise AssertionError("both native observation inputs did not reach the consumer")
+
+        def state():
+            return StateReply(
+                v=1,
+                ok=True,
+                sampled_at=time.monotonic(),
+                localized=False,
+                safety_clear=False,
+                manual_driving=False,
+                map_id=None,
+                reference_revision=None,
+                execution_status="idle",
+            )
+
+        core = AdapterCore(
+            robot_id="fixture",
+            submit=lambda *_: None,
+            disconnect=lambda _: None,
+            request_exit=lambda: None,
+            state_provider=state,
+            local_observations=samples.current,
+        )
+        reply = asyncio.run(core.handle({"v": 1, "type": "state.get", "local_observations": True}))
+        assert reply.map_id is None and not reply.navigation_ready
+        assert reply.local_observations.odometry.pose.x == 1.25
+        assert reply.local_observations.odometry.frame == "odom_combined"
+        assert reply.local_observations.lidar.frame == scan.header.frame_id
+        assert reply.local_observations.lidar.points
+        initial_source = reply.local_observations.odometry.source_id
+
+        producer.destroy_publisher(wheel)
+        wrong_wheel = foreign.create_publisher(Odometry, "/display/odom", qos_profile_sensor_data)
+        odom.pose.pose.position.x = -99.0
+        timeout = time.monotonic() + 4
+        while time.monotonic() < timeout:
+            spin(wrong_wheel)
+            current = samples.current()
+            if current is not None and current.odometry is not None:
+                assert current.odometry.pose.x == 1.25
+            if current is not None and current.odometry is None and current.lidar is not None:
+                break
+        else:
+            raise AssertionError("the foreign wheel source did not retire the previous pose")
+
+        foreign.destroy_publisher(wrong_wheel)
+        wheel = producer.create_publisher(Odometry, "/display/odom", qos_profile_sensor_data)
+        odom.pose.pose.position.x = 2.5
+        timeout = time.monotonic() + 4
+        while time.monotonic() < timeout:
+            spin(wheel)
+            current = samples.current()
+            if current is not None and current.odometry is not None:
+                assert current.odometry.pose.x == 2.5
+                assert current.odometry.source_id != initial_source
+                break
+        else:
+            raise AssertionError("the configured replacement wheel publisher did not recover")
+    finally:
+        if hasattr(reader, "_native_receipt_group"):
+            reader._native_receipt_group.close()
+        executor.shutdown()
+        reader.destroy_node()
+        producer.destroy_node()
+        foreign.destroy_node()
+        rclpy.shutdown()
+
+
 def test_real_native_scan_filter_receipt_reaches_matcher(native_scan_process, tmp_path):
     rclpy = pytest.importorskip("rclpy")
     from geometry_msgs.msg import TransformStamped

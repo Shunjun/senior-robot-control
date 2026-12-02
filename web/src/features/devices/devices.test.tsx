@@ -15,6 +15,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
+import { ControlSurface } from "./ControlSurface";
 import {
   ApiError,
   CommandError,
@@ -2192,6 +2193,240 @@ describe("device unpairing", () => {
     fireEvent.click(screen.getByRole("button", { name: "确认删除配对" }));
     await screen.findByRole("heading", { name: "登录控制台" });
   });
+});
+
+it("shows independent framed observations without a map and after a raster failure", async () => {
+  const link = new FakeLink();
+  link.requestImpl = async () => { throw new CommandError("unavailable", "no raster"); };
+  const sample = {
+    sequence: 1, stamp_ns: "1740000000000000000", sampled_at: 20,
+    expires_at: 21, remaining_s: 0.9,
+  };
+  const odometry = {
+    ...sample, frame: "odom_combined", child_frame: "base_footprint", source_id: "a".repeat(64),
+    pose: { x: 1.25, y: -0.5, yaw: 0.2 },
+  };
+  const lidar = { ...sample, frame: "laser", source_id: "b".repeat(64), points: [{ x: 0.3, y: -0.25 }] };
+  const unlocalized = snapshot("robot-alpha", {
+    map_ref: null, localized: false, navigation_ready: false,
+    local_observations: { odometry, lidar },
+  });
+  const view = (report: RobotSnapshot) =>
+    <ControlSurface robotId={report.robot_id} link={link} snapshot={projectScan(report)} />;
+  const { container, rerender } = render(view(unlocalized));
+  expect(screen.getByText("odom_combined → base_footprint")).toBeTruthy();
+  expect(screen.getByText(/X 1.25 m · Y -0.50 m/)).toBeTruthy();
+  expect(screen.getByText("雷达 · laser")).toBeTruthy();
+  expect(screen.getByLabelText("局部雷达预览").querySelectorAll("circle")).toHaveLength(2);
+  expect(container.querySelector('[data-marker="robot"]')).toBeNull();
+  expect(screen.queryByLabelText("当前扫描预览")).toBeNull();
+
+  rerender(view({ ...unlocalized, local_observations: { lidar } }));
+  expect(screen.queryByText("odom_combined → base_footprint")).toBeNull();
+  expect(screen.getByLabelText("局部雷达预览")).toBeTruthy();
+  const newPose = { ...odometry, sequence: 2, sampled_at: 21, expires_at: 22 };
+  rerender(view({
+    ...unlocalized, map_ref: { map_id: "unreadable", reference_revision: 3 },
+    map_generation: "reference", local_observations: { odometry: newPose },
+  }));
+  await waitFor(() => expect(link.requests.some(row => row.type === "map.manifest")).toBe(true));
+  expect(screen.getByText("odom_combined → base_footprint")).toBeTruthy();
+  expect(screen.queryByLabelText("局部雷达预览")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "导航与定位" }));
+  expect(screen.getByRole("button", { name: "在地图上设置目标" })).toHaveProperty("disabled", true);
+});
+
+it("expires an independent lane at its first deadline despite a repeated report", () => {
+  vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+  try {
+    const link = new FakeLink();
+    const stamp = {
+      sequence: 7, stamp_ns: "20000000000", sampled_at: 20, expires_at: 21,
+      remaining_s: 0.3,
+    };
+    const report = snapshot("robot-alpha", {
+      map_ref: null, localized: false,
+      local_observations: {
+        odometry: {
+          ...stamp, source_id: "a".repeat(64), frame: "odom_combined", child_frame: "base_link",
+          pose: { x: 0, y: 0, yaw: 0 },
+        },
+        lidar: { ...stamp, remaining_s: 0.8, source_id: "b".repeat(64),
+          frame: "laser", points: [{ x: 0.3, y: 0.1 }] },
+      },
+    });
+    const view = () => <ControlSurface robotId={report.robot_id} link={link} snapshot={projectScan(report)} />;
+    const { rerender } = render(view());
+    expect(screen.getByLabelText("里程计位姿")).toBeTruthy();
+    act(() => vi.advanceTimersByTime(200));
+    rerender(view());
+    act(() => vi.advanceTimersByTime(150));
+    expect(screen.queryByLabelText("里程计位姿")).toBeNull();
+    expect(screen.getByLabelText("局部雷达预览")).toBeTruthy();
+  } finally {
+    cleanup();
+    vi.useRealTimers();
+  }
+});
+
+it.each(["same link", "replacement link"])("finishes the retired raster read before starting a new map on the %s", async (transport) => {
+  const oldLink = new FakeLink();
+  const newLink = transport === "same link" ? oldLink : new FakeLink();
+  const before = snapshot("robot-alpha", {
+    map_ref: { map_id: "old-map", reference_revision: 1 },
+    map_generation: "old-reference", map_grid_id: "A", navigation_ready: true,
+    robot_pose: { x: 0, y: 0, yaw: 0 },
+  });
+  const after = {
+    ...before, map_ref: { map_id: "new-map", reference_revision: 2 },
+    map_generation: "new-reference", map_grid_id: "B",
+    robot_pose: { x: 0, y: 0, yaw: Math.PI / 2 },
+  };
+  let previousGrid = "A";
+  let relayBusy = false;
+  const exchanges: string[] = [];
+  let resolveTile!: () => void;
+  const heldTile = new Promise<void>(resolve => { resolveTile = resolve; });
+  let resolveRelease!: () => void;
+  const heldRelease = new Promise<void>(resolve => { resolveRelease = resolve; });
+  const reply: FakeLink["requestImpl"] = async (type, payload) => {
+    if (type !== "map.tile" && type !== "map.manifest") return { ok: true };
+    const body = payload as {
+      map_ref: { map_id: string };
+      grid_id?: string;
+      raster_read?: { read_id?: string; release?: boolean };
+    };
+    const map = body.map_ref.map_id === "old-map" ? before : after;
+    const gridId = body.grid_id ?? body.raster_read?.read_id ?? (map === before ? previousGrid : "B");
+    const exchange = `${type}:${gridId}${body.raster_read?.release ? ":release" : ""}`;
+    if (relayBusy) {
+      exchanges.push(`conflict:${exchange}`);
+      throw new CommandError("conflict", "workspace request already in flight");
+    }
+    relayBusy = true;
+    exchanges.push(exchange);
+    try {
+      const identity = { robot_id: map.robot_id, map_ref: map.map_ref, grid_id: gridId };
+      if (type === "map.tile") {
+        if (gridId === "A2") await heldTile;
+        return { data: { ...identity, tile_x: 0, tile_y: 0, width: 1, height: 1, cells: [0] } };
+      }
+      if (gridId === "A2" && body.raster_read?.release) {
+        await heldRelease;
+        throw new CommandError("conflict", "map reference changed before release");
+      }
+      return { data: {
+        ...identity, width: 1, height: 1, resolution: 1, origin: { x: 0, y: 0, yaw: 0 },
+        tile_size: 32, raster_version: 1,
+        ...(body.raster_read && !body.raster_read.release ? {
+          raster_page: { read_id: gridId, offset: 0, hashes: btoa(gridId.padEnd(32)), next_offset: null,
+            map_generation: map.map_generation },
+        } : {}),
+      } };
+    } finally {
+      relayBusy = false;
+    }
+  };
+  oldLink.requestImpl = newLink.requestImpl = reply;
+  const { container, rerender } = render(<ControlSurface robotId={before.robot_id} link={oldLink} snapshot={before} />);
+  const robot = () => container.querySelector('[data-marker="robot"]');
+  await waitFor(() => expect(exchanges.at(-1)).toBe("map.manifest:A:release"));
+  expect(robot()).not.toBeNull();
+  previousGrid = "A2";
+  rerender(<ControlSurface robotId={before.robot_id} link={oldLink} snapshot={{ ...before, map_grid_id: previousGrid }} />);
+  await waitFor(() => expect(exchanges.at(-1)).toBe("map.tile:A2"));
+  expect(robot()).not.toBeNull();
+  rerender(<ControlSurface robotId={after.robot_id} link={newLink} snapshot={after} />);
+  await act(async () => {});
+  expect(robot()).toBeNull();
+  await act(async () => resolveTile());
+  expect(exchanges.at(-1)).toBe("map.manifest:A2:release");
+  expect(robot()).toBeNull();
+  await act(async () => resolveRelease());
+  expect(exchanges).toEqual([
+    "map.manifest:A", "map.manifest:A", "map.tile:A", "map.manifest:A:release",
+    "map.manifest:A2", "map.tile:A2", "map.manifest:A2:release",
+    "map.manifest:B", "map.manifest:B", "map.tile:B", "map.manifest:B:release",
+  ]);
+  expect(robot()?.getAttribute("transform")).toContain("rotate(-90)");
+});
+
+it("reads 99 tiles once and keeps the map visible while reading only the changed tile", async () => {
+  const link = new FakeLink();
+  const current = snapshot("robot-alpha", {
+    map_generation: "reference-1",
+    map_grid_id: "A",
+    navigation_ready: true,
+    robot_pose: { x: 0.2, y: 0.4, yaw: 0 },
+  });
+  let activeGrid = "A";
+  let releaseTile!: () => void;
+  const changedTile = new Promise<void>(resolve => { releaseTile = resolve; });
+  const width = 323;
+  const height = 279;
+  const started: string[] = [];
+  const counts = () => link.requests.filter(({ type }) => type === "map.tile");
+  link.requestImpl = async (type, payload) => {
+    const body = payload as {
+      grid_id: string; read_id?: string; tile_x: number; tile_y: number;
+      raster_read?: { read_id?: string; release?: boolean };
+    };
+    const identity = { robot_id: current.robot_id, map_ref: current.map_ref };
+    if (type === "map.manifest") {
+      const grid = body.raster_read?.read_id ?? activeGrid;
+      if (body.raster_read && !body.raster_read.read_id) started.push(grid);
+      const hashes = Array.from({ length: 99 }, (_, i) =>
+        (i === 1 && grid !== "A" ? "B" : "A").repeat(32)).join("");
+      return { data: {
+        ...identity, grid_id: grid, width, height, resolution: 0.05,
+        origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32, navigation_ready: true,
+        raster_version: 1,
+        ...(body.raster_read && !body.raster_read.release ? {
+          raster_page: { read_id: grid, offset: 0, hashes: btoa(hashes), next_offset: null,
+            map_generation: current.map_generation },
+        } : {}),
+      } };
+    }
+    if (type === "map.tile") {
+      if (body.grid_id === "B") await changedTile;
+      const tileWidth = Math.min(32, width - 32 * body.tile_x);
+      const tileHeight = Math.min(32, height - 32 * body.tile_y);
+      return { data: {
+        ...identity, grid_id: body.grid_id, tile_x: body.tile_x, tile_y: body.tile_y,
+        width: tileWidth, height: tileHeight, cells: Array(tileWidth * tileHeight).fill(0),
+      } };
+    }
+    return { ok: true };
+  };
+
+  const { container } = mount("/robots/robot-alpha", new FakeApi(), link);
+  await waitFor(() => expect(link.connects).toEqual(["robot-alpha"]));
+  link.emit(current);
+  fireEvent.click(screen.getByRole("button", { name: "导航与定位" }));
+  const marker = () => container.querySelector('[data-marker="robot"]');
+  await waitFor(() => expect(marker()).not.toBeNull());
+  expect(counts()).toHaveLength(99);
+  expect(counts().every(({ payload }) => (payload as { read_id?: string }).read_id === "A")).toBe(true);
+
+  activeGrid = "B";
+  link.emit({ ...current, map_grid_id: activeGrid });
+  expect(marker()).not.toBeNull();
+  expect(screen.getByRole("button", { name: "在地图上设置目标" })).toHaveProperty("disabled", true);
+  await waitFor(() => expect(counts()).toHaveLength(100));
+  expect(counts()[99]?.payload).toMatchObject({ grid_id: "B", read_id: "B", tile_x: 1, tile_y: 0 });
+  activeGrid = "C";
+  link.emit({ ...current, map_grid_id: activeGrid });
+  activeGrid = "D";
+  link.emit({ ...current, map_grid_id: activeGrid });
+  expect(marker()).not.toBeNull();
+  await act(async () => releaseTile());
+  await waitFor(() => expect(screen.getByRole("button", { name: "在地图上设置目标" })).toHaveProperty("disabled", false));
+  expect(counts()).toHaveLength(100);
+  expect(started).toEqual(["A", "B", "D"]);
+  expect(link.requests.filter(({ type, payload }) =>
+    type === "map.manifest" && (payload as { raster_read?: { read_id?: string } }).raster_read?.read_id === "D"
+  )).toHaveLength(1);
+  expect(marker()).not.toBeNull();
 });
 
 it("refreshes grid data within one reference without losing drafts or accepting late tiles", async () => {

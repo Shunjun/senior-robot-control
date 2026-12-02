@@ -1,5 +1,6 @@
 #include <senior_sensor_ingress/publisher_topology.hpp>
 #include <senior_sensor_ingress/sample_time.hpp>
+#include <senior_sensor_ingress/scan_layout.hpp>
 #include <optional>
 // Humble-compatible DDS receipts over an inherited, private AF_UNIX channel.
 // GID is read from MessageInfo for THIS sample, never synthesized from discovery.
@@ -28,6 +29,7 @@
 #include "sensor_msgs/msg/imu.hpp"
 #include "sensor_msgs/msg/nav_sat_fix.hpp"
 #include "senior_interfaces/msg/scan_motion.hpp"
+#include "senior_interfaces/msg/bounded_raw_laser_scan.hpp"
 #include "senior_interfaces/msg/qualified_mapping_scan.hpp"
 #include "senior_interfaces/msg/drive_execution_feedback.hpp"
 #include "std_msgs/msg/bool.hpp"
@@ -58,21 +60,27 @@ class NativeReceipt : public rclcpp::Node {
     // Five immutable arguments per input: type, resolved topic, writer name,
     // writer namespace, QoS. One native process serves all this consumer's inputs.
     for (size_t i = 0; i < argv.size(); i += 5) {
+      const std::string type(argv[i]), qos_name(argv[i+4]);
       Input in; in.topic = argv[i+1]; in.name = argv[i+2]; in.ns = argv[i+3];
       if (in.topic.empty() || in.topic[0] != '/' ||
           in.name.empty() || in.ns.empty() || in.ns[0] != '/')
         throw std::invalid_argument("invalid receipt input");
+      in.exact_gid = qos_name == "sensor-exact";
+      if (in.exact_gid && type != "nav_msgs/msg/Odometry" &&
+          type != "senior_interfaces/msg/BoundedRawLaserScan")
+        throw std::invalid_argument("exact publisher identity is only used for local observations");
       inputs_.push_back(in);
       const auto id = inputs_.size() - 1;
-      const std::string type(argv[i]), qos_name(argv[i+4]);
       rclcpp::QoS qos(4);
-      if (qos_name == "sensor") qos.best_effort();
+      if (qos_name == "sensor" || in.exact_gid) qos.best_effort();
       else if (qos_name == "latched") qos.keep_last(1).transient_local();
       else if (qos_name != "reliable") throw std::invalid_argument("invalid receipt QoS");
       if (type == "nav_msgs/msg/Odometry") add<nav_msgs::msg::Odometry>(id, qos);
       else if (type == "sensor_msgs/msg/NavSatFix") add<sensor_msgs::msg::NavSatFix>(id, qos);
       else if (type == "sensor_msgs/msg/Imu") add<sensor_msgs::msg::Imu>(id, qos);
       else if (type == "senior_interfaces/msg/ScanMotion") add<senior_interfaces::msg::ScanMotion>(id, qos);
+      else if (type == "senior_interfaces/msg/BoundedRawLaserScan")
+        add<senior_interfaces::msg::BoundedRawLaserScan>(id, qos);
       else if (type == "senior_interfaces/msg/QualifiedMappingScan")
         add<senior_interfaces::msg::QualifiedMappingScan>(id, qos);
       else if (type == "senior_interfaces/msg/DriveExecutionFeedback")
@@ -98,6 +106,7 @@ class NativeReceipt : public rclcpp::Node {
     Gid gid{};
     uint64_t generation = 1, sequence = 0;
     bool valid = false;
+    bool exact_gid = false;
     std::string rejection_reason;
   };
   senior_sensor_ingress::time::ClockTracker clock_;
@@ -168,8 +177,15 @@ class NativeReceipt : public rclcpp::Node {
     Gid next{};
     if (good) next = endpoints[0].endpoint_gid();
     const bool changed = in.valid != good;
+    const bool replaced = in.exact_gid && in.valid && good && in.gid != next;
     in.valid = good;
-    in.gid = next;  // Discovery identity is diagnostic; it never rejects a sample.
+    in.gid = next;
+    if (replaced) {
+      // Invalidate even when a new instance replaces the configured writer
+      // between discovery checks without an observable unavailable interval.
+      ++in.generation;
+      frame(id, 0, senior_sensor_ingress::time::monotonic_ns(), nullptr, nullptr);
+    }
     if (changed) {
       frame(id, good ? 2 : 0, senior_sensor_ingress::time::monotonic_ns(), nullptr, nullptr);
     }
@@ -184,6 +200,9 @@ class NativeReceipt : public rclcpp::Node {
     return m.reason.size() <= 512;
   }
   static bool bounded(const senior_interfaces::msg::QualifiedMappingScan &) { return true; }
+  static bool bounded(const senior_interfaces::msg::BoundedRawLaserScan &m) {
+    return !m.capture.valid || senior_sensor_ingress::scan_layout_ok(m);
+  }
   static bool bounded(const senior_interfaces::msg::DriveExecutionFeedback &m) {
     return m.robot_id.size() <= 128 && m.owner_boot_id.size() <= 128 &&
       m.session_id.size() <= 128 && m.request_id.size() <= 128 &&
@@ -245,6 +264,14 @@ class NativeReceipt : public rclcpp::Node {
       c.received_steady_ns, c.sample_steady_ns, c.clock_generation};
   }
   static std::optional<senior_sensor_ingress::time::SampleTime> derived_sample(
+      const senior_interfaces::msg::BoundedRawLaserScan &m) {
+    const auto &c = m.capture;
+    if (!c.valid) return std::nullopt;
+    if (c.clock_generation == 0) throw std::invalid_argument("invalid laser capture");
+    return senior_sensor_ingress::time::SampleTime{stamp_ns(c.stamp), stamp_ns(c.received_ros),
+      c.received_steady_ns, c.sample_steady_ns, c.clock_generation};
+  }
+  static std::optional<senior_sensor_ingress::time::SampleTime> derived_sample(
       const senior_interfaces::msg::QualifiedMappingScan &m) {
     if (m.status != m.QUALIFIED) return std::nullopt;
     const auto &c = m.scan.capture;
@@ -261,6 +288,14 @@ class NativeReceipt : public rclcpp::Node {
         if (!observe_clock(received_ros, received)) return;
         if (!topology(id)) return;
         const auto &native = info.get_rmw_message_info();
+        const auto &input = inputs_[id];
+        // //Compatible: existing inputs keep topology admission and record the
+        // actual sample GID; exact comparison is opt-in for the display lanes.
+        if (input.exact_gid &&
+            !std::equal(input.gid.begin(), input.gid.end(), native.publisher_gid.data)) {
+          reject_sample(id, received, "unexpected_publisher_gid");
+          return;
+        }
         if (!bounded(*msg)) { reject_sample(id, received, "raw_dimensions_invalid"); return; }
         std::optional<senior_sensor_ingress::time::SampleTime> sample;
         uint8_t time_mode = 0;

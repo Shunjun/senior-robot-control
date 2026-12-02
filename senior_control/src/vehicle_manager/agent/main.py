@@ -87,6 +87,7 @@ class RecoveryState(Protocol):
 def _snapshot_change_key(snapshot: RobotSnapshot) -> tuple[object, ...]:
     """Retain values, so producer-owned mutable geometry cannot rewrite the sent baseline."""
     pose, route = snapshot.robot_pose, snapshot.route_progress
+    local = snapshot.local_observations
     return (
         snapshot.localized,
         None if snapshot.performance is None else snapshot.performance.sequence,
@@ -123,6 +124,12 @@ def _snapshot_change_key(snapshot: RobotSnapshot) -> tuple[object, ...]:
             snapshot.scan_layer.valid,
         ),
         snapshot.navigation_block_reason,
+        ()
+        if local is None
+        else tuple(
+            None if sample is None else (sample.source_id, sample.sequence)
+            for sample in (local.odometry, local.lidar)
+        ),
         repr(snapshot.vehicle_ui),
         snapshot.module_recovery,
     )
@@ -1642,6 +1649,9 @@ class Agent(Generic[ResultT]):
             navigation_block_reason=live.navigation_block_reason,
             scan_points=points,
             scan_layer=layer,
+            local_observations=live.local_observations.at(self._clock.monotonic())
+            if live.local_observations is not None
+            else None,
             vehicle_ui=ui,
             manual_controller_generation=live.manual_controller_generation,
             manual_agent_epoch=live.manual_agent_epoch,

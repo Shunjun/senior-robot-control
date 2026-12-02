@@ -1,14 +1,17 @@
 """Pure in-process cuts; source tokens stand for an upstream verifier's result."""
 
-from dataclasses import asdict
+from base64 import b64decode
+from dataclasses import asdict, replace
 
 import pytest
 from senior_mapping.active import ActiveMap
 from senior_mapping.evidence import CellEvidence
 from senior_mapping.references import AnchorPose, AnchorSnapshot, CellBinding, GridExtent
-from senior_mapping.workspace import MAX_GRID_SIDE, WorkspaceMap
+from senior_mapping.workspace import MAX_GRID_SIDE, WorkspaceGrid, WorkspaceMap
 
 from vehicle_core.errors import DomainError
+from vehicle_core.ipc import _encode
+from vehicle_core.map_messages import ManifestRequest, TileRequest
 from vehicle_core.values import MapRef, Pose2D
 
 MAP = MapRef("active-test", 1)
@@ -79,6 +82,134 @@ def test_continuous_cuts_keep_reference_and_version_only_changed_raster() -> Non
     active.commit(source, 3, "kf3", anchors(3, 3), ())
     assert active.grid() is second
     assert active.map_generation == nonce
+
+
+def test_workspace_raster_reads_pin_independent_controller_cuts() -> None:
+    from senior_contracts.workspace import RasterRead, RasterReadOwner
+
+    current = WorkspaceGrid(MAP, "A", 323, 279, 0.05, POSE, bytes(323 * 279))
+    generation = "R1"
+    view = WorkspaceMap(lambda: current, lambda: generation)
+    request = dict(v=1, **asdict(MAP))
+    sequence = 0
+
+    def owner(controller: int, active: tuple[int, ...] = (1, 2), *, epoch: int = 3):
+        nonlocal sequence
+        sequence += 1
+        return RasterReadOwner(
+            epoch=epoch,
+            controller_generation=controller,
+            active_controllers=list(active),
+            sequence=sequence,
+        )
+
+    a = view.manifest(ManifestRequest(**request, raster_read=RasterRead(), raster_owner=owner(1)))
+    assert a.ok and a.raster_page is not None
+    assert len(_encode(a)) <= 8196
+    a_id = a.raster_page.read_id
+    cells = bytearray(current.cells)
+    cells[40] = 100
+    current = replace(current, grid_id="B", cells=bytes(cells))
+    b = view.manifest(ManifestRequest(**request, raster_read=RasterRead(), raster_owner=owner(2)))
+    assert b.ok and b.raster_page is not None and b.raster_page.read_id != a_id
+    assert b.raster_page.next_offset is None
+    a_hashes, b_hashes = map(b64decode, (a.raster_page.hashes, b.raster_page.hashes))
+    assert len(a_hashes) == len(b_hashes) == 99 * 32
+    assert [
+        i for i in range(99) if a_hashes[i * 32 : (i + 1) * 32] != b_hashes[i * 32 : (i + 1) * 32]
+    ] == [1]
+
+    tile = TileRequest(
+        **request, grid_id="A", tile_x=1, tile_y=0, read_id=a_id, raster_owner=owner(1)
+    )
+    assert view.tile(tile).cells == [0] * 1024
+    assert view.tile(tile.model_copy(update={"raster_owner": owner(2)})).error == "conflict"
+    assert view.tile(TileRequest(**request, grid_id="A", tile_x=1, tile_y=0)).error == "conflict"
+    release = ManifestRequest(
+        **request, raster_read=RasterRead(read_id=a_id, release=True), raster_owner=owner(2)
+    )
+    assert view.manifest(release).error == "conflict"
+    assert view.tile(tile.model_copy(update={"raster_owner": owner(1)})).ok
+    assert view.manifest(release.model_copy(update={"raster_owner": owner(1)})).ok
+    assert view.tile(tile.model_copy(update={"raster_owner": owner(1)})).error == "conflict"
+
+    b_tile = TileRequest(
+        **request,
+        grid_id="B",
+        tile_x=1,
+        tile_y=0,
+        read_id=b.raster_page.read_id,
+        raster_owner=owner(2),
+    )
+    assert view.tile(b_tile).cells[8] == 100
+    newest = owner(1, (1,))
+    next_cut = view.manifest(
+        ManifestRequest(**request, raster_read=RasterRead(), raster_owner=newest)
+    )
+    assert next_cut.ok and next_cut.raster_page is not None
+    assert view.tile(b_tile.model_copy(update={"raster_owner": owner(2)})).error == "conflict"
+    stale_tile = TileRequest(
+        **request,
+        grid_id="B",
+        tile_x=1,
+        tile_y=0,
+        read_id=next_cut.raster_page.read_id,
+        raster_owner=owner(1, epoch=4),
+    )
+    assert view.tile(stale_tile).error == "conflict"
+    next_cut = view.manifest(
+        ManifestRequest(
+            **request,
+            raster_read=RasterRead(),
+            raster_owner=owner(1, epoch=4),
+        )
+    )
+    assert next_cut.ok and next_cut.raster_page is not None
+    generation = "R2"
+    assert (
+        view.tile(
+            stale_tile.model_copy(
+                update={
+                    "read_id": next_cut.raster_page.read_id,
+                    "raster_owner": owner(1, epoch=4),
+                }
+            )
+        ).error
+        == "conflict"
+    )
+
+
+@pytest.mark.parametrize("identity", ["m", "🚙"])
+def test_workspace_raster_hash_pages_fit_ipc_and_use_one_cut(identity: str) -> None:
+    from senior_contracts.workspace import RasterRead, RasterReadOwner
+
+    ref = MapRef(identity * 128, 1)
+    width, height = 4097, 32
+    current = WorkspaceGrid(ref, identity * 128, width, height, 0.05, POSE, bytes(width * height))
+    view = WorkspaceMap(lambda: current, lambda: identity * 128)
+    owner = RasterReadOwner(epoch=1, controller_generation=1, active_controllers=[1], sequence=1)
+    request = dict(v=1, **asdict(ref))
+    first = view.manifest(ManifestRequest(**request, raster_read=RasterRead(), raster_owner=owner))
+    assert first.ok and first.raster_page is not None
+    assert len(_encode(first)) - 4 <= 8192
+    offset = first.raster_page.next_offset
+    assert offset is not None
+    assert offset == 128 if identity == "m" else 0 < offset < 128
+    assert len(b64decode(first.raster_page.hashes)) == offset * 32
+
+    current = replace(current, grid_id="b" * 128)
+    second = view.manifest(
+        ManifestRequest(
+            **request,
+            raster_read=RasterRead(read_id=first.raster_page.read_id, offset=offset),
+            raster_owner=owner.model_copy(update={"sequence": 2}),
+        )
+    )
+    assert second.ok and second.raster_page is not None
+    assert second.grid_id == first.grid_id
+    assert second.raster_page.offset == offset and second.raster_page.next_offset is None
+    assert len(_encode(second)) - 4 <= 8192
+    assert len(b64decode(second.raster_page.hashes)) == (129 - offset) * 32
 
 
 def test_duplicate_preserves_cut_but_gap_and_invalid_extent_end_session() -> None:

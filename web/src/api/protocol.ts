@@ -1,6 +1,6 @@
 import { RECOVERY_MODULES, RECOVERY_PHASES, RECOVERY_BLOCKS, RECOVERY_REQUEST_TYPES } from './generated/messages';
 export { RECOVERY_MODULES, RECOVERY_PHASES, RECOVERY_BLOCKS, RECOVERY_REQUEST_TYPES };
-import type { RequestPayloads, RequestResults } from './generated/messages';
+import type { OutputLocalObservations, RequestPayloads, RequestResults } from './generated/messages';
 //Compatible: preserve existing imports while wire structures come from the canonical registry.
 import { ERROR_CODES, SIMPLE_REQUEST_TYPES, OPERATION_REQUEST_TYPES, WORKSPACE_REQUEST_TYPES, REQUEST_TYPES, RESPONSE_REQUEST_TYPES, ENVELOPE_FIELDS, SNAPSHOT_FIELDS, RESPONSE_STATUSES, VIDEO_SIGNAL_TYPES } from "./generated/messages";
 export { ERROR_CODES, SIMPLE_REQUEST_TYPES, OPERATION_REQUEST_TYPES, WORKSPACE_REQUEST_TYPES, REQUEST_TYPES, RESPONSE_REQUEST_TYPES, ENVELOPE_FIELDS, SNAPSHOT_FIELDS, RESPONSE_STATUSES, VIDEO_SIGNAL_TYPES };
@@ -244,6 +244,36 @@ function parseScanPoints(value: unknown): MapPoint[] | null {
   return points;
 }
 
+function parseLocalSample(value: Json) {
+  const { frame, source_id, sequence, stamp_ns, sampled_at, expires_at, remaining_s } = value;
+  if (!isText(frame, 128) || typeof source_id !== "string" || !/^[a-f0-9]{64}$/.test(source_id) ||
+      !isCount(sequence) || sequence === 0 || typeof stamp_ns !== "string" ||
+      !/^(0|[1-9][0-9]{0,18})$/.test(stamp_ns) ||
+      !isFiniteNumber(sampled_at) || sampled_at < 0 || !isFiniteNumber(expires_at) ||
+      !isFiniteNumber(remaining_s) || remaining_s <= 0 || remaining_s > expires_at - sampled_at) return undefined;
+  return { frame, source_id, sequence, stamp_ns, sampled_at, expires_at, remaining_s };
+}
+
+function parseLocalObservations(value: unknown): OutputLocalObservations | undefined {
+  //Compatible: only project the optional sensor lanes reported by newer vehicles.
+  if (!isRecord(value)) return undefined;
+  const { odometry, lidar } = value;
+  const result: OutputLocalObservations = {};
+  if (isRecord(odometry)) {
+    const sample = parseLocalSample(odometry);
+    const pose = parseRobotPose(odometry.pose);
+    if (sample && pose && isText(odometry.child_frame, 128)) {
+      result.odometry = { ...sample, pose, child_frame: odometry.child_frame };
+    }
+  }
+  if (isRecord(lidar)) {
+    const sample = parseLocalSample(lidar);
+    const points = Array.isArray(lidar.points) ? parseScanPoints(lidar.points) : null;
+    if (sample && points) result.lidar = { ...sample, points };
+  }
+  return result.odometry || result.lidar ? result : undefined;
+}
+
 function parseScanLayer(value: unknown, pointCount: number): ScanLayer | null | undefined {
   //Compatible: older producers omit the qualified display observation.
   if (value === undefined || value === null) return undefined;
@@ -297,6 +327,7 @@ function parseSnapshotPayload(value: unknown): SnapshotPayload | null {
   if (robotPose === undefined || scanPoints === null) return null;
   const scanLayer = parseScanLayer(value["scan_layer"], scanPoints.length);
   if (scanLayer === null) return null;
+  const localObservations = parseLocalObservations(value["local_observations"]);
   const tasks = parseTasks(value["tasks"]);
   if (tasks === null) return null;
   const homeRevision = value["home_revision"] === undefined ? 0 : value["home_revision"];
@@ -351,6 +382,7 @@ function parseSnapshotPayload(value: unknown): SnapshotPayload | null {
     navigation_block_reason: navigationBlockReason,
     scan_points: scanPoints,
     ...(scanLayer === undefined ? {} : { scan_layer: scanLayer }),
+    ...(localObservations === undefined ? {} : { local_observations: localObservations }),
   };
 }
 

@@ -241,8 +241,9 @@ async def test_ipc_grid_id_is_optional_and_does_not_grant_localization():
     }
 
     class Client:
-        async def request(self, kind):
+        async def request(self, kind, *, local_observations):
             assert kind == "state.get"
+            assert local_observations is True
             return dict(raw)
 
     ipc = IpcState(_client(Client()))
