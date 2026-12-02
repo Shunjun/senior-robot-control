@@ -652,8 +652,7 @@ class NativeSession(Generic[HomeT]):
             self._last_scan_capture = current
             self._evidence.consume(self.active, self.source, row.scan, verified)
         except FixedScanExpired:
-            # The consumer has rolled back uncommitted support IDs. Keep both
-            # replay watermarks while discarding this frame's continuous evidence.
+            # The frame reached the fixed-map consumer after its live deadline.
             self._last_scan_capture = current
             self._evidence.reset()
             return

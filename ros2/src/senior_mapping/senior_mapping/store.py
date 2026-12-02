@@ -67,7 +67,7 @@ _MAX_INGEST_SEQUENCE = (1 << 64) - 1
 
 
 class FixedScanExpired(DomainError):
-    """A verified scan lost its deadline; no persistent evidence may be published."""
+    """A scan expired before the fixed map accepted it."""
 
     def __init__(self) -> None:
         super().__init__(ErrorCode.CONFLICT, "accepted capture expired")
@@ -1185,19 +1185,17 @@ class MapReferenceStore:
             max(p[1] for p in points),
         )
 
-    def _check_fixed_scan_time(self, scan: QualifiedScan, *, check_deadline: bool = True) -> None:
+    def _check_fixed_scan_time(self, scan: QualifiedScan) -> None:
         current = self._fixed_clock()
         if type(current) is not int or current < scan.capture.time.sample_steady_ns:
             raise DomainError(ErrorCode.CONFLICT, "accepted capture clock is invalid")
-        if check_deadline and current >= scan.valid_until_steady_ns:
+        if current >= scan.valid_until_steady_ns:
             raise FixedScanExpired()
 
     def _check_fixed_fact(
         self,
         binding: OccupancyIngestBinding,
         expected: FixedWatermark,
-        *,
-        check_deadline: bool = True,
     ) -> tuple[FixedSnapshot, QualifiedScan, VerifiedBasis, Bounds | None]:
         self._check_fixed_owner(binding)
         cut = self.fixed_snapshot(binding)
@@ -1232,18 +1230,16 @@ class MapReferenceStore:
             )
         ):
             raise DomainError(ErrorCode.CONFLICT, "accepted capture changed cut")
-        self._check_fixed_scan_time(scan, check_deadline=check_deadline)
         return cut, scan, basis, bounds
 
     def ensure_observed_extent(
         self, binding: OccupancyIngestBinding, *, expected: FixedWatermark, bounds: Bounds
     ) -> FixedSnapshot:
-        cut, scan, basis, actual = self._check_fixed_fact(binding, expected, check_deadline=False)
+        cut, _, _, actual = self._check_fixed_fact(binding, expected)
         if actual is None or bounds != actual:
             raise DomainError(ErrorCode.VALIDATION, "extent is not the accepted scan bounds")
         extent = self._fixed_extent(actual)
         if extent == self._fixed_raster.extent:
-            self._check_fixed_fact(binding, expected)
             return cut
         try:
             patch = self._fixed_raster.prepare({}, extent=extent)
@@ -1300,11 +1296,9 @@ class MapReferenceStore:
         delta: FixedDelta,
     ) -> FixedSnapshot:
         """One synchronous owning-loop transaction; no externally visible stage writes."""
-        # Validate owner/CAS, graph and delta topology before classifying a pure expiry.
-        # Preparation is private; the final full check still precedes every publication.
-        cut, scan, basis, bounds = self._check_fixed_fact(
-            binding, delta.expected, check_deadline=False
-        )
+        # Time qualification happens at admission. Revalidate ownership and
+        # graph identity before publishing the staged historical observation.
+        cut, scan, basis, bounds = self._check_fixed_fact(binding, delta.expected)
         w = cut.watermark
         if (
             type(expected_graph_sequence) is not int
