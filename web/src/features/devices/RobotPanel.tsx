@@ -1,3 +1,4 @@
+import { useControlConnected } from "./useVehicleView";
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactElement } from "react";
 
 import type { RobotLink } from "../../api/client";
@@ -108,11 +109,17 @@ export function RobotPanel({
   //Compatible: old injected links lack a recovery port; transport display identity remains authoritative.
   const scopeKey = recoveryView?.scope ?? `${robot.id}:${snapshot?.display_order?.generation ?? 0}:${snapshot?.display_order?.epoch ?? 0}`;
   const [cameraIntent, setCameraIntent] = useState({ scope: scopeKey, enabled: false });
-  const cameraOn = cameraIntent.scope === scopeKey && cameraIntent.enabled && linkState === "open" && !!snapshot?.connected && !snapshot.stale;
+  //Compatible: old injected links expose socket status without a vehicle port.
+  const controlConnected = useControlConnected(link.vehicle, linkState === "open");
+  const cameraOn = cameraIntent.scope === scopeKey && cameraIntent.enabled && controlConnected && linkState === "open";
   const setCameraOn = (enabled: boolean) => setCameraIntent({ scope: scopeKey, enabled });
   useLayoutEffect(() => { setCameraIntent({ scope: scopeKey, enabled: false }); setTarget(null); }, [scopeKey, robot.id]);
-  useLayoutEffect(() => { if (recoveryView?.connected === false || !snapshot?.connected || snapshot.stale || page !== "control") setCameraIntent({ scope: scopeKey, enabled: false }); }, [recoveryView?.connected, snapshot?.connected, snapshot?.stale, scopeKey, page]);
-  const displaySnapshot = snapshot && recoveryView?.snapshot ? { ...snapshot, module_recovery: recoveryView.snapshot } : snapshot;
+  useLayoutEffect(() => { if (!controlConnected || linkState !== "open" || page !== "control") setCameraIntent({ scope: scopeKey, enabled: false }); }, [controlConnected, linkState, scopeKey, page]);
+  let displaySnapshot = snapshot;
+  if (snapshot && recoveryView) {
+    const { module_recovery: _cachedRecovery, ...display } = snapshot;
+    displaySnapshot = recoveryView.snapshot ? { ...display, module_recovery: recoveryView.snapshot } : display;
+  }
   const openLogs = (next: RecoveryTarget) => { if (next.scope !== scopeKey) return; setTarget(next); onPageChange?.("logs"); };
   return (
     <div
@@ -153,6 +160,7 @@ export function RobotPanel({
             active={page === "control"}
             statusOpen={statusOpen}
             onStatusClose={onStatusClose}
+            controlConnected={controlConnected}
             cameraOn={cameraOn}
             onCameraChange={setCameraOn}
             onRecoveryLogs={openLogs}
@@ -163,7 +171,7 @@ export function RobotPanel({
           (linkState === "closed" || snapshot.stale || !snapshot.connected) && (
             <div className={ui.connectionNotice} role="alert">
               <div>
-                <p>车辆连接已断开，正在显示最后已知状态。</p>
+                <p>{linkState === "closed" ? "车辆连接已断开，正在显示最后已知状态。" : "快照已陈旧，正在显示最后已知状态。"}</p>
                 <details className="mt-1 text-xs text-muted"><summary className="cursor-pointer">连接详情</summary>
                   <p>缓存快照 · 非实时</p>
                   <p>关闭码 {closeCode ?? "未提供"} · 最后同步 {new Date(snapshot.last_synced_at * 1000).toLocaleTimeString("zh-CN", {hour12:false})}</p>

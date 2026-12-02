@@ -651,10 +651,12 @@ describe("HomeControls", () => {
     expect(screen.getByText(/导航需要先完成定位/)).toBeTruthy();
     expect(screen.getByRole("status", { name: "定位状态" }).textContent).toContain("重新定位未完成");
 
-    rerender(<HomeControls snapshot={snapshot({ stale: true, connected: false })} link={link} />);
+    act(() => link.vehicle.setManualConnection(false));
+    rerender(<HomeControls snapshot={snapshot({ stale: true })} link={link} />);
     expect(start().disabled).toBe(true);
     expect(screen.getByText(/缓存快照/)).toBeTruthy();
 
+    act(() => link.vehicle.setManualConnection(true));
     rerender(<HomeControls snapshot={snapshot()} link={link} />);
     expect(start().disabled).toBe(true);
     fireEvent.click(start());

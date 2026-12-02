@@ -1,3 +1,4 @@
+import { useControlConnected } from "./useVehicleView";
 import { useCurrentScan } from "../map/useCurrentScan";
 import { newId } from "../../ids";
 import {
@@ -139,6 +140,7 @@ export interface ControlSurfaceProps {
   active?: boolean;
   statusOpen?: boolean;
   onStatusClose?: (() => void) | undefined;
+  controlConnected?: boolean;
   cameraOn?: boolean;
   onCameraChange?: (enabled: boolean) => void;
 }
@@ -194,6 +196,7 @@ export function ControlSurface({
   active = true,
   statusOpen = false,
   onStatusClose,
+  controlConnected: panelConnected,
   cameraOn: controlledCamera,
   onCameraChange, recoveryScope, onRecoveryLogs,
 }: ControlSurfaceProps): ReactElement {
@@ -225,9 +228,11 @@ export function ControlSurface({
   const [statusTab, setStatusTab] = useState<"motion" | "performance">(
     "motion",
   );
+  const linkConnected = useControlConnected(link.vehicle, snapshot.connected);
+  const connected = panelConnected ?? linkConnected;
   const [localCamera, setLocalCamera] = useState(false);
   useEffect(() => { setLocalCamera(false); }, [robotId, snapshot.display_order?.epoch, snapshot.module_recovery?.service_run_id]);
-  useEffect(() => { if (!snapshot.connected || snapshot.stale || !active) setLocalCamera(false); }, [snapshot.connected, snapshot.stale, active]);
+  useEffect(() => { if (!connected || !active) setLocalCamera(false); }, [connected, active]);
   const cameraOn = controlledCamera ?? localCamera;
   const setCameraOn = onCameraChange ?? setLocalCamera;
   const {
@@ -253,7 +258,7 @@ export function ControlSurface({
     pose: Pose | null;
     headingReady: boolean;
   }>({ refKey, pose: null, headingReady: false });
-  const statusScope = useMemo(() => ({ mode, active }), [robotId, link, snapshot.connected, snapshot.stale, snapshot.display_order?.client, snapshot.display_order?.epoch, snapshot.display_order?.generation, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id, active, mode]);
+  const statusScope = useMemo(() => ({ mode, active }), [robotId, link, connected, snapshot.display_order?.client, snapshot.display_order?.epoch, snapshot.display_order?.generation, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id, active, mode]);
   const [feedbacks, publishFeedbacks] = useControlFeedback<Record<string, WorkspaceFeedback> | null>(null, [statusScope]);
   function setFeedback(value: WorkspaceFeedback | null): void {
     publishFeedbacks(previous => value === null ? null : { ...previous, [value.details?.operationKind ?? "workspace"]: value });
@@ -309,8 +314,8 @@ export function ControlSurface({
     snapshot.map_ref.reference_revision === map.map_ref.reference_revision;
 
   //Compatible: older vehicles advertise navigation eligibility only in the map manifest.
-  const directNavigation =
-    activeMap && (snapshot.navigation_ready ?? navigationReady) === true;
+  const readyToNavigate = snapshot.navigation_ready ?? navigationReady;
+  const directNavigation = activeMap && readyToNavigate === true;
   const route = snapshot.route_progress;
   const routeActive =
     activeMap &&
@@ -328,13 +333,14 @@ export function ControlSurface({
     return () => {
       navigationScope.current += 1;
     };
-  }, [robotId, link, refKey, snapshot.connected, snapshot.stale, mode]);
+  }, [robotId, link, refKey, connected, recoveryScope, snapshot.display_order?.epoch, mode]);
 
   async function runNavigation(
     action: "goal" | "return_home",
     pose?: Pose,
   ): Promise<void> {
     if (
+      !connected ||
       !directNavigation ||
       gridId === undefined ||
       !snapshot.localized ||
@@ -378,6 +384,7 @@ export function ControlSurface({
   }
 
   function onGoal(goal: MapGoal): void {
+    if (!connected || readyToNavigate === false) return;
     if (directNavigation) {
       void runNavigation("goal", goal.pose);
     } else {
@@ -397,8 +404,7 @@ export function ControlSurface({
       !mappingEdits ||
       hint.pose === null ||
       snapshot.map_ref === null ||
-      !snapshot.connected ||
-      snapshot.stale ||
+      !connected ||
       navigationBusy ||
       routeActive
     )
@@ -532,8 +538,10 @@ export function ControlSurface({
               map,
               robot: liveMapTelemetry ? (snapshot.robot_pose ?? null) : null,
               scanPoints: liveMapTelemetry ? currentScan : [],
+              interactionsEnabled: connected && activeMap,
               pickEnabled:
-                mode === "navigation" && navPick !== null && activeMap,
+                mode === "navigation" && navPick !== null && activeMap &&
+                (navPick !== "goal" || readyToNavigate !== false),
               draft: mode === "navigation" ? draft : null,
               onPick: (pose) => setDraft(pose, false),
               onPickHeading: (pose) => setDraft(pose),
@@ -566,7 +574,7 @@ export function ControlSurface({
             <Switch
               label="摄像头"
               checked={cameraOn}
-              disabled={!!cameraFailure || !snapshot.connected || snapshot.stale}
+              disabled={!!cameraFailure || !connected}
               onChange={(next) => {
                 setCameraOn(next);
                 if (!next) setView("map");
@@ -588,7 +596,7 @@ export function ControlSurface({
             <div className={ui.videoViewport}>
               <VideoPanel
                 link={link}
-                live={active && snapshot.connected && !snapshot.stale}
+                live={active && connected}
                 compact
                 enabled
                 scopeKey={recoveryScopeKey}
@@ -631,12 +639,13 @@ export function ControlSurface({
               key={`pose:${refKey}:${navPick}`}
               snapshot={snapshot}
               map={pickMap}
+              connected={connected}
               draft={
                 snapshot.map_grid_id === undefined && !activeMap ? null : draft
               }
               onDraftChange={setDraft}
               orientationReady={selection.headingReady}
-              pending={navigationBusy || routeActive}
+              pending={navigationBusy || routeActive || (navPick === "goal" && readyToNavigate === false)}
               onRefresh={() => setMapLoad((n) => n + 1)}
               onGoal={onGoal}
               onHint={onHint}
@@ -680,7 +689,7 @@ export function ControlSurface({
                     snapshot.localized &&
                     !routeActive &&
                     !navigationBusy &&
-                    (snapshot.navigation_ready ?? navigationReady) !== false
+                    readyToNavigate !== false
                   }
                   onPickGoal={() => {
                     setView("map");
@@ -722,6 +731,7 @@ export function ControlSurface({
             )}
             {mode === "mapping" && (
               <MapManager
+                key={recoveryScopeKey}
                 compact
                 overlayTarget={workspaceElement.current}
                 robotId={robotId}

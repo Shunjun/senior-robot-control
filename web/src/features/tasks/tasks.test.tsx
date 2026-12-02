@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
 
 import { CommandError, RobotClient, type SocketLike, type RobotLink } from "../../api/client";
-import { runtime } from "../../api/vehicleState.testUtils";
+import { runtime, testPort } from "../../api/vehicleState.testUtils";
 import type { LinkStatus, RobotSnapshot } from "../../api/protocol";
 import { useWorkspaceMap } from "../map/useWorkspaceMap";
 
@@ -153,15 +153,20 @@ describe("task schedules", () => {
 
   it("submits a waypoint and edits each task with its own revision", async () => {
     const robotLink = link();
+    const vehicle = testPort();
+    vehicle.update(runtime({ sequence: 2, capabilities: ["task.names.v1"] }), true);
+    const connectedLink = { ...robotLink, vehicle };
     const listed = {
       ...snapshot,
+      stale: true,
+      connected: false,
       tasks: [
         { task_id: "daily", revision: 4, enabled: true },
         { task_id: "night", revision: 9, enabled: false },
       ],
     };
     render(
-      <TaskList snapshot={listed} link={robotLink} workspace={workspace} />,
+      <TaskList snapshot={listed} link={connectedLink} workspace={workspace} />,
     );
     fireEvent.change(screen.getByLabelText("任务名称"), {
       target: { value: "evening" },
@@ -209,9 +214,9 @@ describe("task schedules", () => {
   });
 
   it("test_offline_edits_disabled", async () => {
-    const stale = { ...snapshot, connected: false, stale: true };
+    const offline = { ...snapshot, connected: false, stale: false };
     const robotLink = link();
-    render(<TaskList snapshot={stale} link={robotLink} />);
+    render(<TaskList snapshot={offline} link={robotLink} />);
     expect(
       (screen.getByRole("button", { name: "保存任务" }) as HTMLButtonElement)
         .disabled,

@@ -372,6 +372,7 @@ export interface MapCanvasProps {
   zones?: readonly SafetyZone[];
   /** A press (and optional drag for heading) on the map yields a pose instead of panning. */
   pickEnabled?: boolean;
+  interactionsEnabled?: boolean;
   onPick?: (pose: Pose) => void;
   /** When provided, a second click/Enter sets heading around the existing draft. */
   onPickHeading?: (pose: Pose) => void;
@@ -436,6 +437,8 @@ export function MapCanvas({
   trajectory = [],
   zones = [],
   pickEnabled = false,
+  //Compatible: standalone canvases without source qualification keep their stale-map guard.
+  interactionsEnabled = !stale,
   onPick,
   onPickHeading,
   compact = false,
@@ -465,7 +468,7 @@ export function MapCanvas({
     () => viewForSurface(placement, size),
     [placement, size],
   );
-  const picking = pickEnabled && !stale && onPick !== undefined;
+  const picking = pickEnabled && interactionsEnabled && onPick !== undefined;
 
   const mapId = map.map_ref?.map_id ?? null;
   const mapRevision = map.map_ref?.reference_revision ?? null;
@@ -847,7 +850,7 @@ export function MapCanvas({
       </details>
       {stale && (
         <p className={ui.staleBanner}>
-          缓存地图 · 非实时。不能在这张图上下达目标。
+          缓存地图 · 非实时。{!interactionsEnabled && "不能在这张图上下达目标。"}
         </p>
       )}
 
@@ -941,7 +944,7 @@ export function MapCanvas({
           )}
           {waypointMarkers.map((waypoint) => {
             const at = worldToScreen(view, waypoint);
-            const selectable = onAddWaypoint !== undefined && !stale;
+            const selectable = onAddWaypoint !== undefined && interactionsEnabled;
             return (
               <g
                 key={waypoint.waypoint_id}

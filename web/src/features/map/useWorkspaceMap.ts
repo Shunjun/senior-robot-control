@@ -1,3 +1,4 @@
+import { useControlConnected } from "../devices/useVehicleView";
 import { useEffect, useMemo, useState } from "react";
 
 import type { RobotLink } from "../../api/client";
@@ -44,14 +45,15 @@ export async function listCurrentWaypoints(
 }
 
 export function useWorkspaceMap(link: RobotLink, snapshot: RobotSnapshot, { enabled, catalog, refresh }: LoadOptions): MapResult {
-  const { robot_id: robotId, map_ref: ref, map_generation: generation, map_grid_id: dataGeneration, stale, connected } = snapshot;
+  const { robot_id: robotId, map_ref: ref, map_generation: generation, map_grid_id: dataGeneration } = snapshot;
+  const connected = useControlConnected(link.vehicle, snapshot.connected);
   const mapId = ref?.map_id;
   const revision = ref?.reference_revision;
-  const scope = useMemo(() => ({}), [robotId, mapId, revision, generation, dataGeneration, snapshot.display_order?.client, snapshot.display_order?.generation, snapshot.display_order?.epoch, stale, connected]);
+  const scope = useMemo(() => ({}), [robotId, mapId, revision, generation, dataGeneration, snapshot.display_order?.client, snapshot.display_order?.generation, snapshot.display_order?.epoch, connected]);
   const [result, setResult] = useState<{ scope: object; link: RobotLink; value: MapResult } | null>(null);
 
   useEffect(() => {
-    if (stale || !connected) {
+    if (!connected) {
       setResult(null);
       return;
     }
@@ -110,9 +112,9 @@ export function useWorkspaceMap(link: RobotLink, snapshot: RobotSnapshot, { enab
     }
     void load();
     return () => reads.abort();
-  }, [link, robotId, mapId, revision, generation, dataGeneration, scope, stale, connected, enabled, catalog, refresh]);
+  }, [link, robotId, mapId, revision, generation, dataGeneration, scope, connected, enabled, catalog, refresh]);
 
-  if (stale || !connected) return { availability: "disconnected", message: "地图不可用 · 车辆未实时连接" };
+  if (!connected) return { availability: "disconnected", message: "地图不可用 · 车辆未实时连接" };
   if (ref === null) return { availability: "missing_reference", message: "地图不可用 · 当前没有地图引用" };
   return result?.scope === scope && result.link === link ? result.value : { availability: "loading", message: "正在读取当前地图…" };
 }

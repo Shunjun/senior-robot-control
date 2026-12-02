@@ -1,3 +1,4 @@
+import { useControlConnected } from "../devices/useVehicleView";
 import { newId } from "../../ids";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactElement } from "react";
 
@@ -90,7 +91,7 @@ export function MapManager({
   const [confirmation, setConfirmation] = useState("");
   const statusOwner = useControlStatusOwner();
   const [operation, updateOperation] = useState<PackageOperation | null>(null);
-  const [feedbackOperations, publishOperations] = useControlFeedback<Record<string, PackageOperation> | null>(null, [robotId, link, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id]);
+  const [feedbackOperations, publishOperations] = useControlFeedback<Record<string, PackageOperation> | null>(null, [robotId, link, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id, snapshot.display_order?.generation, snapshot.display_order?.epoch]);
   function setOperation(value: PackageOperation | null): void {
     updateOperation(value);
     publishOperations(previous => value === null ? null : { ...previous, [value.kind]: value });
@@ -99,8 +100,8 @@ export function MapManager({
   useLayoutEffect(() => { requestOwner.current++; return () => { requestOwner.current++; }; }, [statusOwner]);
   const operationRef = useRef(operation);
   if (operation) operationRef.current = operation;
-  useLayoutEffect(() => { requestOwner.current++; operationRef.current = null; setOperation(null); }, [robotId, link, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id]);
-  const live = snapshot.connected && !snapshot.stale;
+  useLayoutEffect(() => { requestOwner.current++; operationRef.current = null; setOperation(null); }, [robotId, link, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id, snapshot.display_order?.generation, snapshot.display_order?.epoch]);
+  const live = useControlConnected(link.vehicle, snapshot.connected);
   const validName = NAME.test(name);
 
   async function query(id: string): Promise<void> {

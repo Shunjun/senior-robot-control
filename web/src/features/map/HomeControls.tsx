@@ -99,15 +99,11 @@ function sameRef(a: MapRef, b: MapRef): boolean {
   return a.map_id === b.map_id && a.reference_revision === b.reference_revision;
 }
 
-function isLive(snapshot: RobotSnapshot | null): snapshot is RobotSnapshot {
-  return snapshot !== null && !snapshot.stale && snapshot.connected;
-}
-
 /** Every reason navigation may not start. Empty means it may. */
-function navigationBlocks(snapshot: RobotSnapshot | null): string[] {
+function navigationBlocks(snapshot: RobotSnapshot | null, connected: boolean): string[] {
   if (snapshot === null) return ["等待车端快照，收到之前不能下达导航指令。"];
-  if (!isLive(snapshot))
-    return ["缓存快照，不是车辆当前状态，不能下达导航指令。"];
+  if (!connected)
+    return [snapshot.stale ? "车辆未连接，正在显示缓存快照，不能下达导航指令。" : "车辆未连接，不能下达导航指令。"];
   const reasons: string[] = [];
   if (snapshot.home === null) {
     reasons.push("Home 未设置，不能开始导航。");
@@ -135,13 +131,15 @@ export function HomeControls({
   onRefresh,
   goalAvailable = false,
 }: HomeControlsProps): ReactElement {
-  const identity = [link, snapshot?.robot_id, snapshot?.map_ref?.map_id, snapshot?.map_ref?.reference_revision, snapshot?.map_generation, snapshot?.map_grid_id, snapshot?.connected, snapshot?.stale, snapshot?.display_order?.epoch];
+  const vehicle = useVehicleView(link.vehicle);
+  //Compatible: standalone links without a vehicle port supply their connection flag.
+  const connected = link.vehicle ? vehicle.manual_connected : snapshot?.connected === true;
+  const identity = [link, snapshot?.robot_id, snapshot?.map_ref?.map_id, snapshot?.map_ref?.reference_revision, snapshot?.map_generation, snapshot?.map_grid_id, connected, snapshot?.display_order?.generation, snapshot?.display_order?.epoch];
   const [pending, setPending] = useState<ActionName | null>(null);
   const [outcome, setOutcome] = useControlFeedback<Outcome | null>(null, identity);
   const [confirmReplace, setConfirmReplace] = useState(false);
 
-  const live = isLive(snapshot);
-  const vehicle = useVehicleView(link.vehicle);
+  const live = snapshot !== null && connected;
   const task = vehicle.frame?.task;
   const canTask = (action: TaskAction): boolean =>
     live &&
@@ -169,7 +167,7 @@ export function HomeControls({
       setPending(null);
     }
   }
-  const blocks = navigationBlocks(snapshot);
+  const blocks = navigationBlocks(snapshot, connected);
   if (navigationUnavailable !== undefined) blocks.push(navigationUnavailable);
   const canNavigate = blocks.length === 0;
   const homeWaiting = snapshot?.home?.status === "pending_confirmation";
@@ -211,7 +209,7 @@ export function HomeControls({
   }
 
   function setHome(): void {
-    if (!canSetHome || !isLive(snapshot)) return;
+    if (!canSetHome || snapshot === null) return;
     if (snapshot.home != null && !confirmReplace) {
       setConfirmReplace(true);
       return;
