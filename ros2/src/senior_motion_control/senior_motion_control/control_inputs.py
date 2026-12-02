@@ -21,8 +21,9 @@ from senior_perception.raw_safety_observation import RawSafetyObservation
 if TYPE_CHECKING:
     from senior_motion_control.safety_node import SafetyGate
 
-from vehicle_core.owned_processes import OwnedProcesses, identity
+from vehicle_core.owned_processes import OwnedProcesses, ProcessDiscoveryUnproven, identity
 from vehicle_core.process_resources import LatestSnapshot, LoopProbe, child_lifetime, stop_process
+from vehicle_core.process_snapshot import ProcessSnapshotReader
 from vehicle_core.recovery_transport import (
     PROVIDER_TIMEOUT_S,
     SERVICE_RUN,
@@ -117,6 +118,10 @@ class ControlInputs:
         self._owner.start()
 
     def _run(self) -> None:
+        run_id = self._recovery.run_id if self._recovery is not None else "standalone"
+        snapshots = (
+            ProcessSnapshotReader.from_environment(run_id) if self._recovery is not None else None
+        )
         while not self._closing.is_set():
             if self._recovery is not None:
                 permission = self._recovery.submit("attempt")
@@ -143,6 +148,7 @@ class ControlInputs:
             self.process = child
             reason = "input process exited"
             cleanup = False
+            discovery_unproven = False
             owned = None
             try:
                 if self._closing.is_set():
@@ -155,10 +161,9 @@ class ControlInputs:
                         raise OSError("started input process has no PID")
                     owned = OwnedProcesses(
                         identity(pid),
-                        run_id=self._recovery.run_id
-                        if self._recovery is not None
-                        else "standalone",
+                        run_id=run_id,
                         lease="sensor_receiver",
+                        source=snapshots,
                     )
                 ready = False
                 while child.is_alive() and not self._closing.wait(0.05):
@@ -205,6 +210,9 @@ class ControlInputs:
                             owned.stop_blocking()
                         stop_process(child, self.stop)
                         cleanup = True
+                    except ProcessDiscoveryUnproven:
+                        discovery_unproven = True
+                        reason = "process discovery gap"
                     except (OSError, RuntimeError):
                         cleanup = False
                 else:
@@ -214,6 +222,8 @@ class ControlInputs:
                 return
             if not self._closing.is_set():
                 if not self._recovery.failure(reason, cleanup_proven=cleanup).ok:
+                    return
+                if discovery_unproven:
                     return
 
     def update(self, node: SafetyGate, sensors: MotionSensorRuntime) -> None:

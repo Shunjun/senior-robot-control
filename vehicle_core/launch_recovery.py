@@ -25,6 +25,7 @@ from senior_contracts.wire import RecoveryModuleId
 
 from vehicle_core.owned_processes import RELEASE_FD, OwnedCleanupBlocked, OwnedProcesses, identity
 from vehicle_core.process_resources import child_lifetime
+from vehicle_core.process_snapshot import ProcessSnapshotReader
 from vehicle_core.recovery_transport import (
     SERVICE_PATH,
     SERVICE_RUN,
@@ -109,6 +110,8 @@ def run_node(
     resource_client = recovery or (
         RecoveryProviderClient(parent_module) if managed and parent_module is not None else None
     )
+    run_id = os.environ.get(SERVICE_RUN, "managed")
+    snapshots = ProcessSnapshotReader.from_environment(run_id) if managed else None
     # A leaf inherited from the adapter/map owner only registers resources;
     # it must never introduce a second retry loop below that owner.
     single_attempt = single_attempt or (managed and module_id is None and parent_module is not None)
@@ -174,10 +177,9 @@ def run_node(
                 try:
                     owned = OwnedProcesses(
                         identity(process.pid),
-                        run_id=resource_client.run_id
-                        if resource_client is not None
-                        else os.environ.get("SENIOR_RECOVERY_RUN", "managed"),
+                        run_id=run_id,
                         lease=module_id or "managed_leaf",
+                        source=snapshots,
                     )
                 except (OSError, ValueError, IndexError) as exc:
                     if recovery is not None:

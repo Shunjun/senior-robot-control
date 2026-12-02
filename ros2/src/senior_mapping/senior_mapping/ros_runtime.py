@@ -60,9 +60,11 @@ from vehicle_core.lifecycle_events import ResourceProcesses
 from vehicle_core.owned_processes import (
     OwnedCleanupBlocked,
     OwnedProcesses,
+    ProcessIdentity,
     identity,
     spawn_registered,
 )
+from vehicle_core.process_snapshot import ProcessSnapshotReader
 from vehicle_core.recovery_transport import SERVICE_RUN, RemoteResourceRegistrar
 from vehicle_core.ros_wiring import TOPICS
 
@@ -471,23 +473,43 @@ class RosMappingBackend:
         for key, value in parameters.items():
             args.extend(["-p", f"{key}:={json.dumps(value)}"])
         environment = {**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+        service_run = os.environ.get(SERVICE_RUN)
+        tree: OwnedProcesses | None = None
+
+        def bind_owner(proof: ProcessIdentity) -> None:
+            nonlocal tree
+            tree = OwnedProcesses(
+                proof,
+                run_id=service_run or expected_boot,
+                lease="mapping_runtime",
+                source=ProcessSnapshotReader.from_environment(service_run) if service_run else None,
+            )
+
         if self._registrar is not None:
             self._child = await spawn_registered(
-                args, environment, module="adapter", registrar=self._registrar
+                args,
+                environment,
+                module="adapter",
+                registrar=self._registrar,
+                on_registered=bind_owner,
             )
         else:
             # //Compatible: isolated standalone ROS has no service recovery capability.
             self._child = await asyncio.create_subprocess_exec(
                 *args, env=environment, start_new_session=True
             )
-        self._owned = OwnedProcesses(
-            identity(self._child.pid), run_id=expected_boot, lease="mapping_runtime"
-        )
-        tree, child = self._owned, self._child
+        if tree is None:
+            bind_owner(identity(self._child.pid))
+        assert tree is not None
+        self._owned, child = tree, self._child
 
         async def watch_owned() -> None:
             while child.returncode is None:
-                await asyncio.to_thread(tree.discover)
+                if tree.source is None:
+                    # //Compatible: standalone discovery can scan the whole process table.
+                    await asyncio.to_thread(tree.discover)
+                else:
+                    tree.discover()
                 await asyncio.sleep(0.1)
 
         self._owner_watch = asyncio.create_task(watch_owned())

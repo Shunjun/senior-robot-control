@@ -233,6 +233,188 @@ def test_owned_registry_never_signals_reused_or_foreign_pid(monkeypatch):
     assert signals == []
 
 
+def test_process_snapshot_is_shared_and_keeps_reparented_births(monkeypatch, tmp_path):
+    import os
+    from dataclasses import replace
+
+    import vehicle_core.owned_processes as owned
+    from vehicle_core.process_snapshot import ProcessSnapshotCollector, ProcessSnapshotReader
+
+    uid = os.getuid()
+    service = owned.ProcessIdentity(100, 1, 1, uid)
+    root = owned.ProcessIdentity(101, 2, 100, uid)
+    middle = owned.ProcessIdentity(102, 3, 101, uid)
+    escaped = owned.ProcessIdentity(103, 4, 102, uid, group=103)
+    sibling = owned.ProcessIdentity(104, 5, 100, uid)
+    reused = replace(root, birth=6)
+    scans = iter(
+        [
+            (service, root, middle, escaped, sibling),
+            (service, reused, replace(escaped, parent=1), sibling),
+            (service, reused, sibling),
+        ]
+    )
+    table_reads = []
+
+    def collect(**options):
+        assert options == {"strict": True}
+        table_reads.append(True)
+        return {row.pid: row for row in next(scans)}
+
+    monkeypatch.setattr(owned, "collect_process_table", collect)
+    path = tmp_path / "processes"
+    source = ProcessSnapshotCollector(service, "run", path)
+    reader = ProcessSnapshotReader("run", path)
+    delayed = owned.OwnedProcesses(root, run_id="run", lease="old", source=reader)
+    other = owned.OwnedProcesses(sibling, run_id="run", lease="sibling", source=source)
+    source.collect()
+    source.collect()
+    newer = owned.OwnedProcesses(reused, run_id="run", lease="new", source=reader)
+    for tree in (delayed, other, newer):
+        tree.discover()
+        tree.discover()
+    assert len(table_reads) == 2
+    assert set(delayed.members.values()) == {root, middle, escaped}
+    assert set(other.members.values()) == {sibling}
+    assert set(newer.members.values()) == {reused}
+    source.collect()
+    snapshot = reader.read()
+    assert snapshot is not None
+    assert (root.pid, root.birth) not in snapshot.children
+    assert escaped in delayed.members.values()
+
+
+def test_process_snapshot_retains_lineage_across_failed_collection(monkeypatch, tmp_path):
+    import os
+
+    import vehicle_core.owned_processes as owned
+    from vehicle_core.process_snapshot import ProcessSnapshotCollector, ProcessSnapshotReader
+
+    uid = os.getuid()
+    service = owned.ProcessIdentity(100, 1, 1, uid)
+    root = owned.ProcessIdentity(101, 2, 100, uid)
+    child = owned.ProcessIdentity(102, 3, 101, uid)
+    rows = {row.pid: row for row in (service, root, child)}
+
+    def collect(*, strict):
+        assert strict
+        if not rows:
+            raise PermissionError("incomplete process table")
+        return rows
+
+    monkeypatch.setattr(owned, "collect_process_table", collect)
+    path = tmp_path / "processes"
+    source = ProcessSnapshotCollector(service, "run", path)
+    reader = ProcessSnapshotReader("run", path)
+    tree = owned.OwnedProcesses(root, run_id="run", lease="root", source=reader)
+    source.collect()
+    rows = {}
+    source.collect()
+    assert reader.read() is None
+    rows = {service.pid: service, child.pid: owned.ProcessIdentity(102, 3, 1, uid)}
+    source.collect()
+    assert reader.read() is not None
+    assert not tree.discover()
+    assert tree.members[child.pid, child.birth] == child
+
+
+async def test_process_snapshot_collector_runs_serially_off_event_loop(monkeypatch, tmp_path):
+    import asyncio
+    import os
+    import threading
+    import time
+    from itertools import pairwise
+
+    import vehicle_core.owned_processes as owned
+    from vehicle_core.process_snapshot import ProcessSnapshotCollector
+
+    service = owned.ProcessIdentity(100, 1, 1, os.getuid())
+    starts = []
+    finished = []
+    stopping = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+
+    def collect(*, strict):
+        assert strict
+        assert threading.get_ident() != loop_thread
+        assert len(starts) == len(finished)
+        starts.append(time.monotonic())
+        finished.append(True)
+        if len(starts) == 3:
+            loop.call_soon_threadsafe(stopping.set)
+        return {service.pid: service}
+
+    monkeypatch.setattr(owned, "collect_process_table", collect)
+    source = ProcessSnapshotCollector(service, "run", tmp_path / "processes")
+    await asyncio.wait_for(source.run(stopping), timeout=2)
+    assert len(starts) == 3
+    assert all(after - before >= 0.049 for before, after in pairwise(starts))
+
+
+@pytest.mark.parametrize("failure", ["missing", "corrupt", "foreign_run", "stale"])
+def test_unavailable_shared_snapshot_cleans_known_births_and_blocks_replacement(
+    monkeypatch, tmp_path, failure
+):
+    import os
+    import time
+
+    import vehicle_core.owned_processes as owned
+    from vehicle_core.process_snapshot import ProcessSnapshotCollector, ProcessSnapshotReader
+
+    uid = os.getuid()
+    service = owned.ProcessIdentity(100, 1, 1, uid)
+    root = owned.ProcessIdentity(101, 2, 100, uid)
+    child = owned.ProcessIdentity(102, 3, 101, uid, group=102)
+    live = {row.pid: row for row in (service, root, child)}
+    scans = []
+
+    def collect(**options):
+        scans.append(True)
+        return live.copy()
+
+    def identity(pid):
+        if pid not in live:
+            raise FileNotFoundError(pid)
+        return live[pid]
+
+    monkeypatch.setattr(owned, "collect_process_table", collect)
+    monkeypatch.setattr(owned, "identity", identity)
+    path = tmp_path / "processes"
+    source = ProcessSnapshotCollector(service, "run", path)
+    source.collect()
+    reader = ProcessSnapshotReader("run", path)
+    tree = owned.OwnedProcesses(root, run_id="run", lease="root", source=reader)
+    tree.discover()
+    del live[root.pid]
+    unseen = owned.ProcessIdentity(103, 4, 102, uid, group=103)
+    live[unseen.pid] = unseen
+    signals = []
+
+    def kill(pid, number):
+        signals.append(pid)
+        del live[pid]
+
+    monkeypatch.setattr(os, "kill", kill)
+    if failure == "missing":
+        path.unlink()
+    elif failure == "corrupt":
+        path.write_text("[")
+    elif failure == "foreign_run":
+        ProcessSnapshotCollector(service, "old", path).collect()
+    else:
+        now = time.monotonic_ns()
+        monkeypatch.setattr(time, "monotonic_ns", lambda: now + 10_000_000_000)
+    before = len(scans)
+    tree.discover()
+    tree.discover()
+    assert len(scans) == before
+    with pytest.raises(owned.OwnedCleanupBlocked, match="snapshot"):
+        tree.stop_blocking()
+    assert scans[before:] == [True]
+    assert signals == [unseen.pid, child.pid]
+
+
 def test_managed_leaf_has_no_second_retry_budget(tmp_path):
     import os
     import subprocess

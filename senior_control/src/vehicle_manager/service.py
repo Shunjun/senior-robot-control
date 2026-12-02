@@ -12,6 +12,7 @@ import json
 import os
 import signal
 import sys
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -30,10 +31,20 @@ from vehicle_core.module_recovery import AttemptPermit, RecoveryLedger, ServiceP
 from vehicle_core.owned_processes import (
     OwnedCleanupBlocked,
     OwnedProcesses,
+    ProcessDiscoveryUnproven,
     ProcessIdentity,
     descendant,
     identity,
     spawn_registered,
+)
+from vehicle_core.process_snapshot import (
+    DIRECTORY_PREFIX,
+    SHM,
+    SNAPSHOT_NAME,
+    SNAPSHOT_PATH,
+    ProcessSnapshotCollector,
+    ProcessSnapshotReader,
+    ProcessSnapshotSource,
 )
 from vehicle_core.recovery_transport import (
     PROVIDER_TIMEOUT_S,
@@ -329,6 +340,45 @@ async def supervise(
             environment["SENIOR_EXPECTED_ROS_DOMAIN"] = str(profile.ros_domain)
             environment["ROS_DOMAIN_ID"] = str(profile.ros_domain)
         events = ports.events() if profile is not None else None
+        snapshots: ProcessSnapshotSource | None = None
+
+        def registered_root(pid: int, module: RecoveryModuleId) -> ProcessIdentity:
+            # The pre-exec proof survives fast exit and cannot bind a recycled PID.
+            matches = [
+                row
+                for row in recovery.resources_for((module,))
+                if row.pid == pid and row.service_run_id == recovery.run_id
+            ]
+            if len(matches) != 1:
+                raise OwnedCleanupBlocked("registered owner birth unproven")
+            row = matches[0]
+            return ProcessIdentity(row.pid, row.birth, os.getpid(), row.uid, group=row.group)
+
+        async def record_tree(
+            tree: OwnedProcesses, module: RecoveryModuleId, known: set[tuple[int, int]]
+        ) -> None:
+            tree.discover()
+            for proof in tuple(tree.members.values()):
+                key = proof.pid, proof.birth
+                if key in known:
+                    continue
+                try:
+                    current = identity(proof.pid)
+                except (FileNotFoundError, ProcessLookupError):
+                    known.add(key)
+                    continue
+                if current.birth != proof.birth or current.uid != proof.uid or current.zombie:
+                    known.add(key)
+                    continue
+                await asyncio.to_thread(
+                    recovery.register_resource,
+                    module,
+                    current.pid,
+                    current.birth,
+                    current.uid,
+                    current.group,
+                )
+                known.add(key)
 
         async def probe_target(module: RecoveryModuleId) -> bool | None:
             # Only the registered adapter may carry a request to a target ROS service.
@@ -409,28 +459,19 @@ async def supervise(
             video_resources.started(child.pid)
             if sys.platform == "linux":
                 try:
+                    proof = registered_root(child.pid, module)
                     tree = OwnedProcesses(
-                        identity(child.pid), run_id=recovery.run_id, lease=f"camera:{component}"
+                        proof, run_id=recovery.run_id, lease=f"camera:{component}"
                     )
+                    tree.source = snapshots
                 except (OSError, ValueError, IndexError) as exc:
                     raise OwnedCleanupBlocked("camera owner birth unproven") from exc
                 camera_trees[child.pid] = tree
 
                 async def observe_tree() -> None:
-                    known = {child.pid}
+                    known = {(proof.pid, proof.birth)}
                     while child.returncode is None:
-                        tree.discover()
-                        for proof in tree.members.values():
-                            if proof.pid not in known:
-                                await asyncio.to_thread(
-                                    recovery.register_resource,
-                                    module,
-                                    proof.pid,
-                                    proof.birth,
-                                    proof.uid,
-                                    proof.group,
-                                )
-                                known.add(proof.pid)
+                        await record_tree(tree, module, known)
                         await asyncio.sleep(0.05)
 
                 camera_watchers[child.pid] = asyncio.create_task(observe_tree())
@@ -1001,6 +1042,8 @@ async def supervise(
                 reason = "process exited"
                 permanent = False
                 start_blocked = False
+                discovery_unproven = False
+                known: set[tuple[int, int]] = set()
                 try:
                     if name == "adapter":
                         await ports.prepare_socket(root / "agent.sock")
@@ -1022,9 +1065,11 @@ async def supervise(
                     )
                     group_roots[name] = child.pid
                     if sys.platform == "linux":
-                        proof = identity(child.pid)
+                        proof = registered_root(child.pid, module)
                         group_proofs[name] = proof
                         owned = OwnedProcesses(proof, run_id=recovery.run_id, lease=name)
+                        owned.source = snapshots
+                        known.add((proof.pid, proof.birth))
                     if name == "adapter":
                         adapter = child
                         adapter_identity = await ports.wait_for_adapter(
@@ -1056,21 +1101,9 @@ async def supervise(
                         camera_ready.set()
                     else:
                         motion_stack = child
-                    known = {child.pid}
                     while child.returncode is None and not stopping.is_set():
                         if owned is not None:
-                            owned.discover()
-                            for proof in owned.members.values():
-                                if proof.pid not in known:
-                                    await asyncio.to_thread(
-                                        recovery.register_resource,
-                                        module,
-                                        proof.pid,
-                                        proof.birth,
-                                        proof.uid,
-                                        proof.group,
-                                    )
-                                    known.add(proof.pid)
+                            await record_tree(owned, module, known)
                         baseline = recovery.progress(module)
                         if target_probe is None and (
                             baseline is None
@@ -1114,9 +1147,13 @@ async def supervise(
                         if start_blocked:
                             raise OwnedCleanupBlocked("unproven bootstrap cleanup")
                         if owned is not None:
-                            for resource in recovery.resources_for(scope):
-                                owned.include(resource.pid, resource.birth, resource.uid)
-                            await owned.stop()
+                            try:
+                                # Readiness can end before the first supervisor iteration.
+                                await record_tree(owned, module, known)
+                            finally:
+                                for resource in recovery.resources_for(scope):
+                                    owned.include(resource.pid, resource.birth, resource.uid)
+                                await owned.stop()
                             assert child is not None
                             await child.wait()
                         elif sys.platform == "linux" and child is not None:
@@ -1128,7 +1165,10 @@ async def supervise(
                         if cleanup:
                             for target in scope:
                                 await asyncio.to_thread(recovery.release_resources, target)
-                    except (OSError, RuntimeError):
+                    except (OSError, RuntimeError, ValueError, IndexError) as exc:
+                        discovery_unproven = isinstance(exc, ProcessDiscoveryUnproven)
+                        if discovery_unproven:
+                            reason = "process discovery gap"
                         events.report(event_name, "cleanup_blocked")
                     async with recovery_lock:
                         dependents: tuple[RecoveryModuleId, ...] = (
@@ -1157,6 +1197,8 @@ async def supervise(
                                 cleanup_proven=cleanup,
                                 permanent=permanent,
                             )
+                if discovery_unproven:
+                    return
 
         async def start_local() -> None:
             for name in ("motion_stack", "adapter"):
@@ -1164,7 +1206,32 @@ async def supervise(
 
         camera_task = asyncio.create_task(camera.run())
         mapping_check = asyncio.create_task(supervise_mapping())
+        snapshot_directory: tempfile.TemporaryDirectory[str] | None = None
+        snapshot_task: asyncio.Task[None] | None = None
+        snapshot_stop = asyncio.Event()
         try:
+            if events is not None and sys.platform == "linux":
+                environment[SNAPSHOT_PATH] = ""
+                path = None
+                try:
+                    snapshot_directory = tempfile.TemporaryDirectory(
+                        prefix=DIRECTORY_PREFIX, dir=SHM
+                    )
+                    snapshot_root = Path(snapshot_directory.name)
+                    snapshot_root.chmod(0o700)
+                    path = snapshot_root / SNAPSHOT_NAME
+                    environment[SNAPSHOT_PATH] = str(path)
+                except OSError as exc:
+                    events.report("service", "process_snapshot_unavailable", str(exc))
+                try:
+                    collector = ProcessSnapshotCollector(
+                        identity(os.getpid()), recovery.run_id, path
+                    )
+                except (OSError, ValueError, IndexError):
+                    snapshots = ProcessSnapshotReader(recovery.run_id, None)
+                else:
+                    snapshots = collector
+                    snapshot_task = asyncio.create_task(collector.run(snapshot_stop))
             await learning_service.start()
             await ports.prepare_socket(root / "service.sock")
             await server.start()
@@ -1211,40 +1278,49 @@ async def supervise(
                         await ports.terminate_motion_stack(adapter)
                         adapter = None
         finally:
-            stopping.set()
-            mapping_check.cancel()
-            await asyncio.gather(mapping_check, return_exceptions=True)
-            await asyncio.gather(*group_tasks, return_exceptions=True)
-            if startup is not None and not startup.done():
-                startup.cancel()
-                await asyncio.gather(startup, return_exceptions=True)
             try:
-                await ports.terminate(process, 20)
-            finally:
+                stopping.set()
+                mapping_check.cancel()
+                await asyncio.gather(mapping_check, return_exceptions=True)
+                await asyncio.gather(*group_tasks, return_exceptions=True)
+                if startup is not None and not startup.done():
+                    startup.cancel()
+                    await asyncio.gather(startup, return_exceptions=True)
                 try:
-                    await ports.terminate_motion_stack(adapter)
+                    await ports.terminate(process, 20)
                 finally:
                     try:
-                        await ports.terminate_motion_stack(motion_stack)
+                        await ports.terminate_motion_stack(adapter)
                     finally:
-                        await camera.close()
-                        await camera_task
-            for task in waiters:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*waiters, return_exceptions=True)
-            try:
-                if adapter_identity is not None:
-                    path = root / "agent.sock"
-                    if os.path.lexists(path) and ports.identity(path) == adapter_identity:
-                        path.unlink()
+                        try:
+                            await ports.terminate_motion_stack(motion_stack)
+                        finally:
+                            await camera.close()
+                            await camera_task
+                for task in waiters:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
+                try:
+                    if adapter_identity is not None:
+                        path = root / "agent.sock"
+                        if os.path.lexists(path) and ports.identity(path) == adapter_identity:
+                            path.unlink()
+                finally:
+                    if events:
+                        events.close()
+                    await server.close()
+                    await learning_service.close()
+                    for number in signals:
+                        loop.remove_signal_handler(number)
             finally:
-                if events:
-                    events.close()
-                await server.close()
-                await learning_service.close()
-                for number in signals:
-                    loop.remove_signal_handler(number)
+                snapshot_stop.set()
+                try:
+                    if snapshot_task is not None:
+                        await snapshot_task
+                finally:
+                    if snapshot_directory is not None:
+                        snapshot_directory.cleanup()
 
 
 async def stop(root: Path, *, ports: ServicePorts) -> int:

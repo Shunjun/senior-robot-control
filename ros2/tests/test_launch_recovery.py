@@ -114,13 +114,19 @@ raise SystemExit(9)
     assert not (tmp_path / "second").exists()
 
 
-def test_managed_driver_clean_exit_retries_until_owner_stop(monkeypatch):
+@pytest.mark.parametrize("shared", [False, True], ids=["legacy", "shared-snapshot"])
+def test_managed_driver_clean_exit_retries_until_owner_stop(monkeypatch, tmp_path, shared):
+    import threading
     from concurrent.futures import Future
 
     from vehicle_core import launch_recovery as launch
+    from vehicle_core import owned_processes as owned
     from vehicle_core.module_recovery import AttemptPermit
+    from vehicle_core.process_snapshot import ProcessSnapshotCollector, ProcessSnapshotReader
     from vehicle_core.recovery_transport import SERVICE_PATH, SERVICE_RUN, ProviderReply
 
+    if shared and sys.platform != "linux":
+        pytest.skip("requires genuine Linux process birth identities")
     actions = []
     handlers = {}
 
@@ -155,7 +161,37 @@ def test_managed_driver_clean_exit_retries_until_owner_stop(monkeypatch):
     monkeypatch.setattr(launch.signal, "signal", signal_handler)
     monkeypatch.setattr(launch, "RecoveryProviderClient", lambda _: Provider())
     monkeypatch.setattr(launch, "_RETRY_DELAY", 0)
-    assert launch.run_node([sys.executable, "-c", "pass"], module_id="lidar_driver") == 0
+    stopping = threading.Event()
+    collector = None
+    if shared:
+        path = tmp_path / "processes"
+        source = ProcessSnapshotCollector(owned.identity(os.getpid()), Provider.run_id, path)
+        monkeypatch.setattr(
+            ProcessSnapshotReader,
+            "from_environment",
+            classmethod(lambda cls, run_id: cls(run_id, path)),
+        )
+        real_collect = owned.collect_process_table
+
+        def collect(*, strict=False):
+            assert strict, "a managed wrapper attempted an independent process scan"
+            return real_collect(strict=strict)
+
+        monkeypatch.setattr(owned, "collect_process_table", collect)
+        source.collect()
+
+        def publish():
+            while not stopping.wait(0.05):
+                source.collect()
+
+        collector = threading.Thread(target=publish)
+        collector.start()
+    try:
+        assert launch.run_node([sys.executable, "-c", "pass"], module_id="lidar_driver") == 0
+    finally:
+        stopping.set()
+        if collector is not None:
+            collector.join()
     assert actions.count("attempt") == actions.count("failed") == 2
 
 
