@@ -376,26 +376,23 @@ async def test_supervise_local_fault_keeps_actual_agent_and_log_transport(
             assert spawn_calls.count("agent") == 1
             if kind == "real":
                 # At this observation point the fault may have crossed a 2s
-                # backoff. Every motion attempt must match the same ledger;
-                # reporting must not acquire another free initial attempt.
-                durable = json.loads((root / "module-recovery.json").read_text())
-                budget = next(
-                    row for row in durable["modules"] if row["state"]["module_id"] == "motion_stack"
-                )
-                attempts = spawn_calls.count("motion")
-                assert attempts == budget["state"]["retries_used"] + 1
-                assert attempts == budget["state"]["owner_epoch"]
-                assert 1 <= attempts <= 4
-            else:
-                assert spawn_calls.count("ros") == 1
-            if kind == "real":
+                # backoff. Every motion attempt must match the live budget.
                 client = IpcClient(root / "service.sock")
                 try:
+                    snapshot = (await client.request("module.status"))["data"]
+                    state = next(
+                        row for row in snapshot["modules"] if row["module_id"] == "motion_stack"
+                    )
+                    attempts = spawn_calls.count("motion")
+                    assert attempts == state["retries_used"] + 1
+                    assert attempts == state["owner_epoch"]
+                    assert 1 <= attempts <= 4
                     assert (await client.request("status"))["running"]
                     assert (await client.request("stop"))["ok"]
                 finally:
                     await client.close()
             else:
+                assert spawn_calls.count("ros") == 1
                 # Same callback as SIGTERM without sending a signal to pytest.
                 asyncio.get_running_loop()._signal_handlers[15]._run()
             assert await asyncio.wait_for(runner, 4) == 0
@@ -852,8 +849,7 @@ async def test_service_private_provider_rejects_foreign_run_and_epoch(
                         grants.append(reply["permit"])
                         if len(grants) == 1:
                             if lost_reply == "async":
-                                # Exercise the regular timeout path too: the grant
-                                # is durable while this response exceeds the 1s RPC limit.
+                                # Exercise a live grant whose response exceeds the RPC limit.
                                 await asyncio.sleep(1.1)
                             raise IpcError("grant committed; reply deliberately lost")
                     return reply
@@ -918,8 +914,11 @@ async def test_service_private_provider_rejects_foreign_run_and_epoch(
                     before_birth = await module_state()
                     assert_live_owner()
                     peer = replace(agent_peer, birth=agent_peer.birth + 1)
+                    birth_rejection = (
+                        "^foreign recovery provider$" if sys.platform == "linux" else rejection
+                    )
                     try:
-                        with pytest.raises(ValueError, match=rejection):
+                        with pytest.raises(ValueError, match=birth_rejection):
                             await handle(settlement)
                     finally:
                         peer = agent_peer  # Management reads require the correct proof.
@@ -964,6 +963,43 @@ async def test_service_private_provider_rejects_foreign_run_and_epoch(
         assert permission["permit"]["allowed"]
         with pytest.raises(ValueError, match="stale provider epoch"):
             await handle({**body.model_dump(), "action": "health", "owner_epoch": 99})
+        current = {
+            **body.model_dump(),
+            "attempt_sequence": 0,
+            "owner_epoch": permission["permit"]["owner_epoch"],
+        }
+
+        async def provider(action, **fields):
+            return await handle({**current, "action": action, **fields})
+
+        async def token():
+            until = asyncio.get_running_loop().time() + 3
+            while asyncio.get_running_loop().time() < until:
+                reply = await provider("probe.wait")
+                assert not reply["probe_failed"]
+                if reply["probe_token"]:
+                    return reply["probe_token"]
+            pytest.fail("mapping silence did not deliver a probe token")
+
+        assert (await provider("health", sequence=1, reported_at=time.monotonic()))["ok"]
+        first = await token()
+        assert (
+            await provider("health", sequence=1, reported_at=time.monotonic(), probe_token=first)
+        )["ok"]
+        assert (await provider("probe.wait"))["probe_token"] == first, "duplicate answered probe"
+        assert (await provider("health", sequence=2, reported_at=time.monotonic()))["ok"]
+        assert (await provider("probe.wait"))["probe_token"] == 0, "real progress did not end probe"
+        second = await token()
+        assert second != first
+        assert (
+            await provider("health", sequence=3, reported_at=time.monotonic(), probe_token=second)
+        )["ok"]
+        assert (await provider("probe.wait"))["probe_token"] == 0
+        await token()
+        assert (await provider("retire"))["ok"]
+        with pytest.raises(ValueError, match="stale probe listener"):
+            await provider("probe.wait")
+        assert child.returncode is None
         peer = ProcessIdentity(os.getpid(), 123, 1, os.getuid())
         with pytest.raises(ValueError, match="foreign"):
             await handle(body.model_dump())

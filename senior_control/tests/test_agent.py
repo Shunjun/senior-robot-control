@@ -1825,7 +1825,7 @@ async def test_2048_full_q_96_angle_preview_and_final_provider_encoding(monkeypa
         async def close(self) -> None:
             pass
 
-    ipc = IpcState(LocalClient(Client()), clock=lambda: 100.0)
+    ipc = IpcState(LocalClient(Client()))
     state = await ipc.read()
     assert state.scan_layer.sequence == scan.key.sequence
     assert state.current_coverage_reason == ref.coverage_reason

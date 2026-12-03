@@ -253,11 +253,14 @@ class ProductionMappingRequests:
         writes: LocalClient,
         home: MappingHome,
     ) -> None:
+        from senior_mapping.workspace import WorkspaceMap
+
         self._endpoint, self._runtime = endpoint, runtime
         self._reads, self._writes = reads, writes
         self._home = home
         self._runtime.phase = "unavailable"
         self._stopping = False
+        self._workspace_map = WorkspaceMap(runtime.grid, lambda: runtime.map_generation)
 
     def coordinate_home(self, port: HomePort) -> HomePort:
         coordinator = self._home
@@ -273,17 +276,44 @@ class ProductionMappingRequests:
         return Home()
 
     async def run(self) -> None:
-        worker = asyncio.create_task(self._run_ingestion())
         try:
-            # Shield the owner boundary from IPC wait_for cancellation translation.
-            # The explicit stop latch works on Python 3.10 as well as newer Tasks.
-            await asyncio.shield(worker)
+            while not self._stopping:
+                revoked = asyncio.Event()
+                worker = asyncio.create_task(self._run_ingestion(revoked))
+                probe = asyncio.create_task(self._runtime.watch_probe())
+                try:
+                    while True:
+                        done, _ = await asyncio.wait(
+                            (worker, probe), return_when=asyncio.FIRST_COMPLETED
+                        )
+                        if worker in done:
+                            await worker
+                            return
+                        failure = probe.result()
+                        if failure is None:
+                            return
+                        if self._runtime.probe_current(failure):
+                            break
+                        probe = asyncio.create_task(self._runtime.watch_probe())
+                    revoked.set()
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
+                    if not self._stopping:
+                        await self._runtime.failed_session(
+                            DomainError(ErrorCode.UNAVAILABLE, "mapping owner did not respond"),
+                            probe=failure,
+                        )
+                finally:
+                    # //Compatible: Python 3.10 wait_for can swallow a cancellation
+                    # when the IPC reply completes in the same turn.
+                    revoked.set()
+                    worker.cancel()
+                    probe.cancel()
+                    await asyncio.gather(worker, probe, return_exceptions=True)
         finally:
             self._stopping = True
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
 
-    async def _run_ingestion(self) -> None:
+    async def _run_ingestion(self, revoked: asyncio.Event) -> None:
         import asyncio
         import logging
 
@@ -334,55 +364,74 @@ class ProductionMappingRequests:
 
         # Do not advertise the new lifecycle before the actual ROS adapter is available.
         self._runtime.phase = "unavailable"
-        while not self._stopping:
+        while not self._stopping and not revoked.is_set():
             try:
                 if await self._runtime.backend.stopped():
                     reply = await self._writes.backend_stop(BackendStopRequest(v=1))
                     if not isinstance(reply, IpcFailure):
                         break
             except (IpcError, OSError, DomainError):
-                if self._stopping:
+                if self._stopping or revoked.is_set():
                     raise asyncio.CancelledError from None
                 logging.getLogger(__name__).debug("Mapping adapter not ready", exc_info=True)
             await asyncio.sleep(1)
-        if self._stopping:
+        if self._stopping or revoked.is_set():
             raise asyncio.CancelledError
         self._runtime.phase = "idle"
         try:
             await self._runtime.restore()
         except (IpcError, OSError, DomainError) as exc:
-            if self._stopping:
+            if self._stopping or revoked.is_set():
                 raise asyncio.CancelledError from exc
             previous_phase: MapPhase = self._runtime.phase
             self._runtime.last_error = exc
             self._runtime.phase = "failed"
             log_failure("restore", exc, previous_phase)
+        loop = asyncio.get_running_loop()
         checked_at = 0.0
-        while True:
-            # Some supported asyncio wait_for versions can finish an IPC reply
-            # in the same turn as cancellation. Do not lose the owner's pending
-            # shutdown request when that completed inner await wins the race.
-            task = asyncio.current_task()
-            if self._stopping or (task is not None and getattr(task, "cancelling", lambda: 0)()):
-                raise asyncio.CancelledError
+        stage = "backend_status"
+
+        async def update() -> None:
+            nonlocal checked_at, stage
             stage = "backend_status"
+            now = loop.time()
+            if now - checked_at >= 1:
+                await self._runtime.backend.stopped()
+                checked_at = now
+            stage = "ingest"
+            if self._runtime.recovery_pending:
+                await self._runtime.recover_saved()
+            else:
+                await self._runtime.ingest(None)
+
+        while True:
+            if self._stopping or revoked.is_set():
+                raise asyncio.CancelledError
+            operation = asyncio.create_task(update())
             try:
-                now = asyncio.get_running_loop().time()
-                if now - checked_at >= 1:
-                    await self._runtime.backend.stopped()
-                    checked_at = now
-                stage = "ingest"
-                if self._runtime.recovery_pending:
-                    await self._runtime.recover_saved()
-                else:
-                    await self._runtime.ingest(None)
+                while True:
+                    done, _ = await asyncio.wait((operation,), timeout=0.2)
+                    if revoked.is_set():
+                        raise asyncio.CancelledError
+                    if done:
+                        operation.result()
+                    # Waits for ROS and checkpoint I/O do not block the catalog loop.
+                    self._runtime.report_progress(loop.time())
+                    if done:
+                        break
                 last_failure = None
             except (IpcError, OSError, DomainError) as exc:
-                if self._stopping:
+                if self._stopping or revoked.is_set():
                     raise asyncio.CancelledError from exc
                 previous_phase = self._runtime.phase
+                operation.cancel()
+                await asyncio.gather(operation, return_exceptions=True)
                 await self._runtime.failed_session(exc)
                 log_failure(stage, exc, previous_phase)
+            finally:
+                if not operation.done():
+                    operation.cancel()
+                    await asyncio.gather(operation, return_exceptions=True)
             await asyncio.sleep(0.05)
 
     async def close(self) -> None:
@@ -429,24 +478,18 @@ class ProductionMappingRequests:
         return await self._endpoint.map_write(request)
 
     async def active(self, request: ActiveMapRequest) -> VersionedActiveMapReply | IpcFailure:
-        from senior_mapping.workspace import WorkspaceMap
-
         if self._runtime.owns_reference:
-            return WorkspaceMap(self._runtime.grid).active(request)
+            return self._workspace_map.active(request)
         return await self._reads.active(request)
 
     async def manifest(self, request: ManifestRequest) -> VersionedManifestReply | IpcFailure:
-        from senior_mapping.workspace import WorkspaceMap
-
         if self._runtime.owns_reference:
-            return WorkspaceMap(self._runtime.grid).manifest(request)
+            return self._workspace_map.manifest(request)
         return await self._reads.manifest(request)
 
     async def tile(self, request: TileRequest) -> VersionedTileReply | IpcFailure:
-        from senior_mapping.workspace import WorkspaceMap
-
         if self._runtime.owns_reference:
-            return WorkspaceMap(self._runtime.grid).tile(request)
+            return self._workspace_map.tile(request)
         return await self._reads.tile(request)
 
     def state_requests(self, client: LocalClient) -> LocalClient:

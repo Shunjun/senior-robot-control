@@ -64,8 +64,6 @@ class MotionRuntimeState(StrictModel):
     reason: str = Field(max_length=512)
     stationary: bool
     healthy: bool
-    evidence_stamp_steady: float | None
-    evidence_deadline_steady: float | None
     estop_revision: int = Field(ge=0)
     fault_revision: int = Field(ge=0)
     confirmed_estop_status: Literal["clear", "software_latched"]
@@ -83,15 +81,3 @@ class MotionRuntimeState(StrictModel):
         if "schema_version" in value:
             value["schema"] = value.pop("schema_version")
         return value
-
-    @model_validator(mode="after")
-    def evidence_window(self) -> "MotionRuntimeState":
-        if (self.evidence_stamp_steady is None) != (self.evidence_deadline_steady is None):
-            raise ValueError("runtime evidence interval must be paired")
-        if (
-            self.evidence_stamp_steady is not None
-            and self.evidence_deadline_steady is not None
-            and self.evidence_deadline_steady <= self.evidence_stamp_steady
-        ):
-            raise ValueError("runtime evidence interval is invalid")
-        return self

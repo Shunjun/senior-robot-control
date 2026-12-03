@@ -9,7 +9,7 @@ import threading
 import time
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Event
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from senior_motion_estimation.motion_sensor_runtime import (
     MotionDecisionSnapshot,
@@ -21,13 +21,26 @@ from senior_perception.raw_safety_observation import RawSafetyObservation
 if TYPE_CHECKING:
     from senior_motion_control.safety_node import SafetyGate
 
-from vehicle_core.owned_processes import OwnedProcesses, identity
-from vehicle_core.process_resources import LatestSnapshot, child_lifetime, stop_process
-from vehicle_core.recovery_transport import SERVICE_RUN, RecoveryProviderClient
+from vehicle_core.owned_processes import OwnedProcesses, ProcessDiscoveryUnproven, identity
+from vehicle_core.process_resources import LatestSnapshot, LoopProbe, child_lifetime, stop_process
+from vehicle_core.process_snapshot import ProcessSnapshotReader
+from vehicle_core.recovery_transport import (
+    PROVIDER_TIMEOUT_S,
+    SERVICE_RUN,
+    RecoveryProviderClient,
+    SourceReport,
+)
 from vehicle_core.ros_wiring import TOPICS
 
+DriverProgress = tuple[Literal["chassis_driver", "lidar_driver"], int, float]
+
 ControlSnapshot = tuple[
-    MotionDecisionSnapshot, tuple[RawSafetyObservation, ...], bool, int, InputReference | None
+    MotionDecisionSnapshot,
+    tuple[RawSafetyObservation, ...],
+    bool,
+    int,
+    InputReference | None,
+    tuple[DriverProgress, ...],
 ]
 
 
@@ -36,6 +49,7 @@ def _receive(
     remaps: list[tuple[str, str]],
     snapshots: LatestSnapshot[ControlSnapshot],
     stop: Event,
+    probe: LoopProbe,
     parent_pid: int,
 ) -> None:
     child_lifetime(parent_pid)
@@ -60,6 +74,7 @@ def _receive(
         executor.add_node(node)
         while rclpy.ok() and not stop.is_set() and os.getppid() == parent_pid:
             executor.spin_once(timeout_sec=0.01)
+            probe.respond()
     finally:
         if executor is not None:
             executor.shutdown()
@@ -98,12 +113,15 @@ class ControlInputs:
         self._recovery = (
             RecoveryProviderClient("sensor_receiver") if os.environ.get(SERVICE_RUN) else None
         )
-        self._health_sequence = 0
         self._last_snapshot_at = time.monotonic()
         self._owner = threading.Thread(target=self._run, name="sensor-recovery", daemon=True)
         self._owner.start()
 
     def _run(self) -> None:
+        run_id = self._recovery.run_id if self._recovery is not None else "standalone"
+        snapshots = (
+            ProcessSnapshotReader.from_environment(run_id) if self._recovery is not None else None
+        )
         while not self._closing.is_set():
             if self._recovery is not None:
                 permission = self._recovery.submit("attempt")
@@ -120,14 +138,17 @@ class ControlInputs:
             self.slot = LatestSnapshot(self._context)
             self.stop = self._context.Event()
             self.version = 0
+            probe = LoopProbe(self._context)
+            ready_token = probe.request()
             child = self._context.Process(
                 target=_receive,
-                args=(self._parameters, self._remaps, self.slot, self.stop, os.getpid()),
+                args=(self._parameters, self._remaps, self.slot, self.stop, probe, os.getpid()),
                 name="motion-reception",
             )
             self.process = child
             reason = "input process exited"
             cleanup = False
+            discovery_unproven = False
             owned = None
             try:
                 if self._closing.is_set():
@@ -140,17 +161,46 @@ class ControlInputs:
                         raise OSError("started input process has no PID")
                     owned = OwnedProcesses(
                         identity(pid),
-                        run_id=self._recovery.run_id
-                        if self._recovery is not None
-                        else "standalone",
+                        run_id=run_id,
                         lease="sensor_receiver",
+                        source=snapshots,
                     )
+                ready = False
                 while child.is_alive() and not self._closing.wait(0.05):
                     if owned is not None:
                         owned.discover()
-                    if time.monotonic() - self._last_snapshot_at >= 5:
-                        reason = "input snapshot timeout"
-                        break
+                    if not ready:
+                        if ready_token is None:
+                            ready_token = probe.request()
+                        if ready_token is not None and probe.answered(ready_token):
+                            ready = True
+                            self._last_snapshot_at = time.monotonic()
+                            if self._recovery is not None:
+                                self._recovery.submit("ready")
+                        continue
+                    if time.monotonic() - self._last_snapshot_at >= 1:
+                        before = self._last_snapshot_at
+                        token = probe.request()
+                        if token is None:
+                            continue
+                        deadline = time.monotonic() + PROVIDER_TIMEOUT_S
+                        while child.is_alive() and not self._closing.wait(0.01):
+                            if (
+                                self._last_snapshot_at != before
+                                or probe.answered(token)
+                                or time.monotonic() >= deadline
+                            ):
+                                break
+                        if not child.is_alive() or self._closing.is_set():
+                            break
+                        if self._last_snapshot_at != before:
+                            continue
+                        if not probe.answered(token):
+                            reason = "input service did not respond"
+                            break
+                        self._last_snapshot_at = time.monotonic()
+                        if self._recovery is not None:
+                            self._recovery.submit("responsive")
             except (OSError, ValueError) as exc:
                 reason = str(exc)
             finally:
@@ -160,6 +210,9 @@ class ControlInputs:
                             owned.stop_blocking()
                         stop_process(child, self.stop)
                         cleanup = True
+                    except ProcessDiscoveryUnproven:
+                        discovery_unproven = True
+                        reason = "process discovery gap"
                     except (OSError, RuntimeError):
                         cleanup = False
                 else:
@@ -170,45 +223,32 @@ class ControlInputs:
             if not self._closing.is_set():
                 if not self._recovery.failure(reason, cleanup_proven=cleanup).ok:
                     return
+                if discovery_unproven:
+                    return
 
     def update(self, node: SafetyGate, sensors: MotionSensorRuntime) -> None:
         if self.process is None or self._closed:
             node._scans.clear()
             node._input_scan_ready = False
             return
-        row = self.slot.take(self.version)
-        if row is None:
+        child, slot = self.process, self.slot
+        row = slot.take(self.version)
+        if row is None or self.process is not child or self.slot is not slot:
             return
         self._last_snapshot_at = time.monotonic()
         self.version, snapshot = row
-        state, scans, scan_ready, scan_generation, reference = snapshot
+        state, scans, scan_ready, scan_generation, reference, driver_progress = snapshot
         sensors.apply_decision_snapshot(state, reference)
         now = time.monotonic()
-        self._health_sequence += 1
-        wheel = state.raw_wheel
-        scan = scans[-1] if scans else None
-        if self._recovery is not None and (
-            self._health_sequence % 2 == 0
-            and scan is not None
-            and scan_ready
-            and 0 <= now - scan.measurement_steady <= 0.1
-        ):
+        if self._recovery is not None:
             self._recovery.submit(
-                "observed",
-                observed_module="lidar_driver",
-                sampled_at=scan.measurement_steady,
-                sequence=self._health_sequence,
-            )
-        elif (
-            self._recovery is not None
-            and wheel is not None
-            and 0 <= now - wheel.measured_steady <= 0.1
-        ):
-            self._recovery.submit(
-                "observed",
-                observed_module="chassis_driver",
-                sampled_at=wheel.measured_steady,
-                sequence=self._health_sequence,
+                "health",
+                reported_at=now,
+                sequence=self.version,
+                sources=[
+                    SourceReport(module_id=module, reported_at=generated, sequence=watermark)
+                    for module, watermark, generated in driver_progress
+                ],
             )
         node._scans.clear()
         node._scans.extend(scans)

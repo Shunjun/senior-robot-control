@@ -20,7 +20,13 @@ logger = logging.getLogger("senior_sensor_ingress.ros_video")
 
 
 class RosCameraSource(Generic[FrameT]):
-    def __init__(self, topic: str, *, frame_factory: Callable[..., FrameT]) -> None:
+    def __init__(
+        self,
+        topic: str,
+        *,
+        frame_factory: Callable[..., FrameT],
+        writer: tuple[str, str] | None = None,
+    ) -> None:
         self._frame_factory = frame_factory
         self._topic = topic
         self._lock = threading.Lock()
@@ -28,8 +34,28 @@ class RosCameraSource(Generic[FrameT]):
         self._thread: threading.Thread | None = None
         self._latest: FrameT | None = None
         self._last_stamp = 0
+        self._writer = writer
+        self._progress_stamp = 0
+        self._progress: tuple[int, float] | None = None
 
-    def _receive(self, message: Any, node: Any) -> None:
+    def _receive(self, message: Any, node: Any, gid: bytes = b"") -> None:
+        # //Compatible: ordinary video consumers may omit a recovery writer constraint.
+        if self._writer is not None:
+            endpoints = node.get_publishers_info_by_topic(self._topic)
+            name, namespace = self._writer
+            if (
+                not gid
+                or len(endpoints) != 1
+                or endpoints[0].node_name != name
+                or endpoints[0].node_namespace != namespace
+                or bytes(endpoints[0].endpoint_gid) != gid
+            ):
+                return
+        stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
+        if stamp > self._progress_stamp:
+            self._progress_stamp = stamp
+            with self._lock:
+                self._progress = (stamp, time.monotonic())
         width, height, step = message.width, message.height, message.step
         row = width * 3
         if (
@@ -40,7 +66,6 @@ class RosCameraSource(Generic[FrameT]):
             or len(message.data) != step * height
         ):
             return
-        stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
         received_at = time.time()
         age = (node.get_clock().now().nanoseconds - stamp) / 1e9
         if stamp <= self._last_stamp or not 0 <= age <= 2.0:
@@ -56,6 +81,8 @@ class RosCameraSource(Generic[FrameT]):
     def _run(self) -> None:
         context = node = executor = None
         try:
+            from senior_sensor_ingress.ros_lifecycle import MotionExecutor, with_dds_info
+
             rclpy = importlib.import_module("rclpy")
             context = importlib.import_module("rclpy.context").Context()
             rclpy.init(args=[], context=context)
@@ -66,15 +93,21 @@ class RosCameraSource(Generic[FrameT]):
                 reliability=qos_module.ReliabilityPolicy.BEST_EFFORT,
                 durability=qos_module.DurabilityPolicy.VOLATILE,
             )
+
+            def receive(message: Any) -> None:
+                self._receive(message, node)
+
+            @with_dds_info
+            def receive_owned(message: Any, info: dict[str, Any]) -> None:
+                self._receive(message, node, bytes(info.get("publisher_gid", b"")))
+
             node.create_subscription(
                 importlib.import_module("sensor_msgs.msg").Image,
                 self._topic,
-                lambda message: self._receive(message, node),
+                receive if self._writer is None else receive_owned,
                 qos,
             )
-            executor = importlib.import_module("rclpy.executors").SingleThreadedExecutor(
-                context=context
-            )
+            executor = MotionExecutor(context=context)
             executor.add_node(node)
             while not self._stop.is_set():
                 executor.spin_once(timeout_sec=0.1)
@@ -93,6 +126,11 @@ class RosCameraSource(Generic[FrameT]):
                         context.try_shutdown()
             with self._lock:
                 self._latest = None
+
+    def take_progress(self) -> tuple[int, float] | None:
+        with self._lock:
+            progress, self._progress = self._progress, None
+            return progress
 
     async def next_frame(self, timeout: float) -> FrameT | None:
         if self._thread is None and not self._stop.is_set():

@@ -571,10 +571,15 @@ _MANIFEST_DEFAULT_OMISSIONS: tuple[ConditionalOmission, ...] = (
     ConditionalOmission("data.display_only", "default", root="success"),
     ConditionalOmission("data.waypoint_writes", "default", root="success"),
     ConditionalOmission("data.navigation_ready", "default", root="success"),
+    ConditionalOmission("data.raster_version", "none", root="success"),
+    ConditionalOmission("data.raster_page", "none", root="success"),
 )
 
 _SNAPSHOT_OMISSIONS: tuple[ConditionalOmission, ...] = (
     ConditionalOmission("payload.scan_layer", "none"),
+    ConditionalOmission("payload.local_observations", "none"),
+    ConditionalOmission("payload.local_observations.odometry", "none"),
+    ConditionalOmission("payload.local_observations.lidar", "none"),
     ConditionalOmission("payload.module_recovery", "none"),
     ConditionalOmission("payload.performance", "none"),
     ConditionalOmission("payload.mapping_protocol_version", "none"),
@@ -719,9 +724,21 @@ _CONTRACT_SPECS: tuple[ContractSpec, ...] = (
         "map.manifest",
         workspace.MapManifestRequest,
         responses.MapManifestSuccess,
+        output_omissions=(
+            ConditionalOmission("payload.raster_read", "none"),
+            ConditionalOmission("raster_owner", "none"),
+        ),
         response_omissions=_ABSENT_RESPONSE_DATA + _MANIFEST_DEFAULT_OMISSIONS,
     ),
-    _frame_request("map.tile", workspace.MapTileRequest, responses.MapTileSuccess),
+    _frame_request(
+        "map.tile",
+        workspace.MapTileRequest,
+        responses.MapTileSuccess,
+        output_omissions=(
+            ConditionalOmission("payload.read_id", "none"),
+            ConditionalOmission("raster_owner", "none"),
+        ),
+    ),
     _frame_request(
         "video.offer",
         video.VideoOfferRequest,

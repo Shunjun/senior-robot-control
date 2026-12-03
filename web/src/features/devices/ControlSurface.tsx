@@ -1,3 +1,4 @@
+import { useControlConnected } from "./useVehicleView";
 import { useCurrentScan } from "../map/useCurrentScan";
 import { newId } from "../../ids";
 import {
@@ -15,6 +16,7 @@ import {
   type RobotLink,
 } from "../../api/client";
 import type { ResponsePayload, RobotSnapshot } from "../../api/protocol";
+import type { OutputLocalLidar, OutputLocalObservations, OutputLocalOdometry } from "../../api/generated/messages";
 import { readMappingCatalog, sendMapCommand } from "../../api/mapping";
 import { DriveView } from "../drive/DriveView";
 import { HomeControls } from "../map/HomeControls";
@@ -74,6 +76,7 @@ const ui = {
   mapViewport: [
     "workspace-map-viewport absolute inset-0 [&>div]:h-full [&>div>section]:h-full"
   ].join(" "),
+  localObservations: "absolute right-[var(--edge)] top-[var(--control-status-bottom,65px)] z-[6] max-w-[calc(100%_-_2*var(--edge))] rounded-input border border-line bg-graphite-900 px-3 py-2 text-xs text-white",
   swap: [
     "workspace-swap absolute right-2 top-2 z-[8] [&_button]:w-[32px] [&_button]:h-[30px] [&_button]:pt-[5px]",
     "[&_button]:pr-[5px] [&_button]:pb-[5px] [&_button]:pl-[5px] [&_button]:bg-none [&_button]:bg-map-tool [&_button]:border [&_button]:border-solid [&_button]:border-workspace-swap-border-color",
@@ -139,11 +142,101 @@ export interface ControlSurfaceProps {
   active?: boolean;
   statusOpen?: boolean;
   onStatusClose?: (() => void) | undefined;
+  controlConnected?: boolean;
   cameraOn?: boolean;
   onCameraChange?: (enabled: boolean) => void;
 }
 
 interface WorkspaceFeedback extends Partial<ControlFeedback> { refKey: string; note: string }
+
+type LocalSample = OutputLocalOdometry | OutputLocalLidar;
+
+interface LocalLease {
+  source: string;
+  sequence: number;
+  sampledAt: number;
+  deadline: number;
+}
+
+interface LocalLeases {
+  scope: object;
+  odometry: LocalLease | undefined;
+  lidar: LocalLease | undefined;
+}
+
+function updateLocalLease(previous: LocalLease | undefined, sample: LocalSample | undefined, now: number): LocalLease | undefined {
+  if (sample === undefined) return previous && { ...previous, deadline: Math.min(now, previous.deadline) };
+  const sameSource = sample.source_id === previous?.source;
+  const sameSample = sameSource && sample.sequence === previous?.sequence;
+  if (previous && (sameSample ? sample.sampled_at !== previous.sampledAt :
+      sample.sampled_at <= previous.sampledAt || (sameSource && sample.sequence < previous.sequence))) return previous;
+  const deadline = now + sample.remaining_s * 1000;
+  return {
+    source: sample.source_id, sequence: sample.sequence, sampledAt: sample.sampled_at,
+    deadline: sameSample ? Math.min(deadline, previous.deadline) : deadline,
+  };
+}
+
+function useLocalObservations(snapshot: RobotSnapshot, connected: boolean): OutputLocalObservations | undefined {
+  const order = snapshot.display_order;
+  const scope = useMemo(() => ({}), [snapshot.robot_id, order?.client, order?.generation, order?.epoch]);
+  const incoming = connected && snapshot.connected && !snapshot.stale &&
+    order !== undefined && order.epoch > 0 && order.sequence > 0 ? snapshot.local_observations : undefined;
+  const [leases, setLeases] = useState<LocalLeases | null>(null);
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const now = performance.now();
+    setLeases(previous => {
+      const current = previous?.scope === scope ? previous : undefined;
+      return {
+        scope,
+        odometry: updateLocalLease(current?.odometry, incoming?.odometry, now),
+        lidar: updateLocalLease(current?.lidar, incoming?.lidar, now),
+      };
+    });
+  }, [incoming, scope]);
+  const now = performance.now();
+  const current = leases?.scope === scope ? leases : null;
+  const nextExpiry = Math.min(...[current?.odometry?.deadline, current?.lidar?.deadline]
+    .filter((deadline): deadline is number => deadline !== undefined && deadline > now));
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const alarm = setTimeout(() => tick(value => value + 1), Math.ceil(nextExpiry - performance.now()));
+    return () => clearTimeout(alarm);
+  }, [nextExpiry]);
+  function visible<T extends LocalSample>(sample: T | undefined, lease: LocalLease | undefined): T | undefined {
+    return lease && lease.deadline > now && sample?.source_id === lease.source &&
+      sample.sequence === lease.sequence && sample.sampled_at === lease.sampledAt ? sample : undefined;
+  }
+  const odometry = visible(incoming?.odometry, current?.odometry);
+  const lidar = visible(incoming?.lidar, current?.lidar);
+  return odometry || lidar ? { ...(odometry && { odometry }), ...(lidar && { lidar }) } : undefined;
+}
+
+function LocalObservationPanel({ odometry, lidar }: OutputLocalObservations): ReactElement | null {
+  if (!odometry && !lidar) return null;
+  const scale = Math.max(1, ...(lidar?.points.map(point => Math.hypot(point.x, point.y)) ?? []));
+  return (
+    <section aria-label="局部传感器" className={ui.localObservations}>
+      {odometry && <div aria-label="里程计位姿">
+        <div>{odometry.frame} → {odometry.child_frame}</div>
+        <div className="font-mono tabular-nums">
+          X {odometry.pose.x.toFixed(2)} m · Y {odometry.pose.y.toFixed(2)} m · {Math.round(odometry.pose.yaw * 180 / Math.PI)}°
+        </div>
+      </div>}
+      {lidar && <div className="mt-1">
+        <div>雷达 · {lidar.frame}</div>
+        <svg role="img" aria-label="局部雷达预览" viewBox="-50 -50 100 100" className="mx-auto block h-24 w-24">
+          <circle cx="0" cy="0" r="45" fill="none" stroke="currentColor" opacity=".3" />
+          <path d="M-4 0H4 M0-4V4" stroke="currentColor" />
+          {lidar.points.map((point, index) => (
+            <circle key={index} cx={point.x / scale * 44} cy={-point.y / scale * 44} r="1.5" fill="#f4bb53" />
+          ))}
+        </svg>
+      </div>}
+    </section>
+  );
+}
 
 export type WorkspaceMode = "manual" | "navigation" | "tasks" | "mapping";
 export type PrimaryView = "video" | "map";
@@ -194,6 +287,7 @@ export function ControlSurface({
   active = true,
   statusOpen = false,
   onStatusClose,
+  controlConnected: panelConnected,
   cameraOn: controlledCamera,
   onCameraChange, recoveryScope, onRecoveryLogs,
 }: ControlSurfaceProps): ReactElement {
@@ -225,9 +319,12 @@ export function ControlSurface({
   const [statusTab, setStatusTab] = useState<"motion" | "performance">(
     "motion",
   );
+  const linkConnected = useControlConnected(link.vehicle, snapshot.connected);
+  const connected = panelConnected ?? linkConnected;
+  const localObservations = useLocalObservations(snapshot, connected);
   const [localCamera, setLocalCamera] = useState(false);
   useEffect(() => { setLocalCamera(false); }, [robotId, snapshot.display_order?.epoch, snapshot.module_recovery?.service_run_id]);
-  useEffect(() => { if (!snapshot.connected || snapshot.stale || !active) setLocalCamera(false); }, [snapshot.connected, snapshot.stale, active]);
+  useEffect(() => { if (!connected || !active) setLocalCamera(false); }, [connected, active]);
   const cameraOn = controlledCamera ?? localCamera;
   const setCameraOn = onCameraChange ?? setLocalCamera;
   const {
@@ -253,7 +350,7 @@ export function ControlSurface({
     pose: Pose | null;
     headingReady: boolean;
   }>({ refKey, pose: null, headingReady: false });
-  const statusScope = useMemo(() => ({ mode, active }), [robotId, link, snapshot.connected, snapshot.stale, snapshot.display_order?.client, snapshot.display_order?.epoch, snapshot.display_order?.generation, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id, active, mode]);
+  const statusScope = useMemo(() => ({ mode, active }), [robotId, link, connected, snapshot.display_order?.client, snapshot.display_order?.epoch, snapshot.display_order?.generation, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id, active, mode]);
   const [feedbacks, publishFeedbacks] = useControlFeedback<Record<string, WorkspaceFeedback> | null>(null, [statusScope]);
   function setFeedback(value: WorkspaceFeedback | null): void {
     publishFeedbacks(previous => value === null ? null : { ...previous, [value.details?.operationKind ?? "workspace"]: value });
@@ -293,6 +390,7 @@ export function ControlSurface({
 
   const map = occupancy ?? placeholder;
   const activeMap = occupancy !== undefined && displayOnly !== true;
+  const currentRaster = activeMap && availability === "ready";
   const mappingEdits = snapshot.mapping_protocol_version === 2;
   const pickMap = activeMap || mappingEdits ? map : { ...map, map_ref: null };
   const currentScan = useCurrentScan(snapshot);
@@ -307,10 +405,12 @@ export function ControlSurface({
     map.map_ref !== null &&
     snapshot.map_ref.map_id === map.map_ref.map_id &&
     snapshot.map_ref.reference_revision === map.map_ref.reference_revision;
+  const localOdometry = !liveMapTelemetry || snapshot.robot_pose == null ? localObservations?.odometry : undefined;
+  const localLidar = !liveMapTelemetry || currentScan.length === 0 ? localObservations?.lidar : undefined;
 
   //Compatible: older vehicles advertise navigation eligibility only in the map manifest.
-  const directNavigation =
-    activeMap && (snapshot.navigation_ready ?? navigationReady) === true;
+  const readyToNavigate = snapshot.navigation_ready ?? navigationReady;
+  const directNavigation = currentRaster && readyToNavigate === true;
   const route = snapshot.route_progress;
   const routeActive =
     activeMap &&
@@ -328,13 +428,14 @@ export function ControlSurface({
     return () => {
       navigationScope.current += 1;
     };
-  }, [robotId, link, refKey, snapshot.connected, snapshot.stale, mode]);
+  }, [robotId, link, refKey, connected, recoveryScope, snapshot.display_order?.epoch, mode]);
 
   async function runNavigation(
     action: "goal" | "return_home",
     pose?: Pose,
   ): Promise<void> {
     if (
+      !connected ||
       !directNavigation ||
       gridId === undefined ||
       !snapshot.localized ||
@@ -378,6 +479,7 @@ export function ControlSurface({
   }
 
   function onGoal(goal: MapGoal): void {
+    if (!connected || !currentRaster || readyToNavigate === false) return;
     if (directNavigation) {
       void runNavigation("goal", goal.pose);
     } else {
@@ -397,8 +499,7 @@ export function ControlSurface({
       !mappingEdits ||
       hint.pose === null ||
       snapshot.map_ref === null ||
-      !snapshot.connected ||
-      snapshot.stale ||
+      !connected ||
       navigationBusy ||
       routeActive
     )
@@ -524,6 +625,8 @@ export function ControlSurface({
               mini: cameraOn && view === "video",
               toolbarTarget:
                 cameraOn && view === "video" ? null : toolbarTarget,
+              robot: liveMapTelemetry ? (snapshot.robot_pose ?? null) : null,
+              scanPoints: liveMapTelemetry ? currentScan : [],
             }
           : {
               toolbarTarget:
@@ -532,8 +635,10 @@ export function ControlSurface({
               map,
               robot: liveMapTelemetry ? (snapshot.robot_pose ?? null) : null,
               scanPoints: liveMapTelemetry ? currentScan : [],
+              interactionsEnabled: connected && activeMap,
               pickEnabled:
-                mode === "navigation" && navPick !== null && activeMap,
+                mode === "navigation" && navPick !== null && activeMap &&
+                (navPick !== "goal" || (currentRaster && readyToNavigate !== false)),
               draft: mode === "navigation" ? draft : null,
               onPick: (pose) => setDraft(pose, false),
               onPickHeading: (pose) => setDraft(pose),
@@ -566,7 +671,7 @@ export function ControlSurface({
             <Switch
               label="摄像头"
               checked={cameraOn}
-              disabled={!!cameraFailure || !snapshot.connected || snapshot.stale}
+              disabled={!!cameraFailure || !connected}
               onChange={(next) => {
                 setCameraOn(next);
                 if (!next) setView("map");
@@ -584,11 +689,15 @@ export function ControlSurface({
               </div>
             )}
           </div>
+          {(!cameraOn || view === "map") && <LocalObservationPanel
+            {...(localOdometry && { odometry: localOdometry })}
+            {...(localLidar && { lidar: localLidar })}
+          />}
           {cameraOn && (
             <div className={ui.videoViewport}>
               <VideoPanel
                 link={link}
-                live={active && snapshot.connected && !snapshot.stale}
+                live={active && connected}
                 compact
                 enabled
                 scopeKey={recoveryScopeKey}
@@ -631,12 +740,13 @@ export function ControlSurface({
               key={`pose:${refKey}:${navPick}`}
               snapshot={snapshot}
               map={pickMap}
+              connected={connected}
               draft={
                 snapshot.map_grid_id === undefined && !activeMap ? null : draft
               }
               onDraftChange={setDraft}
               orientationReady={selection.headingReady}
-              pending={navigationBusy || routeActive}
+              pending={navigationBusy || routeActive || (navPick === "goal" && (!currentRaster || readyToNavigate === false))}
               onRefresh={() => setMapLoad((n) => n + 1)}
               onGoal={onGoal}
               onHint={onHint}
@@ -676,11 +786,11 @@ export function ControlSurface({
                   link={link}
                   homeMapAvailable={activeMap && waypointWrites === true}
                   goalAvailable={
-                    activeMap &&
+                    currentRaster &&
                     snapshot.localized &&
                     !routeActive &&
                     !navigationBusy &&
-                    (snapshot.navigation_ready ?? navigationReady) !== false
+                    readyToNavigate !== false
                   }
                   onPickGoal={() => {
                     setView("map");
@@ -722,6 +832,7 @@ export function ControlSurface({
             )}
             {mode === "mapping" && (
               <MapManager
+                key={recoveryScopeKey}
                 compact
                 overlayTarget={workspaceElement.current}
                 robotId={robotId}

@@ -456,6 +456,10 @@ class FixedEvidenceConsumer:
             cut.grid.display_only,
             cut.grid.waypoint_writes,
         )
+        # Only support removals and legacy edits need this observation's
+        # projected region. The store projects the tiles during the commit.
+        if not cut.supports and cut.legacy_base is None:
+            return tiles, set(), raster
         free_world: set[Cell] = set()
         for tile in tiles:
             mask = bytearray(128)

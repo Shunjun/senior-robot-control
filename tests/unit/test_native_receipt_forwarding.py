@@ -1,6 +1,7 @@
-"""Internal socket-to-callback flow; ROS deserialization alone is substituted."""
+"""Internal socket-to-callback flow over a real socketpair with a simulated ROS peer."""
 
 import socket
+import struct
 import sys
 import threading
 import time
@@ -12,49 +13,54 @@ from senior_sensor_ingress import native_receipt as receipt
 
 @pytest.fixture
 def channel(monkeypatch):
+    clock = ModuleType("rclpy.clock")
+    clock.Clock = lambda **_: object()
+    clock.ClockType = SimpleNamespace(STEADY_TIME=object())
     serialization = ModuleType("rclpy.serialization")
     serialization.deserialize_message = lambda payload, _: payload.decode("ascii")
     monkeypatch.setitem(sys.modules, "rclpy", ModuleType("rclpy"))
+    monkeypatch.setitem(sys.modules, clock.__name__, clock)
     monkeypatch.setitem(sys.modules, serialization.__name__, serialization)
-    diagnostics = SimpleNamespace(pump=lambda _: None, duration=lambda *_: None)
+    diagnostics = SimpleNamespace(
+        pump=lambda _: None, duration=lambda *_: None, queue=lambda *_, **__: None
+    )
     monkeypatch.setattr(receipt, "process_diagnostics", lambda: diagnostics)
+    monkeypatch.delenv("SENIOR_RECOVERY_INPUT_CHILD", raising=False)
     delivered = []
-    group = receipt.NativeReceiptGroup.__new__(receipt.NativeReceiptGroup)
+    invalidations = []
     logger = SimpleNamespace(error=lambda *_: None, warning=lambda *_: None)
-    group.node = SimpleNamespace(get_logger=lambda: logger)
-    group.inputs = [
-        receipt._Input(
-            str,
-            "/unit/input",
-            "configured_writer",
-            "/",
-            "sensor",
-            lambda message, info: delivered.append((message, info)),
-            lambda: None,
-        )
-    ]
-    group._lock = threading.Lock()
-    group._pending = {}
-    group._queued_bytes = 0
-    group._invalid = set()
-    group._last_receipt = float("-inf")
+    node = SimpleNamespace(
+        get_logger=lambda: logger,
+        get_name=lambda: "unit_receipt",
+        create_timer=lambda *_, **__: None,
+        context=SimpleNamespace(on_shutdown=lambda _: None),
+        resolve_topic_name=lambda topic: topic,
+    )
+    group = receipt.NativeReceiptGroup(node)
+    group.add(
+        str,
+        "/unit/input",
+        "configured_writer",
+        "/",
+        "sensor",
+        lambda message, info: delivered.append((message, info)),
+        lambda: invalidations.append(True),
+    )
     group._started_at = time.monotonic()
     group._boot_id = "unit-native-boot"
-    group._failed = False
-    group._failure_reason = ""
-    group._closed = False
-    group._attempt_stopping = False
-    group._late_warning_at = float("-inf")
-    group._process = None
+    group._process = SimpleNamespace(
+        poll=lambda: 0 if group._closed or group._attempt_stopping else None
+    )
     receiver, writer = socket.socketpair()
     receiver.settimeout(0.1)  # Match the production channel so close can join its reader.
     group._socket = receiver
     group._thread = threading.Thread(target=group._receive)
     group._thread.start()
 
-    def send(payload, generation, sequence):
+    def send(payload, generation, sequence, *, received=None):
         body = payload.encode("ascii")
-        received = time.monotonic_ns() - 5_000_000_000
+        if received is None:
+            received = time.monotonic_ns() - 5_000_000_000
         header = receipt._HEADER.pack(
             b"SDR2",
             1,
@@ -75,19 +81,34 @@ def channel(monkeypatch):
         )
         writer.sendall(header + body)
 
-    def drain(expected):
+    def wait_for(predicate):
         deadline = time.monotonic() + 1
         while time.monotonic() < deadline:
             with group._lock:
-                ready = sum(map(len, group._pending.values())) >= expected or group._failed
-            if ready:
-                break
+                assert not group._failed, group._failure_reason
+                if predicate():
+                    return
             time.sleep(0.001)
-        assert not group._failed, group._failure_reason
+        pytest.fail("native receipt reader did not reach the expected state")
+
+    def pending(expected):
+        wait_for(lambda: sum(map(len, group._pending.values())) >= expected)
+
+    def drain(expected):
+        pending(expected)
         group._drain()
 
     try:
-        yield SimpleNamespace(group=group, delivered=delivered, send=send, drain=drain)
+        yield SimpleNamespace(
+            group=group,
+            writer=writer,
+            delivered=delivered,
+            invalidations=invalidations,
+            send=send,
+            wait_for=wait_for,
+            pending=pending,
+            drain=drain,
+        )
     finally:
         group.close()
         writer.close()
@@ -112,8 +133,57 @@ def test_old_generation_is_skipped_without_failing_the_whole_channel(channel):
     assert not channel.group._failed
 
 
+@pytest.mark.parametrize("response", ["matching_ack", "new_sdr2_frame"])
+def test_sdp1_on_receipt_socket_does_not_renew_sample_evidence(channel, response):
+    group = channel.group
+    wire = struct.Struct("!4sQ")
+    received = time.monotonic_ns() - 5_000_000_000
+    channel.send("old sample", 1, 1, received=received)
+    channel.drain(1)
+    assert [message for message, _ in channel.delivered] == ["old sample"]
+    previous_receipt = group._last_receipt
+    previous_progress = group._loop_sequence
+    invalidations = len(channel.invalidations)
+
+    channel.writer.settimeout(2)
+    with channel.writer.makefile("rb") as peer:
+        request = peer.read(wire.size)
+        magic, token = wire.unpack(request)
+    assert magic == b"SDP1" and token > 0
+
+    channel.writer.sendall(wire.pack(b"SDP1", token - 1))
+    # The following SDR2 frame is a read barrier, but its unchanged stamp
+    # cannot advance liveness or cancel the pending probe.
+    channel.send("same timestamp", 1, 2, received=received)
+    channel.pending(1)
+    assert group._probe_pending is not None and group._probe_pending[0] == token
+    assert group._loop_sequence == previous_progress
+    assert group._last_receipt == previous_receipt
+    channel.drain(1)
+    assert len(channel.invalidations) > invalidations
+
+    if response == "matching_ack":
+        channel.writer.sendall(request[:5])
+        channel.writer.sendall(request[5:])
+        channel.wait_for(lambda: group._probe_pending is None)
+        group._drain()
+        assert group._last_receipt == previous_receipt
+        assert [message for message, _ in channel.delivered] == ["old sample", "same timestamp"]
+    else:
+        fresh = time.monotonic_ns()
+        channel.send("fresh sample", 1, 3, received=fresh)
+        channel.drain(1)
+        assert group._probe_pending is None
+        assert channel.delivered[-1][0] == "fresh sample"
+        assert channel.delivered[-1][1]["native_received_steady"] == fresh / 1e9
+    assert group._loop_sequence == previous_progress + 1
+    assert not group._failed
+
+
 def test_attempt_cleanup_is_not_permanent_close_and_revokes_pending(channel):
     group = channel.group
+    channel.send("pending", 1, 1)
+    channel.pending(1)
     assert hasattr(group, "_cleanup_attempt")
     group._cleanup_attempt()
     assert not group._closed

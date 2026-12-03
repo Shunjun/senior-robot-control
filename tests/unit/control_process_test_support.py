@@ -144,7 +144,7 @@ class Reception:
         state = self.sensors.decision_snapshot()
         view = ({key: reference[0][key] for key in ("average", "mode")}, None, None)
         previous_version = self.channel.version
-        assert self.channel.slot.put((state, tuple(self.core.node._scans)[-1:], True, 1, view))
+        assert self.channel.slot.put((state, tuple(self.core.node._scans)[-1:], True, 1, view, ()))
         self.channel.update(self.core.node, self.core.sensors)
         assert self.channel.version > previous_version  # The real consumer must take the mailbox.
         return reference

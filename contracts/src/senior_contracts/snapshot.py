@@ -9,6 +9,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+from typing_extensions import Self
 
 from senior_contracts.base import MAX_SAFE_WEB_INTEGER as _MAX_SAFE_WEB_INTEGER
 from senior_contracts.base import OpenBody, ShortText, StrictModel
@@ -163,6 +164,63 @@ class RobotPosePayload(ScanPointPayload):
     yaw: float
 
 
+class LocalSensorSample(StrictModel):
+    frame: ShortText
+    source_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    sequence: int = Field(ge=1, le=_MAX_SAFE_WEB_INTEGER)
+    stamp_ns: str = Field(pattern=r"^(0|[1-9][0-9]{0,18})$")
+    sampled_at: float = Field(ge=0)
+    expires_at: float = Field(gt=0)
+    remaining_s: float = Field(gt=0)
+
+    @model_validator(mode="after")
+    def sample_deadline(self) -> "LocalSensorSample":
+        if (
+            self.expires_at <= self.sampled_at
+            or self.remaining_s > self.expires_at - self.sampled_at
+        ):
+            raise ValueError("invalid local observation deadline")
+        return self
+
+    def at(self, now: float) -> Self | None:
+        remaining = min(self.remaining_s, self.expires_at - now)
+        if now < self.sampled_at or remaining <= 0:
+            return None
+        sample = self.model_copy()
+        sample.remaining_s = remaining
+        return sample
+
+
+class LocalOdometry(LocalSensorSample):
+    child_frame: ShortText
+    pose: RobotPosePayload
+
+
+class LocalLidar(LocalSensorSample):
+    points: list[ScanPointPayload] = Field(max_length=96)
+
+
+class LocalObservations(StrictModel):
+    """Independent display geometry, with no map or navigation authority."""
+
+    odometry: LocalOdometry | None = None
+    lidar: LocalLidar | None = None
+
+    def at(self, now: float) -> "LocalObservations | None":
+        odometry = self.odometry.at(now) if self.odometry is not None else None
+        lidar = self.lidar.at(now) if self.lidar is not None else None
+        return LocalObservations(odometry=odometry, lidar=lidar) if odometry or lidar else None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        # //Compatible: either device can be absent.
+        return {
+            key: value
+            for key, value in serialized_object(handler(self)).items()
+            if value is not None
+        }
+
+
 class ModulePerformance(StrictModel):
     name: Literal["video", "navigation", "mapping"]
     status: Literal["running", "inactive", "unavailable"]
@@ -223,6 +281,8 @@ class SnapshotPayload(StrictModel):
     scan_points: list[ScanPointPayload] = Field(default_factory=list, max_length=96)
     # //Compatible: legacy points do not establish qualified current coverage.
     scan_layer: ScanLayerPayload | None = None
+    # //Compatible: earlier vehicles report only qualified map overlays.
+    local_observations: LocalObservations | None = None
     # //Compatible: absent on unmigrated vehicles; never fabricate a new capability.
     vehicle_ui: VehicleUI | None = None
     # Relay-only owner metadata; stripped before control-socket delivery.
@@ -240,6 +300,7 @@ class SnapshotPayload(StrictModel):
         result: dict[str, object] = serialized_object(handler(self))
         for optional in (
             "scan_layer",
+            "local_observations",
             "module_recovery",
             "performance",
             "mapping_protocol_version",

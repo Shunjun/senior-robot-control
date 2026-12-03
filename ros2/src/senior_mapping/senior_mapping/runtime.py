@@ -1,8 +1,8 @@
 """One serial mapping lifecycle. Loading is a barrier, never a second live session."""
 
 import asyncio
+import logging
 import os
-import time
 from typing import Literal, Protocol, overload, runtime_checkable
 
 from senior_contracts.wire import (
@@ -17,15 +17,10 @@ from senior_mapping.catalog import CatalogEntry, MapCatalog, MapSelection
 from senior_mapping.catalog_api import MapCommand
 from senior_mapping.workspace import WorkspaceGrid
 from vehicle_core.errors import DomainError, ErrorCode
+from vehicle_core.ipc import IpcError
 from vehicle_core.owned_processes import OwnedCleanupBlocked
-from vehicle_core.recovery_transport import SERVICE_RUN, RecoveryProviderClient
+from vehicle_core.recovery_transport import SERVICE_RUN, ProviderReply, RecoveryProviderClient
 from vehicle_core.values import Pose2D
-
-
-@runtime_checkable
-class RecoverySampleSession(Protocol):
-    @property
-    def recovery_sample(self) -> tuple[float, int] | None: ...
 
 
 @runtime_checkable
@@ -72,7 +67,11 @@ class MappingRuntime:
         self._restore_permitted = False
         self._restore_task: asyncio.Task[bool] | None = None
         self._selection_intent = 0
-        self._dependency_check_at = float("-inf")
+        self._health_timeout_logged_at = float("-inf")
+        self._health_delivery: asyncio.Task[ProviderReply] | None = None
+        self._reported_at = float("-inf")
+        self._report_sequence = 0
+        self._probe_token = 0
 
     @property
     def owns_reference(self) -> bool:
@@ -89,6 +88,89 @@ class MappingRuntime:
     def map_generation(self) -> str | None:
         return getattr(self._session, "map_generation", None) if self.phase == "mapping" else None
 
+    def report_progress(self, now: float) -> None:
+        """Called by the actual catalog loop, including idle; never a timer thread."""
+        recovery = self._recovery
+        if recovery is None or self._closing or self.phase == "loading":
+            return
+        pending = self._health_delivery
+        if pending is not None:
+            if not pending.done():
+                return
+            self._health_delivery = None
+            try:
+                pending.result()
+            except IpcError as exc:
+                # //Compatible: Python 3.10 distinguishes asyncio.TimeoutError.
+                if not isinstance(exc.__cause__, (TimeoutError, asyncio.TimeoutError)):
+                    raise
+                if now - self._health_timeout_logged_at >= 5:
+                    logging.getLogger(__name__).warning("mapping health delivery timeout")
+                    self._health_timeout_logged_at = now
+        if not self._restore_permitted and self.phase != "idle":
+            return
+        if now - self._reported_at < 0.2:
+            return
+        self._report_sequence += 1
+        self._health_delivery = asyncio.create_task(
+            recovery.request(
+                "health" if self._restore_permitted else "waiting",
+                reported_at=now,
+                sequence=self._report_sequence,
+                probe_token=self._probe_token,
+                reason="idle" if self.phase == "idle" else "",
+            )
+        )
+        self._reported_at = now
+        self._probe_token = 0
+
+    async def _revoke_probe(self) -> None:
+        self._probe_token = 0
+        report, self._health_delivery = self._health_delivery, None
+        if report is not None:
+            report.cancel()
+            await asyncio.gather(report, return_exceptions=True)
+
+    async def watch_probe(self) -> tuple[int, int, int] | None:
+        """Deliver a token only; the next normal catalog iteration must answer it."""
+        recovery = self._recovery
+        if recovery is None:
+            await asyncio.Future[None]()
+            return None
+        while not self._closing:
+            if not self._restore_permitted or self.phase == "loading":
+                await asyncio.sleep(0.2)
+                continue
+            epoch = recovery.epoch
+            intent = self._selection_intent
+            sequence = self._report_sequence
+            try:
+                reply = await recovery.request("probe.wait")
+            except IpcError:
+                await asyncio.sleep(0.05)
+                continue
+            if not self.probe_current((epoch, intent, self._report_sequence)):
+                continue
+            if reply.probe_failed:
+                failure = (epoch, intent, sequence)
+                if self.probe_current(failure):
+                    return failure
+            elif reply.probe_token:
+                self._probe_token = reply.probe_token
+            if reply.probe_token or not reply.ok or reply.probe_failed:
+                await asyncio.sleep(0.05)
+        return None
+
+    def probe_current(self, failure: tuple[int, int, int]) -> bool:
+        recovery = self._recovery
+        return (
+            recovery is not None
+            and not self._closing
+            and self._restore_permitted
+            and self.phase != "loading"
+            and failure == (recovery.epoch, self._selection_intent, self._report_sequence)
+        )
+
     async def ingest(self, observation: object) -> bool:
         # Do not queue loading-window data behind the switch barrier.
         if self.phase != "mapping" or self._closing:
@@ -102,15 +184,6 @@ class MappingRuntime:
                 self.last_error = error
                 raise DomainError(ErrorCode.UNAVAILABLE, "automatic checkpoint failed") from error
             await self._session.ingest(observation)
-            # //Compatible: sessions without qualified observations cannot clear a budget.
-            if (
-                self._recovery is not None
-                and self._restore_permitted
-                and isinstance(self._session, RecoverySampleSession)
-            ):
-                sample = self._session.recovery_sample
-                if sample is not None:
-                    await self._recovery.request("health", sampled_at=sample[0], sequence=sample[1])
             return True
 
     @overload
@@ -144,6 +217,7 @@ class MappingRuntime:
         )
         if changes_owner:
             self._selection_intent += 1
+            self._probe_token = 0
             self._restore_selection = None
             restoring = self._restore_task
             if restoring is not None and not restoring.done():
@@ -228,9 +302,6 @@ class MappingRuntime:
                         self.phase = "idle"
                         return
                     if self._recovery is not None:
-                        dependencies = await self._recovery.request("dependencies")
-                        if not dependencies.ok or not dependencies.dependencies_ready:
-                            raise DomainError(ErrorCode.UNAVAILABLE, "mapping inputs are not ready")
                         permission = await self._recovery.request("attempt")
                         if (
                             not permission.ok
@@ -273,6 +344,8 @@ class MappingRuntime:
                     self._restore_selection = await self.catalog.selection()
                     self.phase = "mapping" if session.localized else "pending_calibration"
                     self.last_error = None
+                    if self._recovery is not None and self._restore_permitted:
+                        self._recovery.submit("ready")
             except BaseException as exc:
                 self.phase = "failed"
                 if isinstance(exc, Exception):
@@ -340,15 +413,6 @@ class MappingRuntime:
             if target is None or target.checkpoint_id is None:
                 self._restore_selection = None
                 raise DomainError(ErrorCode.CONFLICT, "no complete checkpoint for recovery")
-            if self._recovery is not None:
-                now = time.monotonic()
-                if now - self._dependency_check_at < 1:
-                    return False
-                self._dependency_check_at = now
-                dependencies = await self._recovery.request("dependencies")
-                if not dependencies.ok or not dependencies.dependencies_ready:
-                    await self._recovery.request("waiting", reason="waiting for input")
-                    return False
             if not await self.backend.stopped():
                 if self._recovery is not None:
                     await self._recovery.request("waiting", reason="waiting for stop")
@@ -439,9 +503,14 @@ class MappingRuntime:
             raise
         self._session = None
 
-    async def failed_session(self, error: Exception) -> None:
+    async def failed_session(
+        self, error: Exception, *, probe: tuple[int, int, int] | None = None
+    ) -> None:
         async with self._lifecycle:
             async with self._updates:
+                if probe is not None and not self.probe_current(probe):
+                    return
+                await self._revoke_probe()
                 self.phase = "failed"
                 self.last_error = error
                 if self._session is not None:
@@ -463,6 +532,7 @@ class MappingRuntime:
                     self._restore_permitted = False
 
     async def _retire(self) -> None:
+        await self._revoke_probe()
         if self._session is not None:
             await self._session.flush()
             await self._session.close()
@@ -473,6 +543,7 @@ class MappingRuntime:
 
     async def close(self) -> None:
         self._closing = True
+        await self._revoke_probe()
         self._restore_selection = None
         restoring = self._restore_task
         if restoring is not None and not restoring.done():

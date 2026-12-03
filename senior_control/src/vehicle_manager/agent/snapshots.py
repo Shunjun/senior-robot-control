@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from senior_contracts.navigation import RouteProgress
-from senior_contracts.snapshot import VehicleUI
+from senior_contracts.snapshot import LocalObservations, VehicleUI
 from senior_contracts.wire import (
     HomePayload,
     MapRefPayload,
@@ -58,6 +58,7 @@ class LiveState:
     manual_agent_epoch: int | None = None
     # //Compatible: legacy producers omit an independent raster version.
     map_grid_id: str | None = None
+    local_observations: LocalObservations | None = None
 
 
 class StatePort(Protocol):
@@ -102,6 +103,7 @@ class RobotSnapshot:
     mapping_protocol_version: Literal[1, 2] | None = None
     # //Compatible: local/legacy snapshots have no ordered uplink publication.
     publication_sequence: int = 0
+    local_observations: LocalObservations | None = None
 
 
 def _map_payload(map_ref: MapRef | None) -> MapRefPayload | None:
@@ -179,6 +181,9 @@ def snapshot_envelope(
             map_grid_id=snapshot.map_grid_id,
             route_progress=snapshot.route_progress if not stale else None,
             navigation_block_reason=snapshot.navigation_block_reason,
+            local_observations=snapshot.local_observations
+            if snapshot.connected and not stale
+            else None,
             robot_pose=snapshot.robot_pose
             if not stale
             and snapshot.connected
@@ -247,6 +252,7 @@ def snapshot_from_envelope(
         navigation_block_reason=payload.navigation_block_reason,
         scan_points=tuple(payload.scan_points),
         scan_layer=payload.scan_layer,
+        local_observations=payload.local_observations,
         vehicle_ui=payload.vehicle_ui,
         manual_controller_generation=payload.manual_controller_generation,
         manual_agent_epoch=payload.manual_agent_epoch,

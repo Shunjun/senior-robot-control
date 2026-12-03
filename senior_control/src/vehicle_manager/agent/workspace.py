@@ -20,6 +20,8 @@ from senior_contracts.workspace import (
     MapManifestRequest,
     MapTileData,
     MapTileRequest,
+    RasterRead,
+    RasterReadOwner,
     TaskGetData,
     TaskGetRequest,
     WaypointData,
@@ -210,12 +212,15 @@ class WorkspaceReader:
         ref = envelope.payload.map_ref
         if envelope.type == "map.tile":
             payload = envelope.payload
+            owner = self._raster_owner(envelope) if payload.read_id is not None else None
             tile = await self._tile(
                 ref,
                 grid_id=payload.grid_id,
                 tile_x=payload.tile_x,
                 tile_y=payload.tile_y,
                 allow_export=True,
+                raster_owner=owner,
+                read_id=payload.read_id,
             )
             if (tile.grid_id, tile.tile_x, tile.tile_y) != (
                 payload.grid_id,
@@ -234,7 +239,11 @@ class WorkspaceReader:
                 cells=tile.cells,
             )
         if envelope.type == "map.manifest":
-            manifest = await self._manifest(ref, allow_export=True)
+            read = envelope.payload.raster_read
+            owner = self._raster_owner(envelope) if read is not None else None
+            manifest = await self._manifest(
+                ref, allow_export=True, raster_read=read, raster_owner=owner
+            )
             return MapManifestData(
                 robot_id=self._robot_id,
                 map_ref=ref,
@@ -247,6 +256,8 @@ class WorkspaceReader:
                 display_only=manifest.display_only,
                 waypoint_writes=manifest.waypoint_writes,
                 navigation_ready=manifest.navigation_ready,
+                raster_version=manifest.raster_version,
+                raster_page=manifest.raster_page,
             )
         active = await self._manifest(ref)
         if envelope.type == "task.get":
@@ -306,10 +317,29 @@ class WorkspaceReader:
             raise self._ports.error(ErrorCode.CONFLICT, "map changed during workspace read")
         return result
 
+    def _raster_owner(self, envelope: MapManifestRequest | MapTileRequest) -> RasterReadOwner:
+        owner = envelope.raster_owner
+        if owner is None or owner.epoch != envelope.connection_epoch:
+            raise self._ports.error(ErrorCode.CONFLICT, "map read has no current controller")
+        return owner
+
     async def _manifest(
-        self, ref: MapRefPayload, *, allow_export: bool = False
+        self,
+        ref: MapRefPayload,
+        *,
+        allow_export: bool = False,
+        raster_read: RasterRead | None = None,
+        raster_owner: RasterReadOwner | None = None,
     ) -> VersionedManifestReply:
-        request = ManifestRequest(v=1, map_id=ref.map_id, reference_revision=ref.reference_revision)
+        request = ManifestRequest(
+            v=1,
+            map_id=ref.map_id,
+            reference_revision=ref.reference_revision,
+            # //Compatible: an older adapter ignores the probe and returns its original DTO.
+            raster_capability=1 if allow_export else None,
+            raster_read=raster_read,
+            raster_owner=raster_owner,
+        )
         try:
             result = await self._maps.manifest(request)
         except (self._ports.ipc_error, OSError) as exc:
@@ -322,6 +352,7 @@ class WorkspaceReader:
             result = IpcFailure(v=1, error="unavailable")
         if (
             allow_export
+            and raster_read is None
             and self._exported_grid is not None
             and isinstance(result, IpcFailure)
             and result.error in ("unknown_type", "unavailable")
@@ -346,6 +377,8 @@ class WorkspaceReader:
         tile_x: int,
         tile_y: int,
         allow_export: bool = False,
+        read_id: str | None = None,
+        raster_owner: RasterReadOwner | None = None,
     ) -> VersionedTileReply:
         request = TileRequest(
             v=1,
@@ -354,6 +387,8 @@ class WorkspaceReader:
             grid_id=grid_id,
             tile_x=tile_x,
             tile_y=tile_y,
+            read_id=read_id,
+            raster_owner=raster_owner,
         )
         try:
             result = await self._maps.tile(request)
@@ -367,6 +402,7 @@ class WorkspaceReader:
             result = IpcFailure(v=1, error="unavailable")
         if (
             allow_export
+            and read_id is None
             and self._exported_grid is not None
             and isinstance(result, IpcFailure)
             and result.error in ("unknown_type", "unavailable")

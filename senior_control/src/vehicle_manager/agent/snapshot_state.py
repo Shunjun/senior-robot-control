@@ -202,6 +202,8 @@ class SnapshotState:
             navigation_block_reason=state.navigation_block_reason,
             scan_points=state.scan_points,
             scan_layer=state.scan_layer,
+            # //Compatible: external state ports can omit independent display observations.
+            local_observations=getattr(state, "local_observations", None),
             vehicle_ui=ui,
             manual_controller_generation=state.manual_authority.controller_generation
             if state.manual_authority

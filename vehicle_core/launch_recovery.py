@@ -25,6 +25,7 @@ from senior_contracts.wire import RecoveryModuleId
 
 from vehicle_core.owned_processes import RELEASE_FD, OwnedCleanupBlocked, OwnedProcesses, identity
 from vehicle_core.process_resources import child_lifetime
+from vehicle_core.process_snapshot import ProcessSnapshotReader
 from vehicle_core.recovery_transport import (
     SERVICE_PATH,
     SERVICE_RUN,
@@ -109,6 +110,8 @@ def run_node(
     resource_client = recovery or (
         RecoveryProviderClient(parent_module) if managed and parent_module is not None else None
     )
+    run_id = os.environ.get(SERVICE_RUN, "managed")
+    snapshots = ProcessSnapshotReader.from_environment(run_id) if managed else None
     # A leaf inherited from the adapter/map owner only registers resources;
     # it must never introduce a second retry loop below that owner.
     single_attempt = single_attempt or (managed and module_id is None and parent_module is not None)
@@ -174,10 +177,9 @@ def run_node(
                 try:
                     owned = OwnedProcesses(
                         identity(process.pid),
-                        run_id=resource_client.run_id
-                        if resource_client is not None
-                        else os.environ.get("SENIOR_RECOVERY_RUN", "managed"),
+                        run_id=run_id,
                         lease=module_id or "managed_leaf",
+                        source=snapshots,
                     )
                 except (OSError, ValueError, IndexError) as exc:
                     if recovery is not None:
@@ -213,19 +215,30 @@ def run_node(
             # the just-created group without handing it to another retry.
             forced_restart = False
             next_health_check = 0.0
-            next_data_poll = 0.0
+            next_progress_check = 0.0
+            poll = None
             while process.poll() is None and not stopping.wait(0.05):
                 if owned is not None:
                     owned.discover()
-                if recovery is not None and time.monotonic() >= next_data_poll:
-                    next_data_poll = time.monotonic() + 1
-                    future = recovery.submit("poll")
-                    if future is not None:
-                        reply = future.result()
-                        if reply.ok and reply.data_deadline_exceeded:
-                            forced_restart = True
-                            _LOG.warning("driver has no advancing admitted data for 30 seconds")
-                            break
+                if poll is not None and poll.done():
+                    reply = poll.result()
+                    poll = None
+                    if (
+                        reply.ok
+                        and reply.probe_failed
+                        and process.poll() is None
+                        and not stopping.is_set()
+                    ):
+                        forced_restart = True
+                        _LOG.warning("target service did not respond")
+                        break
+                if (
+                    recovery is not None
+                    and poll is None
+                    and time.monotonic() >= next_progress_check
+                ):
+                    next_progress_check = time.monotonic() + 1
+                    poll = recovery.submit("poll")
                 if health_check is not None and time.monotonic() >= next_health_check:
                     next_health_check = time.monotonic() + 1.0
                     reason = health_check(process.pid)
@@ -254,11 +267,26 @@ def run_node(
                         future.result()
                 raise
             if recovery is not None and not stopping.is_set():
+                if poll is not None:
+                    # Reap the finished child first, then free the single IPC slot
+                    # before writing cleanup proof. Ignore the obsolete probe result.
+                    poll.result()
                 cleanup = release_resource()
-                future = recovery.submit("failed", reason="driver exited", cleanup_proven=cleanup)
+                if not cleanup and not stopping.is_set():
+                    _LOG.warning("resource release unconfirmed; making final confirmation")
+                    cleanup = release_resource()
+                future = recovery.submit(
+                    "failed",
+                    reason="service did not respond"
+                    if forced_restart and returncode is None
+                    else "driver exited",
+                    cleanup_proven=cleanup,
+                )
                 if future is not None:
                     future.result()
-            if stopping.is_set() or (returncode == 0 and not forced_restart):
+            # //Compatible: an unmanaged clean exit remains intentional. A managed
+            # driver quits its recovery loop only after the owner requests stop.
+            if stopping.is_set() or (recovery is None and returncode == 0 and not forced_restart):
                 return 0
             if single_attempt:
                 return returncode if returncode not in (None, 0) else 1

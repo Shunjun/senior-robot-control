@@ -4,7 +4,7 @@ import asyncio
 import importlib
 import logging
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from senior_contracts.recovery import RecoveryModuleId
 
 from vehicle_core.ipc_models import IpcFailure, IpcSuccess
-from vehicle_core.module_recovery import RecoveryLedger
+from vehicle_core.module_recovery import RecoveryLedger, ServiceProgress
 from vehicle_core.owned_processes import OwnedCleanupBlocked
 from vehicle_core.service_messages import (
     CAMERA_REQUEST,
@@ -44,15 +44,13 @@ class CameraDemand:
         ready: asyncio.Event | None = None,
         lease_seconds: float = LEASE_SECONDS,
         recovery: RecoveryLedger | None = None,
-        frame_timeout: float = 30.0,
+        probe: Callable[[RecoveryModuleId], Awaitable[bool | None]] | None = None,
     ) -> None:
         # //Compatible: standalone/simulation callers keep injected ownership.
         # The managed service always supplies its private ledger.
         self._recovery = recovery
-        self._frame_timeout = frame_timeout
+        self._probe = probe
         self._started: dict[str, float] = {}
-        self._last_frame = float("-inf")
-        self._last_frames: dict[str, float] = {}
         self._start = start
         self._stop = stop
         self._ready = ready
@@ -113,27 +111,30 @@ class CameraDemand:
             return IpcFailure(v=1, error=error).model_dump(exclude={"v"})
         return self.lease(request).model_dump(exclude={"v"})
 
-    def record_frame(self, sampled_at: float, sequence: int, component: str = "capture") -> None:
+    def record_frame(
+        self,
+        reported_at: float,
+        sequence: int,
+        component: str = "capture",
+        *,
+        owner_epoch: int,
+    ) -> None:
         now = time.monotonic()
         if (
             component not in self._children
             or component in self._cleanup_blocked
-            or not 0 <= now - sampled_at <= 0.1
-            or sampled_at
-            <= max(
-                self._last_frames.get(component, float("-inf")), self._started.get(component, now)
-            )
+            or reported_at < self._started.get(component, now)
         ):
             return
-        self._last_frames[component] = sampled_at
-        if component == "capture":
-            self._last_frame = sampled_at
         if self._recovery is not None:
+            module = MODULE_IDS[component]
+            if owner_epoch != self._recovery.state(module).owner_epoch:
+                return
             self._recovery.healthy(
-                MODULE_IDS[component],
+                module,
                 f"camera:{component}",
                 now=now,
-                sampled_at=sampled_at,
+                reported_at=reported_at,
                 sequence=sequence,
             )
 
@@ -151,6 +152,7 @@ class CameraDemand:
             )
 
     async def run(self) -> None:
+        probes: dict[str, tuple[asyncio.Future[bool | None], ServiceProgress | None, int]] = {}
         try:
             while not self._closing:
                 self._wake.clear()
@@ -166,26 +168,55 @@ class CameraDemand:
                 # Stop dependent processors first. Capture is never restarted on consumer changes.
                 for name in reversed(COMPONENTS):
                     child = self._children.get(name)
-                    no_frames = (
-                        child is not None
-                        and now
-                        - max(
-                            self._started.get(name, now), self._last_frames.get(name, float("-inf"))
-                        )
-                        >= self._frame_timeout
-                    )
+                    unresponsive = False
                     dependency_lost = name != "capture" and (
-                        "capture" not in self._children
-                        or "capture" in self._cleanup_blocked
-                        or (self._recovery is not None and now - self._last_frame > 0.25)
+                        "capture" not in self._children or "capture" in self._cleanup_blocked
                     )
+                    eligible = (
+                        child is not None
+                        and child.returncode is None
+                        and name in wanted
+                        and name not in self._cleanup_blocked
+                        and not dependency_lost
+                    )
+                    pending = probes.get(name)
+                    if eligible and self._recovery is not None and self._probe is not None:
+                        module = MODULE_IDS[name]
+                        owner = f"camera:{name}"
+                        baseline = self._recovery.progress(module)
+                        if pending is not None and pending[0].done():
+                            probe, before, epoch = probes.pop(name)
+                            responsive = probe.result()
+                            if baseline is before and self._recovery.owner_active(
+                                module, owner, epoch
+                            ):
+                                if responsive:
+                                    self._recovery.confirmed_response(
+                                        module, owner, now=time.monotonic()
+                                    )
+                                unresponsive = before is not None and responsive is False
+                        elif pending is None and (
+                            baseline is None
+                            or self._recovery.probe_required(module, owner, now=now)
+                        ):
+                            probe = asyncio.ensure_future(self._probe(module))
+                            probe.add_done_callback(lambda _: self._wake.set())
+                            probes[name] = (
+                                probe,
+                                baseline,
+                                self._recovery.state(module).owner_epoch,
+                            )
                     if child is not None and (
                         name not in wanted
                         or name in self._cleanup_blocked
                         or child.returncode is not None
-                        or no_frames
+                        or unresponsive
                         or dependency_lost
                     ):
+                        dropped = probes.pop(name, None)
+                        if dropped is not None:
+                            dropped[0].cancel()
+                            await asyncio.gather(dropped[0], return_exceptions=True)
                         try:
                             await self._stop(child)
                         except (OSError, RuntimeError):
@@ -194,6 +225,7 @@ class CameraDemand:
                             # cleanup attempt; siblings and management stay alive.
                             continue
                         del self._children[name]
+                        self._started.pop(name, None)
                         was_blocked = name in self._cleanup_blocked
                         self._cleanup_blocked.discard(name)
                         if self._recovery is not None:
@@ -205,7 +237,7 @@ class CameraDemand:
                                 self._recovery.failed(
                                     MODULE_IDS[name],
                                     f"camera:{name}",
-                                    "no fresh frames" if no_frames else "camera stopped",
+                                    "service did not respond" if unresponsive else "camera stopped",
                                     now=time.monotonic(),
                                 )
                         self._retry_at[name] = time.monotonic() + 2 if name in wanted else 0
@@ -215,9 +247,7 @@ class CameraDemand:
                     if name not in wanted or name in self._children:
                         continue
                     if name != "capture" and (
-                        "capture" not in self._children
-                        or "capture" in self._cleanup_blocked
-                        or (self._recovery is not None and now - self._last_frame > 0.25)
+                        "capture" not in self._children or "capture" in self._cleanup_blocked
                     ):
                         if self._recovery is not None:
                             self._recovery.waiting(MODULE_IDS[name], "waiting for capture")
@@ -233,9 +263,6 @@ class CameraDemand:
                     try:
                         self._children[name] = await self._start(name)
                         self._started[name] = time.monotonic()
-                        self._last_frames.pop(name, None)
-                        if name == "capture":
-                            self._last_frame = float("-inf")
                     except OwnedCleanupBlocked:
                         if self._recovery is not None:
                             self._recovery.failed(
@@ -261,6 +288,9 @@ class CameraDemand:
                     pass
         finally:
             try:
+                for probe, _, _ in probes.values():
+                    probe.cancel()
+                await asyncio.gather(*(row[0] for row in probes.values()), return_exceptions=True)
                 for name in reversed(COMPONENTS):
                     child = self._children.get(name)
                     if child is None:
@@ -295,7 +325,7 @@ CompressionComponent = Literal["jpeg", "depth_compressed"]
 @dataclass(frozen=True)
 class CompressionSample:
     component: CompressionComponent
-    sampled_at: float
+    reported_at: float
     sequence: int
 
 
@@ -314,10 +344,6 @@ class _CompressedMessage(Protocol):
     data: Sequence[int]
 
 
-class _CompressedInfo(Protocol):
-    publisher_gid: Sequence[int]
-
-
 class CompressionHealthObserver:
     """Demand-free observation of the two explicitly named image_transport writers."""
 
@@ -334,24 +360,25 @@ class CompressionHealthObserver:
 
     def take(self) -> list[CompressionSample]:
         with self._lock:
-            return list(self._samples.values())
+            samples = list(self._samples.values())
+            self._samples.clear()
+            return samples
 
     def _run(self) -> None:
         # Optional ROS SDK APIs are dynamic at this adapter boundary only;
         # callbacks and recovery samples retain their explicit typed contracts.
         rclpy = importlib.import_module("rclpy")
+        motion = importlib.import_module("senior_sensor_ingress.ros_lifecycle")
         Context = importlib.import_module("rclpy.context").Context
-        SingleThreadedExecutor = importlib.import_module("rclpy.executors").SingleThreadedExecutor
         qos_profile_sensor_data = importlib.import_module("rclpy.qos").qos_profile_sensor_data
         CompressedImage = importlib.import_module("sensor_msgs.msg").CompressedImage
 
         context = Context()
         rclpy.init(args=[], context=context)
         node = rclpy.create_node("senior_compression_health", context=context)
-        executor = SingleThreadedExecutor(context=context)
+        executor = motion.MotionExecutor(context=context)
         executor.add_node(node)
         stamps: dict[CompressionComponent, int] = {}
-        sequence: dict[CompressionComponent, int] = {}
         try:
             definitions: tuple[tuple[CompressionComponent, str, str], ...] = (
                 ("jpeg", "/camera/color/image_raw/compressed", "republish_color_compressed"),
@@ -364,19 +391,20 @@ class CompressionHealthObserver:
 
             def receive_for(
                 component: CompressionComponent, topic: str, writer: str
-            ) -> Callable[[_CompressedMessage, _CompressedInfo], None]:
-                def receive(message: _CompressedMessage, info: _CompressedInfo) -> None:
+            ) -> Callable[[_CompressedMessage, Mapping[str, Sequence[int]]], None]:
+                def receive(message: _CompressedMessage, info: Mapping[str, Sequence[int]]) -> None:
                     endpoints = node.get_publishers_info_by_topic(topic)
+                    gid = bytes(info.get("publisher_gid", ()))
                     if (
-                        len(endpoints) != 1
+                        not gid
+                        or len(endpoints) != 1
                         or endpoints[0].node_name != writer
                         or endpoints[0].node_namespace != "/"
-                        or bytes(endpoints[0].endpoint_gid) != bytes(info.publisher_gid)
+                        or bytes(endpoints[0].endpoint_gid) != gid
                     ):
                         return
                     stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
-                    age = (node.get_clock().now().nanoseconds - stamp) / 1e9
-                    if stamp <= stamps.get(component, 0) or not 0 <= age <= 0.1:
+                    if stamp <= stamps.get(component, 0):
                         return
                     payload = bytes(message.data)
                     if not 8 <= len(payload) <= 8 * 1024 * 1024:
@@ -391,12 +419,12 @@ class CompressionHealthObserver:
                     if not valid:
                         return
                     stamps[component] = stamp
-                    sequence[component] = sequence.get(component, 0) + 1
                     with self._lock:
                         self._samples[component] = CompressionSample(
-                            component, time.monotonic() - age, sequence[component]
+                            component, time.monotonic(), stamp
                         )
 
+                motion.with_dds_info(receive)
                 return receive
 
             for component, topic, writer in definitions:

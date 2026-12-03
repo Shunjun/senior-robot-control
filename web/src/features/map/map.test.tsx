@@ -651,10 +651,12 @@ describe("HomeControls", () => {
     expect(screen.getByText(/导航需要先完成定位/)).toBeTruthy();
     expect(screen.getByRole("status", { name: "定位状态" }).textContent).toContain("重新定位未完成");
 
-    rerender(<HomeControls snapshot={snapshot({ stale: true, connected: false })} link={link} />);
+    act(() => link.vehicle.setManualConnection(false));
+    rerender(<HomeControls snapshot={snapshot({ stale: true })} link={link} />);
     expect(start().disabled).toBe(true);
     expect(screen.getByText(/缓存快照/)).toBeTruthy();
 
+    act(() => link.vehicle.setManualConnection(true));
     rerender(<HomeControls snapshot={snapshot()} link={link} />);
     expect(start().disabled).toBe(true);
     fireEvent.click(start());
@@ -814,4 +816,50 @@ it('draws native unknown, legal free zero and stable occupied as distinct opaque
   const pixels=putImageData.mock.calls[0]?.[0].data as Uint8ClampedArray;
   expect([...pixels]).toEqual([66,68,73,255,216,211,203,255,85,87,91,255]);
   expect(screen.queryByText(/15.*m/)).toBeNull();
+});
+
+it("reuses the painted raster and writes only the changed edge tile", () => {
+  const createImageData = vi.fn((width: number, height: number) =>
+    ({ data: new Uint8ClampedArray(width * height * 4), width, height }));
+  const putImageData = vi.fn();
+  const drawImage = vi.fn();
+  const context = { createImageData, putImageData, drawImage, setTransform: vi.fn(), clearRect: vi.fn() };
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context as unknown as CanvasRenderingContext2D);
+  const scope = {};
+  const grid = {
+    width: 33, height: 2, values: new Int8Array(66),
+    tiles: { size: 32, hashes: ["left", "right-A"], scope },
+  };
+  const initial: OccupancySnapshot = { ...ROTATED, grid };
+  const { rerender } = render(<MapCanvas stale={false} view={VIEW} map={initial} />);
+  const image = drawImage.mock.calls.at(-1)?.[0];
+  expect(createImageData).toHaveBeenLastCalledWith(33, 2);
+  createImageData.mockClear();
+  putImageData.mockClear();
+
+  const values = grid.values.slice();
+  values[32] = 100;
+  values[65] = -1;
+  const updated = { ...initial, grid: { ...grid, values, tiles: { ...grid.tiles, hashes: ["left", "right-C"] } } };
+  rerender(<MapCanvas stale={false} view={VIEW} map={updated} />);
+  expect(createImageData.mock.calls).toEqual([[1, 2]]);
+  expect(putImageData).toHaveBeenCalledTimes(1);
+  const [pixels, x, y] = putImageData.mock.calls[0]!;
+  expect([x, y]).toEqual([32, 0]);
+  expect([...pixels.data]).toEqual([85, 87, 91, 255, 66, 68, 73, 255]);
+  expect(drawImage).toHaveBeenLastCalledWith(image, 0, 0);
+
+  putImageData.mockClear();
+  fireEvent.click(screen.getByRole("button", { name: "放大" }));
+  expect(putImageData).not.toHaveBeenCalled();
+  expect(drawImage).toHaveBeenLastCalledWith(image, 0, 0);
+
+  rerender(<MapCanvas stale={false} view={VIEW} map={{ ...updated, resolution: updated.resolution * 2 }} />);
+  expect(createImageData).toHaveBeenLastCalledWith(33, 2);
+  expect(drawImage.mock.calls.at(-1)?.[0]).not.toBe(image);
+
+  putImageData.mockClear();
+  const legacy = { ...updated, grid: { width: grid.width, height: grid.height, values } };
+  rerender(<MapCanvas stale={false} view={VIEW} map={legacy} />);
+  expect(putImageData).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ width: 33, height: 2 }), 0, 0);
 });

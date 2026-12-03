@@ -36,6 +36,7 @@ from vehicle_manager.agent.mapping_catalog import mapping_requests
 from vehicle_manager.storage.bindings import Database
 from vehicle_manager.storage.domain_bindings import WaypointStore
 
+from vehicle_core.errors import DomainError
 from vehicle_core.ipc import IpcClient, IpcServer
 from vehicle_core.ipc_models import IpcFailure, IpcSuccess
 from vehicle_core.map_messages import (
@@ -51,6 +52,268 @@ from vehicle_core.map_messages import (
 )
 from vehicle_core.state_messages import PoseRequest, StateRequest
 from vehicle_core.values import Pose2D
+
+
+async def test_adapter_reads_independent_wheel_and_raw_scan_without_a_map(monkeypatch):
+    import sys
+
+    from senior_robot.local_observations import bind_local_observations
+    from senior_sensor_ingress import native_receipt
+
+    from vehicle_core.sample_time import SampleTime
+
+    now = time.monotonic_ns()
+    clock = [now]
+    sec, nanosec = divmod(now, 1_000_000_000)
+    stamp = SimpleNamespace(sec=sec, nanosec=nanosec)
+    sample = SampleTime(now, now, now, now, 1)
+    info = {
+        "native_receipt_authenticated": True,
+        "publisher_gid": b"wheel",
+        "receipt_boot_id": "receipt",
+        "receipt_generation": 1,
+        "receipt_sequence": 1,
+        "sample_time": sample,
+    }
+    subscriptions = {}
+
+    def subscribe(node, message_type, topic, callback, **options):
+        subscriptions[topic] = (callback, options)
+
+    monkeypatch.setitem(sys.modules, "nav_msgs.msg", SimpleNamespace(Odometry=object))
+    monkeypatch.setitem(
+        sys.modules, "senior_interfaces.msg", SimpleNamespace(BoundedRawLaserScan=object)
+    )
+    monkeypatch.setattr(native_receipt, "subscribe", subscribe)
+    ingress = bind_local_observations(
+        object(),
+        wheel_topic="/wheel/odom",
+        wheel_writer="wheel",
+        wheel_namespace="/robot",
+    )
+    wheel_input, wheel_options = subscriptions["/wheel/odom"]
+    scan_input, scan_options = subscriptions["/safety/raw/scan"]
+    assert wheel_options["qos"] == scan_options["qos"] == "sensor-exact"
+    assert (wheel_options["writer"], wheel_options["namespace"]) == ("wheel", "/robot")
+    assert (scan_options["writer"], scan_options["namespace"]) == ("scan_receipt", "/")
+    wheel = SimpleNamespace(
+        header=SimpleNamespace(frame_id="odom_combined"),
+        child_frame_id="base_footprint",
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(x=1.25, y=-0.5),
+                orientation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+            )
+        ),
+    )
+    scan = SimpleNamespace(
+        capture=SimpleNamespace(
+            stamp=stamp,
+            received_ros=stamp,
+            received_steady_ns=now,
+            sample_steady_ns=now,
+            clock_generation=1,
+            frame_id="laser",
+            raw_gid=b"laser".hex(),
+            bridge_gid=b"bridge".hex(),
+            source_epoch="laser-epoch",
+            bridge_boot_id="scan-receipt",
+            capture_generation=1,
+            sequence=1,
+            valid=True,
+            reason="",
+        ),
+        angle_min=0.0,
+        angle_increment=0.25,
+        range_min=0.1,
+        range_max=8.0,
+        ranges=[1.0, float("inf"), 2.0],
+    )
+
+    def state():
+        from vehicle_core.state_messages import StateReply
+
+        return StateReply(
+            v=1,
+            ok=True,
+            sampled_at=now / 1e9,
+            localized=False,
+            safety_clear=False,
+            manual_driving=False,
+            map_id=None,
+            reference_revision=None,
+            execution_status="idle",
+        )
+
+    core = AdapterCore(
+        robot_id="r1",
+        submit=lambda **_: None,
+        disconnect=lambda _: None,
+        request_exit=lambda: None,
+        state_provider=state,
+        local_observations=lambda: ingress.current(clock[0]),
+    )
+    wheel_input(wheel, info)
+    scan_info = dict(info, publisher_gid=b"bridge")
+    scan_input(scan, scan_info)
+    original = await core.handle({"v": 1, "type": "state.get"})
+    assert "local_observations" not in original.model_dump(mode="json")
+    request = {"v": 1, "type": "state.get", "local_observations": True}
+    both = await core.handle(request)
+    assert both.map_id is None and not both.localized and not both.navigation_ready
+    assert both.local_observations.odometry.frame == "odom_combined"
+    assert both.local_observations.odometry.child_frame == "base_footprint"
+    assert both.local_observations.odometry.pose.x == 1.25
+    assert both.local_observations.lidar.frame == "laser"
+    assert len(both.local_observations.lidar.points) == 2
+    assert both.local_observations.lidar.stamp_ns == str(now)
+    from vehicle_manager.agent.ipc_state import IpcState
+
+    from vehicle_core.ipc import _encode
+
+    class AdapterTransport:
+        async def exchange(self, message):
+            reply = await core.handle(json.loads(_encode(message)[4:]))
+            return json.loads(_encode(reply)[4:])
+
+    projected = await IpcState(LocalClient(AdapterTransport())).read()
+    assert not projected.localized and projected.robot_pose is None and not projected.scan_points
+    assert projected.local_observations == both.local_observations
+
+    scan.capture.valid = False
+    scan.capture.sequence += 1
+    scan_input(scan, dict(scan_info, publisher_gid=b"foreign", sample_time=None))
+    assert (await core.handle(request)).local_observations.lidar is not None
+    scan_input(scan, dict(scan_info, sample_time=None))
+    wheel_only = await core.handle(request)
+    assert wheel_only.local_observations.odometry is not None
+    assert wheel_only.local_observations.lidar is None
+    scan.capture.valid = True
+    scan.capture.sequence += 1
+    wheel_options["invalidate"]()
+    # A repeated device measurement cannot revive either lane after withdrawal.
+    ingress.wheel(wheel, dict(info, receipt_sequence=2))
+    ingress.scan(scan, scan_info)
+    assert (await core.handle(request)).local_observations is None
+    next_ns = now + 1_000_000
+    clock[0] = next_ns
+    next_sample = SampleTime(next_ns, next_ns, next_ns, next_ns, 1)
+    ingress.scan(scan, dict(scan_info, sample_time=next_sample))
+    lidar_only = await core.handle(request)
+    assert lidar_only.local_observations.lidar is not None
+    assert lidar_only.local_observations.odometry is None
+    assert ingress.current(now + 1_001_000_001) is None
+
+
+async def test_adapter_fits_both_native_and_qualified_scan_previews_in_one_state_frame(monkeypatch):
+    from senior_contracts.snapshot import (
+        LocalLidar,
+        LocalObservations,
+        ScanLayerPayload,
+        ScanPointPayload,
+    )
+    from senior_contracts.wire import MapRefPayload
+    from senior_localization.live_mapping_reference import DisplayObservation, LiveMappingReference
+    from senior_mapping.shared_scan import ScanKey
+
+    from vehicle_core.ipc import MAX_FRAME, _encode
+    from vehicle_core.state_messages import StateReply
+
+    reference = LiveMappingReference(SimpleNamespace())
+    points = [(1.2345678901234567e30 + i, -8.765432109876543e31 - i) for i in range(96)]
+    reference._display = DisplayObservation(
+        ScanKey("slam", "bridge", "source", 1, 1, "raw", "relay", 1),
+        "b" * 64,
+        10.0,
+        10.5,
+        96,
+        tuple((i, 1.0, point) for i, point in enumerate(points)),
+    )
+    scan_points = [ScanPointPayload(x=x, y=y) for x, y in points]
+    local = LocalObservations(
+        lidar=LocalLidar(
+            frame="laser",
+            source_id="a" * 64,
+            sequence=1,
+            stamp_ns="10000000000",
+            sampled_at=10.0,
+            expires_at=11.0,
+            remaining_s=0.9,
+            points=scan_points,
+        )
+    )
+
+    def state():
+        return StateReply(
+            v=1,
+            ok=True,
+            sampled_at=10.0,
+            localized=True,
+            safety_clear=False,
+            manual_driving=False,
+            map_id="map",
+            reference_revision=1,
+            execution_status="idle",
+            map_generation="generation",
+            localization_generation="generation",
+            scan_points=scan_points,
+            scan_layer=ScanLayerPayload(
+                map_ref=MapRefPayload(map_id="map", reference_revision=1),
+                map_generation="generation",
+                backend_boot="slam",
+                source_id="b" * 64,
+                sequence=1,
+                sampled_at=10.0,
+                expires_at=10.5,
+                remaining_s=0.5,
+                hit_count=96,
+                preview_count=96,
+                display_mode="preview",
+                valid=True,
+            ),
+        )
+
+    unbounded = state()
+    unbounded.local_observations = local
+    assert (
+        len(json.dumps(unbounded.model_dump(mode="json"), separators=(",", ":")).encode())
+        > MAX_FRAME
+    )
+    encoded = []
+    dump = StateReply.model_dump
+
+    def count_dump(state, **kwargs):
+        encoded.append(None)
+        return dump(state, **kwargs)
+
+    monkeypatch.setattr(StateReply, "model_dump", count_dump)
+    core = AdapterCore(
+        robot_id="r1",
+        submit=lambda *_: None,
+        disconnect=lambda _: None,
+        request_exit=lambda: None,
+        state_provider=state,
+        state_preview=reference.resize_preview,
+        local_observations=lambda: local,
+    )
+    request = {"v": 1, "type": "state.get", "local_observations": True}
+    reply = await core.handle(request)
+    assert 2 <= len(encoded) <= 4
+    assert len(_encode(reply)) - 4 <= MAX_FRAME
+    assert (
+        reply.scan_layer.valid and 0 < len(reply.scan_points) == reply.scan_layer.preview_count < 96
+    )
+    assert 0 < len(reply.local_observations.lidar.points) < 96
+    map_metadata = unbounded.scan_layer.model_dump(exclude={"preview_count"})
+    assert reply.scan_layer.model_dump(exclude={"preview_count"}) == map_metadata
+    lidar_metadata = local.lidar.model_dump(exclude={"points"})
+    assert reply.local_observations.lidar.model_dump(exclude={"points"}) == lidar_metadata
+    local.lidar.points = scan_points[:1]
+    encoded.clear()
+    reply = await core.handle(request)
+    assert len(encoded) == 1
+    assert len(reply.scan_points) == 96 and len(reply.local_observations.lidar.points) == 1
+    assert len(_encode(reply)) - 4 <= MAX_FRAME
 
 
 async def test_task5_workspace_direct_socket_returns_identical_owner_data():
@@ -557,7 +820,19 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
             assert asdict(grid.map_ref) == ref
             reader = WorkspaceReader("r1", tasks, points, managed)
 
-            def command(kind, **fields):
+            def command(kind, *, raster_sequence=None, **fields):
+                claims = (
+                    {}
+                    if raster_sequence is None
+                    else {
+                        "raster_owner": {
+                            "epoch": 2,
+                            "controller_generation": 1,
+                            "active_controllers": [1],
+                            "sequence": raster_sequence,
+                        },
+                    }
+                )
                 return validate_envelope(
                     json.dumps(
                         dict(
@@ -570,6 +845,7 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
                             connection_epoch=2,
                             expires_at=time.time() + 5,
                             payload=dict(map_ref=ref, **fields),
+                            **claims,
                         )
                     ).encode(),
                     "r1",
@@ -584,6 +860,8 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
             assert manifest["resolution"] == grid.resolution
             assert manifest["origin"] == asdict(grid.origin)
             assert manifest["tile_size"] == 32
+            assert manifest["raster_version"] == 1
+            assert "raster_page" not in manifest
 
             tile = (
                 await reader.read(
@@ -618,6 +896,7 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
                 )
             )
             assert isinstance(direct_manifest, VersionedManifestReply) and direct_manifest.v == 1
+            assert "raster_version" not in direct_manifest.model_dump(mode="json")
             direct_tile = await managed.tile(
                 TileRequest(
                     v=1,
@@ -676,6 +955,42 @@ async def test_owned_mapping_workspace_reads_active_manifest_and_tile(tmp_path, 
                             command("map.tile", grid_id=grid.grid_id, tile_x=0, tile_y=0)
                         )
                     ).model_dump(mode="json") == tile
+                    for extended_reader in (reader, socket_reader):
+                        started = await extended_reader.read(
+                            command("map.manifest", raster_sequence=1, raster_read={})
+                        )
+                        assert started.raster_page is not None
+                        read_id = started.raster_page.read_id
+                        assert base64.b64decode(started.raster_page.hashes)
+                        fixed_tile = await extended_reader.read(
+                            command(
+                                "map.tile",
+                                raster_sequence=2,
+                                grid_id=grid.grid_id,
+                                tile_x=0,
+                                tile_y=0,
+                                read_id=read_id,
+                            )
+                        )
+                        assert fixed_tile.model_dump(mode="json") == tile
+                        await extended_reader.read(
+                            command(
+                                "map.manifest",
+                                raster_sequence=3,
+                                raster_read={"read_id": read_id, "release": True},
+                            )
+                        )
+                        with pytest.raises(DomainError, match="tile changed"):
+                            await extended_reader.read(
+                                command(
+                                    "map.tile",
+                                    raster_sequence=4,
+                                    grid_id=grid.grid_id,
+                                    tile_x=0,
+                                    tile_y=0,
+                                    read_id=read_id,
+                                )
+                            )
                 finally:
                     await socket_client.close()
                     await server.close()
@@ -1475,7 +1790,9 @@ async def test_shared_owner_invalid_envelope_fences_old_file_and_recovers(
     assert owner.active.fixed_snapshot(owner.source).supports == cut.supports
 
 
-async def test_scan_expiring_before_c3_publish_keeps_mapping_and_recovers(tmp_path, monkeypatch):
+async def test_fresh_scan_still_commits_if_c3_preparation_crosses_live_deadline(
+    tmp_path, monkeypatch
+):
     from senior_mapping.runtime import MappingRuntime
     from test_scan_geometry import episode_frame
 
@@ -1485,7 +1802,6 @@ async def test_scan_expiring_before_c3_publish_keeps_mapping_and_recovers(tmp_pa
     runtime._session, runtime.phase = owner, "mapping"
     for sequence in (2, 3):
         before = await offer_owner_scan(owner, clock, sequence, ingest=runtime.ingest)
-    grid = runtime.grid()
     store = owner.active._store
     prepare = store._prepare_fixed_delta
     staged_ids = []
@@ -1495,28 +1811,29 @@ async def test_scan_expiring_before_c3_publish_keeps_mapping_and_recovers(tmp_pa
         assert delta.key.sequence == 4
         staged_ids.extend(item.support_id for item in delta.upsert_supports)
         assert staged_ids and set(staged_ids) <= store._fixed_issued
-        # accept_scan and C3's entry check saw the original fresh sample. Only
-        # preparation crosses its unchanged deadline, before the final publish check.
+        # The original fresh sample crosses its live deadline while C3 prepares.
         clock["now"] = episode_frame(4).valid_until_steady_ns
         return result
 
     monkeypatch.setattr(store, "_prepare_fixed_delta", expire_after_preparation)
-    rejected = await offer_owner_scan(owner, clock, 4, ingest=runtime.ingest)
+    committed = await offer_owner_scan(owner, clock, 4, ingest=runtime.ingest)
     expired_row = json.loads(owner._scan_path.read_text())
-    assert rejected == before and runtime.grid() == grid
+    assert committed.watermark.evidence_revision > before.watermark.evidence_revision
+    assert committed.watermark.evidence_key.sequence == 4
+    assert committed.supports and runtime.grid() is not None
     assert runtime.phase == "mapping" and runtime.last_error is None
     assert owner.localized and not owner._fixed_retired
     assert owner._last_scan_capture == episode_frame(4).capture.time
     assert owner._scan_revision == expired_row["revision"]
     assert not store._fixed_issued
-    assert owner._evidence.tracker._previous is None and not owner._evidence.free.cells
+    assert owner._evidence.tracker._previous.key.sequence == 4
 
     monkeypatch.setattr(store, "_prepare_fixed_delta", prepare)
     # Advance the original capture, rather than rewinding the clock or renewing frame 4.
     updated = await offer_owner_scan(owner, clock, 10, ingest=runtime.ingest)
     fresh_capture = owner._last_scan_capture
     assert fresh_capture == episode_frame(10).capture.time
-    assert updated.watermark.evidence_revision > before.watermark.evidence_revision
+    assert updated.watermark.evidence_revision > committed.watermark.evidence_revision
     assert updated.watermark.evidence_key.sequence == 10
     assert runtime.phase == "mapping" and not owner._fixed_retired and runtime.grid() is not None
     # Even a new mailbox revision cannot turn the expired acquisition into new evidence.
@@ -2284,8 +2601,14 @@ async def test_mapping_owner_shutdown_does_not_turn_cancellation_into_recovery()
         closed = False
         backend = Backend()
 
+        def grid(self):
+            return None
+
         async def restore(self):
             pass
+
+        async def watch_probe(self):
+            await asyncio.Future()
 
         async def ingest(self, observation):
             entered.set()
@@ -2315,3 +2638,52 @@ async def test_mapping_owner_shutdown_does_not_turn_cancellation_into_recovery()
     assert runtime.failed_calls == 0
     await owner.close()
     assert runtime.closed
+
+
+async def test_fixed_map_install_renders_transfer_only_off_adapter_loop(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+
+    from senior_mapping import navigation_bridge, references
+    from senior_mapping.backend_messages import BackendInstallReply, BackendInstallRequest
+    from senior_mapping.ros_runtime import RosMappingBackend
+
+    owner, native, clock = shared_owner(tmp_path, monkeypatch)
+    native.pending_graph = True
+    fixed = await offer_owner_scan(owner, clock, 2)
+    path = tmp_path / "verified-fixed.json"
+    payload = references.encode_fixed_snapshot(fixed, transfer=True)
+    path.write_bytes(payload)
+    path.chmod(0o600)
+    tmp_path.chmod(0o700)
+    real_validate = references.validate_fixed_snapshot
+    adapter_thread = threading.get_ident()
+    raster_checks = []
+
+    def validate(cut, *, render=True):
+        if render:
+            raster_checks.append(threading.get_ident())
+        return real_validate(cut, render=render)
+
+    monkeypatch.setattr(references, "validate_fixed_snapshot", validate)
+    monkeypatch.setattr(navigation_bridge, "validate_fixed_snapshot", validate)
+    adapter = object.__new__(RosMappingBackend)
+    adapter._lock = asyncio.Lock()
+    adapter._prepare_services = lambda: None
+    adapter._boot = native.boot
+    adapter._navigation = native.navigation
+    reply = await adapter.backend(
+        BackendInstallRequest(
+            v=1,
+            boot_id=native.boot,
+            path=str(path),
+            sha256=hashlib.sha256(payload).hexdigest(),
+            acceptance_floor_steady_ns=native.navigation._owner_floor_ns,
+            map_id=fixed.watermark.map_ref.map_id,
+            reference_revision=fixed.watermark.map_ref.reference_revision,
+            generation=fixed.watermark.reference_generation,
+        )
+    )
+    assert isinstance(reply, BackendInstallReply)
+    assert reply.grid_id == fixed.grid.grid_id
+    assert len(raster_checks) == 1 and raster_checks[0] != adapter_thread

@@ -13,6 +13,30 @@ import pytest
 
 from vehicle_core.ipc import IpcClient
 
+_PUBLISH_MODULE_STATUS = """
+async def publish_module_status(client, root):
+    if (root / 'request-module-status').exists() and not (root / 'module-status.json').exists():
+        import json
+        reply = await client.request('module.status')
+        pending = root / 'module-status.pending'
+        pending.write_text(json.dumps(reply))
+        pending.replace(root / 'module-status.json')
+"""
+
+
+async def read_agent_module_status(root, task):
+    # The service accepts module.status only from its current management Agent.
+    (root / "request-module-status").touch()
+    path = root / "module-status.json"
+    for _ in range(200):
+        assert not task.done()
+        if path.exists():
+            reply = json.loads(path.read_text())
+            assert reply["ok"], reply
+            return {row["module_id"]: row for row in reply["data"]["modules"]}
+        await asyncio.sleep(0.01)
+    pytest.fail("management Agent did not publish module status")
+
 
 @pytest.fixture
 def service_root():
@@ -52,6 +76,244 @@ async def test_control_stop_reaps_owned_child_and_preserves_data(service_root):
         assert await asyncio.wait_for(task, 5) == 0
         assert not (service_root / "service.sock").exists()
         assert marker.read_text() == "existing database"
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires real Linux /proc birth proofs")
+@pytest.mark.parametrize("boundary", ["motion", "camera"])
+async def test_discovered_reaped_child_keeps_service_owner_and_observer(
+    service_root, monkeypatch, boundary
+):
+    """A second getpgid after discovery must not turn a completed helper into a fault."""
+    import socket
+
+    import senior_robot.service_runtime as helper
+
+    from vehicle_core.owned_processes import OwnedProcesses, identity
+
+    profile = real_profile(service_root)
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join(
+            str(Path(path).resolve()) for path in (".", "contracts/src", "senior_control/src")
+        ),
+    )
+    # The parent, not pytest, releases and reaps its helper. The socket reply
+    # places disappearance strictly between real discovery and registration.
+    owner_code = """
+import os, signal, socket, subprocess, sys, time
+from pathlib import Path
+root, name, target = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+children = []
+def stop(number, frame):
+    raise SystemExit(0)
+signal.signal(signal.SIGINT, stop)
+signal.signal(signal.SIGTERM, stop)
+with (root / (name + '-starts')).open('a') as output:
+    output.write(str(os.getpid()) + '\\n')
+try:
+    if name == target:
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(root / 'reap.sock'))
+            listener.listen(1)
+            if name == 'camera':
+                deadline = time.monotonic() + 5
+                while not (root / 'lease-ready').exists():
+                    assert time.monotonic() < deadline, 'camera phase: waiting for lease-ready'
+                    time.sleep(0.01)
+            child = subprocess.Popen(
+                [sys.executable, '-c', 'import sys; sys.stdin.buffer.read(1)'],
+                stdin=subprocess.PIPE,
+            )
+            children.append(child)
+            (root / 'short-pid.pending').write_text(str(child.pid))
+            (root / 'short-pid.pending').replace(root / 'short-pid')
+            connection, _ = listener.accept()
+            with connection:
+                assert connection.recv(1) == b'1'
+                child.stdin.write(b'1')
+                child.stdin.close()
+                assert child.wait(timeout=5) == 0
+                if name == 'camera':
+                    second = subprocess.Popen(
+                        [sys.executable, '-c', 'import time; time.sleep(60)']
+                    )
+                    children.append(second)
+                    (root / 'second-pid.pending').write_text(str(second.pid))
+                    (root / 'second-pid.pending').replace(root / 'second-pid')
+                connection.sendall(b'0')
+    while True:
+        time.sleep(1)
+finally:
+    for child in children:
+        if child.poll() is None:
+            child.terminate()
+        child.wait(timeout=5)
+"""
+    agent_code = (
+        _PUBLISH_MODULE_STATUS
+        + """
+import asyncio, os, sys
+from pathlib import Path
+from vehicle_core.ipc import IpcClient
+root, target = Path(sys.argv[1]), sys.argv[2]
+with (root / 'agent-starts').open('a') as output:
+    output.write(str(os.getpid()) + '\\n')
+async def main():
+    client = IpcClient(root / 'service.sock')
+    try:
+        if target == 'camera':
+            print('camera phase: initial acquire', file=sys.stderr, flush=True)
+            assert (await client.request('camera.acquire', token='short-child'))['ok']
+            print('camera phase: initial renew', file=sys.stderr, flush=True)
+            assert (await client.request('camera.renew', token='short-child'))['ok'], (
+                'camera phase: initial renew'
+            )
+            # No IPC is in flight when the owner may create the barrier child.
+            (root / 'lease-ready.pending').write_text('ready')
+            (root / 'lease-ready.pending').replace(root / 'lease-ready')
+            deadline = asyncio.get_running_loop().time() + 10
+            while not (root / 'resume-renew').exists():
+                assert asyncio.get_running_loop().time() < deadline, (
+                    'camera phase: waiting for resume-renew'
+                )
+                await asyncio.sleep(0.01)
+            print('camera phase: resume renew', file=sys.stderr, flush=True)
+            assert (await client.request('camera.renew', token='short-child'))['ok'], 'resume renew'
+            (root / 'renew-resumed.pending').write_text('renewed')
+            (root / 'renew-resumed.pending').replace(root / 'renew-resumed')
+            print('camera phase: periodic renew', file=sys.stderr, flush=True)
+        while True:
+            await asyncio.sleep(0.5)
+            if target == 'camera':
+                assert (await client.request('camera.renew', token='short-child'))['ok']
+            await publish_module_status(client, root)
+    finally:
+        await client.close()
+asyncio.run(main())
+"""
+    )
+
+    def command(name):
+        return [sys.executable, "-c", owner_code, str(service_root), name, boundary]
+
+    discovered = []
+    real_discover = OwnedProcesses.discover
+
+    def discover_then_reap(tree):
+        complete = real_discover(tree)
+        lease = "motion_stack" if boundary == "motion" else "camera:capture"
+        marker = service_root / "short-pid"
+        if tree.lease != lease or discovered or not marker.exists():
+            return complete
+        pid = int(marker.read_text())
+        proof = next((row for row in tree.members.values() if row.pid == pid), None)
+        if proof is None:
+            return complete
+        assert proof.parent == tree.root.pid
+        discovered.append(proof)
+        with socket.socket(socket.AF_UNIX) as channel:
+            channel.settimeout(5)
+            channel.connect(str(service_root / "reap.sock"))
+            channel.sendall(b"1")
+            assert channel.recv(1) == b"0"
+        with pytest.raises(FileNotFoundError):
+            identity(pid)
+        return complete
+
+    async def ready(*args):
+        return None
+
+    async def video_environment(profile, environment):
+        return environment
+
+    monkeypatch.setattr(OwnedProcesses, "discover", discover_then_reap)
+    monkeypatch.setattr(helper, "_motion_command", lambda *_: command("motion"))
+    monkeypatch.setattr(helper, "_adapter_command", lambda *_: command("adapter"))
+    monkeypatch.setattr(helper, "_ros_launch_command", lambda *_: command("camera"))
+    monkeypatch.setattr(helper, "_wait_for_adapter", ready)
+    monkeypatch.setattr(helper, "_video_environment", video_environment)
+    task = asyncio.create_task(
+        helper.supervise(
+            service_root,
+            [sys.executable, "-c", agent_code, str(service_root), boundary],
+            dict(os.environ),
+            profile=profile,
+        )
+    )
+    try:
+        await wait_for_socket(service_root, task)
+        module = "motion_stack" if boundary == "motion" else "camera_capture"
+        ledger_path = service_root / "module-recovery.json"
+        for _ in range(500):
+            assert not task.done()
+            ledger = json.loads(ledger_path.read_text())
+            rows = [row for row in ledger["resources"] if row["module_id"] == module]
+            short_registered = discovered and any(
+                (row["pid"], row["birth"], row["uid"], row["group"])
+                == (discovered[0].pid, discovered[0].birth, discovered[0].uid, discovered[0].group)
+                for row in rows
+            )
+            second = service_root / "second-pid"
+            if short_registered and (
+                boundary == "motion"
+                or (second.exists() and any(row["pid"] == int(second.read_text()) for row in rows))
+            ):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("observer did not register the reaped helper and subsequent descendant")
+        if boundary == "camera":
+            # Resume only after both real ledger registrations; keep the original
+            # lease and IPC deadlines, including the first post-barrier renew.
+            (service_root / "resume-renew.pending").write_text("resume")
+            (service_root / "resume-renew.pending").replace(service_root / "resume-renew")
+            deadline = asyncio.get_running_loop().time() + 5
+            while not (service_root / "renew-resumed").exists():
+                assert not task.done(), "camera phase: service exited before renew-resumed"
+                assert asyncio.get_running_loop().time() < deadline, (
+                    "camera phase: waiting for real post-barrier renew ACK"
+                )
+                await asyncio.sleep(0.01)
+        # Cross the existing retry backoff as well as multiple discovery cycles.
+        await asyncio.sleep(2.2)
+        names = ["agent", "motion", "adapter"] + (["camera"] if boundary == "camera" else [])
+        owners = []
+        for name in names:
+            starts = (service_root / (name + "-starts")).read_text().splitlines()
+            assert len(starts) == 1, f"{name} restarted after an auxiliary child completed"
+            owners.append(identity(int(starts[0])))
+        ledger = json.loads(ledger_path.read_text())
+        assert (
+            sum(
+                row["module_id"] == module
+                and row["pid"] == discovered[0].pid
+                and row["birth"] == discovered[0].birth
+                for row in ledger["resources"]
+            )
+            == 1
+        )
+        states = await read_agent_module_status(service_root, task)
+        for target in ("motion_stack", "adapter", module):
+            state = states[target]
+            assert state["owner_epoch"] == 1 and state["retries_used"] == 0
+        client = IpcClient(service_root / "service.sock")
+        try:
+            assert (await client.request("status"))["running"] is True
+            assert (await client.request("stop"))["ok"] is True
+        finally:
+            await client.close()
+        assert await asyncio.wait_for(task, 20) == 0
+        for proof in owners:
+            with pytest.raises(FileNotFoundError):
+                identity(proof.pid)
+        if boundary == "camera":
+            with pytest.raises(FileNotFoundError):
+                identity(int((service_root / "second-pid").read_text()))
+        assert json.loads(ledger_path.read_text())["resources"] == []
     finally:
         if not task.done():
             task.cancel()
@@ -273,6 +535,7 @@ async def test_matching_robot_id_does_not_establish_process_ownership(service_ro
         assert not path.with_suffix(".owner.json").exists()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires real Linux Unix peer credentials")
 async def test_camera_leaf_recovers_without_restarting_helper_owners(service_root, monkeypatch):
     """Real helper/children; only ROS sourcing and readiness are substituted."""
     import senior_robot.service_runtime as helper
@@ -286,7 +549,9 @@ Path(sys.argv[1]).write_text(json.dumps([os.getpid(), os.environ['SENIOR_STARTUP
 time.sleep(60)
 """
 
-    agent = """
+    agent = (
+        _PUBLISH_MODULE_STATUS
+        + """
 import asyncio, json, os, sys
 from pathlib import Path
 from vehicle_core.ipc import IpcClient
@@ -302,10 +567,12 @@ async def main():
         while True:
             await asyncio.sleep(1)
             assert (await client.request('camera.renew', token='recovery-test'))['ok']
+            await publish_module_status(client, root)
     finally:
         await client.close()
 asyncio.run(main())
 """
+    )
 
     def child(name):
         code = agent if name == "agent" else sleeper
@@ -406,12 +673,7 @@ raise SystemExit(subprocess.call([*prefix, sys.executable, '-c', LEAF_CODE, str(
         # Managed leaves have no nested retry owner: CameraDemand replaces the
         # failed capture tree once; service/Agent/motion/adapter owners stay put.
         assert len((service_root / "launch-attempts").read_text().splitlines()) == 2
-        ledger = json.loads((service_root / "module-recovery.json").read_text())
-        state = next(
-            row["state"]
-            for row in ledger["modules"]
-            if row["state"]["module_id"] == "camera_capture"
-        )
+        state = (await read_agent_module_status(service_root, task))["camera_capture"]
         assert state["owner_epoch"] == 2 and state["retries_used"] == 1
         assert not task.done()
         client = IpcClient(service_root / "service.sock")

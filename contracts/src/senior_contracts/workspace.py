@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import Field, SerializerFunctionWrapHandler, model_serializer
+from pydantic import Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from senior_contracts.base import ShortText, StrictModel
 from senior_contracts.json_types import serialized_object
@@ -28,8 +28,47 @@ class WaypointListPayload(StrictModel):
         return value
 
 
+class RasterRead(StrictModel):
+    read_id: ShortText | None = None
+    offset: int = Field(default=0, ge=0)
+    release: bool = False
+
+    @model_validator(mode="after")
+    def check_cursor(self) -> "RasterRead":
+        continuation = self.offset > 0 or self.release
+        if (continuation and self.read_id is None) or (self.release and self.offset > 0):
+            raise ValueError("invalid raster read cursor")
+        return self
+
+
+class RasterReadOwner(StrictModel):
+    """Relay-authenticated context, added after parsing the browser frame."""
+
+    epoch: int = Field(ge=1)
+    controller_generation: int = Field(ge=1)
+    active_controllers: list[int]
+    sequence: int = Field(ge=1)
+
+
+class RasterPage(StrictModel):
+    read_id: ShortText
+    map_generation: ShortText | None
+    offset: int = Field(ge=0)
+    hashes: str = Field(min_length=1, max_length=5464)  # 128 SHA-256 digests, base64
+    next_offset: int | None
+
+
 class MapManifestPayload(StrictModel):
     map_ref: MapRefPayload
+    raster_read: RasterRead | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        value = serialized_object(handler(self))
+        # //Compatible: omit extensions on legacy requests.
+        if self.raster_read is None:
+            value.pop("raster_read", None)
+        return value
 
 
 class MapTilePayload(StrictModel):
@@ -37,6 +76,15 @@ class MapTilePayload(StrictModel):
     grid_id: ShortText
     tile_x: int = Field(ge=0, le=2047)
     tile_y: int = Field(ge=0, le=2047)
+    read_id: ShortText | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        value = serialized_object(handler(self))
+        # //Compatible: tile requests without a read ID still target the live raster.
+        if self.read_id is None:
+            value.pop("read_id", None)
+        return value
 
 
 class CatalogReadPayload(StrictModel):
@@ -53,12 +101,24 @@ class WaypointListRequest(EnvelopeBase):
     payload: WaypointListPayload
 
 
-class MapManifestRequest(EnvelopeBase):
+class RasterEnvelope(EnvelopeBase):
+    raster_owner: RasterReadOwner | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        value = serialized_object(handler(self))
+        # //Compatible: unextended envelopes have no relay read context.
+        if self.raster_owner is None:
+            value.pop("raster_owner", None)
+        return value
+
+
+class MapManifestRequest(RasterEnvelope):
     type: Literal["map.manifest"]
     payload: MapManifestPayload
 
 
-class MapTileRequest(EnvelopeBase):
+class MapTileRequest(RasterEnvelope):
     type: Literal["map.tile"]
     payload: MapTilePayload
 
@@ -109,6 +169,8 @@ class MapManifestData(WorkspaceData):
     display_only: bool = False
     waypoint_writes: bool = False
     navigation_ready: bool = False
+    raster_version: Literal[1] | None = None
+    raster_page: RasterPage | None = None
 
     @model_serializer(mode="wrap")
     def serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
@@ -116,6 +178,9 @@ class MapManifestData(WorkspaceData):
         # //Compatible: WorkspaceReader projected these flags with exclude_defaults=True.
         for name in ("display_only", "waypoint_writes", "navigation_ready"):
             if value.get(name) is False:
+                value.pop(name, None)
+        for name in ("raster_version", "raster_page"):
+            if value.get(name) is None:
                 value.pop(name, None)
         return value
 

@@ -276,3 +276,92 @@ async def test_real_v1_checkpoint_migration_free_save_reload_never_replays_raw(t
         with pytest.raises(DomainError):
             async with repository.open(v2):
                 raise AssertionError("corrupt V2 must not fall back to V1")
+
+
+def test_accepted_free_scan_can_commit_after_live_deadline(monkeypatch):
+    import pytest
+    from senior_mapping.active import ActiveMap
+    from senior_mapping.evidence import OccupancyThresholds, SourceIdentity, VerifiedBasis
+    from senior_mapping.fixed_evidence import FixedEvidenceConsumer
+    from senior_mapping.references import AnchorPose, AnchorSnapshot, GridExtent
+    from senior_mapping.shared_scan import Beam, QualifiedScan, ScanKey
+    from senior_mapping.store import FixedScanExpired
+    from senior_mapping.workspace import FixedRaster
+    from senior_perception.vision.raw_capture import RawCaptureHeader
+
+    from vehicle_core.sample_time import SampleTime
+    from vehicle_core.values import MapRef, Pose2D
+
+    ref, source = MapRef("new-map", 1), object()
+    origin = Pose2D(0, 0, 0)
+    active = ActiveMap(ref, "odom", 0.5)
+    active.bind_verified_source(source, backend_boot="boot", source_epoch="source")
+    anchors = AnchorSnapshot(
+        ref, "odom", (AnchorPose("scan", origin, True),), GridExtent(8, 2, 0, 0)
+    )
+    active.commit(source, 1, "scan", anchors, ())
+    now = 0
+
+    def clock():
+        return now
+
+    active.bind_fixed_context(
+        source,
+        source_identity=SourceIdentity("boot", "bridge", "source", 2, 1, "raw", "relay"),
+        host_boot_id="host",
+        acceptance_floor=None,
+        acceptance_floor_steady_ns=0,
+        accepting=lambda: True,
+        clock=clock,
+    )
+    consumer = FixedEvidenceConsumer(
+        OccupancyThresholds(0.5, 3, 1, 3, 1, 0.1, 1, 1, 2, -1, -5, 5, 2, 0.5),
+        profile=None,
+        clock=clock,
+    )
+    project = FixedRaster.free_projection
+
+    def costed_projection(self, tile, pose):
+        nonlocal now
+        now += 600_000_000
+        return project(self, tile, pose)
+
+    monkeypatch.setattr(FixedRaster, "free_projection", costed_projection)
+    for sequence in range(1, 4):
+        stamp = 1_000_000_000 + sequence * 600_000_000
+        now = stamp
+        capture = RawCaptureHeader(
+            SampleTime(stamp, stamp, stamp, stamp, 1),
+            "laser",
+            "raw",
+            "relay",
+            "source",
+            "bridge",
+            2,
+            sequence,
+            True,
+            "",
+        )
+        scan = QualifiedScan(
+            ScanKey.of("boot", capture),
+            capture,
+            "synthetic",
+            origin,
+            (Beam(0, (0, 0.25), (3, 0.25), "hit"),),
+            stamp + 500_000_000,
+            "host",
+        )
+        cut = active.fixed_snapshot(source)
+        basis = VerifiedBasis(
+            "scan", origin, origin, 1, cut.watermark.anchor_digest, ref, active.map_generation
+        )
+        now = scan.valid_until_steady_ns
+        with pytest.raises(FixedScanExpired):
+            active.accept_scan(source, scan, basis)
+        now = stamp
+        active.accept_scan(source, scan, basis)
+        cut = consumer.consume(active, source, scan, basis)
+
+    assert len(cut.free_tiles) == 1
+    assert cut.grid.cells[2] == 0
+    assert cut.grid.cells[6] == 255  # no fixed obstacle evidence

@@ -1,17 +1,10 @@
-"""Keep vendor capture intact and launch optional image processors independently."""
+"""Project-owned capture actions and independently requested image processors."""
 
-from pathlib import Path
-
-import yaml
-from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
-from launch.launch_description_sources import (
-    AnyLaunchDescriptionSource,
-    PythonLaunchDescriptionSource,
-)
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from senior_robot.hardware_launch import astra_capture_node
 
 from vehicle_core.ros_wiring import TOPICS
 
@@ -19,26 +12,7 @@ from vehicle_core.ros_wiring import TOPICS
 def camera_actions(context):
     component = LaunchConfiguration("component").perform(context)
     if component == "capture":
-        vendor = Path(get_package_share_directory("turn_on_wheeltec_robot"))
-        settings = yaml.safe_load((vendor / "config/wheeltec_param.yaml").read_text())
-        mode = settings["camera_mode"]
-        # Only package-local launch basenames from the vendor configuration are accepted.
-        if not isinstance(mode, str) or not mode or not mode.replace("_", "").isalnum():
-            raise ValueError("invalid vendor camera mode")
-        if mode.startswith(("astra", "dabai", "gemini")):
-            path = (
-                Path(get_package_share_directory("astra_camera")) / "launch" / f"{mode}.launch.xml"
-            )
-            return [IncludeLaunchDescription(AnyLaunchDescriptionSource(str(path)))]
-        if mode.startswith("usb"):
-            path = Path(get_package_share_directory("usb_cam")) / "launch/demo.launch.py"
-            return [
-                IncludeLaunchDescription(
-                    PythonLaunchDescriptionSource(str(path)),
-                    launch_arguments={"video_device": "/dev/RgbCam"}.items(),
-                )
-            ]
-        raise ValueError(f"unsupported vendor camera mode: {mode}")
+        return [astra_capture_node(context)]
     if component in {"jpeg", "depth_compressed"}:
         stream = "color" if component == "jpeg" else "depth"
         limited = getattr(TOPICS, f"senior_camera_{stream}_compression_input")

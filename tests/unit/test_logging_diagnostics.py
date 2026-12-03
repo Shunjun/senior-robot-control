@@ -6,6 +6,26 @@ import sys
 from vehicle_manager.observability import JsonFormatter
 
 
+def test_mapping_health_timeout_keeps_event_and_source():
+    record = logging.LogRecord(
+        "senior_mapping.runtime",
+        logging.WARNING,
+        "/private/vehicle/runtime.py",
+        128,
+        "mapping health delivery timeout",
+        (),
+        None,
+        func="ingest",
+    )
+    result = json.loads(JsonFormatter().format(record))
+    assert result == {
+        "level": "WARNING",
+        "event": "mapping_health_delivery_timeout",
+        "logger": "senior_mapping.runtime",
+        "source": {"file": "runtime.py", "function": "ingest", "line": 128},
+    }
+
+
 def test_uplink_error_keeps_cause_and_location_without_exception_secrets():
     try:
         try:

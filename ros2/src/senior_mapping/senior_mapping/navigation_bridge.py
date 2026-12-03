@@ -396,9 +396,13 @@ class NativeNavigationBridge:
         self.authorize(BackendReferenceRequest.model_validate(fields))
 
     def install_fixed(
-        self, fixed: FixedSnapshot, *, graph_cut: ReferenceGraph | None
+        self,
+        fixed: FixedSnapshot,
+        *,
+        graph_cut: ReferenceGraph | None,
+        raster_already_validated: bool = False,
     ) -> BackendInstallReply:
-        validate_fixed_snapshot(fixed)
+        validate_fixed_snapshot(fixed, render=not raster_already_validated)
         if graph_cut is None:
             raise DomainError(ErrorCode.CONFLICT, "fixed install lacks current owner reference")
         w = fixed.watermark

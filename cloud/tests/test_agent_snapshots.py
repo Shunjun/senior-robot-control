@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import pytest
@@ -55,6 +56,63 @@ class Rig:
             expires_at=9e9,
         )
         return serialize_envelope(envelope)
+
+
+async def test_raster_reads_receive_only_relay_owned_controller_scope() -> None:
+    rig = Rig()
+    first = rig.hub.attach_controller(ROBOT, "first")
+    second = rig.hub.attach_controller(ROBOT, "second")
+    assert first is not None and second is not None
+    epoch = rig.agent.epoch
+    frame = dict(
+        v=1,
+        type="map.manifest",
+        robot_id=ROBOT,
+        session_id="web",
+        request_id="read-1",
+        connection_epoch=epoch,
+        seq=1,
+        expires_at=time.time() + 10,
+        payload={"map_ref": {"map_id": "map", "reference_revision": 1}},
+    )
+
+    def reject_pending() -> None:
+        response = dict(
+            frame,
+            type="response",
+            payload={
+                "request_type": "map.manifest",
+                "ok": False,
+                "error": "conflict",
+            },
+        )
+        rig.hub.handle_agent_frame(rig.agent, json.dumps(response).encode())
+
+    legacy = json.dumps(frame).encode()
+    rig.hub.handle_control_frame(first, legacy)
+    assert await rig.agent.outbox.get() == legacy
+    reject_pending()
+
+    frame["payload"]["raster_read"] = {}
+    rig.hub.handle_control_frame(first, json.dumps(frame).encode())
+    forwarded = json.loads(await rig.agent.outbox.get())
+    claims = forwarded["raster_owner"]
+    assert claims["controller_generation"] == first.controller_generation
+    assert claims["active_controllers"] == [
+        first.controller_generation,
+        second.controller_generation,
+    ]
+    assert claims["epoch"] == epoch
+    reject_pending()
+
+    spoof = dict(frame, raster_owner=claims)
+    rig.hub.handle_control_frame(second, json.dumps(spoof).encode())
+    assert second.outbox.closed and rig.agent.outbox.pending == 0
+    rig.hub.detach(second)
+    rig.hub.handle_control_frame(first, json.dumps(frame).encode())
+    forwarded = json.loads(await rig.agent.outbox.get())
+    assert forwarded["raster_owner"]["active_controllers"] == [first.controller_generation]
+    assert forwarded["raster_owner"]["sequence"] > claims["sequence"]
 
 
 async def test_snapshot_frame_is_cached_with_last_synced_at() -> None:
@@ -198,6 +256,89 @@ def _controller(rig: Rig, robot_id: str = ROBOT) -> Connection:
     controller = rig.hub.attach_controller(robot_id, "session-hash")
     assert controller is not None
     return controller
+
+
+async def test_agent_relays_independent_unlocalized_samples_without_renewing_deadlines(tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from agent_fakes import FakeState
+    from senior_contracts.snapshot import LocalLidar, LocalObservations, LocalOdometry
+    from test_agent import idle_agent
+    from vehicle_manager.agent.production_bindings import WebSocketLink
+
+    rig = Rig()
+    now = [25.0]
+    rig.hub.snapshots = SnapshotCache(clock=lambda: rig.now[0], monotonic=lambda: now[0])
+    rig.hub.snapshots.begin_session(ROBOT, rig.agent.epoch)
+    controller = _controller(rig)
+    fields = dict(sequence=1, stamp_ns="100000000000", sampled_at=100.0, expires_at=101.0)
+    wheel = LocalOdometry(
+        **fields,
+        frame="odom_combined",
+        child_frame="base_footprint",
+        source_id="a" * 64,
+        remaining_s=0.4,
+        pose={"x": 1.0, "y": 0.0, "yaw": 0.0},
+    )
+    scan = LocalLidar(
+        **fields,
+        frame="laser",
+        source_id="b" * 64,
+        remaining_s=0.8,
+        points=[{"x": 0.0, "y": 2.0}],
+    )
+
+    class State(FakeState):
+        observations = LocalObservations(odometry=wheel, lidar=scan)
+
+        async def collect(self):
+            return replace(
+                await super().collect(),
+                localized=False,
+                map_ref=None,
+                local_observations=self.observations,
+            )
+
+    class Socket:
+        async def send(self, data):
+            rig.hub.handle_agent_frame(rig.agent, data.encode())
+
+        async def close(self):
+            pass
+
+    state = State()
+    link = WebSocketLink(Socket(), ROBOT, rig.agent.epoch)
+    agent = await idle_agent(tmp_path, link, state, clock=SimpleNamespace(monotonic=lambda: 100.0))
+    agent._link, agent._epoch = link, link.epoch
+    try:
+        await agent.publish_snapshot(ROBOT)
+        first = _pushed(controller)[-1]
+        assert first["seq"] > 0
+        payload = first["payload"]
+        assert payload["map_ref"] is None and not payload["localized"]
+        assert payload["local_observations"]["odometry"]["frame"] == "odom_combined"
+        assert payload["local_observations"]["lidar"]["frame"] == "laser"
+
+        now[0] += 0.5
+        await agent.publish_snapshot(ROBOT)
+        second = _pushed(controller)[-1]
+        assert second["seq"] > first["seq"]
+        assert set(second["payload"]["local_observations"]) == {"lidar"}
+        assert second["payload"]["local_observations"]["lidar"]["remaining_s"] == pytest.approx(0.3)
+
+        state.observations = LocalObservations(odometry=wheel)
+        await agent.publish_snapshot(ROBOT)
+        assert "local_observations" not in _pushed(controller)[-1]["payload"]
+        state.observations = LocalObservations(lidar=scan)
+        await agent.publish_snapshot(ROBOT)
+        assert "local_observations" not in _pushed(controller)[-1]["payload"]
+
+        rig.hub.attach_agent(ROBOT)
+        assert "local_observations" not in _pushed(controller)[-1]["payload"]
+        assert rig.hub.snapshots.get(ROBOT).snapshot.local_observations is None
+    finally:
+        await agent._release()
 
 
 async def test_a_new_controller_receives_the_cached_snapshot() -> None:

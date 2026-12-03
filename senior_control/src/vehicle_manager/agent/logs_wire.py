@@ -277,7 +277,7 @@ class ServiceModuleRecovery:
 
 
 async def monitor_camera_recovery(port: ServiceModuleRecovery) -> None:
-    """Observe actual frames only while capture is demanded; never acquire a lease."""
+    """Forward new frame watermarks; report RPC never serially blocks frame observation."""
     from senior_sensor_ingress.ros_video import RosCameraSource
 
     from vehicle_core.image_frame import ImageFrame
@@ -285,73 +285,122 @@ async def monitor_camera_recovery(port: ServiceModuleRecovery) -> None:
     from vehicle_core.recovery_transport import ProviderRequest
     from vehicle_manager.media.camera_demand import MODULE_IDS, CompressionHealthObserver
 
-    source = None
-    compression = None
-    sequence = 0
+    source: RosCameraSource[ImageFrame] | None = None
+    compression: CompressionHealthObserver | None = None
+    capture_key: tuple[str, int] | None = None
+    compression_key: tuple[str, int, int] | None = None
+    reports: dict[str, asyncio.Task[None]] = {}
+    snapshot: ModuleRecoverySnapshot | None = None
+    status_request: asyncio.Task[ModuleRecoverySnapshot] | None = None
+    checked_at = float("-inf")
 
     async def report(request: ProviderRequest) -> None:
         client = IpcClient(port.path, timeout_ms=1000)
         try:
             await client.exchange(request)
+        except (OSError, IpcError, ValueError):
+            pass
         finally:
             await client.close()
+
+    def submit(request: ProviderRequest) -> None:
+        pending = reports.get(request.module_id)
+        if pending is None or pending.done():
+            reports[request.module_id] = asyncio.create_task(report(request))
 
     try:
         while True:
             try:
-                snapshot = await port.status()
-                compressed = any(
-                    row.module_id in {"camera_jpeg", "camera_depth_compressed"}
-                    and row.phase in {"starting", "healthy"}
-                    for row in snapshot.modules
+                now = time.monotonic()
+                if status_request is not None and status_request.done():
+                    request, status_request = status_request, None
+                    try:
+                        snapshot = request.result()
+                    except (OSError, IpcError, ValueError):
+                        pass
+                if status_request is None and now - checked_at >= 0.2:
+                    status_request = asyncio.create_task(port.status())
+                    checked_at = now
+                if snapshot is None:
+                    await asyncio.sleep(0.05)
+                    continue
+                rows = {row.module_id: row for row in snapshot.modules}
+                capture = rows["camera_capture"]
+                key = (snapshot.service_run_id, capture.owner_epoch)
+                if source is not None and (
+                    capture_key != key or capture.phase not in {"starting", "healthy"}
+                ):
+                    await source.close()
+                    source = None
+                compressed_key = (
+                    snapshot.service_run_id,
+                    rows["camera_jpeg"].owner_epoch,
+                    rows["camera_depth_compressed"].owner_epoch,
                 )
-                if compressed and compression is None:
-                    compression = CompressionHealthObserver()
-                elif not compressed and compression is not None:
+                compressed = any(
+                    rows[module].phase in {"starting", "healthy"}
+                    for module in ("camera_jpeg", "camera_depth_compressed")
+                )
+                if compression is not None and (
+                    not compressed or compression_key != compressed_key
+                ):
                     await compression.close()
                     compression = None
+                if compressed and compression is None:
+                    compression = CompressionHealthObserver()
+                    compression_key = compressed_key
                 if compression is not None:
                     for sample in compression.take():
-                        await report(
+                        module = MODULE_IDS[sample.component]
+                        submit(
                             ProviderRequest(
                                 v=1,
                                 type="module.camera.frame",
                                 action="health",
-                                module_id=MODULE_IDS[sample.component],
+                                module_id=module,
                                 service_run_id=snapshot.service_run_id,
                                 claim="0" * 32,
-                                sampled_at=sample.sampled_at,
+                                owner_epoch=rows[module].owner_epoch,
+                                reported_at=sample.reported_at,
                                 sequence=sample.sequence,
                             )
                         )
-                capture = next(row for row in snapshot.modules if row.module_id == "camera_capture")
                 if capture.phase not in {"starting", "healthy"}:
-                    if source is not None:
-                        await source.close()
-                        source = None
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.1)
                     continue
                 if source is None:
-                    source = RosCameraSource("/camera/color/image_raw", frame_factory=ImageFrame)
-                frame = await source.next_frame(0.1)
-                if frame is None:
-                    continue
-                sequence += 1
-                await report(
-                    ProviderRequest(
-                        v=1,
-                        type="module.camera.frame",
-                        action="health",
-                        module_id="camera_capture",
-                        service_run_id=snapshot.service_run_id,
-                        claim="0" * 32,
-                        sampled_at=time.monotonic() - (time.time() - frame.stamp),
-                        sequence=sequence,
+                    source = RosCameraSource(
+                        "/camera/color/image_raw",
+                        frame_factory=ImageFrame,
+                        writer=("camera", "/camera"),
                     )
-                )
+                    capture_key = key
+                await source.next_frame(0.1)
+                progress = source.take_progress()
+                if progress is not None:
+                    watermark, generated = progress
+                    submit(
+                        ProviderRequest(
+                            v=1,
+                            type="module.camera.frame",
+                            action="health",
+                            module_id="camera_capture",
+                            service_run_id=snapshot.service_run_id,
+                            claim="0" * 32,
+                            owner_epoch=capture.owner_epoch,
+                            reported_at=generated,
+                            sequence=watermark,
+                        )
+                    )
             except (OSError, IpcError, ValueError):
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.1)
     finally:
+        if status_request is not None:
+            status_request.cancel()
+            await asyncio.gather(status_request, return_exceptions=True)
+        for pending in reports.values():
+            pending.cancel()
+        await asyncio.gather(*reports.values(), return_exceptions=True)
         if source is not None:
             await source.close()
         if compression is not None:

@@ -99,8 +99,6 @@ def runtime_report(
         reason=reason,
         stationary=stationary,
         healthy=healthy,
-        evidence_stamp_steady=None,
-        evidence_deadline_steady=None,
         estop_revision=state.estop_revision,
         fault_revision=state.fault_revision,
         confirmed_estop_status="software_latched" if state.mode is MotionMode.ESTOP else "clear",

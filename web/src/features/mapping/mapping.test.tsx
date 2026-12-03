@@ -1,4 +1,4 @@
-import { testRequest } from "../../api/vehicleState.testUtils";
+import { testPort, testRequest } from "../../api/vehicleState.testUtils";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -181,7 +181,8 @@ function fakeLink() {
 describe("map lifecycle", () => {
   it("test_clear_requires_named_robot_confirmation", async () => {
     const { link, requests } = fakeLink();
-    render(<MapManager robotId="robot-alpha" snapshot={snapshot()} link={link} />);
+    const port = testPort();
+    render(<MapManager robotId="robot-alpha" snapshot={snapshot({ stale: true, connected: false })} link={{ ...link, vehicle: port }} />);
     fireEvent.click(screen.getByRole("button", { name: "清除地图" }));
     expect(requests).not.toHaveBeenCalled();
     fireEvent.change(screen.getByLabelText("输入机器人编号确认"), { target: { value: "robot-alpha" } });

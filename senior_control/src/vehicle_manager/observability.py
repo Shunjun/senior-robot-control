@@ -33,6 +33,7 @@ _DIAGNOSTICS = {
     "ROS adapter identity check could not reach the adapter": "adapter_unreachable",
     "ROS adapter identity check failed": "adapter_identity_failed",
     "configured workspace display map is unavailable": "display_map_unavailable",
+    "mapping health delivery timeout": "mapping_health_delivery_timeout",
     "simulation video disabled because the video extra is unavailable": "video_dependency_missing",
     "inflight work did not stop before shutdown deadline": "shutdown_work_timeout",
     "shutdown step exceeded its deadline": "shutdown_step_timeout",

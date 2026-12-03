@@ -6,7 +6,6 @@ uses LifecycleService as the sole writer of execution identity and progress.
 
 import asyncio
 import json
-import time
 import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -265,10 +264,8 @@ class TaskExecutor(_UnmigratedExecutor):
 
     def current_context(self, context: ExecutionContext | None = None) -> Context:
         context = self.context if context is None else context
-        fresh = context.valid_until is None or time.monotonic() < context.valid_until
         ready = (
-            fresh
-            and context.admission_ready
+            context.admission_ready
             and context.safety_clear
             and not context.manual_driving
             and context.localized
@@ -279,8 +276,8 @@ class TaskExecutor(_UnmigratedExecutor):
         return Context(
             context.connected,
             ready,
-            context.pose_ref if fresh else None,
-            context.map_generation if fresh else None,
+            context.pose_ref,
+            context.map_generation,
         )
 
     async def persist_and_dispatch(

@@ -15,6 +15,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
+import { ControlSurface } from "./ControlSurface";
 import {
   ApiError,
   CommandError,
@@ -836,6 +837,41 @@ describe("RobotClient", () => {
     expect(seen).toHaveLength(1);
   });
 
+  it("only preserves readiness for a stale view of the same confirmed relay report", async () => {
+    const { client, socket } = await connected({ snapshot: false });
+    const seen: RobotSnapshot[] = [];
+    client.subscribe((value) => seen.push(value));
+    const report = (seq: number, epoch: number, navigation_ready: boolean, stale = false, map_grid_id = "grid-1") => ({
+      ...frame("snapshot", "robot-alpha", {
+        ...wirePayload, navigation_ready, stale, connected: !stale, map_grid_id,
+      }),
+      seq, session_id: "cloud-cache", request_id: "cloud-cache", connection_epoch: epoch,
+    });
+    const readiness = () => seen.at(-1)?.navigation_ready;
+
+    socket.receive(report(1, AGENT_EPOCH, true));
+    await vi.advanceTimersByTimeAsync(5_001);
+    expect(seen.at(-1)).toMatchObject({ stale: true, navigation_ready: true });
+    socket.receive(report(1, AGENT_EPOCH, false, true));
+    expect(seen.at(-1)).toMatchObject({ stale: true, navigation_ready: true });
+    socket.receive(report(2, AGENT_EPOCH, false, true));
+    expect(readiness()).toBe(false);
+    socket.receive(report(2, AGENT_EPOCH, false, true));
+    expect(readiness()).toBe(false);
+    socket.receive(report(3, AGENT_EPOCH, true));
+    socket.receive(report(3, AGENT_EPOCH, false, true, "grid-2"));
+    expect(readiness()).toBe(false);
+    socket.receive(report(4, AGENT_EPOCH, true));
+    socket.connection(AGENT_EPOCH + 1);
+    expect(readiness()).toBe(false);
+    socket.receive(report(0, AGENT_EPOCH + 1, true));
+    expect(readiness()).toBe(false);
+    socket.receive(report(4, AGENT_EPOCH, true));
+    socket.receive(report(4, AGENT_EPOCH + 1, false, true));
+    expect(readiness()).toBe(false);
+    client.disconnect();
+  });
+
   it("ignores a snapshot that does not say when the cloud last synced it", async () => {
     const { client, socket } = await connected({ snapshot: false });
     const seen: RobotSnapshot[] = [];
@@ -889,7 +925,7 @@ describe("RobotClient", () => {
     await expect(stop).rejects.toMatchObject({ code: "offline" });
   });
 
-  it("allows an urgent stop on a stale snapshot while rejecting ordinary commands", async () => {
+  it("sends ordinary requests and urgent stop on a stale snapshot over a live socket", async () => {
     const { client, socket } = await connected({ snapshot: false });
     socket.receive(
       frame("snapshot", "robot-alpha", {
@@ -898,25 +934,49 @@ describe("RobotClient", () => {
         stale: true,
       }),
     );
-    await expect(client.request("home.set", { operation_id: "home", expected_revision: 0, body: {} })).rejects.toMatchObject({
-      code: "offline",
-    });
+    const home = client.request("home.set", { operation_id: "home", expected_revision: 0, body: {} });
+    expect(socket.lastSent()).toMatchObject({ type: "home.set", connection_epoch: AGENT_EPOCH });
+    socket.receive(frame("response", "robot-alpha", { request_type: "home.set", ok: true }, String(socket.lastSent().request_id)));
+    await expect(home).resolves.toMatchObject({ ok: true });
     const stop = client.request("drive.stop", {});
     expect(socket.lastSent()["type"]).toBe("drive.stop");
     client.disconnect();
     await expect(stop).rejects.toMatchObject({ code: "offline" });
+    await expect(client.request("home.set", { operation_id: "offline", expected_revision: 0, body: {} })).rejects.toMatchObject({ code: "offline" });
   });
 
-  it("still permits urgent stop after the cached snapshot times out", async () => {
+  it("keeps same-scope capabilities and ordinary requests after the cached snapshot times out", async () => {
     const { client, socket } = await connected({ staleAfterMs: 5_000 });
+    socket.receive({ ...frame("snapshot", "robot-alpha", { ...wirePayload, vehicle_ui: runtime({ capabilities: ["runtime.v1", "settings.v1"] }) }), seq: 2 });
     await vi.advanceTimersByTimeAsync(5_001);
-    await expect(client.request("home.set", { operation_id: "home", expected_revision: 0, body: {} })).rejects.toMatchObject({
-      code: "offline",
-    });
+    const home = client.request("home.set", { operation_id: "home", expected_revision: 0, body: {} });
+    expect(socket.lastSent().type).toBe("home.set");
+    socket.receive(frame("response", "robot-alpha", { request_type: "home.set", ok: true }, String(socket.lastSent().request_id)));
+    await expect(home).resolves.toMatchObject({ ok: true });
+    // A same-scope cache without the optional projection cannot revoke confirmed capabilities.
+    socket.receive({ ...frame("snapshot", "robot-alpha", { ...wirePayload, stale: true, connected: false }), seq: 3 });
+    const settings = client.vehicle.settingsRead();
+    const sent = socket.lastSent();
+    expect(sent.type).toBe("settings.get");
+    socket.receive({ ...sent, type: "response", payload: { request_type: "settings.get", ok: true, data: settingsFixture } });
+    await expect(settings).resolves.toBeDefined();
+    const replaced = client.request("home.set", { operation_id: "replaced", expected_revision: 0, body: {} });
+    const previous = socket.lastSent();
+    const rejection = expect(replaced).rejects.toMatchObject({ code: "offline" });
     const stop = client.request("drive.stop", {});
     expect(socket.lastSent()["type"]).toBe("drive.stop");
+    const count = socket.sent.length;
+    socket.connection(4);
+    socket.receive({ ...previous, type: "response", payload: { request_type: "home.set", ok: true } });
+    await rejection;
+    expect(socket.sent).toHaveLength(count);
+    socket.receive({ ...frame("snapshot", "robot-alpha", { ...wirePayload, vehicle_ui: runtime({ sequence: 99, capabilities: ["runtime.v1", "settings.v1"] }) }), seq: 99 });
+    socket.receive({ ...frame("snapshot", "robot-alpha", { ...wirePayload, vehicle_ui: runtime({ sequence: 99, capabilities: ["runtime.v1", "settings.v1"] }) }), session_id: "cloud-cache", connection_epoch: 4, seq: 0 });
+    await expect(client.request("settings.get", {})).rejects.toMatchObject({ code: "unavailable" });
+    await expect(client.vehicle.settingsRead()).rejects.toThrow();
     client.disconnect();
     await expect(stop).rejects.toMatchObject({ code: "offline" });
+    await expect(client.request("settings.get", {})).rejects.toMatchObject({ code: "offline" });
   });
 
   it("marks the last snapshot stale when the socket closes", async () => {
@@ -1144,8 +1204,10 @@ it("does not repaint a current robot with an older agent epoch after an offline 
     });
     expect(seen.map((value) => value.execution_status)).toEqual([
       "new",
+      "new",
       "offline",
     ]);
+    expect(seen[1]).toMatchObject({ stale: true, connected: false, display_order: { epoch: 0 } });
   } finally {
     client.disconnect();
   }
@@ -1435,12 +1497,16 @@ describe("operator workspace", () => {
   }
 
   it("test_keeps_manual_controls_mounted_on_primary_view_switch", async () => {
-    await openWorkspace();
+    const link = await openWorkspace();
     expect(screen.getByRole("switch", { name: "摄像头" }).getAttribute("aria-checked")).toBe("false");
     expect(screen.queryByRole("region", { name: "实时视频" })).toBeNull();
     fireEvent.click(screen.getByRole("switch", { name: "摄像头" }));
     expect(screen.getByRole("switch", { name: "摄像头" }).getAttribute("aria-checked")).toBe("true");
     expect(screen.getByRole("region", { name: "实时视频" })).toBeTruthy();
+    link.emit(snapshot("robot-alpha", { stale: true, connected: false }));
+    expect((screen.getByRole("switch", { name: "摄像头" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByRole("region", { name: "实时视频" })).toBeTruthy();
+    expect(screen.getByText("缓存快照 · 非实时")).toBeTruthy();
     const stick = screen.getByRole("group", { name: "驾驶摇杆" });
     const stop = screen.getByRole("button", { name: "获取控制权" });
     fireEvent.click(screen.getByRole("button", { name: "交换主次画面" }));
@@ -1450,6 +1516,32 @@ describe("operator workspace", () => {
     expect(screen.queryByRole("region", { name: "实时视频" })).toBeNull();
     expect(screen.getByRole("group", { name: "驾驶摇杆" })).toBe(stick);
     expect(screen.getByRole("button", { name: "获取控制权" })).toBe(stop);
+  });
+
+  it("keeps the active video offer through a stale snapshot and closes it on real disconnect", async () => {
+    const close = vi.fn();
+    class Peer {
+      addTransceiver() {}
+      close = close;
+      async createOffer() { return { type: "offer", sdp: "offer" }; }
+      async setLocalDescription() {}
+    }
+    vi.stubGlobal("RTCPeerConnection", Peer);
+    try {
+      const link = await openWorkspace();
+      const sendVideoSignal = vi.fn();
+      Object.assign(link, { sendVideoSignal, subscribeVideo: () => () => {} });
+      fireEvent.click(screen.getByRole("switch", { name: "摄像头" }));
+      await waitFor(() => expect(sendVideoSignal.mock.calls).toEqual([["video.offer", { sdp: "offer" }]]));
+      link.emit(snapshot("robot-alpha", { stale: true, connected: false }));
+      expect(close).not.toHaveBeenCalled();
+      expect(sendVideoSignal).toHaveBeenCalledTimes(1);
+      link.emitStatus({ state: "closed", robotId: "robot-alpha", closeCode: 1006 });
+      expect(close).toHaveBeenCalledOnce();
+      expect(screen.queryByRole("region", { name: "实时视频" })).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("test_leaving_manual_revokes_gesture_without_rearm", async () => {
@@ -1516,7 +1608,7 @@ it("keeps an exported map read-only and requires task runtime before cancellatio
   await waitFor(() => expect(link.connects).toEqual(["robot-alpha"]));
   link.emit(current);
   fireEvent.click(screen.getByRole("button", { name: "导航与定位" }));
-  await screen.findByText("地图导出副本 · 仅供查看");
+  await screen.findByTitle("地图导出副本 · 仅供查看");
   expect(
     screen
       .getByRole("application", { name: "地图" })
@@ -1533,7 +1625,7 @@ it("keeps an exported map read-only and requires task runtime before cancellatio
       .disabled,
   ).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "任务管理" }));
-  await screen.findByText("地图导出副本 · 仅供查看");
+  await screen.findByTitle("地图导出副本 · 仅供查看");
   expect(
     (screen.getByRole("button", { name: "新建任务" }) as HTMLButtonElement)
       .disabled,
@@ -1543,8 +1635,8 @@ it("keeps an exported map read-only and requires task runtime before cancellatio
   );
 });
 
-it("sends an eligible goal and return with the current map fence", async () => {
-  const link = new FakeLink();
+it("sends an eligible goal and return on a stale display with the current map fence", async () => {
+  const link = Object.assign(new FakeLink(), { vehicle: testPort() });
   const base = snapshot("robot-alpha");
   const current = {
     ...base,
@@ -1584,7 +1676,7 @@ it("sends an eligible goal and return with the current map fence", async () => {
   };
   mount("/robots/robot-alpha", new FakeApi(), link);
   await waitFor(() => expect(link.connects).toEqual(["robot-alpha"]));
-  link.emit(current);
+  link.emit({ ...current, navigation_ready: true });
   fireEvent.click(screen.getByRole("button", { name: "导航与定位" }));
   await waitFor(() =>
     expect(
@@ -1592,7 +1684,10 @@ it("sends an eligible goal and return with the current map fence", async () => {
         .disabled,
     ).toBe(false),
   );
+  link.emit({ ...current, stale: true, connected: false, navigation_ready: true });
+  expect(screen.getByText("缓存快照 · 非实时")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "在地图上设置目标" }));
+  expect(screen.getByRole("application", { name: "地图" }).getAttribute("data-picking")).toBe("true");
   fireEvent.change(screen.getByLabelText("X (m)"), {
     target: { value: "0.5" },
   });
@@ -1658,8 +1753,8 @@ it("validates optional snapshot navigation readiness", () => {
   }
 });
 
-it("updates navigation readiness from snapshots without reloading the map", async () => {
-  const link = new FakeLink();
+it("updates navigation readiness from snapshots without reloading the map or promoting a stale false", async () => {
+  const link = Object.assign(new FakeLink(), { vehicle: testPort() });
   const base = snapshot("robot-alpha");
   const current = {
     ...base,
@@ -1699,7 +1794,7 @@ it("updates navigation readiness from snapshots without reloading the map", asyn
   };
   mount("/robots/robot-alpha", new FakeApi(), link);
   await waitFor(() => expect(link.connects).toEqual(["robot-alpha"]));
-  link.emit({ ...current, navigation_ready: false });
+  link.emit(current);
   fireEvent.click(screen.getByRole("button", { name: "导航与定位" }));
   await waitFor(() =>
     expect(
@@ -1710,6 +1805,8 @@ it("updates navigation readiness from snapshots without reloading the map", asyn
   );
   const returnHome = () =>
     screen.getByRole("button", { name: "返回 Home", hidden:true }) as HTMLButtonElement;
+  await waitFor(() => expect(returnHome().disabled).toBe(false));
+  link.emit({ ...current, navigation_ready: false });
   expect(returnHome().disabled).toBe(true);
   link.emit({ ...current, navigation_ready: true });
   expect(returnHome().disabled).toBe(false);
@@ -1740,8 +1837,11 @@ it("updates navigation readiness from snapshots without reloading the map", asyn
     (screen.getByRole("button", { name: "取消导航", hidden:true }) as HTMLButtonElement)
       .disabled,
   ).toBe(true);
-  link.emit({ ...current, navigation_ready: false });
+  link.emit({ ...current, navigation_ready: false, stale: true, connected: false });
   expect(returnHome().disabled).toBe(true);
+  expect(goal().disabled).toBe(true);
+  expect((screen.getByRole("button", { name: "在地图上设置目标" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByRole("application", { name: "地图" }).getAttribute("data-picking")).toBe("false");
   expect(link.requests.map(({ type }) => type)).toEqual([
     "map.manifest",
     "map.tile",
@@ -1835,7 +1935,7 @@ it.each([false, true])(
     link.emit(current);
     fireEvent.click(screen.getByRole("button", { name: "导航与定位" }));
     if (displayOnly) {
-      await screen.findByText("地图导出副本 · 仅供查看");
+      await screen.findByTitle("地图导出副本 · 仅供查看");
       expect(screen.queryByLabelText("当前扫描预览")).toBeNull();
       expect(container.querySelector('[data-marker="robot"]')).toBeNull();
       expect(screen.queryByText("车辆位置暂不可用")).toBeNull();
@@ -2093,6 +2193,240 @@ describe("device unpairing", () => {
     fireEvent.click(screen.getByRole("button", { name: "确认删除配对" }));
     await screen.findByRole("heading", { name: "登录控制台" });
   });
+});
+
+it("shows independent framed observations without a map and after a raster failure", async () => {
+  const link = new FakeLink();
+  link.requestImpl = async () => { throw new CommandError("unavailable", "no raster"); };
+  const sample = {
+    sequence: 1, stamp_ns: "1740000000000000000", sampled_at: 20,
+    expires_at: 21, remaining_s: 0.9,
+  };
+  const odometry = {
+    ...sample, frame: "odom_combined", child_frame: "base_footprint", source_id: "a".repeat(64),
+    pose: { x: 1.25, y: -0.5, yaw: 0.2 },
+  };
+  const lidar = { ...sample, frame: "laser", source_id: "b".repeat(64), points: [{ x: 0.3, y: -0.25 }] };
+  const unlocalized = snapshot("robot-alpha", {
+    map_ref: null, localized: false, navigation_ready: false,
+    local_observations: { odometry, lidar },
+  });
+  const view = (report: RobotSnapshot) =>
+    <ControlSurface robotId={report.robot_id} link={link} snapshot={projectScan(report)} />;
+  const { container, rerender } = render(view(unlocalized));
+  expect(screen.getByText("odom_combined → base_footprint")).toBeTruthy();
+  expect(screen.getByText(/X 1.25 m · Y -0.50 m/)).toBeTruthy();
+  expect(screen.getByText("雷达 · laser")).toBeTruthy();
+  expect(screen.getByLabelText("局部雷达预览").querySelectorAll("circle")).toHaveLength(2);
+  expect(container.querySelector('[data-marker="robot"]')).toBeNull();
+  expect(screen.queryByLabelText("当前扫描预览")).toBeNull();
+
+  rerender(view({ ...unlocalized, local_observations: { lidar } }));
+  expect(screen.queryByText("odom_combined → base_footprint")).toBeNull();
+  expect(screen.getByLabelText("局部雷达预览")).toBeTruthy();
+  const newPose = { ...odometry, sequence: 2, sampled_at: 21, expires_at: 22 };
+  rerender(view({
+    ...unlocalized, map_ref: { map_id: "unreadable", reference_revision: 3 },
+    map_generation: "reference", local_observations: { odometry: newPose },
+  }));
+  await waitFor(() => expect(link.requests.some(row => row.type === "map.manifest")).toBe(true));
+  expect(screen.getByText("odom_combined → base_footprint")).toBeTruthy();
+  expect(screen.queryByLabelText("局部雷达预览")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "导航与定位" }));
+  expect(screen.getByRole("button", { name: "在地图上设置目标" })).toHaveProperty("disabled", true);
+});
+
+it("expires an independent lane at its first deadline despite a repeated report", () => {
+  vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+  try {
+    const link = new FakeLink();
+    const stamp = {
+      sequence: 7, stamp_ns: "20000000000", sampled_at: 20, expires_at: 21,
+      remaining_s: 0.3,
+    };
+    const report = snapshot("robot-alpha", {
+      map_ref: null, localized: false,
+      local_observations: {
+        odometry: {
+          ...stamp, source_id: "a".repeat(64), frame: "odom_combined", child_frame: "base_link",
+          pose: { x: 0, y: 0, yaw: 0 },
+        },
+        lidar: { ...stamp, remaining_s: 0.8, source_id: "b".repeat(64),
+          frame: "laser", points: [{ x: 0.3, y: 0.1 }] },
+      },
+    });
+    const view = () => <ControlSurface robotId={report.robot_id} link={link} snapshot={projectScan(report)} />;
+    const { rerender } = render(view());
+    expect(screen.getByLabelText("里程计位姿")).toBeTruthy();
+    act(() => vi.advanceTimersByTime(200));
+    rerender(view());
+    act(() => vi.advanceTimersByTime(150));
+    expect(screen.queryByLabelText("里程计位姿")).toBeNull();
+    expect(screen.getByLabelText("局部雷达预览")).toBeTruthy();
+  } finally {
+    cleanup();
+    vi.useRealTimers();
+  }
+});
+
+it.each(["same link", "replacement link"])("finishes the retired raster read before starting a new map on the %s", async (transport) => {
+  const oldLink = new FakeLink();
+  const newLink = transport === "same link" ? oldLink : new FakeLink();
+  const before = snapshot("robot-alpha", {
+    map_ref: { map_id: "old-map", reference_revision: 1 },
+    map_generation: "old-reference", map_grid_id: "A", navigation_ready: true,
+    robot_pose: { x: 0, y: 0, yaw: 0 },
+  });
+  const after = {
+    ...before, map_ref: { map_id: "new-map", reference_revision: 2 },
+    map_generation: "new-reference", map_grid_id: "B",
+    robot_pose: { x: 0, y: 0, yaw: Math.PI / 2 },
+  };
+  let previousGrid = "A";
+  let relayBusy = false;
+  const exchanges: string[] = [];
+  let resolveTile!: () => void;
+  const heldTile = new Promise<void>(resolve => { resolveTile = resolve; });
+  let resolveRelease!: () => void;
+  const heldRelease = new Promise<void>(resolve => { resolveRelease = resolve; });
+  const reply: FakeLink["requestImpl"] = async (type, payload) => {
+    if (type !== "map.tile" && type !== "map.manifest") return { ok: true };
+    const body = payload as {
+      map_ref: { map_id: string };
+      grid_id?: string;
+      raster_read?: { read_id?: string; release?: boolean };
+    };
+    const map = body.map_ref.map_id === "old-map" ? before : after;
+    const gridId = body.grid_id ?? body.raster_read?.read_id ?? (map === before ? previousGrid : "B");
+    const exchange = `${type}:${gridId}${body.raster_read?.release ? ":release" : ""}`;
+    if (relayBusy) {
+      exchanges.push(`conflict:${exchange}`);
+      throw new CommandError("conflict", "workspace request already in flight");
+    }
+    relayBusy = true;
+    exchanges.push(exchange);
+    try {
+      const identity = { robot_id: map.robot_id, map_ref: map.map_ref, grid_id: gridId };
+      if (type === "map.tile") {
+        if (gridId === "A2") await heldTile;
+        return { data: { ...identity, tile_x: 0, tile_y: 0, width: 1, height: 1, cells: [0] } };
+      }
+      if (gridId === "A2" && body.raster_read?.release) {
+        await heldRelease;
+        throw new CommandError("conflict", "map reference changed before release");
+      }
+      return { data: {
+        ...identity, width: 1, height: 1, resolution: 1, origin: { x: 0, y: 0, yaw: 0 },
+        tile_size: 32, raster_version: 1,
+        ...(body.raster_read && !body.raster_read.release ? {
+          raster_page: { read_id: gridId, offset: 0, hashes: btoa(gridId.padEnd(32)), next_offset: null,
+            map_generation: map.map_generation },
+        } : {}),
+      } };
+    } finally {
+      relayBusy = false;
+    }
+  };
+  oldLink.requestImpl = newLink.requestImpl = reply;
+  const { container, rerender } = render(<ControlSurface robotId={before.robot_id} link={oldLink} snapshot={before} />);
+  const robot = () => container.querySelector('[data-marker="robot"]');
+  await waitFor(() => expect(exchanges.at(-1)).toBe("map.manifest:A:release"));
+  expect(robot()).not.toBeNull();
+  previousGrid = "A2";
+  rerender(<ControlSurface robotId={before.robot_id} link={oldLink} snapshot={{ ...before, map_grid_id: previousGrid }} />);
+  await waitFor(() => expect(exchanges.at(-1)).toBe("map.tile:A2"));
+  expect(robot()).not.toBeNull();
+  rerender(<ControlSurface robotId={after.robot_id} link={newLink} snapshot={after} />);
+  await act(async () => {});
+  expect(robot()).toBeNull();
+  await act(async () => resolveTile());
+  expect(exchanges.at(-1)).toBe("map.manifest:A2:release");
+  expect(robot()).toBeNull();
+  await act(async () => resolveRelease());
+  expect(exchanges).toEqual([
+    "map.manifest:A", "map.manifest:A", "map.tile:A", "map.manifest:A:release",
+    "map.manifest:A2", "map.tile:A2", "map.manifest:A2:release",
+    "map.manifest:B", "map.manifest:B", "map.tile:B", "map.manifest:B:release",
+  ]);
+  expect(robot()?.getAttribute("transform")).toContain("rotate(-90)");
+});
+
+it("reads 99 tiles once and keeps the map visible while reading only the changed tile", async () => {
+  const link = new FakeLink();
+  const current = snapshot("robot-alpha", {
+    map_generation: "reference-1",
+    map_grid_id: "A",
+    navigation_ready: true,
+    robot_pose: { x: 0.2, y: 0.4, yaw: 0 },
+  });
+  let activeGrid = "A";
+  let releaseTile!: () => void;
+  const changedTile = new Promise<void>(resolve => { releaseTile = resolve; });
+  const width = 323;
+  const height = 279;
+  const started: string[] = [];
+  const counts = () => link.requests.filter(({ type }) => type === "map.tile");
+  link.requestImpl = async (type, payload) => {
+    const body = payload as {
+      grid_id: string; read_id?: string; tile_x: number; tile_y: number;
+      raster_read?: { read_id?: string; release?: boolean };
+    };
+    const identity = { robot_id: current.robot_id, map_ref: current.map_ref };
+    if (type === "map.manifest") {
+      const grid = body.raster_read?.read_id ?? activeGrid;
+      if (body.raster_read && !body.raster_read.read_id) started.push(grid);
+      const hashes = Array.from({ length: 99 }, (_, i) =>
+        (i === 1 && grid !== "A" ? "B" : "A").repeat(32)).join("");
+      return { data: {
+        ...identity, grid_id: grid, width, height, resolution: 0.05,
+        origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32, navigation_ready: true,
+        raster_version: 1,
+        ...(body.raster_read && !body.raster_read.release ? {
+          raster_page: { read_id: grid, offset: 0, hashes: btoa(hashes), next_offset: null,
+            map_generation: current.map_generation },
+        } : {}),
+      } };
+    }
+    if (type === "map.tile") {
+      if (body.grid_id === "B") await changedTile;
+      const tileWidth = Math.min(32, width - 32 * body.tile_x);
+      const tileHeight = Math.min(32, height - 32 * body.tile_y);
+      return { data: {
+        ...identity, grid_id: body.grid_id, tile_x: body.tile_x, tile_y: body.tile_y,
+        width: tileWidth, height: tileHeight, cells: Array(tileWidth * tileHeight).fill(0),
+      } };
+    }
+    return { ok: true };
+  };
+
+  const { container } = mount("/robots/robot-alpha", new FakeApi(), link);
+  await waitFor(() => expect(link.connects).toEqual(["robot-alpha"]));
+  link.emit(current);
+  fireEvent.click(screen.getByRole("button", { name: "导航与定位" }));
+  const marker = () => container.querySelector('[data-marker="robot"]');
+  await waitFor(() => expect(marker()).not.toBeNull());
+  expect(counts()).toHaveLength(99);
+  expect(counts().every(({ payload }) => (payload as { read_id?: string }).read_id === "A")).toBe(true);
+
+  activeGrid = "B";
+  link.emit({ ...current, map_grid_id: activeGrid });
+  expect(marker()).not.toBeNull();
+  expect(screen.getByRole("button", { name: "在地图上设置目标" })).toHaveProperty("disabled", true);
+  await waitFor(() => expect(counts()).toHaveLength(100));
+  expect(counts()[99]?.payload).toMatchObject({ grid_id: "B", read_id: "B", tile_x: 1, tile_y: 0 });
+  activeGrid = "C";
+  link.emit({ ...current, map_grid_id: activeGrid });
+  activeGrid = "D";
+  link.emit({ ...current, map_grid_id: activeGrid });
+  expect(marker()).not.toBeNull();
+  await act(async () => releaseTile());
+  await waitFor(() => expect(screen.getByRole("button", { name: "在地图上设置目标" })).toHaveProperty("disabled", false));
+  expect(counts()).toHaveLength(100);
+  expect(started).toEqual(["A", "B", "D"]);
+  expect(link.requests.filter(({ type, payload }) =>
+    type === "map.manifest" && (payload as { raster_read?: { read_id?: string } }).raster_read?.read_id === "D"
+  )).toHaveLength(1);
+  expect(marker()).not.toBeNull();
 });
 
 it("refreshes grid data within one reference without losing drafts or accepting late tiles", async () => {
