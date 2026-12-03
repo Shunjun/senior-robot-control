@@ -1726,7 +1726,7 @@ def verify_local_ipc(*, compatible: bool = False) -> None:
         transport.exchange.return_value = packet
         state = local_adapters.IpcState(client)
         value = await state.read()
-        transport.exchange.assert_awaited_once_with(StateRequest(v=1))
+        transport.exchange.assert_awaited_once_with(StateRequest(v=1, local_observations=True))
         assert type(value) is RuntimeState and value.map_ref == MapRef("yard", 1)
         assert value.scan_points == ()
         context = value.for_tasks(True)
