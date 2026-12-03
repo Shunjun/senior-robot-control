@@ -220,6 +220,13 @@ PERMISSIONS: tuple[Permission, ...] = (
     ),
     Permission(
         "contracts/src/senior_contracts/snapshot.py",
+        "LocalObservations.serialize",
+        "broad-interface",
+        "dict[str, object]",
+        "Serializer output only; fixed business constructors remain typed.",
+    ),
+    Permission(
+        "contracts/src/senior_contracts/snapshot.py",
         "SnapshotPayload.serialize",
         "broad-interface",
         "dict[str, object]",
@@ -270,6 +277,27 @@ PERMISSIONS: tuple[Permission, ...] = (
     Permission(
         "contracts/src/senior_contracts/workspace.py",
         "WaypointListPayload.serialize",
+        "broad-interface",
+        "dict[str, object]",
+        "Serializer output only; fixed business constructors remain typed.",
+    ),
+    Permission(
+        "contracts/src/senior_contracts/workspace.py",
+        "MapManifestPayload.serialize",
+        "broad-interface",
+        "dict[str, object]",
+        "Serializer output only; fixed business constructors remain typed.",
+    ),
+    Permission(
+        "contracts/src/senior_contracts/workspace.py",
+        "MapTilePayload.serialize",
+        "broad-interface",
+        "dict[str, object]",
+        "Serializer output only; fixed business constructors remain typed.",
+    ),
+    Permission(
+        "contracts/src/senior_contracts/workspace.py",
+        "RasterEnvelope.serialize",
         "broad-interface",
         "dict[str, object]",
         "Serializer output only; fixed business constructors remain typed.",
@@ -395,6 +423,13 @@ PERMISSIONS: tuple[Permission, ...] = (
     ),
     Permission(
         "vehicle_core/map_messages.py",
+        "RasterRequest.serialize",
+        "broad-interface",
+        "dict[str, object]",
+        "Serializer output only; fixed business constructors remain typed.",
+    ),
+    Permission(
+        "vehicle_core/map_messages.py",
         "VersionedManifestReply.serialize",
         "broad-interface",
         "dict[str, object]",
@@ -406,6 +441,13 @@ PERMISSIONS: tuple[Permission, ...] = (
         "cast",
         "cast(SnapshotT, pickle.loads(payload))",
         "Same-owner pickle codec; put/publish and generic slot checked separately.",
+    ),
+    Permission(
+        "vehicle_core/state_messages.py",
+        "StateRequest.serialize",
+        "broad-interface",
+        "dict[str, object]",
+        "Serializer output only; fixed business constructors remain typed.",
     ),
     Permission(
         "vehicle_core/state_messages.py",

@@ -9,6 +9,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+from typing_extensions import Self
 
 from senior_contracts.base import MAX_SAFE_WEB_INTEGER as _MAX_SAFE_WEB_INTEGER
 from senior_contracts.base import OpenBody, ShortText, StrictModel
@@ -181,6 +182,14 @@ class LocalSensorSample(StrictModel):
             raise ValueError("invalid local observation deadline")
         return self
 
+    def at(self, now: float) -> Self | None:
+        remaining = min(self.remaining_s, self.expires_at - now)
+        if now < self.sampled_at or remaining <= 0:
+            return None
+        sample = self.model_copy()
+        sample.remaining_s = remaining
+        return sample
+
 
 class LocalOdometry(LocalSensorSample):
     child_frame: ShortText
@@ -198,21 +207,8 @@ class LocalObservations(StrictModel):
     lidar: LocalLidar | None = None
 
     def at(self, now: float) -> "LocalObservations | None":
-        odometry, lidar = self.odometry, self.lidar
-        if odometry is not None:
-            remaining = min(odometry.remaining_s, odometry.expires_at - now)
-            odometry = (
-                odometry.model_copy(update={"remaining_s": remaining})
-                if odometry.sampled_at <= now and remaining > 0
-                else None
-            )
-        if lidar is not None:
-            remaining = min(lidar.remaining_s, lidar.expires_at - now)
-            lidar = (
-                lidar.model_copy(update={"remaining_s": remaining})
-                if lidar.sampled_at <= now and remaining > 0
-                else None
-            )
+        odometry = self.odometry.at(now) if self.odometry is not None else None
+        lidar = self.lidar.at(now) if self.lidar is not None else None
         return LocalObservations(odometry=odometry, lidar=lidar) if odometry or lidar else None
 
     @model_serializer(mode="wrap")
