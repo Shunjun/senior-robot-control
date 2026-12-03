@@ -204,15 +204,15 @@ asyncio.run(main())
     real_discover = OwnedProcesses.discover
 
     def discover_then_reap(tree):
-        real_discover(tree)
+        complete = real_discover(tree)
         lease = "motion_stack" if boundary == "motion" else "camera:capture"
         marker = service_root / "short-pid"
         if tree.lease != lease or discovered or not marker.exists():
-            return
+            return complete
         pid = int(marker.read_text())
-        proof = tree.members.get(pid)
+        proof = next((row for row in tree.members.values() if row.pid == pid), None)
         if proof is None:
-            return
+            return complete
         assert proof.parent == tree.root.pid
         discovered.append(proof)
         with socket.socket(socket.AF_UNIX) as channel:
@@ -222,6 +222,7 @@ asyncio.run(main())
             assert channel.recv(1) == b"0"
         with pytest.raises(FileNotFoundError):
             identity(pid)
+        return complete
 
     async def ready(*args):
         return None

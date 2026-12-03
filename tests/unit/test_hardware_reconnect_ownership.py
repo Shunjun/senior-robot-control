@@ -989,7 +989,7 @@ def test_owned_cleanup_accepts_exit_between_scan_and_signal(monkeypatch, async_o
 
     root = owned.ProcessIdentity(1000, 1, 1, os.getuid())
     tree = owned.OwnedProcesses(root, run_id="a", lease="stable-device")
-    monkeypatch.setattr(tree, "discover", lambda: None)
+    monkeypatch.setattr(tree, "discover", lambda: True)
     checks = 0
 
     def identity(pid):

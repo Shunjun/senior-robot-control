@@ -63,6 +63,7 @@ def receipt_info(gid, sample):
         "native_writer_namespace": "/",
         "native_received_steady": sample.received_steady_ns / 1e9,
         "sample_time": sample,
+        "receipt_boot_id": "laser-reference-replay",
         "receipt_generation": 1,
         "receipt_sequence": sample.stamp_ns,
     }

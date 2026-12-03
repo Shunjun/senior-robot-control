@@ -365,8 +365,9 @@ async def supervise(
                 try:
                     current = identity(proof.pid)
                 except (FileNotFoundError, ProcessLookupError):
-                    known.add(key)
-                    continue
+                    # Preserve the observed lifetime if the child exits before
+                    # registration. Cleanup still checks the live birth and group.
+                    current = proof
                 if current.birth != proof.birth or current.uid != proof.uid or current.zombie:
                     known.add(key)
                     continue

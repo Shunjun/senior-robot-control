@@ -914,8 +914,11 @@ async def test_service_private_provider_rejects_foreign_run_and_epoch(
                     before_birth = await module_state()
                     assert_live_owner()
                     peer = replace(agent_peer, birth=agent_peer.birth + 1)
+                    birth_rejection = (
+                        "^foreign recovery provider$" if sys.platform == "linux" else rejection
+                    )
                     try:
-                        with pytest.raises(ValueError, match=rejection):
+                        with pytest.raises(ValueError, match=birth_rejection):
                             await handle(settlement)
                     finally:
                         peer = agent_peer  # Management reads require the correct proof.
