@@ -12,6 +12,10 @@ from typing import Literal
 from fastapi import WebSocket
 from pydantic import ValidationError
 from senior_contracts.errors import ErrorCode
+from senior_contracts.imu_calibration import (
+    ImuCalibrationStartEnvelope,
+    ImuCalibrationStatusEnvelope,
+)
 from senior_contracts.responses import Failure
 from senior_contracts.responses import TypedResponseEnvelope as ResponseEnvelope
 from senior_contracts.settings import SettingsApplyRequest as SettingsApplyEnvelope
@@ -587,7 +591,9 @@ class Hub:
         if not isinstance(envelope, ResponseEnvelope):
             connection.outbox.close(CLOSE_POLICY)
             return
-        if envelope.payload.request_type.startswith(("settings.", "learning.", "module.")):
+        if envelope.payload.request_type.startswith(
+            ("settings.", "learning.", "module.", "imu.calibration.")
+        ):
             self._route_settings_reply(link, envelope)
             return
         if envelope.payload.request_type in WORKSPACE_REQUEST_TYPES:
@@ -644,7 +650,7 @@ class Hub:
         return False
 
     def _settle_discarded_command(self, link: _Link, kind: str, raw: bytes, robot_id: str) -> None:
-        if kind.startswith(("settings.", "learning.", "module.")):
+        if kind.startswith(("settings.", "learning.", "module.", "imu.calibration.")):
             request = validate_frame(raw, robot_id)
             assert isinstance(
                 request,
@@ -655,6 +661,8 @@ class Hub:
                     SettingsGetEnvelope,
                     SettingsApplyEnvelope,
                     SettingsResultEnvelope,
+                    ImuCalibrationStartEnvelope,
+                    ImuCalibrationStatusEnvelope,
                     LearningStartEnvelope,
                     LearningStatusEnvelope,
                 ),
@@ -839,6 +847,8 @@ class Hub:
                 SettingsGetEnvelope,
                 SettingsApplyEnvelope,
                 SettingsResultEnvelope,
+                ImuCalibrationStartEnvelope,
+                ImuCalibrationStatusEnvelope,
                 LearningStartEnvelope,
                 LearningStatusEnvelope,
             ),
@@ -866,6 +876,8 @@ class Hub:
                 SettingsGetEnvelope,
                 SettingsApplyEnvelope,
                 SettingsResultEnvelope,
+                ImuCalibrationStartEnvelope,
+                ImuCalibrationStatusEnvelope,
                 LearningStartEnvelope,
                 LearningStatusEnvelope,
             ),
@@ -934,7 +946,9 @@ def _settings_frame(raw: bytes) -> bool:
         kind = frame.get("type", "")
         if kind == "response":
             kind = frame.get("payload", {}).get("request_type", "")
-        return isinstance(kind, str) and kind.startswith(("settings.", "learning.", "module."))
+        return isinstance(kind, str) and kind.startswith(
+            ("settings.", "learning.", "module.", "imu.calibration.")
+        )
     except (ValueError, AttributeError):
         return False
 

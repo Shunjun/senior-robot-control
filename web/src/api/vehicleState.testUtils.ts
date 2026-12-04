@@ -30,6 +30,7 @@ export function runtime(overrides: Partial<VehicleFrame> = {}): VehicleFrame {
 }
 export function testPort(send: (type: string, payload: unknown) => Promise<unknown> = async () => ({ authority_id: 'authority', state: 'prepared' })) {
   const port = new VehicleTransport((...args) => send(args[0], args[1]));
+  port.setRobotId('test-robot');
   port.update(runtime(), true);
   port.setManualConnection(true);
   return port;

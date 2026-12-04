@@ -1,6 +1,6 @@
 import { newId } from "../ids";
 import { BrowserVehicleLogs } from "./logs";
-import { IntentBackpressureError, VehicleTransport, VEHICLE_REQUEST_TYPES, decodeLearningStart, decodeLearningStatus, settingsData, settingsReceipt, decodeAuthority, decodeTaskCommandReceipt, type VehiclePort, type VehicleLogPort } from "./vehicleState";
+import { IntentBackpressureError, VehicleTransport, VEHICLE_REQUEST_TYPES, decodeLearningStart, decodeLearningStatus, decodeImuCalibrationStatus, settingsData, settingsReceipt, decodeAuthority, decodeTaskCommandReceipt, type VehiclePort, type VehicleLogPort } from "./vehicleState";
 import type { RequestArgs, RequestKind, RequestResults, RequestFailures, HttpContracts, InputFor } from "./generated/messages";
 import { decodeMapManifest, decodeMapTile, decodeTaskDetails, decodeWaypointPage, type TaskDetails } from "./workspace";
 import { decodeMappingCatalog } from "./mapping";
@@ -313,6 +313,7 @@ function decodeReply(value: ResponsePayload): DecodedReply {
     case "settings.get": return { ...base, request_type: kind, data: settingsData(value.data) };
     case "settings.apply": return { ...base, request_type: kind, data: settingsReceipt(value.data) };
     case "settings.result": return { ...base, request_type: kind, data: value.data == null ? null : settingsReceipt(value.data) };
+    case "imu.calibration.start": case "imu.calibration.status": return { ...base, request_type: kind, data: decodeImuCalibrationStatus(value.data) };
     case "learning.start": return { ...base, request_type: kind, data: decodeLearningStart(value.data) };
     case "learning.status": return { ...base, request_type: kind, data: decodeLearningStatus(value.data) };
     case "task.execution.command": return { ...base, request_type: kind, data: decodeTaskCommandReceipt(value.data) };
@@ -485,6 +486,7 @@ export class RobotClient implements RobotLink {
     this.teardown();
     const generation = ++this.generation;
     this.robotId = robotId;
+    this.vehicle.setRobotId(robotId);
     this.sessionId = `web-${newId()}`;
     this.epoch = 0;
     this.snapshotSequence = 0;
@@ -536,6 +538,7 @@ export class RobotClient implements RobotLink {
   disconnect(): void {
     this.teardown();
     this.robotId = null;
+    this.vehicle.setRobotId(null);
     this.latest = null;
     this.setStatus({ state: "idle", robotId: null, closeCode: null });
   }
@@ -552,7 +555,7 @@ export class RobotClient implements RobotLink {
     const authenticated = this.epoch > 0;
     if (!urgent && !authenticated) return Promise.reject(new CommandError("offline", "control connection is not authenticated"));
     if (recovery && type !== "module.status" && (!this.recoveryView.connected || this.recoveryView.snapshot?.capability !== "module.recovery.v1")) return Promise.reject(new CommandError("offline", "恢复管理通道未连接"));
-    const required = type.startsWith("learning.") ? "learning.v1" : type.startsWith("settings.") ? "settings.v1" : type === "task.execution.command" ? "task.execution.v1" : type === "safety.estop.reset" || type === "safety.fault.recover" ? "runtime.v1" : null;
+    const required = type.startsWith("imu.calibration.") ? "imu.calibration.v1" : type.startsWith("learning.") ? "learning.v1" : type.startsWith("settings.") ? "settings.v1" : type === "task.execution.command" ? "task.execution.v1" : type === "safety.estop.reset" || type === "safety.fault.recover" ? "runtime.v1" : null;
     const vehicle = this.vehicle.getSnapshot();
     if (required && (!vehicle.connected || !vehicle.available || !vehicle.frame?.capabilities.includes(required))) return Promise.reject(new CommandError("unavailable", "vehicle capability is not connected"));
     const envelope = {

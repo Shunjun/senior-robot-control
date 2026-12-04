@@ -485,8 +485,29 @@ async def test_agent_epoch_increases_across_cloud_app_restart(tmp_path: Path) ->
         await socket.aclose()
 
 
-async def test_learning_reply_is_private_and_controller_generation_is_relay_owned(cloud):
-    from senior_contracts.wire import LearningStartEnvelope
+@pytest.mark.parametrize(
+    "kind,payload,data",
+    [
+        (
+            "learning.start",
+            {"expected_active_revision": 0, "expected_authority_id": None},
+            {"start_request_id": "calibration", "attempt_id": "a" * 32, "state": "accepted"},
+        ),
+        (
+            "imu.calibration.start",
+            {"job_id": "stable-job"},
+            {"job_id": "stable-job", "state": "waiting"},
+        ),
+        (
+            "imu.calibration.status",
+            {"job_id": "stable-job"},
+            {"job_id": "stable-job", "state": "unknown"},
+        ),
+    ],
+)
+async def test_learning_reply_is_private_and_controller_generation_is_relay_owned(
+    cloud, kind, payload, data
+):
 
     csrf = await cloud.login()
     robot, token = await cloud.pair(csrf)
@@ -497,16 +518,21 @@ async def test_learning_reply_is_private_and_controller_generation_is_relay_owne
     assert await agent.connect()
     epoch = json.loads(await browser.receive())["connection_epoch"]
     await other.receive()
-    command = LearningStartEnvelope(
-        v=1,
-        type="learning.start",
-        robot_id=robot,
-        session_id="operator",
-        connection_epoch=epoch,
-        request_id="calibration",
-        seq=1,
-        expires_at=time.time() + 5.0,
-        payload={"expected_active_revision": 0, "expected_authority_id": None},
+    command = validate_envelope(
+        json.dumps(
+            dict(
+                v=1,
+                type=kind,
+                robot_id=robot,
+                session_id="operator",
+                connection_epoch=epoch,
+                request_id="calibration",
+                seq=1,
+                expires_at=time.time() + 5.0,
+                payload=payload,
+            )
+        ).encode(),
+        robot,
     )
     await browser.send(serialize_envelope(command))
     received = validate_envelope(await agent.receive(), robot)
@@ -515,9 +541,9 @@ async def test_learning_reply_is_private_and_controller_generation_is_relay_owne
         **received.model_dump(exclude={"type", "payload"}),
         type="response",
         payload=ResponsePayload(
-            request_type="learning.start",
+            request_type=kind,
             ok=True,
-            data={"start_request_id": "calibration", "attempt_id": "a" * 32, "state": "accepted"},
+            data=data,
         ),
     )
     await agent.send(serialize_envelope(reply))
@@ -566,7 +592,17 @@ async def test_module_management_reply_is_private_and_generation_is_relay_owned(
     assert await other.receive() is None
 
 
-async def test_module_frame_revoked_before_send_never_reaches_vehicle():
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "module.restart",
+        "imu.calibration.start",
+        "imu.calibration.status",
+        "response:imu.calibration.start",
+        "response:imu.calibration.status",
+    ],
+)
+async def test_module_frame_revoked_before_send_never_reaches_vehicle(kind):
     from cloud.relay import _pump_out
 
     sent, closed = [], []
@@ -580,13 +616,82 @@ async def test_module_frame_revoked_before_send_never_reaches_vehicle():
 
     class Outbox:
         async def get(self):
-            return b'{"type":"module.restart"}'
+            if kind.startswith("response:"):
+                return json.dumps(
+                    {"type": "response", "payload": {"request_type": kind.split(":", 1)[1]}}
+                ).encode()
+            return json.dumps({"type": kind}).encode()
 
     async def revoked():
         return False
 
     await _pump_out(Socket(), SimpleNamespace(outbox=Outbox()), revoked)
     assert not sent and closed == [1008]
+
+
+@pytest.mark.parametrize("kind", ["imu.calibration.start", "imu.calibration.status"])
+async def test_imu_frame_revoked_on_receive_never_reaches_hub(kind):
+    from cloud.relay import _pump_in
+
+    closed = []
+
+    class Socket:
+        async def receive(self):
+            return {"type": "websocket.receive", "bytes": json.dumps({"type": kind}).encode()}
+
+    class Outbox:
+        def close(self, code):
+            closed.append(code)
+
+    async def revoked():
+        return False
+
+    await _pump_in(Socket(), SimpleNamespace(outbox=Outbox(), role="control"), None, revoked)
+    assert closed == [1008]
+
+
+async def test_imu_queue_eviction_and_refusal_settle_only_original_controller():
+    from cloud.limits import CloudLimits
+    from cloud.runtime_relay import Hub
+
+    hub = Hub(CloudLimits(outbox_frames=4))
+    agent = hub.attach_agent("robot")
+    agent.heartbeat_at = time.monotonic()
+    owner, peer = hub.attach_controller("robot", "one"), hub.attach_controller("robot", "two")
+    for controller in (owner, peer):
+        await controller.outbox.get()
+
+    def command(kind, seq=1):
+        return json.dumps(
+            dict(
+                v=1,
+                type=kind,
+                robot_id="robot",
+                session_id="same-session",
+                connection_epoch=agent.epoch,
+                request_id="same-request",
+                seq=seq,
+                expires_at=time.time() + 5,
+                payload={"job_id": "same-job"} if kind.startswith("imu.") else {},
+            )
+        ).encode()
+
+    for controller in (owner, peer):
+        hub.handle_control_frame(controller, command("imu.calibration.start"))
+    for seq in (100, 101, 102):
+        hub.handle_control_frame(peer, command("safety.estop", seq))
+    response = validate_envelope(await owner.outbox.get(), "robot")
+    assert response.payload.request_type == "imu.calibration.start" and not response.payload.ok
+    assert response.controller_generation is None and not owner.settings_requests
+    assert len(peer.settings_requests) == 1 and peer.outbox.pending == 0
+    hub.handle_control_frame(peer, command("safety.estop", 103))
+    response = validate_envelope(await peer.outbox.get(), "robot")
+    assert response.payload.request_type == "imu.calibration.start" and not response.payload.ok
+    assert not peer.settings_requests
+    hub.handle_control_frame(owner, command("imu.calibration.status", 2))
+    response = validate_envelope(await owner.outbox.get(), "robot")
+    assert response.payload.request_type == "imu.calibration.status" and not response.payload.ok
+    assert not owner.settings_requests and peer.outbox.pending == 0
 
 
 async def test_late_video_scope_refusal_cannot_retire_a_newer_offer(cloud):

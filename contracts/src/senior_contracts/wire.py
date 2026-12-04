@@ -35,6 +35,11 @@ from senior_contracts.base import (
 from senior_contracts.base import ShortText as ShortText
 from senior_contracts.base import StrictModel as StrictModel
 from senior_contracts.errors import ErrorCode
+from senior_contracts.imu_calibration import (
+    ImuCalibrationStartEnvelope,
+    ImuCalibrationStatus,
+    ImuCalibrationStatusEnvelope,
+)
 from senior_contracts.json_types import JsonObject, serialized_object
 from senior_contracts.learning import LearningActiveModel as LearningActiveModel
 from senior_contracts.learning import LearningStartEnvelope as LearningStartEnvelope
@@ -247,6 +252,8 @@ class ResponsePayload(StrictModel):
         "module.status",
         "module.restart",
         "module.restart.status",
+        "imu.calibration.start",
+        "imu.calibration.status",
         "learning.start",
         "learning.status",
         "safety.estop.reset",
@@ -300,6 +307,9 @@ class ResponsePayload(StrictModel):
             raise ValueError("response success and error conflict")
         settings = self.request_type.startswith("settings.")
         learning = self.request_type.startswith("learning.")
+        imu = self.request_type.startswith("imu.calibration.")
+        if imu and (self.data is not None) != self.ok:
+            raise ValueError("imu_response_data")
         module = self.request_type.startswith("module.")
         if module and (self.data is not None) != self.ok:
             raise ValueError("module_response_data")
@@ -324,6 +334,7 @@ class ResponsePayload(StrictModel):
                 or optional_manual
                 or settings
                 or learning
+                or imu
                 or module
             ):
                 raise ValueError("response data does not match its request")
@@ -334,6 +345,8 @@ class ResponsePayload(StrictModel):
                     ModuleRestartReceipt.model_validate(self.data)
                 else:
                     ModuleRestartResult.model_validate(self.data)
+            elif imu:
+                ImuCalibrationStatus.model_validate(self.data)
             elif learning:
                 dto = (
                     LearningStartReceipt
@@ -404,6 +417,8 @@ Envelope = Annotated[
     | ModuleRestartStatusEnvelope
     | SimpleEnvelope
     | TaskExecutionEnvelope
+    | ImuCalibrationStartEnvelope
+    | ImuCalibrationStatusEnvelope
     | LearningStartEnvelope
     | LearningStatusEnvelope
     | SettingsGetEnvelope
@@ -443,6 +458,8 @@ Frame = Annotated[
     | ModuleRestartStatusEnvelope
     | SimpleEnvelope
     | TaskExecutionEnvelope
+    | ImuCalibrationStartEnvelope
+    | ImuCalibrationStatusEnvelope
     | LearningStartEnvelope
     | LearningStatusEnvelope
     | SettingsGetEnvelope
@@ -780,6 +797,18 @@ _CONTRACT_SPECS: tuple[ContractSpec, ...] = (
         responses.SettingsResultSuccess,
         output_omissions=_CONTROLLER_CONTEXT,
         response_omissions=(),
+    ),
+    _frame_request(
+        "imu.calibration.start",
+        ImuCalibrationStartEnvelope,
+        responses.ImuCalibrationStartSuccess,
+        output_omissions=_CONTROLLER_CONTEXT,
+    ),
+    _frame_request(
+        "imu.calibration.status",
+        ImuCalibrationStatusEnvelope,
+        responses.ImuCalibrationStatusSuccess,
+        output_omissions=_CONTROLLER_CONTEXT,
     ),
     _frame_request(
         "learning.start",

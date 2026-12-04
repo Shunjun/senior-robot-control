@@ -1,0 +1,370 @@
+import asyncio
+import json
+import math
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as Message
+from unittest.mock import patch
+
+from senior_contracts.settings import DrivingValues
+from senior_contracts.wire import serialize_envelope, validate_frame
+from websockets.asyncio.server import serve
+
+from minimal_vehicle.agent import Agent
+from minimal_vehicle.drive import Drive, DriveConfig, Velocity
+from minimal_vehicle.protocol import ControlSession
+from minimal_vehicle.ros_io import ScanSectors, observe_scan
+
+
+def request(kind, payload, seq=1, *, epoch=5, generation=9):
+    frame = dict(
+        v=1,
+        type=kind,
+        robot_id="robot",
+        session_id="browser",
+        connection_epoch=epoch,
+        request_id=f"envelope-{seq}",
+        seq=seq,
+        expires_at=1,
+        payload=payload,
+        controller_generation=generation,
+    )
+    return json.dumps(frame)
+
+
+def header(frame):
+    return Message(frame_id=frame, stamp=Message(sec=7, nanosec=654))
+
+
+def odometry(linear_x=0.0):
+    pose = Message(
+        position=Message(x=3.5, y=-2, z=4),
+        orientation=Message(x=0, y=0, z=math.sqrt(0.5), w=math.sqrt(0.5)),
+    )
+    twist = Message(twist=Message(linear=Message(x=linear_x)))
+    return Message(
+        header=header("odom"), child_frame_id="base_link", pose=Message(pose=pose), twist=twist
+    )
+
+
+def scan():
+    ranges = [4.0] * 120
+    ranges[11] = 0.30
+    ranges[0] = 0.01
+    return Message(
+        header=header("laser"),
+        angle_min=-0.11,
+        angle_increment=0.01,
+        range_min=0.08,
+        range_max=5.0,
+        ranges=ranges,
+    )
+
+
+class TelemetryTests(unittest.TestCase):
+    def test_snapshot_reports_signed_odometry_speed_without_a_map(self):
+        from minimal_vehicle.telemetry import Telemetry
+
+        telemetry = Telemetry()
+        drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda _: None)
+        session = ControlSession("robot", 5, drive, telemetry=telemetry)
+
+        def reported_speed():
+            snapshot = validate_frame(serialize_envelope(session.snapshot()), "robot").payload
+            self.assertIsNone(snapshot.map_ref)
+            self.assertIsNone(snapshot.vehicle_ui.body_reference)
+            return snapshot.vehicle_ui.wheel_linear_mps
+
+        self.assertIsNone(reported_speed())
+        drive.set_input(1, 0, "high")
+        self.assertEqual(drive.velocity.linear, 1)
+        telemetry.observe_odometry(odometry(0.23))
+        self.assertEqual(reported_speed(), 0.23)
+        telemetry.observe_odometry(odometry(-0.18))
+        self.assertEqual(reported_speed(), -0.18)
+        telemetry.observe_odometry(odometry())
+        self.assertEqual(reported_speed(), 0.0)
+        telemetry.observe_odometry(odometry(math.nan))
+        self.assertIsNone(reported_speed())
+
+    def test_independent_samples_keep_identity_and_deadline(self):
+        from minimal_vehicle.telemetry import Telemetry
+
+        telemetry = Telemetry()
+        sectors = ScanSectors(0.02, 0.4, 0.4)
+        drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda _: None)
+        session = ControlSession("robot", 5, drive, telemetry=telemetry)
+        self.assertIsNone(session.snapshot().payload.local_observations)
+        with patch("minimal_vehicle.telemetry.monotonic", return_value=10):
+            telemetry.observe_odometry(odometry())
+            first = session.snapshot().payload.local_observations
+            self.assertIsNone(first.lidar)
+            observe_scan(drive, telemetry, sectors, scan())
+            full = validate_frame(serialize_envelope(session.snapshot()), "robot").payload
+        self.assertIsNone(full.map_ref)
+        self.assertFalse(full.localized)
+        stored = full.local_observations
+        self.assertEqual(stored.odometry.frame, "odom")
+        self.assertEqual(stored.odometry.child_frame, "base_link")
+        self.assertEqual(stored.odometry.stamp_ns, "7000000654")
+        self.assertAlmostEqual(stored.odometry.pose.yaw, math.pi / 2)
+        self.assertEqual((stored.odometry.pose.x, stored.odometry.pose.y), (3.5, -2))
+        self.assertEqual(stored.lidar.frame, "laser")
+        self.assertEqual(stored.lidar.stamp_ns, "7000000654")
+        self.assertEqual(len(stored.lidar.points), 96)
+        self.assertAlmostEqual(stored.lidar.points[0].y, 4 * math.sin(-0.10))
+        self.assertNotEqual(stored.odometry.source_id, stored.lidar.source_id)
+        self.assertEqual(stored.lidar.sampled_at, 10)
+        self.assertEqual(stored.lidar.expires_at, 12)
+
+        with patch("minimal_vehicle.telemetry.monotonic", return_value=10.5):
+            with patch("minimal_vehicle.telemetry.scan_returns") as reuse:
+                self.assertEqual(
+                    session.snapshot().payload.local_observations.lidar.remaining_s, 1.5
+                )
+                reuse.assert_not_called()
+        with patch("minimal_vehicle.telemetry.monotonic", return_value=100):
+            reconnected = ControlSession("robot", 6, drive, telemetry=telemetry)
+            repeated = validate_frame(
+                serialize_envelope(reconnected.snapshot()), "robot"
+            ).payload.local_observations
+            for field in (
+                "source_id",
+                "sequence",
+                "stamp_ns",
+                "sampled_at",
+                "expires_at",
+                "points",
+            ):
+                self.assertEqual(getattr(repeated.lidar, field), getattr(stored.lidar, field))
+            self.assertLess(repeated.lidar.remaining_s, 0.001)
+            drive.set_input(1, 0, "high")
+            self.assertAlmostEqual(drive.velocity.linear, 0.1)
+            telemetry.observe_scan(scan())
+            advanced = reconnected.snapshot().payload.local_observations
+            self.assertEqual(advanced.lidar.sequence, 2)
+            self.assertEqual(advanced.odometry.sequence, 1)
+
+        lidar_only = Telemetry()
+        lidar_only.observe_scan(scan())
+        reading = ControlSession("robot", 5, drive, telemetry=lidar_only).snapshot().payload
+        self.assertIsNone(reading.local_observations.odometry)
+        self.assertEqual(reading.local_observations.lidar.frame, "laser")
+
+
+class SettingsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_settings_on_wire_update_hold_and_restart(self):
+        from minimal_vehicle.driving_settings import DrivingSettings
+
+        defaults = DrivingValues(
+            low_linear_mps=0.4,
+            high_linear_mps=1,
+            low_angular_rps=0.5,
+            high_angular_rps=1.5,
+            reverse_linear_mps=0.3,
+        )
+        values = defaults.model_copy(
+            update={"high_linear_mps": 0.8, "high_angular_rps": 1.0, "degraded_linear_mps": 0.7}
+        )
+        outputs = []
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), outputs.append)
+            settings = DrivingSettings(path, defaults, drive)
+            session = ControlSession("robot", 5, drive, settings=settings)
+
+            async def reply(kind, payload, seq, *, generation=9):
+                (response,) = await session.receive(
+                    request(kind, payload, seq, generation=generation)
+                )
+                wire = validate_frame(serialize_envelope(response), "robot")
+                self.assertEqual(wire.controller_generation, generation)
+                self.assertEqual(wire.request_id, f"envelope-{seq}")
+                return wire.payload
+
+            initial = await reply("settings.get", {}, 1)
+            self.assertTrue(initial.data.can_apply_driving)
+            self.assertEqual(initial.data.snapshot.driving_version, 0)
+            self.assertEqual(initial.data.capabilities.driving_defaults, defaults)
+            self.assertIsNone((await reply("settings.result", {"request_id": "unknown"}, 2)).data)
+            drive.set_input(0.5, -0.5, "high")
+            self.assertEqual(outputs[-1], Velocity(0.5, -0.75))
+
+            update = dict(
+                group="driving", request_id="edit", expected_version=0, values=values.model_dump()
+            )
+            result = await reply("settings.apply", update, 3)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.data.request_id, "edit")
+            self.assertEqual(result.data.snapshot.driving_version, 1)
+            self.assertEqual(outputs[-1], Velocity(0.4, -0.5))
+            self.assertEqual(
+                result.data, (await reply("settings.result", {"request_id": "edit"}, 4)).data
+            )
+            self.assertIsNone(
+                (await reply("settings.result", {"request_id": "edit"}, 5, generation=10)).data
+            )
+
+            conflict = await reply("settings.apply", dict(update, request_id="stale"), 6)
+            self.assertEqual(conflict.error.value, "conflict")
+            with patch(
+                "minimal_vehicle.driving_settings.os.replace", side_effect=OSError("write failed")
+            ):
+                failure = await reply(
+                    "settings.apply",
+                    dict(
+                        update,
+                        request_id="failed",
+                        expected_version=1,
+                        values=defaults.model_dump(),
+                    ),
+                    7,
+                )
+            self.assertEqual(failure.error.value, "unavailable")
+            self.assertEqual(outputs[-1], Velocity(0.4, -0.5))
+            self.assertEqual(list(Path(directory).iterdir()), [path])
+            failed_result = await reply("settings.result", {"request_id": "failed"}, 11)
+            self.assertEqual(failed_result.data.reason, "persistence_failed")
+            self.assertEqual(failed_result.data.snapshot.driving_version, 1)
+
+            restored_drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), outputs.append)
+            restored = DrivingSettings(path, defaults, restored_drive)
+            session = ControlSession("robot", 5, restored_drive, settings=restored)
+            restored_drive.set_input(0.5, -0.5, "high")
+            self.assertEqual(outputs[-1], Velocity(0.4, -0.5))
+            recovered = (await reply("settings.get", {}, 8)).data.snapshot
+            self.assertEqual(recovered.driving, values)
+            self.assertEqual(recovered.driving_version, 1)
+
+            logging_restore = dict(
+                group="logging",
+                request_id="logs",
+                expected_version=0,
+                restore_defaults=True,
+                values={},
+            )
+            self.assertEqual(
+                (await reply("settings.apply", logging_restore, 9)).error.value, "unavailable"
+            )
+            restore = dict(
+                logging_restore, group="driving", request_id="restore", expected_version=1
+            )
+            self.assertTrue((await reply("settings.apply", restore, 10)).ok)
+            self.assertEqual(outputs[-1], Velocity(0.5, -0.75))
+
+    async def test_agent_relays_settings_without_blocking_manual_intents(self):
+        from minimal_vehicle.driving_settings import DrivingSettings
+        from minimal_vehicle.telemetry import Telemetry
+
+        connected = asyncio.Queue()
+
+        def handshake(connection, request, response):
+            response.headers["x-connection-epoch"] = "5"
+            return response
+
+        async def peer(socket):
+            connected.put_nowait(socket)
+            await socket.wait_closed()
+
+        async def receive_type(socket, kind):
+            async def matching():
+                async for raw in socket:
+                    message = json.loads(raw)
+                    if message["type"] == kind:
+                        return message
+                self.fail(f"connection closed before {kind}")
+
+            return await asyncio.wait_for(matching(), 2)
+
+        defaults = DrivingValues(
+            low_linear_mps=0.4,
+            high_linear_mps=1,
+            low_angular_rps=0.5,
+            high_angular_rps=1.5,
+            reverse_linear_mps=0.3,
+        )
+        started = asyncio.Event()
+        moving = asyncio.Event()
+        allow_write = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def publish(velocity):
+            if velocity == Velocity(0.5, 0):
+                moving.set()
+
+        drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), publish)
+        telemetry = Telemetry()
+        telemetry.observe_odometry(odometry())
+        with tempfile.TemporaryDirectory() as directory:
+            settings = DrivingSettings(Path(directory) / "settings.json", defaults, drive)
+            write = settings._write
+
+            def delayed_write(state):
+                loop.call_soon_threadsafe(started.set)
+                if not allow_write.wait(4):
+                    raise OSError("test did not unblock the write")
+                write(state)
+
+            async with serve(peer, "127.0.0.1", 0, process_response=handshake) as server:
+                port = server.sockets[0].getsockname()[1]
+                agent = Agent(
+                    f"ws://127.0.0.1:{port}/ws/agent",
+                    "robot",
+                    "token",
+                    drive,
+                    settings=settings,
+                    telemetry=telemetry,
+                )
+                agent_task = asyncio.create_task(agent.run())
+                try:
+                    socket = await asyncio.wait_for(connected.get(), 2)
+                    snapshot = (await receive_type(socket, "snapshot"))["payload"]
+                    self.assertEqual(snapshot["local_observations"]["odometry"]["frame"], "odom")
+                    await socket.send(request("control.acquire", {}))
+                    acquired = await receive_type(socket, "response")
+                    authority = acquired["payload"]["data"]["authority_id"]
+
+                    with patch.object(settings, "_write", side_effect=delayed_write):
+                        await socket.send(
+                            request(
+                                "settings.apply",
+                                {
+                                    "group": "driving",
+                                    "request_id": "edit",
+                                    "expected_version": 0,
+                                    "values": {**defaults.model_dump(), "high_linear_mps": 0.8},
+                                },
+                                2,
+                            )
+                        )
+                        await asyncio.wait_for(started.wait(), 2)
+                        await socket.send(
+                            request(
+                                "drive.intent",
+                                {
+                                    "authority_id": authority,
+                                    "gesture": 1,
+                                    "sequence": 1,
+                                    "linear": 0.5,
+                                    "turn": 0,
+                                    "gear": "high",
+                                },
+                                3,
+                            )
+                        )
+                        await asyncio.wait_for(moving.wait(), 2)
+                        self.assertEqual(drive.velocity.linear, 0.5)
+                        allow_write.set()
+                        response = await receive_type(socket, "response")
+                        self.assertTrue(response["payload"]["ok"])
+                        self.assertEqual(
+                            response["payload"]["data"]["snapshot"]["driving_version"], 1
+                        )
+                        self.assertEqual(drive.velocity.linear, 0.4)
+                finally:
+                    allow_write.set()
+                    agent_task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await agent_task

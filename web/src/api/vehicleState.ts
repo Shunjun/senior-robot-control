@@ -1,9 +1,10 @@
 import type { OutputBodyReference, OutputDrivingValues, OutputLoggingValues, OutputSettingsSnapshot, OutputSettingsCapabilities, OutputSettingsGetData, OutputSettingsResultData, OutputLogGap, OutputLogEntry, OutputLogPage, OutputLogQuery, OutputLogDownloadData, OutputLearningStartReceipt, OutputLearningStatus, OutputVehicleUI, OutputTaskExecutionView, OutputRuntimeObservation, OutputUIManualAuthority, OutputTaskNavigationState, OutputPreparedAuthorityPayload } from "./generated/messages";
 import { newId } from "../ids";
 import type { InputFor, RequestPayloads, RequestResults } from "./generated/messages";
+import type { OutputImuCalibrationStatus } from "./generated/messages";
 /** Versioned vehicle UI contract. New routes require an explicit car capability. */
 export type Mode = 'unknown' | 'idle' | 'manual' | 'task' | 'braking' | 'obstacle_hold' | 'feedback_stop' | 'execution_fault' | 'estop';
-export type Capability = 'runtime.v1' | 'motion.intent.v1' | 'settings.v1' | 'task.execution.v1' | 'logs.v1' | 'learning.v1' | 'task.names.v1';
+export type Capability = 'runtime.v1' | 'motion.intent.v1' | 'settings.v1' | 'task.execution.v1' | 'logs.v1' | 'learning.v1' | 'task.names.v1' | 'imu.calibration.v1';
 export type Action = 'acquire' | 'estop_reset' | 'fault_recover';
 export type TaskAction = RequestPayloads['task.execution.command']['action'];
 export type Level = OutputLogEntry['level'];
@@ -100,6 +101,9 @@ export function decodeLearningStatus(value: unknown): LearningStatus {
   };
 }
 export interface VehiclePort {
+  getRobotId(): string | null;
+  imuCalibrationStart(jobId: string): Promise<ImuCalibrationStatus>;
+  imuCalibrationStatus(jobId?: string): Promise<ImuCalibrationStatus>;
   getSnapshot(): VehicleView;
   subscribe(listener: () => void): () => void;
   fenceManual(): void;
@@ -127,7 +131,7 @@ export const EMPTY_VIEW: VehicleView = Object.freeze({
   rtt_ms: null
 });
 const MODES: readonly Mode[] = ['unknown', 'idle', 'manual', 'task', 'braking', 'obstacle_hold', 'feedback_stop', 'execution_fault', 'estop'];
-const CAPS: readonly Capability[] = ['runtime.v1', 'motion.intent.v1', 'settings.v1', 'task.execution.v1', 'logs.v1', 'learning.v1', 'task.names.v1'];
+const CAPS: readonly Capability[] = ['runtime.v1', 'motion.intent.v1', 'settings.v1', 'task.execution.v1', 'logs.v1', 'learning.v1', 'task.names.v1', 'imu.calibration.v1'];
 const LEVELS: readonly Level[] = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'];
 const ACTIONS: readonly Action[] = ['acquire', 'estop_reset', 'fault_recover'];
 const TASK_ACTIONS: readonly TaskAction[] = ['pause', 'resume', 'cancel', 'takeover'];
@@ -136,6 +140,31 @@ export class VehicleDecodeError extends Error {
   constructor() {
     super('车端数据格式不合法');
   }
+}
+export type ImuCalibrationStatus = OutputImuCalibrationStatus;
+function imuJobId(value: unknown): string {
+  const id = text(value, 512);
+  if (!id || Array.from(id).length > 128) throw new VehicleDecodeError();
+  return id;
+}
+export function decodeImuCalibrationStatus(value: unknown): ImuCalibrationStatus {
+  const keys = ['job_id', 'state', 'duration_seconds', 'reason', 'summary', 'applied'];
+  const r = record(value, keys);
+  if (Object.keys(r).some(key => !keys.includes(key)) || r.duration_seconds !== 10 || r.applied !== false) throw new VehicleDecodeError();
+  const state = oneOf(r.state, ['idle', 'waiting', 'sampling', 'saved', 'failed', 'interrupted', 'unknown']);
+  const job_id = nullable(r.job_id, imuJobId);
+  const reason = nullable(r.reason, value => oneOf(value, ['busy', 'sampling_failed', 'storage_failed', 'worker_failed', 'service_interrupted'] as const));
+  const summary = nullable(r.summary, value => {
+    const row = record(value, ['sample_count', 'bias_z_rad_s']);
+    const sample_count = count(row.sample_count);
+    if (Object.keys(row).length !== 2 || sample_count < 100) throw new VehicleDecodeError();
+    return { sample_count, bias_z_rad_s: number(row.bias_z_rad_s) };
+  });
+  if ((state === 'idle') !== (job_id === null) || (state === 'saved') !== (summary !== null) ||
+      ((state === 'idle' || state === 'saved') && reason !== null) ||
+      ((state === 'failed' || state === 'interrupted') && (reason === null || reason === 'busy')) ||
+      (['waiting', 'sampling', 'unknown'].includes(state) && reason !== null && reason !== 'busy')) throw new VehicleDecodeError();
+  return { job_id, state, duration_seconds: 10, reason, summary, applied: false };
 }
 export function record(value: unknown, keys?: readonly string[]): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new VehicleDecodeError();
@@ -374,8 +403,8 @@ export function decodeLogPage(value: unknown): LogPage {
   if (p.next_cursor > p.high_water || p.entries.some((e, i) => e.sequence > p.next_cursor || (i > 0 && e.sequence <= p.entries[i - 1]!.sequence))) throw new VehicleDecodeError();
   return p;
 }
-export type VehicleRequestType = 'control.acquire' | 'control.release' | 'drive.stop' | 'safety.estop.reset' | 'safety.fault.recover' | 'task.execution.command' | 'settings.get' | 'settings.apply' | 'settings.result' | 'learning.start' | 'learning.status';
-export const VEHICLE_REQUEST_TYPES: readonly string[] = ['safety.estop.reset', 'safety.fault.recover', 'task.execution.command', 'settings.get', 'settings.apply', 'settings.result', 'learning.start', 'learning.status'];
+export type VehicleRequestType = 'control.acquire' | 'control.release' | 'drive.stop' | 'safety.estop.reset' | 'safety.fault.recover' | 'task.execution.command' | 'settings.get' | 'settings.apply' | 'settings.result' | 'learning.start' | 'learning.status' | 'imu.calibration.start' | 'imu.calibration.status';
+export const VEHICLE_REQUEST_TYPES: readonly string[] = ['safety.estop.reset', 'safety.fault.recover', 'task.execution.command', 'settings.get', 'settings.apply', 'settings.result', 'learning.start', 'learning.status', 'imu.calibration.start', 'imu.calibration.status'];
 type VehicleSendArgs = { [K in VehicleRequestType]: [type: K, payload: RequestPayloads[K], requestId: string | undefined] }[VehicleRequestType] | [type: 'drive.intent', payload: InputFor<'drive.intent'>['payload'], requestId: string | undefined];
 
 export function decodeAuthority(value: unknown): NonNullable<RequestResults['control.acquire']['data']> {
@@ -402,6 +431,13 @@ export function validateSettingsRequest(value: unknown): void {
   else logging(request.values);
 }
 export class VehicleTransport implements VehiclePort {
+  private robotId: string | null = null;
+  getRobotId = (): string | null => this.robotId;
+  setRobotId(robotId: string | null): void {
+    this.robotId = robotId;
+    this.view = { ...EMPTY_VIEW };
+    this.publish();
+  }
   private view: VehicleView = EMPTY_VIEW;
   private readonly listeners = new Set<() => void>();
   private readonly manualListeners = new Set<() => void>();
@@ -540,6 +576,20 @@ export class VehicleTransport implements VehiclePort {
   async settingsRead(): Promise<SettingsData> {
     this.require('settings.v1');
     return settingsData(await this.send('settings.get', {}, undefined));
+  }
+  async imuCalibrationStart(jobId: string): Promise<ImuCalibrationStatus> {
+    this.require('imu.calibration.v1');
+    imuJobId(jobId);
+    const result = decodeImuCalibrationStatus(await this.send('imu.calibration.start', { job_id: jobId }, undefined));
+    if (result.job_id !== jobId && result.reason !== 'busy') throw new VehicleDecodeError();
+    return result;
+  }
+  async imuCalibrationStatus(jobId?: string): Promise<ImuCalibrationStatus> {
+    this.require('imu.calibration.v1');
+    if (jobId !== undefined) imuJobId(jobId);
+    const result = decodeImuCalibrationStatus(await this.send('imu.calibration.status', jobId === undefined ? {} : { job_id: jobId }, undefined));
+    if (jobId !== undefined && result.job_id !== jobId) throw new VehicleDecodeError();
+    return result;
   }
   async settingsApply(request: SettingsRequest): Promise<SettingsReceipt> {
     this.require('settings.v1');
