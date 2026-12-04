@@ -6,6 +6,7 @@ from pydantic import Field, SerializerFunctionWrapHandler, model_serializer
 
 from senior_contracts.base import MAX_SAFE_WEB_INTEGER, StrictModel
 from senior_contracts.errors import ErrorCode
+from senior_contracts.imu_calibration import ImuCalibrationStatus
 from senior_contracts.json_types import serialized_object
 from senior_contracts.learning import LearningStartReceipt, LearningStatus
 from senior_contracts.manual import PreparedAuthorityPayload
@@ -34,6 +35,8 @@ RequestType = Literal[
     "settings.get",
     "settings.apply",
     "settings.result",
+    "imu.calibration.start",
+    "imu.calibration.status",
     "learning.start",
     "learning.status",
     "task.execution.command",
@@ -137,6 +140,16 @@ class SettingsApplySuccess(SuccessFields):
 class SettingsResultSuccess(SuccessFields):
     request_type: Literal["settings.result"]
     data: SettingsResultData | None
+
+
+class ImuCalibrationStartSuccess(SuccessFields):
+    request_type: Literal["imu.calibration.start"]
+    data: ImuCalibrationStatus
+
+
+class ImuCalibrationStatusSuccess(SuccessFields):
+    request_type: Literal["imu.calibration.status"]
+    data: ImuCalibrationStatus
 
 
 class LearningStartSuccess(SuccessFields):
@@ -312,6 +325,8 @@ Success = (
     | SettingsGetSuccess
     | SettingsApplySuccess
     | SettingsResultSuccess
+    | ImuCalibrationStartSuccess
+    | ImuCalibrationStatusSuccess
     | LearningStartSuccess
     | LearningStatusSuccess
     | TaskExecutionSuccess

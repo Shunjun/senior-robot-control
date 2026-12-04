@@ -439,6 +439,7 @@ function parseResponsePayload(value: unknown): ResponsePayload | null {
       else decodeLearningStatus(value["data"]);
     } catch { return null; }
   }
+  if (requestType.startsWith("imu.calibration.") && !value["ok"] && data !== undefined && data !== null) return null;
   const recovery = RECOVERY_REQUEST_TYPES.some(type => type === requestType);
   if (recovery) {
     if (!value["ok"] && data !== undefined && data !== null) return null;
@@ -451,7 +452,7 @@ function parseResponsePayload(value: unknown): ResponsePayload | null {
     }
   }
   const typed = recovery || VEHICLE_REQUEST_TYPES.includes(requestType) || requestType === "control.acquire" || requestType === "control.release";
-  const expectsData = (recovery || isWorkspaceRequestType(requestType) || (requestType.startsWith("settings.") || requestType.startsWith("learning.")) || requestType === "control.acquire") && value["ok"];
+  const expectsData = (recovery || isWorkspaceRequestType(requestType) || requestType.startsWith("imu.calibration.") || (requestType.startsWith("settings.") || requestType.startsWith("learning.")) || requestType === "control.acquire") && value["ok"];
   //Compatible: older navigation and non-task operation.query replies omit lifecycle data.
   const optionalTask = requestType === "navigation.goal" || requestType === "navigation.return_home" || requestType === "operation.query";
   if (optionalTask) {

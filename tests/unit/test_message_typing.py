@@ -43,11 +43,11 @@ def test_real_shared_constructors_are_statically_checked():
 def test_registry_covers_exact_existing_frame_types_and_all_schemas():
     specs = contract_specs()
     assert isinstance(specs, tuple)
-    assert len(specs) == 60
+    assert len(specs) == 62
     assert all(isinstance(spec, ContractSpec) for spec in specs)
     frame_names = set(TypeAdapter(Frame).json_schema()["discriminator"]["mapping"])
     assert {spec.name for spec in specs if spec.channel == "frame"} == frame_names
-    assert len(frame_names) == 44
+    assert len(frame_names) == 46
     assert len({spec.name for spec in specs}) == len(specs)
     for spec in specs:
         for model in (spec.input_model, spec.output_model, spec.success_model, spec.failure_model):

@@ -1,0 +1,117 @@
+#pragma once
+
+#include "free_evidence.hpp"
+
+#include <memory>
+
+namespace minimal_vehicle::native {
+
+enum class BeamKind { hit, self, invalid, clear };
+
+struct GeometryBeam {
+    std::size_t index;
+    BeamKind kind;
+    Point origin_odom;
+    std::optional<Point> endpoint_odom;
+};
+
+struct GeometryScanKey {
+    ScanSource source;
+    std::uint64_t sequence;
+    std::uint64_t ros_stamp_ns;
+    std::string source_epoch;
+    std::string raw_gid;
+    std::string bridge_gid;
+};
+
+struct GeometryScan {
+    GeometryScanKey key;
+    std::uint64_t sample_steady_ns;
+    std::uint64_t received_steady_ns;
+    std::uint64_t valid_until_steady_ns;
+    std::string host_boot_id;
+    std::string geometry_id;
+    std::vector<GeometryBeam> beams;
+};
+
+// Pass an explicit, owner-supplied profile. These are evidence parameters,
+// separate from engineering limits and vehicle runtime qualification.
+struct GeometryProfile {
+    std::string profile_id;
+    std::string evidence_digest;
+    double range_sigma_m;
+    double odom_translation_error_m;
+    double odom_yaw_error_rad;
+    double max_scan_distortion_m;
+    double cluster_gap_m;
+    double cluster_gap_per_m;
+    double stable_residual_m;
+    double motion_residual_m;
+    double min_common_fraction;
+    std::size_t min_independent_frames;
+    double min_span_s;
+    double max_gap_s;
+};
+
+struct GeometryLimits {
+    std::size_t max_frames = 8;
+    std::size_t max_clusters = 256;
+    std::size_t max_tracks = 256;
+    std::size_t max_candidates = 8;
+    std::size_t samples_per_contour = 32;
+};
+
+enum class GeometryStatus {
+    ready,
+    profile_missing,
+    profile_exceeds_capacity,
+    expired,
+    non_independent,
+    cluster_capacity,
+    track_capacity,
+    candidate_capacity,
+    insufficient_or_ambiguous,
+};
+
+struct GeometryContour {
+    std::uint64_t local_track_id;
+    std::vector<std::size_t> beam_indices;
+    std::vector<Point> odom_surface;
+    GeometryScanKey first_key;
+    GeometryScanKey last_key;
+    double common_fraction;
+    double max_residual_m;
+    std::vector<std::string> support_ids;
+};
+
+struct GeometryEvidence {
+    GeometryScanKey key;
+    std::uint64_t evidence_revision;
+    GeometryStatus status;
+    std::vector<GeometryContour> stable;
+    std::vector<std::string> moved_support_ids;
+};
+
+class GeometryTracker {
+public:
+    explicit GeometryTracker(GeometryLimits limits = {});
+    ~GeometryTracker();
+
+    // Single owner. Points already include original odom compensation. The
+    // owner resets on reference changes; map corrections never enter here.
+    GeometryEvidence update(const GeometryScan& scan, const GeometryProfile* profile,
+                            std::uint64_t now_steady_ns, bool check_historical_deadline = true);
+    GeometryTracker(const GeometryTracker& other);
+    void swap(GeometryTracker& other) noexcept;
+    void reset() noexcept;
+
+    // Call after the fixed owner commits the supporting members.
+    void bind_support(std::uint64_t local_track_id, const std::vector<std::string>& support_ids);
+    std::vector<std::string> bound_support_ids() const;
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+}  // namespace minimal_vehicle::native

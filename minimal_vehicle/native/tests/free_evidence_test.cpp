@@ -1,0 +1,176 @@
+#include "free_evidence.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string_view>
+
+namespace {
+
+using namespace minimal_vehicle::native;
+using Clock = std::chrono::steady_clock;
+
+void check(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+void emit(char tag, FrameStatus status, const std::vector<Cell>& cells) {
+    std::cout << tag << ' ' << static_cast<int>(status) << ' ' << cells.size();
+    for (Cell cell : cells) {
+        std::cout << ' ' << cell.x << ' ' << cell.y;
+    }
+    std::cout << '\n';
+}
+
+void check_rejected_frames() {
+    FreeEvidence evidence;
+    FreeFrame frame{0, 0, {{"backend", "bridge", 1, 1}, "r", "digest", "a"},
+                    {{{.025, .025}, {.075, .025}}}};
+    const auto unknown = [](const AnchorScope&, Cell) { return 0.0; };
+    auto attempt = evidence.update(frame, unknown);
+    check(attempt.status == FrameStatus::applied && attempt.qualified.empty(), "frame 0");
+    frame.ros_stamp_ns = 1;
+    frame.sample_steady_ns = 500'000'000;
+    frame.hits.push_back({{.025, .125}, {std::numeric_limits<double>::infinity(), .05}});
+    attempt = evidence.update(frame, unknown);
+    check(attempt.status == FrameStatus::invalid_ray && attempt.qualified.empty(),
+          "nonfinite hit produced evidence");
+    frame.hits.pop_back();
+    frame.hits.push_back({{.025, .025}, {.125, .025}});
+    bool threw = false;
+    try {
+        evidence.update(frame, [](const AnchorScope&, Cell) -> double {
+            throw std::runtime_error("prior unavailable");
+        });
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    check(threw, "expected prior lookup failure");
+    frame.hits.pop_back();
+    attempt = evidence.update(frame, unknown);
+    check(attempt.status == FrameStatus::applied && attempt.qualified.empty(), "retry frame 1");
+    frame.ros_stamp_ns = 2;
+    frame.sample_steady_ns = 1'000'000'000;
+    attempt = evidence.update(frame, unknown);
+    check(attempt.status == FrameStatus::applied && attempt.qualified == std::vector<Cell>{{0, 0}},
+          "failed frames changed confidence");
+}
+
+void check_exact_corner_hit() {
+    FreeEvidence evidence;
+    FreeFrame frame{0, 0, {{"backend", "bridge", 1, 1}, "r", "digest", "a"},
+                    {{{.025, .125}, {.1, .05}}}};
+    const auto unknown = [](const AnchorScope&, Cell) { return 0.0; };
+    for (unsigned i = 0; i < 3; ++i) {
+        frame.ros_stamp_ns = i;
+        frame.sample_steady_ns = i * 500'000'000;
+        const auto result = evidence.update(frame, unknown);
+        check(result.status == FrameStatus::applied, "corner hit rejected");
+        auto qualified = result.qualified;
+        std::sort(qualified.begin(), qualified.end(), [](Cell left, Cell right) {
+            return left.x < right.x || (left.x == right.x && left.y < right.y);
+        });
+        check(i < 2 ? qualified.empty() : qualified == std::vector<Cell>{{0, 1}, {0, 2}, {1, 1}},
+              "corner ray emitted cells at or beyond its hit");
+    }
+}
+
+void replay(std::istream& input, bool profile) {
+    char tag;
+    std::size_t count;
+    check(static_cast<bool>(input >> tag >> count) && tag == 'P', "missing priors");
+    std::vector<std::pair<Cell, double>> priors;
+    for (std::size_t i = 0; i < count; ++i) {
+        Cell cell;
+        double value;
+        check(static_cast<bool>(input >> cell.x >> cell.y >> value), "bad prior");
+        priors.emplace_back(cell, value);
+    }
+    const FreeEvidence::InitialBelief initial_belief = [&](const AnchorScope&, Cell cell) {
+        const auto prior = std::find_if(priors.begin(), priors.end(), [&](const auto& entry) {
+            return entry.first == cell;
+        });
+        return prior == priors.end() ? 0.0 : prior->second;
+    };
+    FreeEvidence evidence;
+    std::vector<std::int64_t> durations;
+    while (input >> tag) {
+        if (tag == 'D') {
+            double size;
+            HitRay ray;
+            check(static_cast<bool>(input >> size >> ray.origin.x >> ray.origin.y
+                                           >> ray.endpoint.x >> ray.endpoint.y), "bad segment");
+            std::vector<Cell> cells;
+            const auto status = detail::segment_cells(ray, size, cells);
+            emit(tag, status, cells);
+            continue;
+        }
+        check(tag == 'F', "bad trace tag");
+        FreeFrame frame;
+        auto& scope = frame.scope;
+        auto& source = scope.source;
+        check(static_cast<bool>(
+            input >> frame.ros_stamp_ns >> frame.sample_steady_ns
+                  >> source.backend_boot >> source.bridge_boot_id
+                  >> source.capture_generation >> source.clock_generation
+                  >> scope.reference_generation >> scope.anchor_digest >> scope.anchor_id
+                  >> count), "bad frame");
+        frame.hits.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            std::string kind;
+            HitRay ray;
+            check(static_cast<bool>(input >> kind >> ray.origin.x >> ray.origin.y
+                                           >> ray.endpoint.x >> ray.endpoint.y), "bad beam");
+            if (kind == "hit") {
+                frame.hits.push_back(ray);
+            } else {
+                check(kind == "no_return" || kind == "self" || kind == "invalid" || kind == "clear",
+                      "unknown beam kind");
+            }
+        }
+        const auto start = Clock::now();
+        auto result = evidence.update(frame, initial_belief);
+        if (profile) {
+            const auto elapsed = Clock::now() - start;
+            durations.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+        }
+        auto& cells = result.qualified;
+        std::sort(cells.begin(), cells.end(), [](Cell left, Cell right) {
+            return left.x < right.x || (left.x == right.x && left.y < right.y);
+        });
+        emit(tag, result.status, cells);
+    }
+    check(input.eof(), "could not read trace");
+    if (!durations.empty()) {
+        std::sort(durations.begin(), durations.end());
+        const auto count = durations.size();
+        std::cerr << "core frames=" << count << " p50_ns=" << durations[(count - 1) / 2]
+                  << " p95_ns=" << durations[(95 * count + 99) / 100 - 1]
+                  << " max_ns=" << durations.back() << '\n';
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        const bool profile = argc == 3 && std::string_view{argv[2]} == "--profile";
+        check(argc == 2 || profile, "usage: free_evidence_test TRACE [--profile]");
+        std::ifstream input(argv[1]);
+        check(static_cast<bool>(input), "could not open trace");
+        std::ios::sync_with_stdio(false);
+        if (!profile) {
+            check_rejected_frames();
+            check_exact_corner_hit();
+        }
+        replay(input, profile);
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

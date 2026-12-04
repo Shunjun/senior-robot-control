@@ -5,7 +5,7 @@ import type { RobotSnapshot } from "./protocol";
 import { parseInbound } from "./protocol";
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { settingsFixture } from './vehicleState.testUtils';
-import { decodeVehicleFrame, isTaskName, normalizeTaskName, validateSettingsRequest, VehicleTransport } from './vehicleState';
+import { decodeVehicleFrame, decodeImuCalibrationStatus, isTaskName, normalizeTaskName, validateSettingsRequest, VehicleTransport } from './vehicleState';
 
 export const frame = {
   manual_authority: null,
@@ -24,6 +24,58 @@ export const frame = {
 };
 
 describe('vehicle transport boundary', () => {
+  it('decodes actual Python IMU status DTO output without inventing an applied state', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const values: unknown[] = JSON.parse(execFileSync(process.env.MESSAGE_CONTRACTS_PYTHON ?? 'python3', ['-c', [
+      'import json',
+      'from senior_contracts.imu_calibration import ImuCalibrationStatus, ImuCalibrationSummary',
+      'rows=[ImuCalibrationStatus(state="idle"),ImuCalibrationStatus(job_id="job",state="waiting"),ImuCalibrationStatus(job_id="job",state="sampling"),ImuCalibrationStatus(job_id="job",state="saved",summary=ImuCalibrationSummary(sample_count=100,bias_z_rad_s=-0.001)),ImuCalibrationStatus(job_id="job",state="failed",reason="sampling_failed"),ImuCalibrationStatus(job_id="job",state="interrupted",reason="service_interrupted"),ImuCalibrationStatus(job_id="job",state="unknown",reason="busy")]',
+      'print(json.dumps([row.model_dump(mode="json") for row in rows]))',
+    ].join('\n')], { cwd: '..', env: { ...process.env, PYTHONPATH: 'contracts/src' }, encoding: 'utf8' }));
+    expect(values.map(value => decodeImuCalibrationStatus(value).state)).toEqual(['idle', 'waiting', 'sampling', 'saved', 'failed', 'interrupted', 'unknown']);
+    expect(values.every(value => decodeImuCalibrationStatus(value).applied === false)).toBe(true);
+  });
+  it('validates the exact IMU DTO and never accepts saved as applied', () => {
+    const saved = { job_id: 'job', state: 'saved', duration_seconds: 10, reason: null, summary: { sample_count: 100, bias_z_rad_s: -0.001 }, applied: false };
+    expect(decodeImuCalibrationStatus(saved)).toEqual(saved);
+    for (const invalid of [
+      { ...saved, applied: true }, { ...saved, duration_seconds: 30 }, { ...saved, job_id: null },
+      { ...saved, summary: null }, { ...saved, state: 'sampling' }, { ...saved, reason: 'busy' },
+      { ...saved, summary: { sample_count: 99, bias_z_rad_s: 0 } },
+      { ...saved, summary: { sample_count: 100, bias_z_rad_s: Infinity } },
+      { ...saved, summary: { sample_count: 100.5, bias_z_rad_s: 0 } },
+      { ...saved, unexpected: true }, { ...saved, state: 'applied' },
+      { ...saved, state: 'failed', summary: null, reason: null },
+      { ...saved, state: 'unknown', summary: null, reason: 'worker_failed' },
+      { ...saved, state: 'idle', job_id: null, summary: null, reason: 'busy' },
+    ]) expect(() => decodeImuCalibrationStatus(invalid)).toThrow();
+    const { applied: _applied, ...missing } = saved;
+    expect(() => decodeImuCalibrationStatus(missing)).toThrow();
+    const envelope = { v: 1, type: 'response', robot_id: 'car', session_id: 'session', connection_epoch: 1, request_id: 'request', seq: 1, expires_at: Date.now() / 1000 + 5 };
+    expect(parseInbound(JSON.stringify({ ...envelope, payload: { request_type: 'imu.calibration.status', ok: true, data: saved } }))).not.toBeNull();
+    expect(parseInbound(JSON.stringify({ ...envelope, payload: { request_type: 'imu.calibration.status', ok: true } }))).toBeNull();
+    expect(parseInbound(JSON.stringify({ ...envelope, payload: { request_type: 'imu.calibration.status', ok: false, error: 'unavailable', data: saved } }))).toBeNull();
+  });
+  it('gates IMU requests by capability and checks job identity with the busy exception', async () => {
+    const calls: unknown[] = [];
+    let reply = { job_id: 'other', state: 'sampling', duration_seconds: 10, reason: null as string | null, summary: null, applied: false };
+    const port = new VehicleTransport(async (...args) => { calls.push(args); return reply; });
+    port.setRobotId('car');
+    port.update(frame, true);
+    await expect(port.imuCalibrationStart('mine')).rejects.toThrow();
+    expect(calls).toHaveLength(0);
+    port.update({ ...frame, sequence: 2, capabilities: ['imu.calibration.v1'] }, true);
+    await expect(port.imuCalibrationStart('mine')).rejects.toThrow();
+    reply = { ...reply, reason: 'busy' };
+    await expect(port.imuCalibrationStart('mine')).resolves.toMatchObject({ job_id: 'other', reason: 'busy' });
+    await expect(port.imuCalibrationStatus('mine')).rejects.toThrow();
+    await expect(port.imuCalibrationStatus()).resolves.toMatchObject({ job_id: 'other' });
+    expect(calls.at(-1)).toEqual(['imu.calibration.status', {}, undefined]);
+    await expect(port.imuCalibrationStart('')).rejects.toThrow();
+    port.setConnection(false);
+    await expect(port.imuCalibrationStatus()).rejects.toThrow();
+    expect(port.getRobotId()).toBe('car');
+  });
   it('strictly decodes independent body state and never substitutes wheel speed', () => {
     expect(decodeVehicleFrame(frame).body_reference).toBeNull();
     expect(() => decodeVehicleFrame({ ...frame, mode: 'made-up' })).toThrow();
