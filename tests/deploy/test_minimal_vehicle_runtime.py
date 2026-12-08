@@ -10,7 +10,7 @@ import time
 import unittest
 from pathlib import Path
 
-DEPLOY = Path(__file__).resolve().parents[2] / "deploy/minimal-vehicle"
+DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 
 HELPER = """import json, os, signal, subprocess, sys, time
 from pathlib import Path
@@ -117,9 +117,9 @@ class RuntimeIntegrationTest(unittest.TestCase):
 
     def start(self, **extra):
         self.env.update(extra)
-        self.assertTrue((DEPLOY / "runtime.sh").is_file(), "formal runtime is missing")
+        self.assertTrue((DEPLOY / "vehicle-runtime.sh").is_file(), "formal runtime is missing")
         self.process = subprocess.Popen(
-            ["bash", str(DEPLOY / "runtime.sh"), "run", str(self.live), str(self.overlay)],
+            ["bash", str(DEPLOY / "vehicle-runtime.sh"), "run", str(self.live), str(self.overlay)],
             env=self.env,
             stdout=self.output,
             stderr=subprocess.STDOUT,
@@ -127,7 +127,13 @@ class RuntimeIntegrationTest(unittest.TestCase):
 
     def stop(self):
         return subprocess.run(
-            [sys.executable, str(DEPLOY / "supervise.py"), "stop", "--live-dir", str(self.live)],
+            [
+                sys.executable,
+                str(DEPLOY / "vehicle-supervise.py"),
+                "stop",
+                "--live-dir",
+                str(self.live),
+            ],
             capture_output=True,
             text=True,
             timeout=35,
@@ -159,8 +165,117 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertEqual(set(stopped), {"agent", "lidar", "chassis"})
         self.assertEqual(self.state("stopped.json")["run_id"], current["run_id"])
         self.assertEqual((self.live / "maps/sentinel").read_text(), "production-data")
+
+    def test_versioned_entry_separates_code_config_credentials_and_domain(self):
+        project = self.root / "versioned project"
+        project.mkdir()
+        (self.live / "minimal_vehicle").rename(project / "minimal_vehicle")
+        config = self.live / "existing-other-name.json"
+        (self.live / "vehicle.json").rename(config)
+        identity = self.control / "existing-identity.json"
+        (self.control / "device.json").rename(identity)
+        before = {
+            path: path.read_bytes() for path in (config, identity, self.live / "maps/sentinel")
+        }
+        setup = self.root / "setup.bash"
+        self.process = subprocess.Popen(
+            [
+                "bash",
+                str(DEPLOY / "vehicle-runtime.sh"),
+                "run",
+                "--config",
+                str(config),
+                "--credentials",
+                str(identity),
+                "--ros-domain",
+                "191",
+                "--lidar-overlay",
+                str(self.overlay),
+                "--project-dir",
+                str(project),
+                "--python",
+                sys.executable,
+                "--ros-setup",
+                str(setup),
+                "--vendor-setup",
+                str(setup),
+            ],
+            env=self.env,
+            stdout=self.output,
+            stderr=subprocess.STDOUT,
+        )
+        wait_until(lambda: len([row for row in self.events() if row["event"] == "started"]) == 3)
+        started = [row for row in self.events() if row["event"] == "started"]
+        self.assertTrue(all(row["domain"] == "191" for row in started))
+        self.assertTrue(all(row["token"] is None for row in started if row["role"] != "agent"))
+        agent = next(row for row in started if row["role"] == "agent")
+        self.assertEqual(agent["token"], "secret-test")
+        self.assertIn(str(config), agent["argv"])
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(self.process.wait(timeout=10), 0)
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
         self.output.seek(0)
         self.assertNotIn("secret-test", self.output.read())
+
+    def test_versioned_environment_check_loads_overlay_without_starting_runtime(self):
+        project = self.root / "check-code"
+        project.mkdir()
+        for package in (
+            "minimal_vehicle",
+            "sensor_msgs",
+            "nav_msgs",
+            "geometry_msgs",
+            "ament_index_python",
+        ):
+            directory = project / package
+            directory.mkdir()
+            (directory / "__init__.py").write_text("")
+        (project / "minimal_vehicle/agent.py").write_text("")
+        for package in ("sensor_msgs", "nav_msgs", "geometry_msgs"):
+            (project / package / "msg.py").write_text("")
+        (project / "rclpy.py").write_text("")
+        (project / "ament_index_python/packages.py").write_text(
+            "import os\ndef get_package_prefix(name):\n"
+            "    if name.startswith('lslidar_'): return os.environ['EXPECTED_OVERLAY']\n"
+            "    return '/vendor'\n"
+        )
+        self.env["EXPECTED_OVERLAY"] = str(self.overlay)
+        config, identity = self.live / "vehicle.json", self.control / "device.json"
+        before = {
+            path: path.read_bytes() for path in (config, identity, self.live / "maps/sentinel")
+        }
+        setup = self.root / "setup.bash"
+        result = subprocess.run(
+            [
+                "bash",
+                str(DEPLOY / "vehicle-runtime.sh"),
+                "check",
+                "--config",
+                str(config),
+                "--credentials",
+                str(identity),
+                "--ros-domain",
+                "191",
+                "--lidar-overlay",
+                str(self.overlay),
+                "--project-dir",
+                str(project),
+                "--python",
+                sys.executable,
+                "--ros-setup",
+                str(setup),
+                "--vendor-setup",
+                str(setup),
+            ],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.live / ".runtime").exists())
+        self.assertFalse(self.events())
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
 
     def test_early_exit_cleans_groups_and_rejects_stale_receipt(self):
         # A previous receipt must never satisfy this invocation's stop request.

@@ -4,9 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import os
-import re
 import shutil
-import stat
 import subprocess
 import sys
 from importlib.util import find_spec
@@ -46,7 +44,7 @@ def _pair(profile: VehicleProfile, cloud_url: str, name: str, *, ports: Operator
 
 
 def _doctor(profile: VehicleProfile, *, ports: OperatorPorts) -> int:
-    if profile.control_dir is not None and profile.kind == "real":
+    if profile.kind == "real":
         return ports.vehicle_doctor(profile)
     problems: list[str] = []
     try:
@@ -99,18 +97,14 @@ def _doctor(profile: VehicleProfile, *, ports: OperatorPorts) -> int:
     return 0
 
 
-SERVICE_ROOT = Path("/opt/senior-control")
-ENV_ROOT = Path("/etc/senior-control")
 UNIT_ROOT = Path("/etc/systemd/system")
 
 
 def _unit(profile_path: Path) -> str:
-    if profile_path.name == "config.json":
-        key = hashlib.sha256(os.fsencode(profile_path.parent)).hexdigest()[:16]
-        return f"senior-agent-{key}.service"
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", profile_path.stem):
-        raise ValueError("profile filename must be a lowercase service name")
-    return f"senior-agent-{profile_path.stem}.service"
+    if profile_path.name != "config.json":
+        raise ValueError("real vehicle unit selection requires --control-dir")
+    key = hashlib.sha256(os.fsencode(profile_path.parent)).hexdigest()[:16]
+    return f"senior-agent-{key}.service"
 
 
 def _install_once(path: Path, contents: str, mode: int) -> None:
@@ -131,82 +125,13 @@ def _install_once(path: Path, contents: str, mode: int) -> None:
 def _deploy(
     profile: VehicleProfile, profile_path: Path, *, dry_run: bool, ports: OperatorPorts
 ) -> int:
-    if profile.control_dir is not None:
-        return ports.vehicle_deploy(profile, _unit(profile_path), dry_run=dry_run)
-    # //Compatible: explicitly selected older profiles keep their deployment layout.
-    if profile.kind != "real":
-        raise ValueError("deploy requires a real vehicle profile")
-    unit = _unit(profile_path)
-    state_root = Path("/var/lib/senior-control") / profile_path.stem
-    socket_root = Path("/run/senior-control") / profile_path.stem
-    fields = {
-        "SENIOR_CREDENTIALS_FILE": (profile.credentials, state_root),
-        "SENIOR_DATABASE_PATH": (profile.database, state_root),
-        "SENIOR_AGENT_SOCKET": (profile.socket, socket_root),
-    }
-    values: dict[str, str] = {}
-    for key, (path, root) in fields.items():
-        if path is None or path.parent != root or not re.fullmatch(r"[a-zA-Z0-9_./-]+", str(path)):
-            raise ValueError("invalid vehicle path")
-        values[key] = str(path)
-    if profile.credentials == profile.database:
-        raise ValueError("database and credential paths must differ")
-    if profile.socket is None or len(os.fsencode(profile.socket)) > 100:
-        raise ValueError("socket path is too long")
-    cloud = urlsplit(profile.cloud_url or "")
     if (
-        cloud.scheme != "wss"
-        or not cloud.hostname
-        or cloud.username
-        or cloud.password
-        or not re.fullmatch(r"wss://[a-zA-Z0-9.:/\[\]_-]+", profile.cloud_url or "")
+        profile.kind != "real"
+        or profile.control_dir is None
+        or profile_path != profile.control_dir / "config.json"
     ):
-        raise ValueError("cloud URL must use TLS")
-    values["SENIOR_CLOUD_URL"] = cloud.geturl()
-    env_file = ports.env_root / f"{profile_path.stem}.env"
-    unit_file = ports.unit_root / unit
-    if dry_run:
-        print(f"Would create {env_file} and {unit_file}.")
-        return 0
-
-    if sys.platform != "linux" or os.geteuid() != 0:
-        raise ValueError("real deployment requires root on Linux")
-    import pwd
-
-    account = pwd.getpwnam("senior-control")
-    for directory in (state_root, socket_root):
-        info = directory.stat()
-        if (
-            directory.resolve() != directory
-            or not stat.S_ISDIR(info.st_mode)
-            or info.st_uid != account.pw_uid
-            or info.st_mode & 0o022
-        ):
-            raise ValueError("service directories must belong to senior-control")
-    credential = profile.credentials.lstat()
-    if credential.st_uid != account.pw_uid or stat.S_IMODE(credential.st_mode) != 0o600:
-        raise ValueError("credential must belong to senior-control with mode 0600")
-    read_credentials(profile.credentials)
-    if not os.access(ports.service_root / ".venv/bin/python", os.X_OK):
-        raise ValueError("service Python is unavailable")
-    template = (ports.service_root / "deploy/senior-agent.service").read_text(encoding="utf-8")
-    unit_contents = template.replace("/etc/senior-control/agent.env", str(env_file))
-    env_contents = "".join(f"{key}={value}\n" for key, value in values.items())
-    written: list[Path] = []
-    try:
-        for path, data, mode in (
-            (env_file, env_contents, 0o600),
-            (unit_file, unit_contents, 0o644),
-        ):
-            ports.install_once(path, data, mode)
-            written.append(path)
-        subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=10)
-    except BaseException:
-        for path in reversed(written):
-            path.unlink(missing_ok=True)
-        raise
-    print(f"Deployed {unit}.")
-    return 0
+        raise ValueError("real vehicle deployment requires --control-dir")
+    return ports.vehicle_deploy(profile, _unit(profile_path), dry_run=dry_run)
 
 
 def main(argv: list[str] | None = None, *, ports: OperatorPorts) -> int:
@@ -215,7 +140,7 @@ def main(argv: list[str] | None = None, *, ports: OperatorPorts) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     simulation_default = argparse.ArgumentParser(add_help=False)
     selection = simulation_default.add_mutually_exclusive_group()
-    selection.add_argument("--profile", type=Path, help="Explicit legacy JSON profile")
+    selection.add_argument("--profile", type=Path, help="Simulation or pairing JSON profile")
     selection.add_argument(
         "--control-dir",
         type=Path,
@@ -299,6 +224,15 @@ def execute(
             assert control_dir is not None
             profile_path = control_dir / "config.json"
         profile = load_profile(profile_path, control_dir=control_dir)
+        if (
+            explicit_profile
+            and profile.kind == "real"
+            and command not in {"pair", "pair-preflight"}
+        ):
+            raise ValueError(
+                "real vehicle operations require --control-dir; "
+                "--profile is for simulation or pairing"
+            )
         if container is not None:
             if control_dir is None:
                 raise ValueError("container deployment requires --control-dir")
@@ -341,13 +275,44 @@ def execute(
                 and "Requires=docker.service" in (ports.unit_root / unit).read_text().splitlines()
             ):
                 raise ValueError("selected unit is Docker-managed; use the Docker command group")
+            from vehicle_manager import deployment, minimal_runtime
+
             if command == "status":
-                return ports.service_status(unit, profile, user=False)
-            return subprocess.run(
+                return minimal_runtime.status(unit, profile)
+            if command == "start":
+                installed = ports.unit_root / unit
+                owned = minimal_runtime.root(profile) / unit
+                if not installed.is_symlink() or installed.resolve() != owned:
+                    raise ValueError("start requires the selected project's installed unit link")
+                minimal_runtime.host_guard(unit, unit_root=ports.unit_root)
+                runtime_root = deployment._runtime_root(profile)
+                expected = deployment.render_service(
+                    profile,
+                    str(minimal_runtime.root(profile).stat().st_uid),
+                    container_root=runtime_root,
+                )
+                if (ports.unit_root / unit).read_text() != expected:
+                    raise ValueError("service configuration changed; redeploy before start")
+                properties = subprocess.run(
+                    ["systemctl", "show", "-p", "ActiveState", unit],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                ).stdout
+                deployment.preflight(
+                    profile,
+                    runtime_root,
+                    "validate" if "ActiveState=active" in properties.splitlines() else "stopped",
+                )
+            result = subprocess.run(
                 ["systemctl", command, unit],
                 check=False,
-                timeout=30,
+                timeout=60,
             ).returncode
+            if command == "stop" and result == 0:
+                deployment.preflight(profile, deployment._runtime_root(profile), "stopped")
+            return result
         ports.pair(profile, cloud_url, name)
     except FileExistsError:
         message = (
@@ -357,12 +322,21 @@ def execute(
         )
         print(message, file=sys.stderr)
         return 1
-    except (OSError, ValueError, EOFError, KeyboardInterrupt, KeyError, subprocess.SubprocessError):
+    except (
+        OSError,
+        ValueError,
+        EOFError,
+        KeyboardInterrupt,
+        KeyError,
+        subprocess.SubprocessError,
+    ) as exc:
         message = (
             "Could not read a valid vehicle profile."
             if command not in {"pair", "pair-preflight"}
             else "Pairing failed. Check the profile, TLS URL and pairing code."
         )
+        if command not in {"pair", "pair-preflight"} and type(exc) is ValueError:
+            print(str(exc), file=sys.stderr)
         print(message, file=sys.stderr)
         if not explicit_profile:
             print(

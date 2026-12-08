@@ -70,8 +70,6 @@ class OperatorPorts:
     pair_device: Callable[..., Coroutine[Any, Any, str]]
     getpass: Callable[[str], str]
     install_once: Callable[[Path, str, int], None]
-    service_root: Path
-    env_root: Path
     unit_root: Path
 
 

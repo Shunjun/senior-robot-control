@@ -1845,7 +1845,7 @@ bin/senior-robot.sh
 | --- | --- | --- |
 | 产品7 | `bin/senior-robot.sh`；`src/senior_control/operator_actions.py`；`senior_control/src/vehicle_manager/operator_actions.py` | manager `cli.py`、`deployment.py`、`platform_ports.py`、`simulation.py` |
 | 测试3 | `senior_control/tests/test_shell_cli.py` | 同目录 `test_vehicle_cli.py`、`test_control_directory_cli.py` |
-| 配置构建3 | 无 | 根 `pyproject.toml`、`deploy/senior-agent.service`、`.github/workflows/backend.yml` |
+| 配置构建3 | 无 | 根 `pyproject.toml`、`旧实车静态模板（现已移除，实车部署见 docs/operations/vehicle-deploy.md）`、`.github/workflows/backend.yml` |
 | 工具文档9 | 无 | 根/manager README；确认稿；原实施计划；operations 的 vehicle-deploy/simulation/hardware/ros-interface-rebuild；`tools/verify_batch_one_install.py` |
 
 已选 Shell 检查有8个测试函数：无 Python help/语法、独立 PATH/参数边界、restart 停后启及失败、journal scope与退出码、停止 Docker 预览/start 零副作用、运行中容器 `.venv` 原预览、真实 PTY 隐藏输入/恢复、Docker 操作者身份/已有凭据与原配对准入。原 CLI/目录测试保留原断言，只将已确认运行环境期望改 `.venv`，并在原 pair/lifecycle 场景补实际固定动作调用；没有迁/改旧任务或控制夹具。

@@ -52,11 +52,11 @@ def open_lock(directory: Path) -> int:
     return fd
 
 
-def credentials(control: Path, config: dict) -> str:
+def credentials(control: Path, config: dict, credential_file: Path | None = None) -> str:
     info = control.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
         raise ValueError("pairing directory must be private")
-    fd = os.open(control / "device.json", os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(credential_file or control / "device.json", os.O_RDONLY | os.O_NOFOLLOW)
     try:
         private = os.fstat(fd)
         if (
@@ -141,7 +141,17 @@ def stop_group(child: subprocess.Popen, first_signal: int) -> None:
     child.wait()
 
 
-def supervise(live: Path, control: Path, overlay: Path, directory: Path) -> int:
+def supervise(
+    live: Path,
+    control: Path,
+    overlay: Path,
+    directory: Path,
+    *,
+    config_path: Path | None = None,
+    credential_file: Path | None = None,
+    ros_domain: int | None = None,
+    project_dir: Path | None = None,
+) -> int:
     run_id = uuid.uuid4().hex
     children: list[tuple[str, subprocess.Popen]] = []
     current = {"run_id": run_id, "groups": []}
@@ -157,9 +167,15 @@ def supervise(live: Path, control: Path, overlay: Path, directory: Path) -> int:
     (directory / "stopped.json").unlink(missing_ok=True)
     code = 0
     try:
-        config = read_json(live / "vehicle.json")
-        token = credentials(control, config)
-        domain = read_json(control / "config.json").get("ros_domain")
+        config_path = config_path or live / "vehicle.json"
+        config = read_json(config_path)
+        token = credentials(control, config, credential_file)
+        # //Compatible: hand-installed runtime still reads its original control config.
+        domain = (
+            ros_domain
+            if ros_domain is not None
+            else read_json(control / "config.json").get("ros_domain")
+        )
         # //Compatible: preserve the previous absent/null ROS domain default of zero.
         if domain is None:
             domain = 0
@@ -197,7 +213,7 @@ def supervise(live: Path, control: Path, overlay: Path, directory: Path) -> int:
                     "-m",
                     "minimal_vehicle.agent",
                     "--config",
-                    str(live / "vehicle.json"),
+                    str(config_path),
                 ],
             ),
         ]
@@ -208,7 +224,7 @@ def supervise(live: Path, control: Path, overlay: Path, directory: Path) -> int:
             if name == "agent":
                 child_environment["MINIMAL_VEHICLE_TOKEN"] = token
             child = subprocess.Popen(
-                command, cwd=live, env=child_environment, start_new_session=True
+                command, cwd=project_dir or live, env=child_environment, start_new_session=True
             )
             children.append((name, child))
             current["groups"].append(child.pid)
@@ -284,25 +300,70 @@ def main() -> int:
     parser.add_argument("--live-dir", type=Path, required=True)
     parser.add_argument("--control-dir", type=Path)
     parser.add_argument("--lidar-overlay", type=Path)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--credentials", type=Path)
+    parser.add_argument("--ros-domain", type=int)
+    parser.add_argument("--project-dir", type=Path)
     args = parser.parse_args()
     if not args.live_dir.is_absolute():
         parser.error("live directory must be absolute")
     if args.action == "run" and (args.control_dir is None or args.lidar_overlay is None):
         parser.error("run requires control directory and installed lidar overlay")
+    if args.config is not None and not args.config.is_absolute():
+        parser.error("config must be absolute")
+    if args.project_dir is not None and not args.project_dir.is_absolute():
+        parser.error("project directory must be absolute")
+    if args.credentials is not None and (
+        not args.credentials.is_absolute() or args.credentials.parent != args.control_dir
+    ):
+        parser.error("credentials must stay in the selected private control directory")
     os.umask(0o077)
     try:
+        if args.action == "run":
+            assert args.control_dir is not None
+            info = args.control_dir.lstat()
+            if (
+                not args.control_dir.is_absolute()
+                or args.control_dir.resolve() != args.control_dir
+                or not stat.S_ISDIR(info.st_mode)
+                or info.st_mode & 0o077
+            ):
+                raise ValueError("control directory must be private and canonical")
         directory = runtime_directory(args.live_dir)
         lock = open_lock(directory)
+        legacy_lock = None
         try:
             if args.action == "stop":
                 return stop(directory, lock)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # //Compatible: exclude the original real runtime for this control directory.
+            assert args.control_dir is not None
+            legacy_lock = os.open(
+                args.control_dir / ".agent-service.lock",
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                0o600,
+            )
+            info = os.fstat(legacy_lock)
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                raise ValueError("invalid legacy exclusion lock")
+            fcntl.flock(legacy_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if (directory / "current.json").exists() and not receipt_matches(
                 read_json(directory / "current.json"), read_json(directory / "stopped.json")
             ):
                 raise RuntimeError("previous run shutdown unconfirmed")
-            return supervise(args.live_dir, args.control_dir, args.lidar_overlay, directory)
+            return supervise(
+                args.live_dir,
+                args.control_dir,
+                args.lidar_overlay,
+                directory,
+                config_path=args.config,
+                credential_file=args.credentials,
+                ros_domain=args.ros_domain,
+                project_dir=args.project_dir,
+            )
         finally:
+            if legacy_lock is not None:
+                os.close(legacy_lock)
             os.close(lock)
     except (OSError, ValueError, KeyError, RuntimeError):
         print("Vehicle runtime ownership or shutdown could not be confirmed.", file=sys.stderr)

@@ -111,7 +111,7 @@
 
 本任务可独立于网页任务开发。若在联合验收前完成，Task 7 可使用该工具启动隔离仿真。
 
-**文件** 新增 `src/senior_control/cli.py` 与 `tests/integration/test_vehicle_cli.py`，修改 `pyproject.toml`、`docs/operations/{deploy,hardware,simulation}.md`。复用 `src/senior_control/agent/pairing.py`、`deploy/senior-agent.service` 与现有 ROS 仿真 launch。
+**文件** 新增 `src/senior_control/cli.py` 与 `tests/integration/test_vehicle_cli.py`，修改 `pyproject.toml`、`docs/operations/{deploy,hardware,simulation}.md`。复用 `src/senior_control/agent/pairing.py`、`旧实车静态模板（现已移除，实车部署见 docs/operations/vehicle-deploy.md）` 与现有 ROS 仿真 launch。
 
 **接口** 在 `[project.scripts]` 注册 `senior-robot = "senior_control.cli:main"`。入口为 `main(argv: list[str] | None = None) -> int`，提供 `pair`、`doctor`、`deploy`、`start`、`stop`、`status`。操作均选用显式的 `--profile`。
 

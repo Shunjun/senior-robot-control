@@ -3,7 +3,7 @@
   "project_dir": "/opt/senior-control",
   "cloud_url": "wss://your-cloud.example/ws/agent",
   "ros_domain": 0,
-  "motion_profile": "hardware-motion.json",
-  "safety_parameters": "hardware-safety.yaml",
+  "minimal_vehicle_config": "/absolute/path/to/existing/vehicle.json",
+  "minimal_vehicle_lidar_overlay": "/absolute/path/to/existing/lidar-overlay",
   "vendor_ros_setup": "/home/wheeltec/wheeltec_ros2/install/setup.bash"
 }

@@ -4,8 +4,8 @@
 
 ## 运行
 
-WHEELTEC 现有车端的正式启动、停机与 systemd 交接见
-[部署入口说明](../deploy/minimal-vehicle/README.md)。该入口复用现有配置、配对与雷达 overlay。
+WHEELTEC 现有车端的通过原 senior-robot deploy/start 正式启动、停机与已安装 systemd 单元迁移见
+[部署入口说明](../deploy/vehicle-deploy.md)。该入口复用现有配置、配对与雷达 overlay。
 
 在 ROS 2 Humble 的 Python 3.10 环境里操作。环境需能导入 `rclpy`、`sensor_msgs`、`nav_msgs` 和 `geometry_msgs`。启用建图还需安装 Humble 的 `ros-humble-slam-toolbox`（验证版本为 2.6.10）及 ROS 的 `ament_index_python` 和 `tf2_ros`。从仓库根目录安装本项目及同一基线的共享契约到已有 Python 环境。
 

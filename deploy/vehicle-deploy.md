@@ -1,15 +1,15 @@
 # WHEELTEC 简化车端正式服务
 
-本目录替代现场临时 supervisor，保留 `senior-minimal-vehicle.service`、共享 Docker 容器
-`ros2` 和已验通的厂商默认底盘。仅监督三个固定进程组，不添加重启策略或行为调度。
-不提供安装器，不复制/生成实际配置、地图或凭据；真实迁移由负责人单独操作。
+本目录是原 senior-robot deploy/start 的版本化运行入口，真实车辆 Docker/native 均通过 --control-dir 使用该入口。操作步骤见 [实车部署](../docs/operations/vehicle-deploy.md)，不另设默认安装流程。
+
+生成 unit 指向 project_dir 中的 vehicle-runtime.sh/vehicle-supervise.py，并明确传递原 vehicle.json、凭据、ROS 域与已安装 overlay。代码根来自同版本 project_dir 与 contracts，生产数据根仍是原配置目录。以下固定 LIVE 路径记录现场生产数据与历史手装副本；仓库五个文件已统一放在 deploy 根目录。兼容调用仅用于既有单元交接，不能与 CLI 生成的 unit 并行启动。
 
 ## 路径与依赖
 
 | host 与容器中的路径 | 用途 |
 | --- | --- |
 | `/home/wheeltec/ros2_shared_dir/senior-minimal-vehicle` | 下文 `LIVE`，现有 Python 源与生产数据 |
-| `LIVE/deploy/{runtime.sh,supervise.py,stop.sh}` | 本目录三个入口文件的安装位置 |
+| `LIVE/deploy/{runtime.sh,supervise.py,stop.sh}` | 已手装的历史副本；本轮不改动，CLI 新 unit 使用 project_dir/deploy/vehicle-* |
 | `LIVE/vehicle.json` | 原车辆配置，Agent 沿同一绝对路径读取 |
 | `LIVE/minimal_vehicle`、`LIVE/contracts/src` | 保留现场原有 Python 源码搜索路径 |
 | `LIVE/<已安装雷达overlay>/local_setup.bash` | 独立雷达最后加载的环境 |
@@ -30,15 +30,10 @@ root/同 UID 能读取进程环境，仍在原有权限边界内。
 
 ## 启动接线
 
-容器内的调用形式为：
+原 CLI 生成的容器调用以 project_dir/deploy/vehicle-runtime.sh 为入口，显式传入 --config、--credentials、--ros-domain、--lidar-overlay、--project-dir、--python、--ros-setup、--vendor-setup。配置与地图原位读取，supervisor 位于同一目录的 vehicle-supervise.py。
 
-```sh
-bash /home/wheeltec/ros2_shared_dir/senior-minimal-vehicle/deploy/runtime.sh run \
-  /home/wheeltec/ros2_shared_dir/senior-minimal-vehicle \
-  /home/wheeltec/ros2_shared_dir/senior-minimal-vehicle/现场已有的雷达overlay目录
-```
+现车已经安装的 runtime.sh/supervise.py/stop.sh 与 senior-minimal-vehicle.service 不随仓库路径调整自动变化。负责人接管时先按旧安装正常停止并验证证据；新的标准部署直接指向版本化项目路径，不再复制脚本到 LIVE。禁止手动并行启动两套入口。
 
-手动启动仅限已获准维护窗口，不可与 systemd 或旧 supervisor 并行。
 正常运行由 unit 调用，不依赖交互 shell。runtime 先 source Humble，再 source 厂商
 underlay，用原解释器运行 supervisor。可通过 `MINIMAL_VEHICLE_PYTHON`、
 `MINIMAL_VEHICLE_CONTROL_DIR`、`MINIMAL_VEHICLE_ROS_SETUP`、
@@ -57,26 +52,11 @@ supervisor 只读现有 senior-control/config.json 的 ros_domain，缺省/null 
 不重新 stage 配置、不添加 IMU 校准模式。雷达与 Agent 原有重连行为不变。
 任一必要 child 提前退出（含 exit 0）即收敛其余组并以非零退出，不自动重启。
 
-## systemd 安装交接
+## 已安装 systemd 单元迁移
 
-项目 unit 保留原服务名、原冲突 `senior-agent-7ff3ec16e7809371.service`、
-docker start ros2、network/docker 顺序与 multi-user.target enable 策略，不添加 Restart。
-Type=simple 的 active 仅表示服务进程运行，不代表云端认证或硬件已就绪。
+仓库 deploy/senior-vehicle.service 记录既有静态安装配置；现场已安装名称为 senior-minimal-vehicle.service，已经安装的实例继续由原服务管理，本轮不改实车。它不是新的默认部署步骤。负责人接管时先归档 unit/drop-in 和 enable 状态、核对实际 overlay、正常停机并确认下述回执，随后禁用静态 unit，才能执行原 CLI 的 deploy/start。CLI 会拒绝仍 active/enabled 的静态 unit 和已退休显式 profile 的 stem unit，避免并行 owner。旧 --profile 部署及生命周期入口已移除；旧实例须用其已安装服务管理方式由负责人停机、禁用、核对证据后人工交接，CLI 不识别或归档旧静态模板。
 
-负责人迁移时把三个入口装至 LIVE/deploy/，把 unit 安装至 host
-`/etc/systemd/system/senior-minimal-vehicle.service`。
-**安装副本的 MINIMAL_VEHICLE_LIDAR_OVERLAY 必须设为现场已验通的 overlay 绝对路径**，
-可修改该 Environment 行或通过 systemd drop-in 覆盖。仓库不固定雷达提交号；默认
-LIVE/lidar-overlay 仅为安装参数位置，不会创建软链、构建或替换现有 overlay。
-
-入口通过 bash/Python 执行，无需 executable bit；文件应由可信维护者管理，不可被其他
-用户改写。维护窗口运行 `sudo systemctl daemon-reload`，验收切换后按原策略
-`sudo systemctl enable senior-minimal-vehicle.service`；启动/停止仍用
-`sudo systemctl start/stop senior-minimal-vehicle.service`。本次不在车端执行这些操作。
-
-不要复制其他 unit 的 ProtectHome=true 隐藏 `/home/wheeltec`。host ExecStop 经 stop.sh
-用绝对 /usr/bin/docker exec ros2，在容器内请求同一 supervisor，不停止共享容器。
-systemd 回收 host Docker 客户端的 cgroup 不等于回收容器内硬件进程。
+原 CLI 生成的 unit 保留控制目录 hashed 身份；不自动启动共享 Docker 容器，不添加 Restart。host ExecStop 请求同版本 supervisor 并等待真实组退出，不停止容器。配置和数据不重新 stage，不复制模板速度/帧/地图。不得复制 ProtectHome=true 隐藏 wheeltec 路径。
 
 ## 停机证据与机制边界
 
@@ -107,9 +87,9 @@ birth registry，不应对长期失联的旧 PID 手动补发信号；本实现�
 
 ```sh
 python3 -B -m unittest discover -s tests/deploy -p test_minimal_vehicle_runtime.py -v
-bash -n deploy/minimal-vehicle/runtime.sh deploy/minimal-vehicle/stop.sh
-ruff check deploy/minimal-vehicle/supervise.py tests/deploy/test_minimal_vehicle_runtime.py
-systemd-analyze verify deploy/minimal-vehicle/senior-minimal-vehicle.service
+bash -n deploy/vehicle-runtime.sh deploy/vehicle-stop.sh
+ruff check deploy/vehicle-supervise.py tests/deploy/test_minimal_vehicle_runtime.py
+systemd-analyze verify deploy/senior-vehicle.service
 ```
 
 沙箱禁止进程表读取时须报告权限问题；macOS 的 ps 分支通过不能替代 Linux `/proc` 与
