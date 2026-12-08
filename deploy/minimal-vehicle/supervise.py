@@ -1,0 +1,313 @@
+"""Own only the three existing vehicle process groups; no hardware retry policy."""
+
+import argparse
+import fcntl
+import json
+import os
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+
+def read_json(path: Path) -> dict:
+    value = json.loads(path.read_text())
+    if not isinstance(value, dict):
+        raise ValueError("expected JSON object")
+    return value
+
+
+def write_json(path: Path, value: dict) -> None:
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".pending-")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(value, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def runtime_directory(live: Path) -> Path:
+    directory = live / ".runtime"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.geteuid():
+        raise ValueError("runtime directory must be private and owned by the service user")
+    return directory
+
+
+def open_lock(directory: Path) -> int:
+    fd = os.open(directory / "owner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.geteuid():
+        os.close(fd)
+        raise ValueError("invalid owner lock")
+    return fd
+
+
+def credentials(control: Path, config: dict) -> str:
+    info = control.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
+        raise ValueError("pairing directory must be private")
+    fd = os.open(control / "device.json", os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        private = os.fstat(fd)
+        if (
+            not stat.S_ISREG(private.st_mode)
+            or private.st_mode & 0o077
+            or private.st_uid != info.st_uid
+            or private.st_size > 4096
+        ):
+            raise ValueError("invalid credential file")
+        value = json.loads(os.read(fd, 4097))
+    finally:
+        os.close(fd)
+    if (
+        not isinstance(value, dict)
+        or value.get("robot_id") != config.get("robot_id")
+        or not isinstance(value.get("device_token"), str)
+        or not 1 <= len(value["device_token"]) <= 256
+    ):
+        raise ValueError("invalid paired identity")
+    return value["device_token"]
+
+
+def group_exists(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def group_has_live_members(group: int) -> bool:
+    """One shutdown-boundary snapshot, including descendants after leader exit.
+
+    No runtime-wide polling. Zombies have exited and hold no hardware resources.
+    This proves membership only in the tracked group, never a detached session.
+    """
+    if not group_exists(group):
+        return False
+    if sys.platform == "linux":
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if int(fields[2]) == group and fields[0] not in {"Z", "X"}:
+                return True
+        return False
+    # //Compatible: local macOS isolation tests use ps instead of Linux /proc.
+    result = subprocess.run(
+        ["ps", "-axo", "pgid=,stat="], check=True, capture_output=True, text=True
+    )
+    return any(
+        int(row.split()[0]) == group and not row.split()[1].startswith("Z")
+        for row in result.stdout.splitlines()
+    )
+
+
+def stop_group(child: subprocess.Popen, first_signal: int) -> None:
+    # The session/group was created by this supervisor. Keep its PGID even after poll() reaps
+    # the launch leader: descendants can still own the same group and hardware descriptors.
+    for number, grace in ((first_signal, 6), (signal.SIGTERM, 2), (signal.SIGKILL, 2)):
+        child.poll()
+        if not group_has_live_members(child.pid):
+            child.wait()
+            return
+        try:
+            os.killpg(child.pid, number)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            child.poll()
+            if not group_exists(child.pid):
+                child.wait()
+                return
+            time.sleep(0.05)
+    child.poll()
+    if group_has_live_members(child.pid):
+        raise RuntimeError("tracked process group shutdown unconfirmed")
+    child.wait()
+
+
+def supervise(live: Path, control: Path, overlay: Path, directory: Path) -> int:
+    run_id = uuid.uuid4().hex
+    children: list[tuple[str, subprocess.Popen]] = []
+    current = {"run_id": run_id, "groups": []}
+    stopping = False
+
+    def request_stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, request_stop)
+    write_json(directory / "current.json", current)
+    (directory / "stopped.json").unlink(missing_ok=True)
+    code = 0
+    try:
+        config = read_json(live / "vehicle.json")
+        token = credentials(control, config)
+        domain = read_json(control / "config.json").get("ros_domain")
+        # //Compatible: preserve the previous absent/null ROS domain default of zero.
+        if domain is None:
+            domain = 0
+        if type(domain) is not int or not 0 <= domain <= 232:
+            raise ValueError("invalid existing ROS domain")
+        if (
+            not (overlay / "local_setup.bash").is_file()
+            or not (overlay / "live-n10plus.yaml").is_file()
+        ):
+            raise ValueError("installed lidar overlay is unavailable")
+        environment = dict(os.environ)
+        environment.pop("MINIMAL_VEHICLE_TOKEN", None)
+        environment["ROS_DOMAIN_ID"] = str(domain)
+        commands = [
+            (
+                "chassis",
+                ["ros2", "launch", "turn_on_wheeltec_robot", "turn_on_wheeltec_robot.launch.py"],
+            ),
+            (
+                "lidar",
+                [
+                    "/bin/bash",
+                    "-ec",
+                    'source "$1/local_setup.bash"; exec ros2 launch lslidar_driver '
+                    'n10plus.launch.py "params_file:=$1/live-n10plus.yaml"',
+                    "minimal-lidar",
+                    str(overlay),
+                ],
+            ),
+            (
+                "agent",
+                [
+                    sys.executable,
+                    "-Bu",
+                    "-m",
+                    "minimal_vehicle.agent",
+                    "--config",
+                    str(live / "vehicle.json"),
+                ],
+            ),
+        ]
+        for name, command in commands:
+            if stopping:
+                break
+            child_environment = dict(environment)
+            if name == "agent":
+                child_environment["MINIMAL_VEHICLE_TOKEN"] = token
+            child = subprocess.Popen(
+                command, cwd=live, env=child_environment, start_new_session=True
+            )
+            children.append((name, child))
+            current["groups"].append(child.pid)
+            write_json(directory / "current.json", current)
+        del token
+        while not stopping:
+            request = directory / "request.json"
+            if request.exists() and read_json(request).get("run_id") == run_id:
+                break
+            if any(child.poll() is not None for _, child in children):
+                raise RuntimeError("required vehicle child exited")
+            time.sleep(0.1)
+    except (OSError, ValueError, RuntimeError):
+        # Never include credential contents or arbitrary JSON parse errors in journald.
+        print("Vehicle runtime failed; shutting down tracked groups.", file=sys.stderr, flush=True)
+        code = 1
+    finally:
+        confirmed = True
+        # Reverse spawn order: Agent must exit while chassis can still accept its zero speed.
+        for name, child in reversed(children):
+            try:
+                stop_group(child, signal.SIGTERM if name == "agent" else signal.SIGINT)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                confirmed = False
+        if confirmed:
+            write_json(directory / "stopped.json", {**current, "groups_exited": True})
+        else:
+            print(
+                "Tracked group shutdown unconfirmed; preserve runtime evidence.",
+                file=sys.stderr,
+                flush=True,
+            )
+            code = 1
+    return code
+
+
+def stop(directory: Path, lock: int) -> int:
+    current = read_json(directory / "current.json")
+    run_id = current["run_id"]
+    write_json(directory / "request.json", {"run_id": run_id})
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        if read_json(directory / "current.json").get("run_id") != run_id:
+            return 1
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            time.sleep(0.1)
+            continue
+        try:
+            receipt = read_json(directory / "stopped.json")
+            settled = read_json(directory / "current.json")
+            return (
+                0 if (settled.get("run_id") == run_id and receipt_matches(settled, receipt)) else 1
+            )
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    return 1
+
+
+def receipt_matches(current: dict, receipt: dict) -> bool:
+    return (
+        bool(current.get("run_id"))
+        and receipt.get("run_id") == current["run_id"]
+        and receipt.get("groups") == current["groups"]
+        and receipt.get("groups_exited") is True
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("run", "stop"))
+    parser.add_argument("--live-dir", type=Path, required=True)
+    parser.add_argument("--control-dir", type=Path)
+    parser.add_argument("--lidar-overlay", type=Path)
+    args = parser.parse_args()
+    if not args.live_dir.is_absolute():
+        parser.error("live directory must be absolute")
+    if args.action == "run" and (args.control_dir is None or args.lidar_overlay is None):
+        parser.error("run requires control directory and installed lidar overlay")
+    os.umask(0o077)
+    try:
+        directory = runtime_directory(args.live_dir)
+        lock = open_lock(directory)
+        try:
+            if args.action == "stop":
+                return stop(directory, lock)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if (directory / "current.json").exists() and not receipt_matches(
+                read_json(directory / "current.json"), read_json(directory / "stopped.json")
+            ):
+                raise RuntimeError("previous run shutdown unconfirmed")
+            return supervise(args.live_dir, args.control_dir, args.lidar_overlay, directory)
+        finally:
+            os.close(lock)
+    except (OSError, ValueError, KeyError, RuntimeError):
+        print("Vehicle runtime ownership or shutdown could not be confirmed.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

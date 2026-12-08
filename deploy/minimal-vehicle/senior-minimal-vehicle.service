@@ -1,0 +1,21 @@
+[Unit]
+Description=Independent ROS vehicle controller
+Requires=docker.service
+After=docker.service network-online.target senior-agent-7ff3ec16e7809371.service
+Wants=network-online.target
+Conflicts=senior-agent-7ff3ec16e7809371.service
+
+[Service]
+Type=simple
+User=root
+ExecStartPre=/usr/bin/docker start ros2
+# Set this one installed-overlay path to the verified on-vehicle value before installation.
+Environment=MINIMAL_VEHICLE_LIDAR_OVERLAY=/home/wheeltec/ros2_shared_dir/senior-minimal-vehicle/lidar-overlay
+ExecStart=/usr/bin/docker exec ros2 /bin/bash /home/wheeltec/ros2_shared_dir/senior-minimal-vehicle/deploy/runtime.sh run /home/wheeltec/ros2_shared_dir/senior-minimal-vehicle ${MINIMAL_VEHICLE_LIDAR_OVERLAY}
+ExecStop=/bin/bash /home/wheeltec/ros2_shared_dir/senior-minimal-vehicle/deploy/stop.sh /home/wheeltec/ros2_shared_dir/senior-minimal-vehicle
+TimeoutStartSec=30
+TimeoutStopSec=55
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
