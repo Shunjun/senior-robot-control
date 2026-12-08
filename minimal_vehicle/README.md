@@ -11,6 +11,11 @@ source /opt/ros/humble/setup.bash
 python3 -m pip install ./contracts ./minimal_vehicle
 ```
 
+N10Plus UART 雷达可按 [独立雷达驱动说明](../driver/lidar/README.md) 构建并单独启动。
+先加载 Humble/随车 underlay，最后加载本仓雷达 overlay，确认只有一个驱动使用
+`/dev/wheeltec_lidar`；默认保持 `/scan` 和 `laser` frame。`minimal-vehicle-chassis`
+不会自动拉起该雷达入口，底盘、TF 与 Agent 仍沿用各自启动方式。
+
 使用已有云端配对流程产生的 `robot_id` 和设备令牌。在启动车端的进程环境中设置 `MINIMAL_VEHICLE_TOKEN` 为设备令牌。准备 JSON 配置文件，话题、雷达安装角度、扇区及速度数值按实际硬件填写。下例给出字段和单位，数值仅为示例。
 
 ```json
