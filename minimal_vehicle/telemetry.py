@@ -34,7 +34,7 @@ class Telemetry:
         self._lidar_source = token_hex(32)
         self._odometry: LocalOdometry | None = None
         self.wheel_linear_mps: float | None = None
-        self._scan: tuple[LocalSensorSample, "LaserScan"] | None = None
+        self._scan: tuple[LocalSensorSample, LaserScan] | None = None
         self._lidar: LocalLidar | None = None
 
     def observe_odometry(self, message: "Odometry") -> None:

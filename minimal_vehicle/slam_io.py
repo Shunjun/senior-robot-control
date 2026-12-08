@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from math import atan2, cos, hypot, isfinite, nextafter, remainder, sin, tau
@@ -11,7 +12,7 @@ from pathlib import Path
 from secrets import token_hex
 from threading import Thread
 from time import monotonic
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload

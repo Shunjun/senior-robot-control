@@ -1,8 +1,9 @@
 """Manual drive state, local speed configuration and final velocity output."""
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Literal
+from typing import Literal
 
 from minimal_vehicle.distance_limit import limit_linear
 

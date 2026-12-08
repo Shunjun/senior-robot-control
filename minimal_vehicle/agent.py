@@ -207,7 +207,8 @@ class Agent:
                         for reply in replies:
                             await socket.send(serialize_envelope(reply).decode())
                     else:
-                        # SDK operations and persistence run independently of transport and manual input.
+                        # SDK operations and persistence run independently of
+                        # transport and manual input.
                         task = asyncio.create_task(send_deferred(replies))
                         self._reply_tasks.add(task)
                         task.add_done_callback(reply_finished)

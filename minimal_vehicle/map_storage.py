@@ -74,7 +74,8 @@ class MapStorage:
                 );
                 INSERT OR IGNORE INTO selection VALUES (1, NULL, 0);
                 CREATE TABLE IF NOT EXISTS operations (
-                    id TEXT PRIMARY KEY, command TEXT NOT NULL, generation INTEGER NOT NULL, error TEXT
+                    id TEXT PRIMARY KEY, command TEXT NOT NULL,
+                    generation INTEGER NOT NULL, error TEXT
                 );
                 CREATE TABLE IF NOT EXISTS fixed_checkpoint (
                     map_id TEXT PRIMARY KEY REFERENCES maps(id) ON DELETE CASCADE,
@@ -157,7 +158,7 @@ class MapStorage:
             ).fetchone()
         if graph is None or not all(graph):
             raise OSError("missing SLAM checkpoint")
-        for path, content in zip(graph_files(prefix), graph):
+        for path, content in zip(graph_files(prefix), graph, strict=True):
             path.write_bytes(content)
 
     def read_checkpoint(self, map_id: str) -> StoredCheckpoint:
@@ -220,7 +221,8 @@ class MapStorage:
             raise OSError("slam_toolbox produced an empty checkpoint")
         if fixed is None:
             fence = """NOT EXISTS (SELECT 1 FROM fixed_checkpoint f
-                                   WHERE f.map_id = maps.id AND f.checkpoint_id = maps.checkpoint_id)"""
+                                   WHERE f.map_id = maps.id
+                                   AND f.checkpoint_id = maps.checkpoint_id)"""
             expected = ()
         else:
             fixed.validate(*graph)
@@ -251,7 +253,8 @@ class MapStorage:
                     """INSERT INTO fixed_checkpoint VALUES (?, ?, ?, ?, ?, ?)
                        ON CONFLICT(map_id) DO UPDATE SET checkpoint_id = excluded.checkpoint_id,
                        payload = excluded.payload, payload_sha256 = excluded.payload_sha256,
-                       posegraph_sha256 = excluded.posegraph_sha256, scan_data_sha256 = excluded.scan_data_sha256""",
+                       posegraph_sha256 = excluded.posegraph_sha256,
+                       scan_data_sha256 = excluded.scan_data_sha256""",
                     (
                         map_id,
                         checkpoint_id,

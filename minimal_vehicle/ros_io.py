@@ -2,8 +2,9 @@
 
 import asyncio
 import math
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Iterator, Protocol, Sequence
+from typing import TYPE_CHECKING, Protocol
 
 from minimal_vehicle.drive import Drive, Velocity
 

@@ -1,7 +1,6 @@
 """Replay accepted fixture cuts through the original Python fixed store."""
 
 import argparse
-from collections import defaultdict
 from copy import copy
 from pathlib import Path
 from typing import TextIO

@@ -13,6 +13,7 @@ from vehicle_core.operator_messages import (
     DOCKER_OPERATOR_REQUEST,
     DeploymentArtifact,
     DockerPairRequest,
+    DockerReadRequest,
     DockerRollbackRequest,
     DockerStatusRequest,
     OperatorMetadata,
@@ -133,7 +134,7 @@ def docker_action(
             print(f"Service: {root / unit} (linked by systemd on the host)")
             print(f"Runtime data directory: {mapped}")
             print(contents)
-        elif action == "install":
+        elif isinstance(request, DockerReadRequest) and action == "install":
             # The host checks Linux/root and link ownership before this request.
             # Re-check the mounted original directory/credentials, preserving UID.
             if not minimal_runtime.host_stopped(request.properties):
@@ -193,7 +194,7 @@ def docker_action(
                 ):
                     raise ValueError("deployment artifact changed; refusing rollback")
             deployment.rollback_artifacts([mapped / entry.name for entry in receipt])
-        elif action == "start-check":
+        elif isinstance(request, DockerReadRequest) and action == "start-check":
             minimal_runtime.validate(runtime)
             if "ActiveState=active" not in request.properties.splitlines():
                 minimal_runtime.stopped(runtime)

@@ -84,7 +84,7 @@ def writable_directories(profile: VehicleProfile) -> list[Path]:
     return sorted(directories)
 
 
-def validate(profile: VehicleProfile) -> dict:
+def validate(profile: VehicleProfile) -> dict[str, object]:
     """Do not initialize ROS, create data directories, or expose invalid JSON/secrets."""
     try:
         from senior_contracts.settings import DrivingValues

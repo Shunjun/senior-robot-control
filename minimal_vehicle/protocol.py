@@ -196,7 +196,8 @@ class ControlSession:
         else:
             error = await mapping.command(request)
             status = "succeeded" if error is None else "failed"
-        # //Compatible: operation result fields belong to the response payload, apart from request_id.
+        # //Compatible: operation result fields belong to the response payload,
+        # apart from request_id.
         payload = ResponsePayload(
             request_type=request.type,
             ok=error is None,
@@ -430,7 +431,7 @@ class ControlSession:
             fault_revision=0,
             confirmed_estop_status="software_latched" if latched else "clear",
             body_reference=None,
-            # //Compatible: the browser uses this measured odometry value when no body estimate is present.
+            # //Compatible: the browser uses measured odometry when no body estimate is present.
             wheel_linear_mps=self._telemetry.wheel_linear_mps
             if self._telemetry is not None
             else None,

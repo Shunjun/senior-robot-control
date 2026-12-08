@@ -80,7 +80,9 @@ class RasterTests(unittest.TestCase):
         first_id, first_hashes = self.read_pages(self.first)
         second_id, second_hashes = self.read_pages(self.second, source=8)
         different = [
-            i for i, (old, new) in enumerate(zip(first_hashes, second_hashes)) if old != new
+            i
+            for i, (old, new) in enumerate(zip(first_hashes, second_hashes, strict=True))
+            if old != new
         ]
         self.assertEqual((len(first_hashes), len(second_hashes), different), (135, 135, [134]))
         self.assertEqual(second_hashes[-1], hashlib.sha256(bytes([42])).digest())

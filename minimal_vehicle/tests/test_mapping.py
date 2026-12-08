@@ -434,7 +434,11 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         for revision in (1, 2):
             session.fixed_hint = ("ref", 1, revision)
             session.emit(sample(34))
-            await until(lambda: self.mapping._catalog.entries[map_id].version == revision + 1)
+            await until(
+                lambda revision=revision: (
+                    self.mapping._catalog.entries[map_id].version == revision + 1
+                )
+            )
         saved = self.mapping._storage.read_checkpoint(map_id)
         self.assertIs(self.mapping.raster, raster)
         self.assertEqual(saved.fixed.identity, ("ref", 1, 2))
