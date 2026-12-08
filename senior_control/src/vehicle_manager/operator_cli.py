@@ -5,8 +5,6 @@ from pathlib import Path
 
 from vehicle_manager import cli as _canonical
 from vehicle_manager.agent.pairing import pair_device
-from vehicle_manager.cli import ENV_ROOT as ENV_ROOT
-from vehicle_manager.cli import SERVICE_ROOT as SERVICE_ROOT
 from vehicle_manager.cli import UNIT_ROOT as UNIT_ROOT
 from vehicle_manager.cli import _install_once as _install_once
 from vehicle_manager.cli import _unit as _unit
@@ -71,8 +69,6 @@ def _ports() -> OperatorPorts:
         pair_device=pair_device,
         getpass=getpass,
         install_once=_install_once,
-        service_root=SERVICE_ROOT,
-        env_root=ENV_ROOT,
         unit_root=UNIT_ROOT,
     )
 

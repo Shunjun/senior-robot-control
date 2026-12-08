@@ -1,0 +1,203 @@
+"""ROS 2 LaserScan, Odometry and Twist adapter for independent hardware nodes."""
+
+import asyncio
+import math
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol
+
+from minimal_vehicle.drive import Drive, Velocity
+
+if TYPE_CHECKING:
+    from sensor_msgs.msg import LaserScan
+
+    from minimal_vehicle.telemetry import Telemetry
+
+PUBLISH_INTERVAL_SECONDS = 0.05
+
+
+class ScanMessage(Protocol):
+    """Fields needed from sensor_msgs/msg/LaserScan."""
+
+    angle_min: float
+    angle_increment: float
+    range_min: float
+    range_max: float
+    ranges: Sequence[float]
+
+
+class Vector(Protocol):
+    """Fields written on a Twist vector."""
+
+    x: float
+    z: float
+
+
+class TwistMessage(Protocol):
+    """Fields needed from geometry_msgs/msg/Twist."""
+
+    linear: Vector
+    angular: Vector
+
+
+class TwistPublisher(Protocol):
+    """Publisher interface used by the adapter."""
+
+    def publish(self, message: TwistMessage) -> None: ...
+
+
+def scan_returns(scan: ScanMessage) -> Iterator[tuple[float, float]]:
+    """Yield physical returns as angle and distance in the laser frame."""
+    if (
+        not all(
+            math.isfinite(value)
+            for value in (
+                scan.angle_min,
+                scan.angle_increment,
+                scan.range_min,
+                scan.range_max,
+            )
+        )
+        or not 0 <= scan.range_min <= scan.range_max
+    ):
+        return
+    for index, distance in enumerate(scan.ranges):
+        if scan.range_min <= distance <= scan.range_max:
+            yield scan.angle_min + index * scan.angle_increment, distance
+
+
+@dataclass(frozen=True)
+class ScanSectors:
+    """Scan alignment to the vehicle and forward/rear sector half widths in radians."""
+
+    yaw_offset_rad: float
+    front_half_angle_rad: float
+    rear_half_angle_rad: float
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.yaw_offset_rad):
+            raise ValueError("scan yaw offset must be finite")
+        if (
+            not 0 < self.front_half_angle_rad <= math.pi / 2
+            or not 0 < self.rear_half_angle_rad <= math.pi / 2
+        ):
+            raise ValueError("sector half angles must be in (0, pi/2]")
+
+    def distances(self, scan: ScanMessage) -> tuple[float | None, float | None]:
+        """Find the nearest physical return in each configured sector."""
+        front = math.inf
+        rear = math.inf
+        for ray_angle, distance in scan_returns(scan):
+            angle = abs(math.remainder(ray_angle + self.yaw_offset_rad, math.tau))
+            if angle <= self.front_half_angle_rad:
+                front = min(front, distance)
+            if math.pi - angle <= self.rear_half_angle_rad:
+                rear = min(rear, distance)
+        return (front if math.isfinite(front) else None, rear if math.isfinite(rear) else None)
+
+
+def observe_scan(
+    drive: Drive, telemetry: "Telemetry", sectors: ScanSectors, scan: "LaserScan"
+) -> None:
+    """Use the complete scan for driving and retain it for independent display."""
+    drive.observe(*sectors.distances(scan))
+    telemetry.observe_scan(scan)
+
+
+def publish_twist(
+    publisher: TwistPublisher,
+    twist_factory: Callable[[], TwistMessage],
+    velocity: Velocity,
+) -> None:
+    """Publish linear x and angular z using a fresh Twist."""
+    twist = twist_factory()
+    twist.linear.x = velocity.linear
+    twist.angular.z = velocity.turn
+    publisher.publish(twist)
+
+
+class RosIO:
+    """Adapt the configured ROS topics without importing any existing vehicle stack."""
+
+    def __init__(
+        self,
+        *,
+        scan_topic: str,
+        twist_topic: str,
+        odom_topic: str | None,
+        sectors: ScanSectors,
+    ) -> None:
+        import rclpy
+        from geometry_msgs.msg import Twist
+        from nav_msgs.msg import Odometry
+        from rclpy.qos import qos_profile_sensor_data
+        from rclpy.signals import SignalHandlerOptions
+        from sensor_msgs.msg import LaserScan
+
+        self._rclpy = rclpy
+        self._sectors = sectors
+        self._scan_topic = scan_topic
+        self._scan_type = LaserScan
+        self._odom_topic = odom_topic
+        self._odom_type = Odometry
+        self._scan_qos = qos_profile_sensor_data
+        self._twist_type = Twist
+
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+        try:
+            self._node = rclpy.create_node("minimal_vehicle")
+            try:
+                self._publisher = self._node.create_publisher(Twist, twist_topic, 1)
+            except Exception:
+                self._node.destroy_node()
+                raise
+        except Exception:
+            rclpy.shutdown()
+            raise
+
+    def publish(self, velocity: Velocity) -> None:
+        """Send a command to the configured Twist topic."""
+        publish_twist(self._publisher, self._twist_type, velocity)
+
+    async def run(
+        self,
+        drive: Drive,
+        telemetry: "Telemetry",
+        *,
+        forward_scan: Callable[["LaserScan"], None] | None = None,
+    ) -> None:
+        """Process sensor messages and periodically republish the drive output."""
+
+        def receive_scan(scan: "LaserScan") -> None:
+            observe_scan(drive, telemetry, self._sectors, scan)
+            if forward_scan is not None:
+                forward_scan(scan)
+
+        subscription = self._node.create_subscription(
+            self._scan_type,
+            self._scan_topic,
+            receive_scan,
+            self._scan_qos,
+        )
+        odometry = None
+        try:
+            if self._odom_topic is not None:
+                odometry = self._node.create_subscription(
+                    self._odom_type,
+                    self._odom_topic,
+                    telemetry.observe_odometry,
+                    self._scan_qos,
+                )
+            while self._rclpy.ok():
+                self._rclpy.spin_once(self._node, timeout_sec=0)
+                self.publish(drive.velocity)
+                await asyncio.sleep(PUBLISH_INTERVAL_SECONDS)
+        finally:
+            self._node.destroy_subscription(subscription)
+            if odometry is not None:
+                self._node.destroy_subscription(odometry)
+
+    def close(self) -> None:
+        """Destroy ROS entities and shut down the context."""
+        self._node.destroy_node()
+        self._rclpy.try_shutdown()

@@ -24,9 +24,13 @@ def test_doctor_defaults_to_simulation_profile(default_profile, monkeypatch):
 
 
 def test_explicit_profile_overrides_simulation_default(default_profile, tmp_path, monkeypatch):
-    profile = tmp_path / "real.json"
-    profile.write_text(json.dumps({"kind": "real", "credentials": "/test/credentials.json"}))
-    monkeypatch.setattr(cli, "_doctor", lambda profile: 0 if profile.kind == "real" else 1)
+    profile = tmp_path / "simulation.json"
+    profile.write_text(json.dumps({"kind": "simulation", "credentials": "/test/credentials.json"}))
+    monkeypatch.setattr(
+        cli,
+        "_doctor",
+        lambda profile: 0 if profile.credentials == Path("/test/credentials.json") else 1,
+    )
     assert cli.main(["doctor", "--profile", str(profile)]) == 0
 
 
@@ -55,7 +59,7 @@ def test_lifecycle_uses_default_simulation_profile(default_profile, monkeypatch,
     )
 
 
-def test_deploy_requires_explicit_real_profile(default_profile, monkeypatch):
+def test_deploy_rejects_simulation_profile(default_profile, monkeypatch):
     monkeypatch.setattr(cli, "_install_once", lambda *_: pytest.fail("installed a service"))
     assert cli.main(["deploy"]) == 1
     assert cli.main(["deploy", "--profile", str(default_profile)]) == 1
@@ -150,26 +154,25 @@ def test_doctor_reports_missing_build_without_writing(tmp_path: Path, capsys) ->
     assert sorted(p.name for p in tmp_path.iterdir()) == ["credential.json", "profile.json"]
 
 
-def test_deploy_dry_run_leaves_files_and_services_untouched(tmp_path: Path, monkeypatch) -> None:
+def test_retired_real_profile_preview_is_rejected_without_mutation(tmp_path, monkeypatch, capsys):
+    from test_control_directory_cli import configure
+
+    control = tmp_path / "state"
+    control.mkdir(mode=0o700)
+    configure(control)
+    values = json.loads((control / "config.json").read_text())
+    values["credentials"] = str(control / "device.json")
     profile = tmp_path / "unit-a.json"
-    profile.write_text(
-        json.dumps(
-            {
-                "kind": "real",
-                "credentials": "/var/lib/senior-control/unit-a/credentials.json",
-                "database": "/var/lib/senior-control/unit-a/state.db",
-                "socket": "/run/senior-control/unit-a/adapter.sock",
-                "cloud_url": "wss://example.test/ws/agent",
-            }
-        )
-    )
+    profile.write_text(json.dumps(values))
+    before = {file: file.read_bytes() for file in tmp_path.rglob("*") if file.is_file()}
 
     def unexpected(*args, **kwargs):
         raise AssertionError("dry run invoked a system mutation")
 
     monkeypatch.setattr(cli_owner.subprocess, "run", unexpected)
-    assert cli.main(["deploy", "--profile", str(profile), "--dry-run"]) == 0
-    assert list(tmp_path.iterdir()) == [profile]
+    assert cli.main(["deploy", "--profile", str(profile), "--dry-run"]) == 1
+    assert "require --control-dir" in capsys.readouterr().err
+    assert before == {file: file.read_bytes() for file in tmp_path.rglob("*") if file.is_file()}
 
 
 def _simulation_profile(tmp_path):

@@ -1,0 +1,128 @@
+"""Independent, display-only local sensor observations."""
+
+from math import atan2, cos, hypot, isfinite, nextafter, sin
+from secrets import token_hex
+from time import monotonic
+from typing import TYPE_CHECKING, TypeVar
+
+from senior_contracts.snapshot import (
+    LocalLidar,
+    LocalObservations,
+    LocalOdometry,
+    LocalSensorSample,
+    RobotPosePayload,
+    ScanPointPayload,
+)
+
+from minimal_vehicle.ros_io import scan_returns
+
+if TYPE_CHECKING:
+    from nav_msgs.msg import Odometry
+    from sensor_msgs.msg import LaserScan
+    from std_msgs.msg import Header
+
+DISPLAY_SECONDS = 2.0
+PREVIEW_POINTS = 96
+Sample = TypeVar("Sample", bound=LocalSensorSample)
+
+
+class Telemetry:
+    """Retain independent sensor samples and lazily build the latest scan preview."""
+
+    def __init__(self) -> None:
+        self._odom_source = token_hex(32)
+        self._lidar_source = token_hex(32)
+        self._odometry: LocalOdometry | None = None
+        self.wheel_linear_mps: float | None = None
+        self._scan: tuple[LocalSensorSample, LaserScan] | None = None
+        self._lidar: LocalLidar | None = None
+
+    def observe_odometry(self, message: "Odometry") -> None:
+        """Capture measured forward speed and pose from the source odometry."""
+        linear_x = message.twist.twist.linear.x
+        self.wheel_linear_mps = linear_x if isfinite(linear_x) else None
+        pose = message.pose.pose
+        position = pose.position
+        orientation = pose.orientation
+        quaternion = (orientation.x, orientation.y, orientation.z, orientation.w)
+        norm = hypot(*quaternion)
+        if not all(isfinite(value) for value in (position.x, position.y, norm)) or norm == 0:
+            return
+        if not 0 < len(message.child_frame_id) <= 128:
+            return
+        x, y, z, w = (value / norm for value in quaternion)
+        yaw = atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        sequence = self._odometry.sequence + 1 if self._odometry else 1
+        sample = _metadata(message.header, self._odom_source, sequence)
+        if sample is not None:
+            self._odometry = LocalOdometry(
+                **sample.model_dump(),
+                child_frame=message.child_frame_id,
+                pose=RobotPosePayload(x=position.x, y=position.y, yaw=yaw),
+            )
+
+    def observe_scan(self, message: "LaserScan") -> None:
+        """Retain the latest scan without projecting its preview points yet."""
+        sequence = self._scan[0].sequence + 1 if self._scan else 1
+        sample = _metadata(message.header, self._lidar_source, sequence)
+        if sample is not None:
+            self._scan = (sample, message)
+            self._lidar = None
+
+    def snapshot(self) -> LocalObservations | None:
+        """Build or reuse the preview, retaining the deadlines of both samples."""
+        if self._scan is not None and self._lidar is None:
+            sample, message = self._scan
+            _, points = scan_preview(message)
+            self._lidar = LocalLidar(
+                **sample.model_dump(),
+                points=points,
+            )
+        if self._odometry is None and self._lidar is None:
+            return None
+
+        now = monotonic()
+        return LocalObservations(
+            odometry=_with_remaining(self._odometry, now),
+            lidar=_with_remaining(self._lidar, now),
+        )
+
+
+def scan_preview(message: "LaserScan") -> tuple[int, list[ScanPointPayload]]:
+    """Sample an even preview in the laser frame and retain the full hit count."""
+    rays = list(scan_returns(message))
+    count = len(rays)
+    if count > PREVIEW_POINTS:
+        rays = [
+            rays[index * (count - 1) // (PREVIEW_POINTS - 1)] for index in range(PREVIEW_POINTS)
+        ]
+    return count, [
+        ScanPointPayload(x=distance * cos(angle), y=distance * sin(angle))
+        for angle, distance in rays
+    ]
+
+
+def _with_remaining(sample: Sample | None, now: float) -> Sample | None:
+    if sample is None:
+        return None
+    # //Compatible: v1 requires remaining_s > 0 even when the fixed deadline has passed.
+    # A sub-millisecond remainder represents expiration without dropping or renewing the sample.
+    remaining = max(nextafter(0.0, 1.0), min(sample.remaining_s, sample.expires_at - now))
+    return sample.model_copy(update={"remaining_s": remaining})
+
+
+def _metadata(header: "Header", source_id: str, sequence: int) -> LocalSensorSample | None:
+    stamp = header.stamp.sec * 1_000_000_000 + header.stamp.nanosec
+    if not 0 < len(header.frame_id) <= 128 or not 0 <= stamp < 10**19:
+        return None
+    now = monotonic()
+    deadline = now + DISPLAY_SECONDS
+    return LocalSensorSample(
+        frame=header.frame_id,
+        source_id=source_id,
+        sequence=sequence,
+        stamp_ns=str(stamp),
+        sampled_at=now,
+        expires_at=deadline,
+        remaining_s=deadline - now,
+    )

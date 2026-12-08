@@ -1,0 +1,266 @@
+#include "stable_evidence.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string_view>
+
+namespace minimal_vehicle::native {
+namespace {
+
+constexpr std::string_view magic{"MVFIXED\0", 8};
+constexpr std::uint32_t version = 1;
+constexpr std::size_t length_offset = 12;
+static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
+
+struct Writer {
+    std::vector<std::uint8_t> bytes;
+
+    void integer(std::uint64_t value, unsigned width = 8) {
+        for (unsigned i = 0; i < width; ++i) {
+            bytes.push_back(static_cast<std::uint8_t>(value >> (i * 8)));
+        }
+    }
+
+    void count(std::size_t size) {
+        if (size > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::length_error("checkpoint list exceeds its encoded width");
+        }
+        integer(size, 4);
+    }
+
+    void text(const std::string& value) {
+        count(value.size());
+        bytes.insert(bytes.end(), value.begin(), value.end());
+    }
+
+    void real(double value) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("checkpoint coordinate is not finite");
+        }
+        std::uint64_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        integer(bits);
+    }
+
+    void point(Point value) { real(value.x); real(value.y); }
+    void cell(Cell value) {
+        integer(static_cast<std::uint64_t>(value.x));
+        integer(static_cast<std::uint64_t>(value.y));
+    }
+
+    void points(const std::vector<Point>& values) {
+        count(values.size());
+        for (const auto value : values) {
+            point(value);
+        }
+    }
+
+    void key(const GeometryScanKey& value) {
+        text(value.source.backend_boot);
+        text(value.source.bridge_boot_id);
+        integer(value.source.capture_generation);
+        integer(value.source.clock_generation);
+        integer(value.sequence);
+        integer(value.ros_stamp_ns);
+        text(value.source_epoch);
+        text(value.raw_gid);
+        text(value.bridge_gid);
+    }
+};
+
+struct Reader {
+    const std::vector<std::uint8_t>& bytes;
+    std::size_t offset = 0;
+
+    void need(std::size_t count) const {
+        if (count > bytes.size() - offset) {
+            throw std::invalid_argument("truncated stable checkpoint");
+        }
+    }
+
+    std::uint64_t integer(unsigned width = 8) {
+        need(width);
+        std::uint64_t value = 0;
+        for (unsigned i = 0; i < width; ++i) {
+            value |= static_cast<std::uint64_t>(bytes[offset++]) << (i * 8);
+        }
+        return value;
+    }
+
+    std::size_t count(std::size_t minimum_size) {
+        const auto size = integer(4);
+        if (size > (bytes.size() - offset) / minimum_size) {
+            throw std::invalid_argument("checkpoint count exceeds its payload");
+        }
+        return static_cast<std::size_t>(size);
+    }
+
+    std::string text() {
+        const auto size = count(1);
+        const std::string result(bytes.begin() + offset, bytes.begin() + offset + size);
+        offset += size;
+        return result;
+    }
+
+    double real() {
+        const auto bits = integer();
+        double result;
+        std::memcpy(&result, &bits, sizeof(result));
+        if (!std::isfinite(result)) {
+            throw std::invalid_argument("checkpoint coordinate is not finite");
+        }
+        return result;
+    }
+
+    std::int64_t coordinate() {
+        const auto raw = integer();
+        if (raw <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            return static_cast<std::int64_t>(raw);
+        }
+        return -1 - static_cast<std::int64_t>(~raw);
+    }
+
+    Point point() { return {real(), real()}; }
+    Cell cell() { return {coordinate(), coordinate()}; }
+
+    std::vector<Point> points() {
+        std::vector<Point> result;
+        const auto size = count(16);
+        result.reserve(size);
+        for (std::size_t i = 0; i < size; ++i) {
+            result.push_back(point());
+        }
+        return result;
+    }
+
+    GeometryScanKey key() {
+        return {{text(), text(), integer(), integer()}, integer(), integer(), text(), text(), text()};
+    }
+};
+
+}  // namespace
+
+std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) {
+    Writer out;
+    out.bytes.insert(out.bytes.end(), magic.begin(), magic.end());
+    out.integer(version, 4);
+    out.integer(0);  // Fill encoded length after writing all members.
+    out.integer(checkpoint.graph.sequence);
+    out.text(checkpoint.graph.reference_generation);
+    out.text(checkpoint.graph.anchor_digest);
+    out.real(free_cell_size_m);
+    out.point(checkpoint.lattice_origin);
+    out.cell(checkpoint.extent.lower);
+    out.cell(checkpoint.extent.upper);
+    out.integer(checkpoint.cut_revision);
+    out.integer(checkpoint.evidence_revision);
+    out.integer(checkpoint.support_high_water);
+    out.integer(checkpoint.raster_checksum);
+    out.count(checkpoint.graph.anchors.size());
+    for (const auto& [id, pose] : checkpoint.graph.anchors) {
+        out.text(id);
+        out.point(pose.translation);
+        out.real(pose.yaw);
+    }
+    out.count(checkpoint.supports.size());
+    for (const auto& [id, support] : checkpoint.supports) {
+        out.text(id);
+        out.text(support.member.anchor_id);
+        const auto& geometry = support.member.geometry;
+        if (geometry.resolution_m != free_cell_size_m) {
+            throw std::invalid_argument("checkpoint support uses a different resolution");
+        }
+        out.count(geometry.local_cells.size());
+        for (const auto cell : geometry.local_cells) {
+            out.cell(cell);
+        }
+        out.points(geometry.local_endpoints);
+        out.points(support.local_summary);
+        out.key(support.first_key);
+        out.key(support.last_key);
+        out.text(support.profile_id);
+        out.text(support.evidence_digest);
+        out.integer(support.created_revision);
+        out.integer(support.updated_revision);
+    }
+    out.count(checkpoint.free_tiles.size());
+    for (const auto& tile : checkpoint.free_tiles) {
+        out.text(tile.anchor_id);
+        out.cell(tile.tile_index);
+        out.bytes.insert(out.bytes.end(), tile.mask.begin(), tile.mask.end());
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        out.bytes[length_offset + i] = static_cast<std::uint8_t>(
+            static_cast<std::uint64_t>(out.bytes.size()) >> (i * 8));
+    }
+    return std::move(out.bytes);
+}
+
+StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
+    Reader in{bytes};
+    in.need(magic.size());
+    if (!std::equal(magic.begin(), magic.end(), bytes.begin())) {
+        throw std::invalid_argument("invalid stable checkpoint magic");
+    }
+    in.offset = magic.size();
+    if (in.integer(4) != version || in.integer() != bytes.size()) {
+        throw std::invalid_argument("unsupported version or invalid checkpoint length");
+    }
+    StableCheckpoint checkpoint{};
+    checkpoint.graph.sequence = in.integer();
+    checkpoint.graph.reference_generation = in.text();
+    checkpoint.graph.anchor_digest = in.text();
+    if (in.real() != free_cell_size_m) {
+        throw std::invalid_argument("checkpoint resolution is unsupported");
+    }
+    checkpoint.lattice_origin = in.point();
+    checkpoint.extent = {in.cell(), in.cell()};
+    checkpoint.cut_revision = in.integer();
+    checkpoint.evidence_revision = in.integer();
+    checkpoint.support_high_water = in.integer();
+    checkpoint.raster_checksum = in.integer();
+
+    const auto anchors = in.count(28);
+    for (std::size_t i = 0; i < anchors; ++i) {
+        auto id = in.text();
+        const AnchorPose2D pose{in.point(), in.real()};
+        if (!checkpoint.graph.anchors.emplace(std::move(id), pose).second) {
+            throw std::invalid_argument("duplicate checkpoint anchor");
+        }
+    }
+    const auto supports = in.count(64);
+    for (std::size_t i = 0; i < supports; ++i) {
+        auto id = in.text();
+        auto anchor_id = in.text();
+        SupportGeometry geometry{free_cell_size_m, {}, {}};
+        const auto cells = in.count(16);
+        geometry.local_cells.reserve(cells);
+        for (std::size_t j = 0; j < cells; ++j) {
+            geometry.local_cells.push_back(in.cell());
+        }
+        geometry.local_endpoints = in.points();
+        StableSupport support{{std::move(anchor_id), std::move(geometry)}, in.points(),
+                              in.key(), in.key(), in.text(), in.text(), in.integer(), in.integer()};
+        if (!checkpoint.supports.emplace(std::move(id), std::move(support)).second) {
+            throw std::invalid_argument("duplicate checkpoint support");
+        }
+    }
+    const auto tiles = in.count(4 + 16 + FreeMask{}.size());
+    checkpoint.free_tiles.reserve(tiles);
+    for (std::size_t i = 0; i < tiles; ++i) {
+        RasterFreeTile tile{in.text(), in.cell(), {}};
+        in.need(tile.mask.size());
+        std::copy_n(bytes.begin() + in.offset, tile.mask.size(), tile.mask.begin());
+        in.offset += tile.mask.size();
+        checkpoint.free_tiles.push_back(std::move(tile));
+    }
+    if (in.offset != bytes.size()) {
+        throw std::invalid_argument("trailing bytes in stable checkpoint");
+    }
+    return checkpoint;
+}
+
+}  // namespace minimal_vehicle::native

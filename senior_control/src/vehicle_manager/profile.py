@@ -25,6 +25,8 @@ class VehicleProfile(BaseModel):
     control_dir: Path | None = None
     project_dir: Path | None = None
     container: str | None = None
+    minimal_vehicle_config: Path | None = None
+    minimal_vehicle_lidar_overlay: Path | None = None
 
 
 def load_profile(path: Path, *, control_dir: Path | None = None) -> VehicleProfile:
@@ -60,6 +62,8 @@ def load_profile(path: Path, *, control_dir: Path | None = None) -> VehicleProfi
         "safety_parameters",
         "navigation_reference",
         "navigation_parameters",
+        "minimal_vehicle_config",
+        "minimal_vehicle_lidar_overlay",
     ):
         if values.get(name):
             selected = Path(values[name])

@@ -700,6 +700,33 @@ async function connected(
   return { client, socket };
 }
 
+it("correlates IMU replies to the exact vehicle, session, epoch, sequence and request", async () => {
+  const { client, socket } = await connected({ snapshot: false });
+  socket.receive(frame("snapshot", "robot-alpha", { ...wirePayload, vehicle_ui: runtime({ capabilities: ["runtime.v1", "imu.calibration.v1"] }) }));
+  expect(client.vehicle.getRobotId()).toBe("robot-alpha");
+  const request = client.vehicle.imuCalibrationStart("stable-job");
+  const sent = socket.lastSent();
+  expect(sent).toMatchObject({ type: "imu.calibration.start", robot_id: "robot-alpha", payload: { job_id: "stable-job" } });
+  expect(Object.keys(sent.payload as object)).toEqual(["job_id"]);
+  const reply = { ...sent, type: "response", payload: { request_type: "imu.calibration.start", ok: true, data: { job_id: "stable-job", state: "waiting", reason: null, summary: null, duration_seconds: 10, applied: false } } };
+  let settled = false;
+  void request.then(() => { settled = true; });
+  for (const patch of [{ robot_id: "another" }, { session_id: "wrong" }, { connection_epoch: 99 }, { seq: Number(sent.seq) + 1 }, { request_id: "wrong" }]) {
+    socket.receive({ ...reply, ...patch });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+  }
+  socket.receive(reply);
+  await expect(request).resolves.toMatchObject({ state: "waiting", applied: false });
+  const status = client.vehicle.imuCalibrationStatus("stable-job");
+  const query = socket.lastSent();
+  expect(query).toMatchObject({ type: "imu.calibration.status", payload: { job_id: "stable-job" } });
+  socket.receive({ ...query, type: "response", payload: { request_type: "imu.calibration.status", ok: true, data: { job_id: "stable-job", state: "saved", duration_seconds: 10, reason: null, summary: { sample_count: 100, bias_z_rad_s: 0.001 }, applied: true } } });
+  await expect(status).rejects.toMatchObject({ code: "validation" });
+  client.disconnect();
+  expect(client.vehicle.getRobotId()).toBeNull();
+});
+
 describe("RobotClient", () => {
   beforeEach(() => {
     vi.useFakeTimers();

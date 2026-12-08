@@ -45,7 +45,7 @@
 - `_control` 对stop/estop交付异常调用 `_supervisor_fault`；`_drain_safety` 对当前代次estop非CONFLICT DomainError、`_safety_finished` 对取消/异常、`_settle_safety` 对失败/超时均调用 `_safety_fault`。后者同时置 **auth_rejected** 和runtime_failed再shutdown，错误地把IPC交付未确认表达成认证失败。
 - 安全容量耗尽也触发上述shutdown；另一容量分支直接置auth_rejected/runtime_failed并shutdown。`_drain_intent` 的IPC异常则关闭当前云link，造成一次云重连，即使云本身仍正常。
 - `_session` 遇AuthRejected主动shutdown；云ConnectionError/OSError走既有uplink重连。session finally禁用旧epoch、丢意图、结算安全交付并等待inflight；`_wait_inflight` 超时再次shutdown。这可能把局部取消不响应升级成整个主Agent退出。
-- `request_shutdown` 立即撤销准入、设置stop；`run` finally禁用运动、取消Supervisor后台并 `_release` 关link/clients/cleanup。`run_agent` 将auth_rejected **或** runtime_failed返回78；故多种普通故障还会阻止外部服务重启。独立部署 `deploy/senior-agent.service` 为 `Restart=on-failure` / `RestartPreventExitStatus=78`，不能用新重启机制掩盖该问题。
+- `request_shutdown` 立即撤销准入、设置stop；`run` finally禁用运动、取消Supervisor后台并 `_release` 关link/clients/cleanup。`run_agent` 将auth_rejected **或** runtime_failed返回78；故多种普通故障还会阻止外部服务重启。独立部署 `旧实车静态模板（现已移除，实车部署见 docs/operations/vehicle-deploy.md）` 为 `Restart=on-failure` / `RestartPreventExitStatus=78`，不能用新重启机制掩盖该问题。
 
 ### 1.5 日志和已有正确隔离
 

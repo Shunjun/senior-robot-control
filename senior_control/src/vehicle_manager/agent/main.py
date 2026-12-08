@@ -1412,6 +1412,9 @@ class Agent(Generic[ResultT]):
         if isinstance(envelope, OperationRequest):
             return await self._dispatcher.run(envelope)
         try:
+            # //Compatible: extended controls retain the original unsupported-control response.
+            if not isinstance(envelope, SimpleEnvelope):
+                raise self._ports.error(ErrorCode.VALIDATION, "unsupported control request")
             result = await self._control(envelope)
         except self._ports.error as exc:
             self.metrics.inc(

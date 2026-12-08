@@ -1,0 +1,588 @@
+"""ROS 2 Humble slam_toolbox adapter with a private process and topics per selection."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass
+from math import atan2, cos, hypot, isfinite, nextafter, remainder, sin, tau
+from pathlib import Path
+from secrets import token_hex
+from threading import Thread
+from time import monotonic
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload
+
+from minimal_vehicle.raster import Geometry, Raster
+from minimal_vehicle.stable_checkpoint import FixedCapture
+from minimal_vehicle.telemetry import scan_preview
+
+if TYPE_CHECKING:
+    from builtin_interfaces.msg import Time as TimeMessage
+    from geometry_msgs.msg import Point, PoseWithCovarianceStamped, Quaternion, Transform, Vector3
+    from nav_msgs.msg import OccupancyGrid
+    from sensor_msgs.msg import LaserScan
+    from std_msgs.msg import String
+
+SCAN_DISPLAY_SECONDS = 0.5
+# ROS may deliver the corresponding odom TF a few callbacks after a scan.
+SCAN_QUEUE_SIZE = 16
+
+
+@dataclass(frozen=True)
+class MappedScan:
+    sequence: int
+    sampled_at: float
+    hit_count: int
+    points: list[ScanPointPayload]
+
+    @property
+    def expires_at(self) -> float:
+        deadline = self.sampled_at + SCAN_DISPLAY_SECONDS
+        if deadline - self.sampled_at > SCAN_DISPLAY_SECONDS:
+            deadline = nextafter(deadline, self.sampled_at)
+        return deadline
+
+
+@dataclass(frozen=True)
+class MappedObservation:
+    source_id: str
+    pose: RobotPosePayload
+    scan: MappedScan | None = None
+
+
+@dataclass(frozen=True)
+class ReceivedScan:
+    sequence: int
+    sampled_at: float
+    message: LaserScan
+
+
+class SlamError(RuntimeError):
+    """The SDK process, service or map output failed."""
+
+
+@dataclass(frozen=True)
+class SlamConfig:
+    map_frame: str
+    odom_frame: str
+    base_frame: str
+    resolution: float = 0.05
+    map_update_interval: float = 2.0
+    service_timeout: float = 30.0
+    tf_topic: str = "/tf"
+    tf_static_topic: str = "/tf_static"
+    native_executable: str | None = None
+
+    def __post_init__(self) -> None:
+        frames = (self.map_frame, self.odom_frame, self.base_frame)
+        if (
+            any(not isinstance(frame, str) or not frame.strip() for frame in frames)
+            or len(set(frames)) != 3
+        ):
+            raise ValueError("mapping requires distinct map, odom and base frames")
+        for value in (self.resolution, self.map_update_interval, self.service_timeout):
+            if not isfinite(value) or value <= 0:
+                raise ValueError(
+                    "SLAM resolution, update interval and service timeout must be positive"
+                )
+        if self.service_timeout <= 2 * self.map_update_interval:
+            raise ValueError("SLAM service timeout must cover two map updates")
+
+
+def _rotation(q: Quaternion) -> tuple[float, float, float, float]:
+    norm = hypot(q.x, q.y, q.z, q.w)
+    if not isfinite(norm) or norm == 0:
+        raise ValueError("invalid ROS orientation")
+    return q.x / norm, q.y / norm, q.z / norm, q.w / norm
+
+
+def _pose(position: Point | Vector3, q: Quaternion) -> RobotPosePayload:
+    x, y, z, w = _rotation(q)
+    return RobotPosePayload(
+        x=position.x,
+        y=position.y,
+        yaw=atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)),
+    )
+
+
+def occupancy_raster(message: OccupancyGrid, previous: Raster | None = None) -> Raster:
+    """Convert a real OccupancyGrid outside the control/heartbeat event loop."""
+    info = message.info
+    origin = _pose(info.origin.position, info.origin.orientation)
+    geometry = Geometry(info.width, info.height, info.resolution, origin.x, origin.y, origin.yaw)
+    return Raster.build(geometry, memoryview(message.data).tobytes(), previous)
+
+
+def _map_from_odom(map_base: RobotPosePayload, odom_base: RobotPosePayload) -> RobotPosePayload:
+    yaw = remainder(map_base.yaw - odom_base.yaw, tau)
+    c, s = cos(yaw), sin(yaw)
+    return RobotPosePayload(
+        x=map_base.x - (c * odom_base.x - s * odom_base.y),
+        y=map_base.y - (s * odom_base.x + c * odom_base.y),
+        yaw=yaw,
+    )
+
+
+def _map_pose(anchor: RobotPosePayload, base: Transform) -> RobotPosePayload:
+    odom_base = _pose(base.translation, base.rotation)
+    c, s = cos(anchor.yaw), sin(anchor.yaw)
+    return RobotPosePayload(
+        x=anchor.x + c * odom_base.x - s * odom_base.y,
+        y=anchor.y + s * odom_base.x + c * odom_base.y,
+        yaw=remainder(anchor.yaw + odom_base.yaw, tau),
+    )
+
+
+def _map_scan(sample: ReceivedScan, anchor: RobotPosePayload, laser: Transform) -> MappedScan:
+    hits, points = scan_preview(sample.message)
+    x, y, z, w = _rotation(laser.rotation)
+    # Transform the laser plane using its full rotation, including inverted mounting.
+    xx, xy = 1 - 2 * (y * y + z * z), 2 * (x * y - w * z)
+    yx, yy = 2 * (x * y + w * z), 1 - 2 * (x * x + z * z)
+    c, s = cos(anchor.yaw), sin(anchor.yaw)
+    ox = anchor.x + c * laser.translation.x - s * laser.translation.y
+    oy = anchor.y + s * laser.translation.x + c * laser.translation.y
+    a, b = c * xx - s * yx, c * xy - s * yy
+    d, e = s * xx + c * yx, s * xy + c * yy
+    projected = [
+        ScanPointPayload(x=ox + a * point.x + b * point.y, y=oy + d * point.x + e * point.y)
+        for point in points
+    ]
+    return MappedScan(sample.sequence, sample.sampled_at, hits, projected)
+
+
+class SlamIO:
+    """Own the SDK child processes and spin the grid/services on a separate ROS executor."""
+
+    def __init__(self, config: SlamConfig) -> None:
+        import rclpy
+        from ament_index_python.packages import get_package_prefix
+        from geometry_msgs.msg import PoseWithCovarianceStamped
+        from nav_msgs.msg import OccupancyGrid
+        from rclpy.executors import SingleThreadedExecutor
+        from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+        from rclpy.time import Time
+        from sensor_msgs.msg import LaserScan
+        from slam_toolbox.srv import DeserializePoseGraph, Pause, SerializePoseGraph
+        from std_msgs.msg import String
+        from tf2_ros import Buffer, TransformException, TransformListener
+
+        self.config = config
+        self.native = config.native_executable is not None
+        self._executable = (
+            Path(config.native_executable).expanduser().resolve()
+            if config.native_executable is not None
+            else Path(get_package_prefix("slam_toolbox"))
+            / "lib/slam_toolbox/async_slam_toolbox_node"
+        )
+        if not self._executable.is_file():
+            raise OSError(f"SLAM executable is missing: {self._executable}")
+        self.grid_type = OccupancyGrid
+        self.grid_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.scan_type = LaserScan
+        self.scan_qos = qos_profile_sensor_data
+        self.pose_type = PoseWithCovarianceStamped
+        self.serialize_type = SerializePoseGraph
+        self.deserialize_type = DeserializePoseGraph
+        self.pause_type = Pause
+        self.string_type = String
+        self.loop = asyncio.get_running_loop()
+        self.node = rclpy.create_node(
+            "minimal_vehicle_slam",
+            cli_args=[
+                "--ros-args",
+                "-r",
+                f"/tf:={config.tf_topic}",
+                "-r",
+                f"/tf_static:={config.tf_static_topic}",
+            ],
+        )
+        self._time_type = Time
+        self._transform_error = TransformException
+        self._tf = Buffer()
+        self._tf_listener = TransformListener(self._tf, self.node)
+        self.active: SlamSession | None = None
+        self.node.create_timer(0.05, self._update_observation)
+        self._executor = SingleThreadedExecutor()
+        self._executor.add_node(self.node)
+        self._thread = Thread(target=self._executor.spin, name="minimal_vehicle_slam")
+        self._thread.start()
+
+    def odom_transform(self, frame: str, stamp: TimeMessage) -> Transform | None:
+        # A ROS zero time requests the latest TF, which cannot qualify a stamped scan.
+        if not frame or (stamp.sec == 0 and stamp.nanosec == 0):
+            return None
+        try:
+            return self._tf.lookup_transform(
+                self.config.odom_frame, frame, self._time_type.from_msg(stamp)
+            ).transform
+        except (self._transform_error, ValueError):
+            return None
+
+    def _update_observation(self) -> None:
+        session = self.active
+        if session is not None and session.alive:
+            session.update_observation()
+
+    async def start(self, graph: Path | None, changed: Callable[[], None]) -> SlamSession:
+        session = SlamSession(self, changed)
+        try:
+            await session.start(graph)
+        except BaseException:
+            await session.close()
+            raise
+        return session
+
+    def forward_scan(self, message: LaserScan) -> None:
+        if self.active is not None:
+            self.active.forward_scan(message)
+
+    async def close(self) -> None:
+        if self.active is not None:
+            await self.active.close()
+            self.active = None
+        await asyncio.to_thread(self._executor.shutdown)
+        await asyncio.to_thread(self._thread.join)
+        self.node.destroy_node()
+
+
+class SlamSession:
+    """One child, its own scan input and its own transient-local map publisher."""
+
+    def __init__(self, io: SlamIO, changed: Callable[[], None]) -> None:
+        self._io = io
+        self._changed = changed
+        self._process: asyncio.subprocess.Process | None = None
+        self._watch: asyncio.Task | None = None
+        self._closed = False
+        self._forwarding = True
+        self._map_seen = asyncio.Event()
+        self.latest: OccupancyGrid | None = None
+        self.fixed_hint: tuple[str, int, int] | None = None
+        self.restored_fixed: FixedCapture | None = None
+        self._source_id = token_hex(32)
+        self._sdk_pose: PoseWithCovarianceStamped | None = None
+        self._map_from_odom: RobotPosePayload | None = None
+        self._scans: tuple[ReceivedScan, ...] = ()
+        self._processed_scan = 0
+        self.observation: MappedObservation | None = None
+        self._namespace = f"/mv_slam_{uuid4().hex}"
+        self._scan_topic = self._namespace + "/scan"
+        self._map_topic = self._namespace + "/map"
+        node = io.node
+        self._publisher = node.create_publisher(io.scan_type, self._scan_topic, io.scan_qos)
+        self._subscription = node.create_subscription(
+            io.grid_type, self._map_topic, self._receive, io.grid_qos
+        )
+        self._pose_subscription = node.create_subscription(
+            io.pose_type,
+            self._namespace + "/pose",
+            self._receive_pose,
+            10,
+        )
+        self._serialize = node.create_client(
+            io.serialize_type, self._namespace + "/slam_toolbox/serialize_map"
+        )
+        self._pause = node.create_client(
+            io.pause_type, self._namespace + "/slam_toolbox/pause_new_measurements"
+        )
+        self._deserialize = None
+        self._fixed_subscription = None
+        if io.native:
+            self._deserialize = node.create_client(
+                io.deserialize_type,
+                self._namespace + "/slam_toolbox/deserialize_map",
+            )
+            self._fixed_subscription = node.create_subscription(
+                io.string_type,
+                self._namespace + "/stable_observation",
+                self._receive_fixed,
+                10,
+            )
+
+    @property
+    def alive(self) -> bool:
+        return not self._closed and self._process is not None and self._process.returncode is None
+
+    async def start(self, graph: Path | None) -> None:
+        config = self._io.config
+        parameters = {
+            "scan_topic": self._scan_topic,
+            "map_name": self._map_topic,
+            "map_frame": config.map_frame,
+            "odom_frame": config.odom_frame,
+            "base_frame": config.base_frame,
+            "resolution": float(config.resolution),
+            "map_update_interval": float(config.map_update_interval),
+            "transform_publish_period": 0.0,
+            "use_map_saver": "false",
+        }
+        if graph is not None and self._deserialize is None:
+            parameters.update(map_file_name=str(graph), map_start_at_dock="true")
+        arguments = [
+            "--ros-args",
+            "-r",
+            f"__ns:={self._namespace}",
+            "-r",
+            f"/tf:={config.tf_topic}",
+            "-r",
+            f"/tf_static:={config.tf_static_topic}",
+        ]
+        for name, value in parameters.items():
+            arguments.extend(("-p", f"{name}:={value}"))
+        self._process = await asyncio.create_subprocess_exec(str(self._io._executable), *arguments)
+        self._watch = asyncio.create_task(self._watch_exit())
+        try:
+            await asyncio.wait_for(self._startup(graph), config.service_timeout)
+        except asyncio.TimeoutError as exc:
+            raise SlamError("slam_toolbox did not produce the required startup evidence") from exc
+
+    async def _startup(self, graph: Path | None) -> None:
+        await self._wait_ready(graph is not None and self._deserialize is None)
+        if graph is not None and self._deserialize is not None:
+            await self._restore_native(graph)
+
+    async def _wait_ready(self, restoring: bool) -> None:
+        while self.alive:
+            if (
+                self._serialize.service_is_ready()
+                and (self._deserialize is None or self._deserialize.service_is_ready())
+                and (self.latest is not None or not restoring)
+            ):
+                return
+            await asyncio.sleep(0.05)
+        raise SlamError("slam_toolbox exited during startup")
+
+    async def _restore_native(self, prefix: Path) -> None:
+        expected = "fixed" if prefix.with_suffix(".fixed").is_file() else "stock"
+        request = self._io.deserialize_type.Request(filename=str(prefix))
+        request.match_type = request.START_AT_FIRST_NODE
+        # Compatible: Humble's DeserializePoseGraph response is empty. The
+        # native callback writes this receipt only after loading the graph.
+        await self._call(self._deserialize, request)
+        mode = await asyncio.to_thread(prefix.with_suffix(".restored").read_text)
+        if mode != expected:
+            raise SlamError("native map restore did not match the stored checkpoint")
+        if mode == "fixed":
+            self.restored_fixed = await asyncio.to_thread(FixedCapture.read, prefix)
+        else:
+            await self._map_seen.wait()
+            if not self.alive or self.latest is None:
+                raise SlamError("SLAM did not render the restored stock graph")
+        if not self.alive:
+            raise SlamError("slam_toolbox exited during restore")
+
+    def _receive_fixed(self, message: String) -> None:
+        try:
+            event = json.loads(message.data)
+            if event.get("kind") != "scan" or event.get("fixed") is not True:
+                return
+            identity = (
+                event["reference_generation"],
+                event["graph_sequence"],
+                event["evidence_revision"],
+            )
+            if (
+                not isinstance(identity[0], str)
+                or not identity[0]
+                or any(type(value) is not int or value <= 0 for value in identity[1:])
+            ):
+                return
+        except (ValueError, KeyError, AttributeError, TypeError):
+            return
+        self._io.loop.call_soon_threadsafe(self._store_fixed, identity)
+
+    def _store_fixed(self, identity: tuple[str, int, int]) -> None:
+        if self.alive:
+            previous = self.fixed_hint
+            if previous is not None and previous[0] == identity[0] and previous[1:] >= identity[1:]:
+                return
+            self.fixed_hint = identity
+            # Subsequent evidence changes are coalesced by the SDK map event.
+            if previous is None:
+                self._changed()
+
+    async def _watch_exit(self) -> None:
+        await self._process.wait()
+        self._map_seen.set()
+        self._changed()
+
+    def _receive(self, message: OccupancyGrid) -> None:
+        if (
+            message.header.frame_id == self._io.config.map_frame
+            and message.info.width
+            and message.info.height
+        ):
+            self._io.loop.call_soon_threadsafe(self._store_grid, message)
+
+    def _store_grid(self, message: OccupancyGrid) -> None:
+        if self.alive:
+            self.latest = message
+            self._map_seen.set()
+            self._changed()
+
+    def forward_scan(self, message: LaserScan) -> None:
+        if self.alive:
+            sequence = self._scans[-1].sequence + 1 if self._scans else 1
+            sample = ReceivedScan(sequence, monotonic(), message)
+            self._scans = (*self._scans[1 - SCAN_QUEUE_SIZE :], sample)
+            if self._forwarding:
+                self._publisher.publish(message)
+
+    def _receive_pose(self, message: PoseWithCovarianceStamped) -> None:
+        if self.alive and message.header.frame_id == self._io.config.map_frame:
+            self._sdk_pose = message
+
+    def update_observation(self) -> None:
+        """Project the latest TF-qualified scan once from a real session-local SLAM pose."""
+        try:
+            self._update_anchor()
+            anchor = self._map_from_odom
+            if anchor is not None:
+                self._project_scans(anchor)
+        except ValueError:
+            # Malformed geometry must not bring down the SDK executor.
+            return
+
+    def _project_scans(self, anchor: RobotPosePayload) -> None:
+        now = monotonic()
+        latest_pose = None
+        for sample in reversed(self._scans):
+            if sample.sequence <= self._processed_scan:
+                break
+            header = sample.message.header
+            base = self._io.odom_transform(self._io.config.base_frame, header.stamp)
+            if base is None:
+                continue
+            pose = _map_pose(anchor, base)
+            if latest_pose is None:
+                latest_pose = pose
+            if now - sample.sampled_at >= SCAN_DISPLAY_SECONDS:
+                self._processed_scan = sample.sequence
+                break
+            laser = self._io.odom_transform(header.frame_id, header.stamp)
+            if laser is not None:
+                scan = _map_scan(sample, anchor, laser)
+                self._processed_scan = sample.sequence
+                self.observation = MappedObservation(self._source_id, pose, scan)
+                return
+        if latest_pose is not None:
+            previous = self.observation.scan if self.observation is not None else None
+            self.observation = MappedObservation(self._source_id, latest_pose, previous)
+
+    def _update_anchor(self) -> None:
+        message = self._sdk_pose
+        if message is None:
+            return
+        base = self._io.odom_transform(self._io.config.base_frame, message.header.stamp)
+        if base is None:
+            return
+        self._sdk_pose = None
+        slam_pose = _pose(message.pose.pose.position, message.pose.pose.orientation)
+        odom_pose = _pose(base.translation, base.rotation)
+        self._map_from_odom = _map_from_odom(slam_pose, odom_pose)
+        # Keep an existing scan's sampling identity and deadline during correction updates.
+        if self.observation is None:
+            self.observation = MappedObservation(self._source_id, slam_pose)
+
+    async def _call(self, client, request):
+        if not self.alive or not client.service_is_ready():
+            raise SlamError("slam_toolbox service is unavailable")
+        result = self._io.loop.create_future()
+        pending = client.call_async(request)
+
+        def completed(future) -> None:
+            def deliver() -> None:
+                if not result.done():
+                    error = future.exception()
+                    if error is None:
+                        result.set_result(future.result())
+                    else:
+                        result.set_exception(error)
+
+            self._io.loop.call_soon_threadsafe(deliver)
+
+        pending.add_done_callback(completed)
+        try:
+            return await asyncio.wait_for(result, self._io.config.service_timeout)
+        except asyncio.TimeoutError as exc:
+            raise SlamError("slam_toolbox service timed out") from exc
+        finally:
+            client.remove_pending_request(pending)
+
+    async def checkpoint(self, prefix: Path) -> OccupancyGrid | FixedCapture:
+        """Freeze incoming measurements, serialize, and take a raster of the frozen graph."""
+        self._forwarding = False
+        resumed = False
+        try:
+            # The private SDK Pause service toggles its state. On an ambiguous response,
+            # leave this session stopped so a later activation restores the last commit.
+            if not (await self._call(self._pause, self._io.pause_type.Request())).status:
+                raise SlamError("slam_toolbox refused to pause")
+            request = self._io.serialize_type.Request(filename=str(prefix))
+            try:
+                reply = await self._call(self._serialize, request)
+                if reply.result != reply.RESULT_SUCCESS:
+                    raise SlamError("slam_toolbox could not serialize the pose graph")
+                if self._io.native and any(
+                    prefix.with_suffix(suffix).exists()
+                    for suffix in (".fixed", ".fixed-proof", ".fixed-grid")
+                ):
+                    captured = await asyncio.to_thread(FixedCapture.read, prefix)
+                elif self.fixed_hint is not None or self.restored_fixed is not None:
+                    raise SlamError("SLAM did not emit a fixed cut receipt")
+                else:
+                    for _ in range(2):
+                        self._map_seen.clear()
+                        try:
+                            await asyncio.wait_for(
+                                self._map_seen.wait(), self._io.config.service_timeout
+                            )
+                        except asyncio.TimeoutError as exc:
+                            raise SlamError("slam_toolbox did not render its saved graph") from exc
+                        if not self.alive:
+                            raise SlamError("slam_toolbox exited during checkpoint")
+                    if self.latest is None:
+                        raise SlamError("slam_toolbox produced no raster for the checkpoint")
+                    captured = self.latest
+            finally:
+                resumed = (await self._call(self._pause, self._io.pause_type.Request())).status
+                if not resumed:
+                    raise SlamError("slam_toolbox refused to resume")
+        finally:
+            if resumed:
+                self._forwarding = True
+            else:
+                await self.close()
+        return captured
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._process is not None and self._process.returncode is None:
+            with suppress(ProcessLookupError):
+                self._process.terminate()
+            try:
+                await asyncio.wait_for(self._process.wait(), 3.0)
+            except asyncio.TimeoutError:
+                with suppress(ProcessLookupError):
+                    self._process.kill()
+                await self._process.wait()
+        if self._watch is not None:
+            await self._watch
+        node = self._io.node
+        node.destroy_client(self._serialize)
+        node.destroy_client(self._pause)
+        if self._deserialize is not None:
+            node.destroy_client(self._deserialize)
+        if self._fixed_subscription is not None:
+            node.destroy_subscription(self._fixed_subscription)
+        node.destroy_subscription(self._subscription)
+        node.destroy_subscription(self._pose_subscription)
+        node.destroy_publisher(self._publisher)

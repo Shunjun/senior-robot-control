@@ -465,7 +465,7 @@ Python测试命令统一`.venv/bin/python -m pytest`；任务1创建环境并安
 ### Task 20: 自托管部署与硬件检查
 
 **Files:**
-- Create: `deploy/{compose.yaml,Dockerfile.cloud,Caddyfile,env.example,senior-agent.service}`
+- Create: `deploy/{compose.yaml,Dockerfile.cloud,Caddyfile,env.example（当时还包含现已移除的旧实车静态模板）}`
 - Create: `tools/{doctor.py,run_checks.sh}`
 - Create: `docs/operations/{deploy,hardware,simulation}.md`
 - Create: `tests/integration/test_deployment_config.py`

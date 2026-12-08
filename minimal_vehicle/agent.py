@@ -1,0 +1,383 @@
+"""WebSocket connection lifecycle and command dispatch for the independent vehicle."""
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import signal
+import time
+from contextlib import suppress
+from pathlib import Path
+from uuid import uuid4
+
+from pydantic import ValidationError
+from senior_contracts.settings import DrivingValues
+from senior_contracts.transport import HeartbeatReply, HeartbeatRequest
+from senior_contracts.wire import (
+    DEVICE_REVOKED_CLOSE_CODE,
+    HEARTBEAT_WINDOW_SECONDS,
+    MAX_MESSAGE_BYTES,
+    serialize_envelope,
+)
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
+
+from minimal_vehicle.drive import Drive
+from minimal_vehicle.driving_settings import DrivingSettings, drive_config
+from minimal_vehicle.imu_jobs import ImuJobs
+from minimal_vehicle.mapping import Mapping
+from minimal_vehicle.performance import Performance
+from minimal_vehicle.protocol import ControlSession, DeferredReply, InvalidFrame
+from minimal_vehicle.ros_io import RosIO, ScanSectors
+from minimal_vehicle.slam_io import SlamConfig, SlamIO
+from minimal_vehicle.telemetry import Telemetry
+
+LOGGER = logging.getLogger(__name__)
+HEARTBEAT_INTERVAL_SECONDS = 1.0
+MAP_SNAPSHOT_INTERVAL_SECONDS = 0.25
+INITIAL_RETRY_SECONDS = 1.0
+MAX_RETRY_SECONDS = 16.0
+OPEN_TIMEOUT_SECONDS = 5.0
+
+
+class AuthenticationError(Exception):
+    """The cloud rejected or revoked the device token."""
+
+
+class Agent:
+    """Connect to the existing agent endpoint and retry transient network failures."""
+
+    def __init__(
+        self,
+        url: str,
+        robot_id: str,
+        token: str,
+        drive: Drive,
+        *,
+        telemetry: Telemetry | None = None,
+        settings: DrivingSettings | None = None,
+        mapping: Mapping | None = None,
+        performance: Performance | None = None,
+        imu_jobs: ImuJobs | None = None,
+    ) -> None:
+        if not robot_id or len(robot_id) > 128 or not token:
+            raise ValueError("a valid robot ID and a device token are required")
+        self.url = url
+        self.robot_id = robot_id
+        self._token = token
+        self.drive = drive
+        self._telemetry = telemetry
+        self._settings = settings
+        self._mapping = mapping
+        self._performance = performance
+        self._imu_jobs = imu_jobs
+        self._reply_tasks: set[asyncio.Task[None]] = set()
+
+    async def run(self) -> None:
+        """Keep one agent connection active until cancelled or authentication fails."""
+        try:
+            await self._reconnect()
+        finally:
+            # An admitted update can already be committing when the transport closes.
+            await asyncio.gather(*self._reply_tasks, return_exceptions=True)
+
+    async def _reconnect(self) -> None:
+        delay = INITIAL_RETRY_SECONDS
+        while True:
+            paired = asyncio.Event()
+            try:
+                # //Compatible: cloud authenticates this header and assigns the socket epoch.
+                async with connect(
+                    self.url,
+                    additional_headers={"Authorization": f"Bearer {self._token}"},
+                    open_timeout=OPEN_TIMEOUT_SECONDS,
+                    close_timeout=1.0,
+                    max_size=MAX_MESSAGE_BYTES,
+                    ping_interval=None,
+                    proxy=None,
+                ) as socket:
+                    await self._connected(socket, paired)
+                    if socket.close_code == DEVICE_REVOKED_CLOSE_CODE:
+                        raise AuthenticationError("device token revoked")
+            except InvalidStatus as exc:
+                if exc.response.status_code in (401, 403):
+                    raise AuthenticationError("device token rejected") from None
+                LOGGER.warning("Agent handshake returned HTTP %s", exc.response.status_code)
+            except (OSError, asyncio.TimeoutError, InvalidHandshake) as exc:
+                LOGGER.warning("Agent connection failed (%s)", type(exc).__name__)
+            if paired.is_set():
+                delay = INITIAL_RETRY_SECONDS
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, MAX_RETRY_SECONDS)
+
+    async def _connected(self, socket: ClientConnection, paired: asyncio.Event) -> None:
+        # //Compatible: the epoch lives in the upgrade response header.
+        if socket.response is None:
+            raise InvalidHandshake("missing agent handshake response")
+        epoch_values = socket.response.headers.get_all("x-connection-epoch")
+        if (
+            len(epoch_values) != 1
+            or not epoch_values[0].isascii()
+            or not epoch_values[0].isdecimal()
+        ):
+            raise InvalidHandshake("invalid connection epoch")
+        epoch = int(epoch_values[0])
+        if epoch < 1:
+            raise InvalidHandshake("invalid connection epoch")
+
+        control = ControlSession(
+            self.robot_id,
+            epoch,
+            self.drive,
+            telemetry=self._telemetry,
+            settings=self._settings,
+            mapping=self._mapping,
+            performance=self._performance,
+            imu_jobs=self._imu_jobs,
+        )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + HEARTBEAT_WINDOW_SECONDS
+        pending: dict[str, tuple[float, float]] = {}
+
+        async def send_deferred(reply: DeferredReply) -> None:
+            try:
+                for message in await reply:
+                    await socket.send(serialize_envelope(message).decode())
+            except ConnectionClosed:
+                pass
+
+        def reply_finished(task: asyncio.Task[None]) -> None:
+            self._reply_tasks.discard(task)
+            if not task.cancelled() and (error := task.exception()) is not None:
+                LOGGER.error("Deferred request failed", exc_info=error)
+
+        async def send_reports() -> None:
+            next_report = loop.time()
+            next_snapshot_poll = next_report
+            previous_scan = False
+            while True:
+                wake_at = (
+                    min(next_report, next_snapshot_poll)
+                    if self._mapping is not None
+                    else next_report
+                )
+                await asyncio.sleep(max(0.0, wake_at - loop.time()))
+                now = loop.time()
+                if now >= deadline:
+                    return
+                heartbeat_due = now >= next_report
+                if heartbeat_due:
+                    for nonce, (sent_steady, _) in tuple(pending.items()):
+                        if now - sent_steady >= HEARTBEAT_WINDOW_SECONDS:
+                            del pending[nonce]
+                    # //Compatible: preserve heartbeat-first ordering on the regular report tick.
+                    heartbeat = HeartbeatRequest(
+                        v=1,
+                        type="heartbeat.request",
+                        robot_id=self.robot_id,
+                        connection_epoch=epoch,
+                        nonce=uuid4().hex,
+                        sent_at=time.time(),
+                    )
+                    pending[heartbeat.nonce] = (now, heartbeat.sent_at)
+                    await socket.send(heartbeat.model_dump_json())
+                    next_report = now + HEARTBEAT_INTERVAL_SECONDS
+                if heartbeat_due or now >= next_snapshot_poll:
+                    map_scan = control.has_map_scan()
+                    if heartbeat_due or map_scan or previous_scan:
+                        await socket.send(serialize_envelope(control.snapshot()).decode())
+                    previous_scan = map_scan
+                    next_snapshot_poll = now + MAP_SNAPSHOT_INTERVAL_SECONDS
+
+        async def receive() -> None:
+            nonlocal deadline
+            async for raw in socket:
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    heartbeat = HeartbeatReply.model_validate_json(raw)
+                except ValidationError:
+                    try:
+                        replies = control.receive(raw)
+                    except InvalidFrame:
+                        LOGGER.debug("Ignored invalid agent frame")
+                        continue
+                    if isinstance(replies, list):
+                        for reply in replies:
+                            await socket.send(serialize_envelope(reply).decode())
+                    else:
+                        # SDK operations and persistence run independently of
+                        # transport and manual input.
+                        task = asyncio.create_task(send_deferred(replies))
+                        self._reply_tasks.add(task)
+                        task.add_done_callback(reply_finished)
+                    continue
+
+                now = loop.time()
+                sent = pending.get(heartbeat.nonce)
+                if (
+                    now < deadline
+                    and sent is not None
+                    and now - sent[0] < HEARTBEAT_WINDOW_SECONDS
+                    and heartbeat.sent_at == sent[1]
+                    and heartbeat.robot_id == self.robot_id
+                    and heartbeat.connection_epoch == epoch
+                ):
+                    del pending[heartbeat.nonce]
+                    deadline = now + HEARTBEAT_WINDOW_SECONDS
+                    paired.set()
+
+        async def watch_deadline() -> None:
+            while (remaining := deadline - loop.time()) > 0:
+                await asyncio.sleep(remaining)
+            LOGGER.info("Agent heartbeat deadline reached")
+            # The motion context closes when the transport actually closes.
+            await socket.close(code=1000, reason="heartbeat deadline")
+
+        tasks = [
+            asyncio.create_task(send_reports()),
+            asyncio.create_task(receive()),
+            asyncio.create_task(watch_deadline()),
+            asyncio.create_task(socket.wait_closed()),
+        ]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if socket.close_code is None:
+                await socket.close()
+            for task in done:
+                with suppress(ConnectionClosed):
+                    task.result()
+        finally:
+            control.close()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def run_vehicle(
+    config: dict,
+    url: str,
+    robot_id: str,
+    token: str,
+    settings_path: Path,
+    *,
+    config_dir: Path | None = None,
+    config_path: Path | None = None,
+) -> None:
+    """Run ROS IO and the WebSocket agent on one event loop."""
+    driving = DrivingValues.model_validate(config["driving"])
+    maximum = (
+        DrivingValues.model_validate(config["driving_maximum"])
+        if "driving_maximum" in config
+        else None
+    )
+    sectors = ScanSectors(**config["scan_sectors"])
+    ros = RosIO(
+        scan_topic=config["scan_topic"],
+        twist_topic=config["twist_topic"],
+        odom_topic=config.get("odom_topic"),
+        sectors=sectors,
+    )
+    slam = None
+    mapping = None
+    imu_jobs = None
+    try:
+        if "imu_calibration" in config and config_path is not None:
+            imu_jobs = ImuJobs(config_path)
+        drive = Drive(drive_config(driving), ros.publish)
+        settings = DrivingSettings(settings_path, driving, drive, maximum=maximum)
+        telemetry = Telemetry()
+        if "mapping" in config:
+            parameters = dict(config["mapping"])
+            root = (config_dir or settings_path.parent) / parameters.pop("storage_path")
+            slam = SlamIO(SlamConfig(**parameters))
+            mapping = await Mapping.open(root, slam)
+        performance = Performance()
+        agent = Agent(
+            url,
+            robot_id,
+            token,
+            drive,
+            telemetry=telemetry,
+            settings=settings,
+            mapping=mapping,
+            performance=performance,
+            imu_jobs=imu_jobs,
+        )
+        ros_task = asyncio.create_task(
+            ros.run(drive, telemetry, forward_scan=slam.forward_scan if slam else None)
+        )
+        agent_task = asyncio.create_task(agent.run())
+        tasks = (ros_task, agent_task, asyncio.create_task(performance.run()))
+        mapping_task = asyncio.create_task(mapping.run()) if mapping is not None else None
+        watched = (*tasks, mapping_task) if mapping_task is not None else tasks
+        try:
+            done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            drive.stop()
+            for task in tasks:
+                task.cancel()
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                if mapping is not None:
+                    await mapping.close()
+                    await asyncio.gather(mapping_task, return_exceptions=True)
+    finally:
+        if imu_jobs is not None:
+            await imu_jobs.close()
+        if slam is not None and mapping is None:
+            await slam.close()
+        ros.close()
+
+
+def main() -> None:
+    """Load local configuration and start the ROS vehicle agent."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+    try:
+        config_path = args.config.resolve()
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        settings_path = config_path.parent / config.get(
+            "driving_settings_path", config_path.name + ".driving.json"
+        )
+        if settings_path.resolve() == config_path:
+            raise ValueError("driving_settings_path must differ from the vehicle configuration")
+        token = os.environ["MINIMAL_VEHICLE_TOKEN"]
+        url = config["agent_url"]
+        robot_id = config["robot_id"]
+    except (OSError, KeyError, ValueError, TypeError) as exc:
+        parser.error(str(exc))
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        loop.add_signal_handler(signal.SIGTERM, task.cancel)
+        try:
+            await run_vehicle(
+                config,
+                url,
+                robot_id,
+                token,
+                settings_path,
+                config_dir=config_path.parent,
+                config_path=config_path,
+            )
+        finally:
+            loop.remove_signal_handler(signal.SIGTERM)
+
+    try:
+        asyncio.run(run())
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    except (AuthenticationError, ImportError, OSError, KeyError, ValueError, TypeError) as exc:
+        parser.exit(1, f"{exc}\n")
+
+
+if __name__ == "__main__":
+    main()

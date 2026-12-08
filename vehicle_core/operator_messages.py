@@ -35,7 +35,8 @@ class OperatorBinding(OperatorModel):
 
 
 class DockerReadRequest(OperatorBinding):
-    action: Literal["metadata", "unit", "preview", "install", "doctor"]
+    properties: str = ""
+    action: Literal["metadata", "unit", "preview", "install", "doctor", "start-check"]
 
 
 class DeploymentArtifact(OperatorModel):

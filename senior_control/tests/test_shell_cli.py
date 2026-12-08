@@ -110,12 +110,9 @@ def docker_fixture(tmp_path, monkeypatch, request, *, running):
     directory = tempfile.TemporaryDirectory(prefix="shell-cli-")
     request.addfinalizer(directory.cleanup)
     control = Path(directory.name).resolve()
-    config = {
-        "kind": "real",
-        "project_dir": "/container/project",
-        "cloud_url": "wss://example.test/ws/agent",
-    }
-    (control / "config.json").write_text(json.dumps(config))
+    from test_control_directory_cli import configure
+
+    configure(control, project_dir="/container/project")
     inspection = [
         {
             "State": {"Running": running},
@@ -198,7 +195,11 @@ def test_stopped_docker_preview_and_start_fail_before_exec_or_host_python(
     assert [json.loads(line) for line in docker_trace.read_text().splitlines()] == [
         ["inspect", "ros2"]
     ] * 2
-    assert sorted(file.name for file in control.iterdir()) == ["config.json"]
+    assert sorted(file.name for file in control.iterdir()) == [
+        "config.json",
+        "device.json",
+        "vehicle-data",
+    ]
 
 
 def test_running_docker_preview_uses_container_venv_and_original_renderer(
@@ -224,7 +225,11 @@ def test_running_docker_preview_uses_container_venv_and_original_renderer(
     assert "ExecStartPre=" not in result.stdout
     assert ".venv/bin/python" in result.stdout
     assert not trace.exists()
-    assert sorted(file.name for file in control.iterdir()) == ["config.json"]
+    assert sorted(file.name for file in control.iterdir()) == [
+        "config.json",
+        "device.json",
+        "vehicle-data",
+    ]
     calls = [json.loads(line) for line in docker_trace.read_text().splitlines()]
     assert calls[0] == ["inspect", "ros2"]
     assert all(call[0] == "exec" for call in calls[1:])
@@ -333,7 +338,11 @@ def test_docker_pair_preserves_operator_identity_and_existing_credentials(
         f"{os.getuid()}:{os.getgid()}",
         "-i",
     ]
-    assert sorted(file.name for file in control.iterdir()) == ["config.json", "device.json"]
+    assert sorted(file.name for file in control.iterdir()) == [
+        "config.json",
+        "device.json",
+        "vehicle-data",
+    ]
 
 
 def test_docker_stop_uses_only_host_owned_unit_when_container_is_unavailable(tmp_path, monkeypatch):
@@ -389,8 +398,9 @@ def test_docker_stop_uses_only_host_owned_unit_when_container_is_unavailable(tmp
         result = stop(copied)
         assert result.returncode == 0, result.stderr
     assert (tmp_path / "systemctl-trace").read_text().splitlines() == ["stop", unit] * 2
+
     assert (tmp_path / "timeout-trace").read_text().splitlines() == [
-        "30s",
+        "60s",
         "systemctl",
         "stop",
         unit,
@@ -405,3 +415,52 @@ def test_docker_stop_uses_only_host_owned_unit_when_container_is_unavailable(tmp
     assert result.returncode == 1 and "not Docker-managed" in result.stderr
     assert (tmp_path / "systemctl-trace").read_text().splitlines() == ["stop", unit] * 2
     assert not (tmp_path / "docker-trace").exists() and not python_trace.exists()
+
+
+def test_docker_start_refuses_retired_profile_owner_before_start(tmp_path, monkeypatch, request):
+    from vehicle_manager import cli, deployment
+    from vehicle_manager.profile import load_profile
+
+    control, _, docker_trace = docker_fixture(tmp_path, monkeypatch, request, running=True)
+    profile = load_profile(control / "config.json", control_dir=control).model_copy(
+        update={"container": "ros2"}
+    )
+    unit = cli._unit(control / "config.json")
+    (control / unit).write_text(
+        deployment.render_service(
+            profile,
+            str(control.stat().st_uid),
+            container_root=control,
+            docker_executable=str(tmp_path / "docker"),
+        )
+    )
+    units = tmp_path / "units"
+    units.mkdir()
+    (units / unit).symlink_to(control / unit)
+    retired = units / "senior-agent-retired-profile.service"
+    retired.write_text("existing old service requiring manual handover")
+    installed = tmp_path / "installed-cli"
+    installed.write_text(SCRIPT.read_text().replace("/etc/systemd/system", str(units)))
+    (tmp_path / "uname").write_text("#!/bin/bash\necho Linux\n")
+    (tmp_path / "uname").chmod(0o700)
+    systemctl = tmp_path / "systemctl"
+    systemctl.write_text(
+        '#!/bin/bash\nprintf "%s\\n" "$@" >> "$FORBIDDEN_SYSTEMCTL"\n'
+        'if [[ "$1" == is-enabled ]]; then echo disabled; exit 1; fi\n'
+        'if [[ "$1" == show ]]; then\n'
+        '  if [[ "${!#}" == senior-agent-retired-profile.service ]]; then\n'
+        '    printf "ActiveState=active\\nMainPID=123\\nControlPID=0\\n"\n'
+        '  else printf "ActiveState=inactive\\nMainPID=0\\nControlPID=0\\n"; fi\n'
+        "  exit 0\nfi\nexit 9\n"
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(installed), "docker", "start", "--control-dir", str(control)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 1
+    assert "retire the installed senior-agent-retired-profile.service" in result.stderr
+    assert "start" not in (tmp_path / "host-systemctl").read_text().splitlines()
+    assert retired.read_text() == "existing old service requiring manual handover"
+    assert all(json.loads(row)[0] != "start" for row in docker_trace.read_text().splitlines())

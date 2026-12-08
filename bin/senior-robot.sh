@@ -2,6 +2,7 @@
 # Operator syntax lives here. Python receives one normalized action, never CLI argv.
 # Install this single file as senior-robot; no source-relative helper files are needed.
 set -u
+export PYTHONDONTWRITEBYTECODE=1
 
 help() {
     while IFS= read -r line; do printf '%s\n' "$line"; done <<'HELP'
@@ -19,7 +20,7 @@ Commands:
 
 Options:
   --control-dir PATH   Config/state directory (default: ~/senior-control)
-  --profile PATH       Explicit legacy profile; excludes --control-dir
+  --profile PATH       Simulation or pairing profile; excludes --control-dir
   --cloud-url URL      Required for pair (https:// or wss://)
   --name NAME          Required for pair
   --headless true|false  start/restart simulation mode (default: true)
@@ -134,11 +135,40 @@ require_deployed() {
         [[ "$actual" == "$expected" ]] || fail 'service mode/configuration changed; redeploy the Shell-managed unit explicitly' 1
     fi
 }
+host_stopped() {
+    printf '%s\n' "$1" | grep -Ex 'ActiveState=(inactive|failed)' >/dev/null &&
+    printf '%s\n' "$1" | grep -Fx 'MainPID=0' >/dev/null &&
+    printf '%s\n' "$1" | grep -Fx 'ControlPID=0' >/dev/null
+}
+guard_retired_unit() {
+    local state enabled
+    state=$(timeout 10s systemctl show -p ActiveState -p MainPID -p ControlPID "$1") || return $?
+    enabled=$(timeout 10s systemctl is-enabled "$1") || :
+    host_stopped "$state" || fail "retire the installed $1 before CLI takeover" 1
+    case "$enabled" in disabled|masked|not-found|'') ;; *) fail "disable the installed $1 before CLI takeover" 1 ;; esac
+}
+guard_static() {
+    local file name
+    guard_retired_unit senior-minimal-vehicle.service || return $?
+    for file in /etc/systemd/system/senior-agent-*.service; do
+        [[ -e "$file" || -L "$file" ]] || continue
+        name=${file##*/}
+        if [[ "$name" =~ ^senior-agent-[0-9a-f]{16}\.service$ && -L "$file" && -f "$file" ]]; then
+            continue
+        fi
+        guard_retired_unit "$name" || return $?
+    done
+}
 docker_lifecycle() {
     require_linux
     require_deployed "$1" || return $?
+    if [[ "$1" == start ]]; then
+        guard_static || return $?
+        properties=$(timeout 10s systemctl show -p ActiveState "$unit") || return $?
+        docker_invoke start-check || return $?
+    fi
     # start must not invoke an old unit that auto-starts a shared container.
-    timeout 30s systemctl "$1" "$unit"
+    timeout 60s systemctl "$1" "$unit"
 }
 # Runtime-dependent Docker commands inspect before exec; stop/logs stay on host.
 if [[ "$mode" == docker && ( "$action" == logs || "$action" == stop ) ]]; then
@@ -222,19 +252,21 @@ elif [[ "$mode" == docker ]]; then
                 require_linux
                 require_deployed status || return $?
                 properties=$(timeout 10s systemctl show -p ActiveState -p InvocationID "$unit") || return $?
-                active=unknown; invocation=
-                while IFS='=' read -r key value; do
-                    case "$key" in ActiveState) active=$value ;; InvocationID) invocation=$value ;; esac
-                done <<< "$properties"
-                if [[ "$active" == active && -n "$invocation" && "$invocation" != 00000000000000000000000000000000 ]]; then
-                    event=$(timeout 10s journalctl --no-pager -n 1 -o cat '--grep="event": "connection_(opened|closed)"' "_SYSTEMD_INVOCATION_ID=$invocation") || event=
-                fi
                 docker_invoke status ;;
             deploy)
                 if [[ "$dry_run" == true ]]; then docker_invoke preview; return $?; fi
                 require_linux
                 [[ "$EUID" == 0 ]] || fail 'deployment requires root on the Linux systemd host' 1
-                [[ ! -e /etc/systemd/system/$unit && ! -L /etc/systemd/system/$unit ]] || fail 'a service with this identity already exists' 1
+                guard_static || return $?
+                existing=false
+                if [[ -e /etc/systemd/system/$unit || -L /etc/systemd/system/$unit ]]; then
+                    [[ -L /etc/systemd/system/$unit && /etc/systemd/system/$unit -ef "$selected/$unit" ]] || fail 'installed unit is not the selected project link' 1
+                    existing=true
+                fi
+                properties=$(timeout 10s systemctl show -p ActiveState -p MainPID -p ControlPID "$unit") || return $?
+                host_stopped "$properties" || fail 'stop the owned service and confirm shutdown before redeploying' 1
+                properties="$properties
+ProjectLink=$existing"
                 receipt=$(docker_invoke install) || return $?
                 linked=false
                 rollback_deployment() {
@@ -248,8 +280,8 @@ elif [[ "$mode" == docker ]]; then
                 trap rollback_deployment EXIT
                 trap 'exit 1' INT
                 trap 'exit 143' TERM
-                if timeout 10s systemctl link "$selected/$unit"; then
-                    linked=true
+                if [[ "$existing" == true ]] || timeout 10s systemctl link "$selected/$unit"; then
+                    [[ "$existing" == true ]] || linked=true
                     if timeout 10s systemctl daemon-reload; then
                         trap - EXIT INT TERM
                         printf 'Deployed %s. Start explicitly with senior-robot docker start --control-dir %s\n' "$unit" "$selected"

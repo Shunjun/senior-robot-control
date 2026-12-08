@@ -14,6 +14,7 @@ import { useSpeedUnit, speedScale } from "../../display/speedUnits";
 import { Switch } from "../../components/ui/Switch";
 import { VehicleStateView } from "../devices/VehicleStateView";
 import { Button } from "../../components/ui/Button";
+import { useImuCalibration } from "./useImuCalibration";
 
 type SubmitSettings = (...args:
   | [group: "driving", values: DrivingSettings, restore_defaults: boolean]
@@ -343,6 +344,27 @@ export const VehicleSettings = memo(function VehicleSettings({
 }: VehicleSettingsProps): ReactElement {
   const [category, setCategory] = useState("driving");
   const available = enabled && port !== undefined;
+  const imu = useImuCalibration(port);
+  const imuState = imu.unavailable ?? imu.status?.state ?? "loading";
+  const imuMessages = {
+    idle: "准备就绪，等待开始采样。",
+    waiting: "请求已受理，等待采样进程。",
+    sampling: "正在采样，请继续保持静止。",
+    failed: "校准失败，保留上次记录。",
+    interrupted: "校准已中断，未确认本次保存；不会自动重新采样。",
+    unknown: "未找到原任务的确认结果，请查询结果或明确重新开始采样。",
+    saved: "已保存，下次使用校正模式启动时读取。",
+    unsupported: "当前车端不支持 IMU 校准。",
+    offline: "车辆离线，连接后仅查询原任务或最近状态。",
+    loading: "正在查询车辆校准状态…",
+  };
+  const imuReasons = {
+    busy: imu.status?.state === "unknown" ? "外部校准程序（如 CLI）正在占用采样，此次请求未创建任务。" : "车辆已有另一项校准任务，此次请求未创建新任务。",
+    sampling_failed: "静止条件或传感器数据未通过检查。",
+    storage_failed: "车端保存失败。",
+    worker_failed: "采样进程未能完成。",
+    service_interrupted: "车端校准服务中断，未确认本次保存。",
+  };
   const [data, setData] = useState<SettingsData | null>(null),
     [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState<SettingsGroup | null>(null),
@@ -484,6 +506,7 @@ export const VehicleSettings = memo(function VehicleSettings({
             ["driving", "驾驶与操控"],
             ["camera", "摄像头与预览"],
             ["performance", "状态与性能"],
+            ["imu", "IMU 校准"],
             ["logging", "日志配置"],
           ].map(([id, label]) => (
             <button
@@ -497,12 +520,12 @@ export const VehicleSettings = memo(function VehicleSettings({
         </nav>
         <div className={ui.content}>
           {!available && <p>车辆设置暂不可用，请连接支持设置的车辆。</p>}
-          {message && (
+          {message && category !== "imu" && (
             <p role="status" className={ui.feedback}>
               {message}
             </p>
           )}
-          {unknown && (
+          {unknown && category !== "imu" && (
             <div className={ui.actions}>
               <button
                 disabled={!available || busy !== null}
@@ -518,7 +541,7 @@ export const VehicleSettings = memo(function VehicleSettings({
               </button>
             </div>
           )}
-          {available && !data && !message && (
+          {category !== "imu" && available && !data && !message && (
             <p role="status">正在读取车辆设置…</p>
           )}
           <div className={ui.groups}>
@@ -566,6 +589,36 @@ export const VehicleSettings = memo(function VehicleSettings({
               {!data && <div className={ui.actions}>{refreshControls}</div>}
             </div>
           </div>
+          <section hidden={category !== "imu"} className={ui.section} aria-labelledby="imu-calibration-title">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 id="imu-calibration-title">IMU 静止校准</h2>
+            </div>
+            <p>测量并保存 IMU 的 Z 轴角速度零偏。</p>
+            <div className="mt-5 rounded-control border border-line bg-input p-3.5">
+              <p className="!m-0 !text-ink">请让车辆与支撑面保持静止。</p>
+              <p className="!mb-0 !mt-1">检测到轮速变化或数据中断时，采样会失败，并保留上次记录。</p>
+            </div>
+            <div className="mt-4 flex items-start gap-2.5" role="status" aria-live="polite" aria-atomic="true">
+              <span aria-hidden="true" className={`mt-1.5 size-1.5 shrink-0 rounded-full ${imu.busy ? "bg-amber" : "bg-ink-dim"}`} />
+              <div className="min-w-0">
+                <p className="!m-0 !text-ink">{imuMessages[imuState]}</p>
+                {!imu.unavailable && imu.status?.reason && <p className="!mb-0 !mt-1">{imuReasons[imu.status.reason]}</p>}
+                {!imu.unavailable && imu.otherJob && <p className="!mb-0 !mt-1">当前显示车辆的另一项任务，不是本次新建任务。</p>}
+                {!imu.unavailable && imu.error && <p className="!mb-0 !mt-1">{imu.error}</p>}
+                {imuState === "saved" && <p className="!mb-0 !mt-1">当前运行中的校正状态未确认。</p>}
+              </div>
+            </div>
+            <div className={ui.actions}>
+              <Button
+                variant="primary"
+                busy={!imu.unavailable && (imu.busy || imu.querying)}
+                disabled={!!imu.unavailable || !imu.ready || (imu.status?.reason === "busy" && imu.status.state === "unknown")}
+                onClick={imu.start}
+              >{!imu.unavailable && imu.busy ? imu.status?.state === "waiting" ? "等待采样…" : "采样中…" : imu.hasPending && (imu.status?.state === "unknown" || imu.error) ? "重新开始 10 秒采样" : "开始 10 秒采样"}</Button>
+              <Button disabled={!!imu.unavailable || imu.querying} onClick={() => imu.query()}>{imu.hasPending ? "查询原任务结果" : "刷新校准状态"}</Button>
+              {imu.hasPending && <Button disabled={!!imu.unavailable || imu.querying} onClick={() => imu.query(true)}>查看车辆最近任务</Button>}
+            </div>
+          </section>
           <section hidden={category !== "camera"} className={ui.section}>
             <h2>摄像头与预览</h2>
             <p>与控制页共用摄像头开关。</p>
