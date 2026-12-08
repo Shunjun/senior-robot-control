@@ -17,12 +17,25 @@ from pathlib import Path
 root = Path(os.environ["TEST_ROOT"])
 role = "agent" if "--config" in sys.argv else (
     "lidar" if "lslidar_driver" in sys.argv else "chassis")
+from importlib.metadata import version
+assert version("ros2cli") == "0.0.1"
+import ros2cli, vendor_probe
+assert ros2cli.SOURCE == "ros-underlay" and vendor_probe.SOURCE == "vendor-underlay"
+if os.environ.get("TEST_VERSIONED_IMPORTS"):
+    import project_probe, contract_probe, manager_probe
+    assert (project_probe.SOURCE, contract_probe.SOURCE, manager_probe.SOURCE) == (
+        "versioned-project", "versioned-contracts", "versioned-manager")
 def record(event):
     with (root / "events").open("a") as f:
         f.write(json.dumps({"role": role, "event": event, "pid": os.getpid(),
             "token": os.environ.get("MINIMAL_VEHICLE_TOKEN"),
             "domain": os.environ.get("ROS_DOMAIN_ID"), "argv": sys.argv,
-            "overlay": os.environ.get("TEST_OVERLAY")}) + "\\n")
+            "overlay": os.environ.get("TEST_OVERLAY"),
+            "pythonpath": os.environ.get("PYTHONPATH"),
+            "setup_input": os.environ.get("TEST_SETUP_INPUT"),
+            "ros2cli": ros2cli.__file__, "vendor": vendor_probe.__file__,
+            "ros2cli_version": version("ros2cli"),
+            "python": sys.executable}) + "\\n")
 def stop(*_):
     record("stopped")
     sys.exit(0)
@@ -73,12 +86,34 @@ class RuntimeIntegrationTest(unittest.TestCase):
         (package / "agent.py").write_text(HELPER)
         self.overlay = self.live / "installed-overlay"
         self.overlay.mkdir()
+        self.overlay_python = self.overlay / "python"
+        self.overlay_python.mkdir()
         (self.overlay / "live-n10plus.yaml").write_text("existing parameters")
-        (self.overlay / "local_setup.bash").write_text("export TEST_OVERLAY=selected\n")
+        (self.overlay / "local_setup.bash").write_text(
+            "export TEST_OVERLAY=selected\n"
+            'export PYTHONPATH="$TEST_ROOT/live with spaces/installed-overlay/python'
+            '${PYTHONPATH:+:$PYTHONPATH}"\n'
+        )
+        self.ros_python = self.root / "ros-python"
+        self.ros_python.mkdir()
+        (self.ros_python / "ros2cli.py").write_text('SOURCE = "ros-underlay"\n')
+        metadata = self.ros_python / "ros2cli-0.0.1.dist-info"
+        metadata.mkdir()
+        (metadata / "METADATA").write_text("Metadata-Version: 2.1\nName: ros2cli\nVersion: 0.0.1\n")
+        self.vendor_python = self.root / "vendor-python"
+        self.vendor_python.mkdir()
+        (self.vendor_python / "vendor_probe.py").write_text('SOURCE = "vendor-underlay"\n')
         setup = self.root / "setup.bash"
-        setup.write_text(":\n")
+        setup.write_text(
+            'export TEST_SETUP_INPUT="${PYTHONPATH:-}"\n'
+            'export PYTHONPATH="$TEST_ROOT/ros-python${PYTHONPATH:+:$PYTHONPATH}"\n'
+        )
+        self.vendor_setup = self.root / "vendor-setup.bash"
+        self.vendor_setup.write_text(
+            'export PYTHONPATH="$TEST_ROOT/vendor-python${PYTHONPATH:+:$PYTHONPATH}"\n'
+        )
         executable = self.root / "ros2"
-        executable.write_text(f"#!{sys.executable}\n" + HELPER)
+        executable.write_text(f"#!{sys._base_executable}\n" + HELPER)
         executable.chmod(0o700)
         self.env = dict(os.environ)
         self.env.update(
@@ -87,7 +122,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
             MINIMAL_VEHICLE_PYTHON=sys.executable,
             MINIMAL_VEHICLE_CONTROL_DIR=str(self.control),
             MINIMAL_VEHICLE_ROS_SETUP=str(setup),
-            MINIMAL_VEHICLE_VENDOR_SETUP=str(setup),
+            MINIMAL_VEHICLE_VENDOR_SETUP=str(self.vendor_setup),
             MINIMAL_VEHICLE_TOKEN="must-not-leak-to-hardware",
         )
         self.process = None
@@ -153,6 +188,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertIsNone(started["chassis"]["token"])
         self.assertEqual({row["domain"] for row in rows}, {"183"})
         self.assertEqual(started["lidar"]["overlay"], "selected")
+        self.assert_sdk_paths(rows, self.live)
         self.assertIn(
             "params_file:=" + str(self.overlay / "live-n10plus.yaml"), started["lidar"]["argv"]
         )
@@ -170,6 +206,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
         project = self.root / "versioned project"
         project.mkdir()
         (self.live / "minimal_vehicle").rename(project / "minimal_vehicle")
+        self.configure_versioned_imports(project)
         config = self.live / "existing-other-name.json"
         (self.live / "vehicle.json").rename(config)
         identity = self.control / "existing-identity.json"
@@ -198,15 +235,19 @@ class RuntimeIntegrationTest(unittest.TestCase):
                 "--ros-setup",
                 str(setup),
                 "--vendor-setup",
-                str(setup),
+                str(self.vendor_setup),
             ],
             env=self.env,
+            cwd=self.live,
             stdout=self.output,
             stderr=subprocess.STDOUT,
         )
-        wait_until(lambda: len([row for row in self.events() if row["event"] == "started"]) == 3)
+        wait_until(lambda: self.process.poll() is not None or len(self.events()) >= 3)
+        self.output.seek(0)
+        self.assertIsNone(self.process.poll(), self.output.read())
         started = [row for row in self.events() if row["event"] == "started"]
         self.assertTrue(all(row["domain"] == "191" for row in started))
+        self.assert_sdk_paths(started, project)
         self.assertTrue(all(row["token"] is None for row in started if row["role"] != "agent"))
         agent = next(row for row in started if row["role"] == "agent")
         self.assertEqual(agent["token"], "secret-test")
@@ -216,6 +257,42 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertEqual(before, {path: path.read_bytes() for path in before})
         self.output.seek(0)
         self.assertNotIn("secret-test", self.output.read())
+
+    def configure_versioned_imports(self, project):
+        inherited = self.root / "inherited-python"
+        inherited.mkdir()
+        self.env["PYTHONPATH"] = str(inherited)
+        self.env["TEST_VERSIONED_IMPORTS"] = "1"
+        (inherited / "ros2cli.py").write_text('raise RuntimeError("inherited ROS source")\n')
+        for directory in (inherited, self.live):
+            package = directory / "minimal_vehicle"
+            package.mkdir(exist_ok=True)
+            (package / "__init__.py").touch()
+            (package / "agent.py").write_text('raise RuntimeError("old project source")\n')
+        for relative, module, source in (
+            (".", "project_probe", "versioned-project"),
+            ("contracts/src", "contract_probe", "versioned-contracts"),
+            ("senior_control/src", "manager_probe", "versioned-manager"),
+        ):
+            directory = project / relative
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / (module + ".py")).write_text(f'SOURCE = "{source}"\n')
+            (self.vendor_python / (module + ".py")).write_text('SOURCE = "wrong-underlay"\n')
+
+    def assert_sdk_paths(self, rows, project):
+        roots = [str(project), str(project / "contracts/src"), str(project / "senior_control/src")]
+        for row in rows:
+            paths = row["pythonpath"].split(os.pathsep)
+            prefix = [str(self.overlay_python)] if row["role"] == "lidar" else []
+            self.assertEqual(
+                paths, prefix + roots + [str(self.vendor_python), str(self.ros_python)]
+            )
+            self.assertEqual(row["ros2cli_version"], "0.0.1")
+            self.assertEqual(row["setup_input"], "")
+            self.assertEqual(Path(row["ros2cli"]), self.ros_python / "ros2cli.py")
+            self.assertEqual(Path(row["vendor"]), self.vendor_python / "vendor_probe.py")
+            python = sys.executable if row["role"] == "agent" else sys._base_executable
+            self.assertEqual(Path(row["python"]), Path(python))
 
     def test_versioned_environment_check_loads_overlay_without_starting_runtime(self):
         project = self.root / "check-code"
@@ -234,8 +311,18 @@ class RuntimeIntegrationTest(unittest.TestCase):
         for package in ("sensor_msgs", "nav_msgs", "geometry_msgs"):
             (project / package / "msg.py").write_text("")
         (project / "rclpy.py").write_text("")
+        self.configure_versioned_imports(project)
+        for module in ("project_probe", "contract_probe", "manager_probe"):
+            (self.overlay_python / (module + ".py")).write_text('SOURCE = "wrong-overlay"\n')
         (project / "ament_index_python/packages.py").write_text(
-            "import os\ndef get_package_prefix(name):\n"
+            "import os, ros2cli, vendor_probe, project_probe, contract_probe, manager_probe\n"
+            "from importlib.metadata import version\n"
+            "assert os.environ['TEST_SETUP_INPUT'] == ''\n"
+            "assert version('ros2cli') == '0.0.1'\n"
+            "assert ros2cli.SOURCE == 'ros-underlay' and vendor_probe.SOURCE == 'vendor-underlay'\n"
+            "assert (project_probe.SOURCE, contract_probe.SOURCE, manager_probe.SOURCE) == (\n"
+            "    'versioned-project', 'versioned-contracts', 'versioned-manager')\n"
+            "def get_package_prefix(name):\n"
             "    if name.startswith('lslidar_'): return os.environ['EXPECTED_OVERLAY']\n"
             "    return '/vendor'\n"
         )
@@ -265,9 +352,10 @@ class RuntimeIntegrationTest(unittest.TestCase):
                 "--ros-setup",
                 str(setup),
                 "--vendor-setup",
-                str(setup),
+                str(self.vendor_setup),
             ],
             env=self.env,
+            cwd=self.live,
             capture_output=True,
             text=True,
             timeout=10,
