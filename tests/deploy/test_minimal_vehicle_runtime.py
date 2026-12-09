@@ -28,14 +28,17 @@ if os.environ.get("TEST_VERSIONED_IMPORTS"):
 def record(event):
     with (root / "events").open("a") as f:
         f.write(json.dumps({"role": role, "event": event, "pid": os.getpid(),
-            "token": os.environ.get("MINIMAL_VEHICLE_TOKEN"),
+            "token": os.environ.get("SENIOR_VEHICLE_TOKEN"),
+            "retired_token": os.environ.get("MINIMAL_VEHICLE_TOKEN"),
             "domain": os.environ.get("ROS_DOMAIN_ID"), "argv": sys.argv,
             "overlay": os.environ.get("TEST_OVERLAY"),
             "pythonpath": os.environ.get("PYTHONPATH"),
             "setup_input": os.environ.get("TEST_SETUP_INPUT"),
             "ros2cli": ros2cli.__file__, "vendor": vendor_probe.__file__,
             "ros2cli_version": version("ros2cli"),
-            "python": sys.executable}) + "\\n")
+            "python": sys.executable, "tmpdir": os.environ.get("TMPDIR"),
+            "ros_home": os.environ.get("ROS_HOME"),
+            "ros_log": os.environ.get("ROS_LOG_DIR")}) + "\\n")
 def stop(*_):
     record("stopped")
     sys.exit(0)
@@ -71,13 +74,11 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         self.live = self.root / "live with spaces"
         self.live.mkdir(mode=0o700)
-        self.control = self.root / "control"
-        self.control.mkdir(mode=0o700)
+        self.control = self.live
         credentials = self.control / "device.json"
         credentials.write_text(json.dumps({"robot_id": "test", "device_token": "secret-test"}))
         credentials.chmod(0o600)
-        (self.control / "config.json").write_text('{"ros_domain": 183}')
-        (self.live / "vehicle.json").write_text('{"robot_id": "test"}')
+        (self.control / "config.json").write_text('{"ros_domain": 183, "robot_id": "test"}')
         (self.live / "maps").mkdir()
         (self.live / "maps/sentinel").write_text("production-data")
         package = self.live / "minimal_vehicle"
@@ -113,17 +114,14 @@ class RuntimeIntegrationTest(unittest.TestCase):
             'export PYTHONPATH="$TEST_ROOT/vendor-python${PYTHONPATH:+:$PYTHONPATH}"\n'
         )
         executable = self.root / "ros2"
-        executable.write_text(f"#!{sys._base_executable}\n" + HELPER)
+        executable.write_text(f"#!{Path(sys._base_executable).resolve()}\n" + HELPER)
         executable.chmod(0o700)
         self.env = dict(os.environ)
         self.env.update(
             PATH=str(self.root) + os.pathsep + self.env.get("PATH", ""),
             TEST_ROOT=str(self.root),
-            MINIMAL_VEHICLE_PYTHON=sys.executable,
-            MINIMAL_VEHICLE_CONTROL_DIR=str(self.control),
-            MINIMAL_VEHICLE_ROS_SETUP=str(setup),
-            MINIMAL_VEHICLE_VENDOR_SETUP=str(self.vendor_setup),
-            MINIMAL_VEHICLE_TOKEN="must-not-leak-to-hardware",
+            SENIOR_VEHICLE_TOKEN="must-not-leak-to-hardware",
+            MINIMAL_VEHICLE_TOKEN="retired-secret-must-not-leak",
         )
         self.process = None
         self.output = (self.root / "output").open("w+")
@@ -154,7 +152,27 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.env.update(extra)
         self.assertTrue((DEPLOY / "vehicle-runtime.sh").is_file(), "formal runtime is missing")
         self.process = subprocess.Popen(
-            ["bash", str(DEPLOY / "vehicle-runtime.sh"), "run", str(self.live), str(self.overlay)],
+            [
+                "bash",
+                str(DEPLOY / "vehicle-runtime.sh"),
+                "run",
+                "--config",
+                str(self.control / "config.json"),
+                "--credentials",
+                str(self.control / "device.json"),
+                "--ros-domain",
+                "183",
+                "--lidar-overlay",
+                str(self.overlay),
+                "--python",
+                sys.executable,
+                "--project-dir",
+                str(self.live),
+                "--ros-setup",
+                str(self.root / "setup.bash"),
+                "--vendor-setup",
+                str(self.vendor_setup),
+            ],
             env=self.env,
             stdout=self.output,
             stderr=subprocess.STDOUT,
@@ -184,10 +202,14 @@ class RuntimeIntegrationTest(unittest.TestCase):
         started = {row["role"]: row for row in rows}
         self.assertEqual(set(started), {"agent", "chassis", "lidar"})
         self.assertEqual(started["agent"]["token"], "secret-test")
+        self.assertTrue(all(row["retired_token"] is None for row in rows))
         self.assertIsNone(started["lidar"]["token"])
         self.assertIsNone(started["chassis"]["token"])
         self.assertEqual({row["domain"] for row in rows}, {"183"})
         self.assertEqual(started["lidar"]["overlay"], "selected")
+        self.assertEqual({row["tmpdir"] for row in rows}, {str(self.control / ".tmp")})
+        self.assertEqual({row["ros_home"] for row in rows}, {str(self.control / "ros-home")})
+        self.assertEqual({row["ros_log"] for row in rows}, {str(self.control / "ros-log")})
         self.assert_sdk_paths(rows, self.live)
         self.assertIn(
             "params_file:=" + str(self.overlay / "live-n10plus.yaml"), started["lidar"]["argv"]
@@ -207,10 +229,8 @@ class RuntimeIntegrationTest(unittest.TestCase):
         project.mkdir()
         (self.live / "minimal_vehicle").rename(project / "minimal_vehicle")
         self.configure_versioned_imports(project)
-        config = self.live / "existing-other-name.json"
-        (self.live / "vehicle.json").rename(config)
-        identity = self.control / "existing-identity.json"
-        (self.control / "device.json").rename(identity)
+        config = self.control / "config.json"
+        identity = self.control / "device.json"
         before = {
             path: path.read_bytes() for path in (config, identity, self.live / "maps/sentinel")
         }
@@ -292,7 +312,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
             self.assertEqual(Path(row["ros2cli"]), self.ros_python / "ros2cli.py")
             self.assertEqual(Path(row["vendor"]), self.vendor_python / "vendor_probe.py")
             python = sys.executable if row["role"] == "agent" else sys._base_executable
-            self.assertEqual(Path(row["python"]), Path(python))
+            self.assertEqual(Path(row["python"]).resolve(), Path(python).resolve())
 
     def test_versioned_environment_check_loads_overlay_without_starting_runtime(self):
         project = self.root / "check-code"
@@ -311,6 +331,12 @@ class RuntimeIntegrationTest(unittest.TestCase):
         for package in ("sensor_msgs", "nav_msgs", "geometry_msgs"):
             (project / package / "msg.py").write_text("")
         (project / "rclpy.py").write_text("")
+        (project / "tf2_ros.py").write_text(
+            "import os\nfrom pathlib import Path\n"
+            "Path(os.environ['TEST_ROOT'], 'mapping-checked').touch()\n"
+        )
+        # Migration validates the proposed mapping deps before replacing the old config.
+        self.env["SENIOR_VEHICLE_MAPPING"] = "1"
         self.configure_versioned_imports(project)
         for module in ("project_probe", "contract_probe", "manager_probe"):
             (self.overlay_python / (module + ".py")).write_text('SOURCE = "wrong-overlay"\n')
@@ -327,7 +353,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
             "    return '/vendor'\n"
         )
         self.env["EXPECTED_OVERLAY"] = str(self.overlay)
-        config, identity = self.live / "vehicle.json", self.control / "device.json"
+        config, identity = self.control / "config.json", self.control / "device.json"
         before = {
             path: path.read_bytes() for path in (config, identity, self.live / "maps/sentinel")
         }
@@ -361,6 +387,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
             timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / "mapping-checked").is_file())
         self.assertFalse((self.live / ".runtime").exists())
         self.assertFalse(self.events())
         self.assertEqual(before, {path: path.read_bytes() for path in before})

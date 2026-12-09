@@ -160,41 +160,6 @@ class CheckpointStorageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             FixedCapture.read(self.prefix)
 
-    def test_optional_extension_and_newer_stock_writer(self):
-        # Existing database created before the extension table existed.
-        with sqlite3.connect(self.root / "maps.sqlite3") as db:
-            db.execute("DROP TABLE fixed_checkpoint")
-            db.execute(
-                "UPDATE maps SET checkpoint_id='legacy',posegraph=?,scan_data=? WHERE id='a'",
-                (self.graph.read_bytes(), self.scan.read_bytes()),
-            )
-        self.storage.open()
-        stock = self.storage.read_checkpoint("a")
-        self.assertIsNone(stock.fixed)
-        self.assertEqual(stock.checkpoint_id, "legacy")
-        self.storage.save_fixed(
-            "a",
-            self.raster,
-            self.prefix,
-            self.fixed(1),
-            expected_checkpoint_id="legacy",
-            expected_generation=1,
-        )
-        fixed = self.storage.read_checkpoint("a")
-        self.assertEqual(fixed.fixed, self.fixed(1))
-        with sqlite3.connect(self.root / "maps.sqlite3") as db:
-            db.execute(
-                "UPDATE maps SET checkpoint_id='later-stock',posegraph=? WHERE id='a'",
-                (b"new graph",),
-            )
-        later = self.storage.read_checkpoint("a")
-        self.assertEqual(later.checkpoint_id, "later-stock")
-        self.assertEqual(later.posegraph, b"new graph")
-        self.assertIsNone(later.fixed)
-        restored = self.root / "restored"
-        self.storage.extract_graph("a", restored)
-        self.assertEqual(graph_files(restored)[0].read_bytes(), b"new graph")
-
     def test_fixed_checkpoint_failure_and_stale_cuts_preserve_paired_row(self):
         current = self.storage.save_fixed(
             "a",
@@ -238,8 +203,9 @@ class CheckpointStorageTests(unittest.TestCase):
                     expected_checkpoint_id=stale_id,
                     expected_generation=stale_generation,
                 )
-        with sqlite3.connect(self.root / "maps.sqlite3") as db:
-            db.execute("""CREATE TRIGGER fail_extension BEFORE UPDATE ON fixed_checkpoint
+        with sqlite3.connect(self.root / "vehicle.db") as db:
+            db.execute("""CREATE TRIGGER fail_extension BEFORE INSERT ON map_checkpoints
+                        WHEN NEW.fixed_payload IS NOT NULL
                         BEGIN SELECT RAISE(ABORT, 'fixture extension failure'); END""")
         with self.assertRaises(sqlite3.IntegrityError):
             self.storage.save_fixed(
@@ -251,9 +217,45 @@ class CheckpointStorageTests(unittest.TestCase):
                 expected_generation=1,
             )
         with self.assertRaises(ValueError):
-            self.storage.save("a", changed_raster, self.prefix)
+            self.storage.save("a", changed_raster, self.prefix, expected_generation=1)
         self.assertEqual(self.storage.read_checkpoint("a"), prior)
         self.assertEqual(self.storage.open(), current)
+
+    def test_clear_rejects_old_stock_and_fixed_writes_and_soft_delete_keeps_history(self):
+        self.storage.save("a", self.raster, self.prefix, expected_generation=1)
+        prior = self.storage.read_checkpoint("a")
+        cleared = self.storage.clear("a", Receipt("clear", "clear", 2), expected_generation=1)
+        self.assertIsNone(cleared.entries["a"].checkpoint_id)
+        with self.assertRaises(OSError):
+            self.storage.read_checkpoint("a")
+        with self.assertRaises(ValueError):
+            self.storage.save("a", self.raster, self.prefix, expected_generation=1)
+        with self.assertRaises(ValueError):
+            self.storage.save_fixed(
+                "a",
+                self.raster,
+                self.prefix,
+                self.fixed(1),
+                expected_checkpoint_id=prior.checkpoint_id,
+                expected_generation=1,
+            )
+        self.storage.save("a", self.raster, self.prefix, expected_generation=2)
+        deleted = self.storage.change(None, Receipt("delete", "delete", 3), delete="a")
+        self.assertEqual(deleted.entries, {})
+        self.assertIsNone(deleted.active_id)
+        with self.storage.database.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM map_checkpoints").fetchone()[0], 2)
+            self.assertEqual(
+                db.execute("SELECT posegraph FROM map_checkpoints ORDER BY id LIMIT 1").fetchone()[
+                    0
+                ],
+                prior.posegraph,
+            )
+        self.assertEqual(self.storage.receipt("clear").generation, 2)
+        self.assertEqual(self.storage.receipt("clear").map_id, "a")
+        self.assertEqual(self.storage.receipt("create").map_id, "a")
+        self.assertEqual(self.storage.receipt("delete").map_id, "a")
+        self.assertEqual(self.storage.open(), deleted)
 
 
 class MappingTests(unittest.IsolatedAsyncioTestCase):
@@ -285,6 +287,140 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
 
     async def catalog(self):
         return (await self.reply(frame("map.catalog", 1))).data
+
+    async def test_clear_same_identity_fences_reads_samples_and_restart(self):
+        await self.reply(operation("map.create", 2, "create", 0, name="Keep name"))
+        old = self.slam.active
+        old.emit(sample(12))
+        await until(lambda: self.mapping.raster is not None)
+        old.observation = MappedObservation("old", RobotPosePayload(x=1, y=2, yaw=0))
+        before = self.session.snapshot().payload
+        self.assertTrue(before.localized)
+        ref = (await self.catalog()).selection.map_ref.model_dump()
+        raw = json.loads(frame("map.manifest", 3, {"map_ref": ref, "raster_read": {}}))
+        raw["raster_owner"] = {
+            "epoch": 5,
+            "controller_generation": 1,
+            "active_controllers": [1],
+            "sequence": 1,
+        }
+        pinned = (await self.reply(json.dumps(raw))).data.raster_page.read_id
+        request = operation("map.clear", 4, "clear", 1, **ref)
+        self.assertTrue((await self.reply(request)).ok)
+        clean = self.slam.active
+        self.assertIsNot(clean, old)
+        self.assertFalse(old.alive)
+        self.assertIsNone(clean.latest)
+        self.assertIsNone(self.mapping.raster)
+        self.assertIsNone(self.mapping.observation)
+        self.assertFalse(self.session.snapshot().payload.localized)
+        self.assertIsNone(self.session.snapshot().payload.robot_pose)
+        after = await self.catalog()
+        self.assertEqual(after.selection.map_ref.model_dump(), ref)
+        self.assertEqual(after.entries[0].name, "Keep name")
+        self.assertEqual(after.selection.generation, 2)
+        with sqlite3.connect(self.root / "vehicle.db") as db:
+            self.assertEqual(db.execute("SELECT generation FROM maps").fetchone()[0], 1)
+            self.assertEqual(
+                db.execute("SELECT posegraph FROM map_checkpoints").fetchone()[0], b"12"
+            )
+        self.assertNotEqual(self.mapping.generation, before.map_generation)
+        raw["payload"]["raster_read"] = {"read_id": pinned}
+        raw["raster_owner"]["sequence"] = 2
+        self.assertFalse((await self.reply(json.dumps(raw))).ok)
+        old.emit(sample(99))
+        await asyncio.sleep(0.03)
+        self.assertIsNone(self.mapping.raster)
+        self.assertTrue((await self.reply(request)).ok)
+        self.assertIs(self.slam.active, clean)
+        self.assertFalse((await self.reply(operation("map.clear", 5, "stale", 1, **ref))).ok)
+        self.assertFalse((await self.reply(operation("map.clear", 5, "clear", 2, **ref))).ok)
+        self.assertFalse((await self.reply(operation("map.clear", 6, "missing", **ref))).ok)
+        self.assertFalse((await self.reply(operation("map.clear", 7, "bool", True, **ref))).ok)
+        with sqlite3.connect(self.root / "vehicle.db") as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM map_checkpoints").fetchone()[0], 1)
+            self.assertIsNone(db.execute("SELECT current_checkpoint_id FROM maps").fetchone()[0])
+        await self.close_mapping()
+        await self.open_mapping()
+        await until(lambda: self.slam.active is not None)
+        self.assertIsNone(self.slam.active.latest)
+        self.assertIsNone(self.mapping.raster)
+        self.assertTrue((await self.reply(request)).ok)
+        await self.reply(operation("map.delete", 8, "delete", 2, **ref))
+        self.assertEqual((await self.catalog()).entries, [])
+        with sqlite3.connect(self.root / "vehicle.db") as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM map_checkpoints").fetchone()[0], 1)
+
+    async def test_clear_start_failure_is_durable_and_does_not_restore(self):
+        await self.reply(operation("map.create", 2, "create", 0, name="A"))
+        old = self.slam.active
+        old.emit(sample(12))
+        await until(lambda: self.mapping.raster is not None)
+        ref = (await self.catalog()).selection.map_ref.model_dump()
+        request = operation("map.clear", 3, "failed-clear", 1, **ref)
+
+        async def fail(*args):
+            raise SlamError("clean start failed")
+
+        with patch.object(self.slam, "start", fail):
+            self.assertFalse((await self.reply(request)).ok)
+        self.assertFalse(old.alive)
+        self.assertIsNone(self.slam.active)
+        self.assertIsNone(self.mapping.raster)
+        self.assertEqual((await self.catalog()).phase, "failed")
+        self.assertEqual((await self.mapping.query("failed-clear"))[0], "failed")
+        self.assertFalse((await self.reply(request)).ok)
+        self.assertFalse((await self.reply(operation("map.create", 4, "blocked", 2, name="B"))).ok)
+        await self.close_mapping()
+        await self.open_mapping()
+        await until(lambda: self.slam.active is not None)
+        self.assertIsNone(self.slam.active.latest)
+        self.assertFalse((await self.reply(request)).ok)
+
+    async def test_clear_pending_replay_and_other_target_are_fenced(self):
+        await self.reply(operation("map.create", 2, "a", 0, name="A"))
+        ref_a = (await self.catalog()).selection.map_ref.model_dump()
+        await self.reply(operation("map.create", 3, "b", 1, name="B"))
+        ref_b = (await self.catalog()).selection.map_ref.model_dump()
+        self.assertFalse(
+            (await self.reply(operation("map.clear", 4, "wrong-target", 2, **ref_a))).ok
+        )
+        self.slam.starting.clear()
+        self.slam.gate.clear()
+        request = operation("map.clear", 5, "clear-b", 2, **ref_b)
+        first = asyncio.create_task(self.reply(request))
+        await self.slam.starting.wait()
+        duplicate = asyncio.create_task(self.reply(request))
+        self.assertEqual((await self.mapping.query("clear-b"))[0], "running")
+        self.assertEqual((await self.catalog()).selection.generation, 3)
+        self.slam.gate.set()
+        self.assertTrue((await first).ok)
+        self.assertTrue((await duplicate).ok)
+        self.assertEqual((await self.catalog()).selection.generation, 3)
+        self.assertEqual((await self.catalog()).selection.map_ref.model_dump(), ref_b)
+
+    async def test_clear_close_exception_quarantines_old_owner(self):
+        await self.reply(operation("map.create", 2, "create", 0, name="A"))
+        old = self.slam.active
+        ref = (await self.catalog()).selection.map_ref.model_dump()
+
+        async def fail():
+            raise SlamError("old close failed")
+
+        with (
+            patch.object(old, "close", fail),
+            patch.object(self.slam, "start", wraps=self.slam.start) as start,
+        ):
+            self.assertFalse((await self.reply(operation("map.clear", 3, "clear", 1, **ref))).ok)
+            self.assertIsNone(self.slam.active)
+            old.emit(sample(99))
+            await asyncio.sleep(0.03)
+            self.assertIsNone(self.mapping.raster)
+            self.assertFalse(
+                (await self.reply(operation("map.create", 4, "other", 2, name="B"))).ok
+            )
+            start.assert_not_called()
+            self.assertEqual((await self.mapping.query("clear"))[0], "failed")
 
     async def test_create_switch_stale_callback_replay_and_delete(self):
         self.slam.native = True
@@ -335,9 +471,10 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual([entry.name for entry in deleted.entries], ["B"])
         self.assertIsNone(self.session.snapshot().payload.map_ref)
-        with sqlite3.connect(self.root / "maps.sqlite3") as db:
+        with sqlite3.connect(self.root / "vehicle.db") as db:
             (count,) = db.execute(
-                "SELECT count(*) FROM maps WHERE id = ?", (ref_a["map_id"],)
+                "SELECT count(*) FROM maps WHERE id = ? AND deleted_at_us IS NULL",
+                (ref_a["map_id"],),
             ).fetchone()
         self.assertEqual(count, 0)
 
@@ -353,15 +490,15 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
             self.slam.active.emit(sample(22))
             await until(lambda: self.mapping.catalog("robot").phase == "failed")
         self.slam.active.fail_save = False
-        with sqlite3.connect(self.root / "maps.sqlite3") as db:
+        with sqlite3.connect(self.root / "vehicle.db") as db:
             db.execute("""
-                CREATE TRIGGER fail_checkpoint BEFORE UPDATE OF checkpoint_id ON maps
+                CREATE TRIGGER fail_checkpoint BEFORE UPDATE OF current_checkpoint_id ON maps
                 BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END
             """)
         with self.assertLogs("minimal_vehicle.mapping", level="ERROR") as logs:
             self.slam.active.emit(sample(23))
             await until(lambda: logs.records)
-        with sqlite3.connect(self.root / "maps.sqlite3") as db:
+        with sqlite3.connect(self.root / "vehicle.db") as db:
             db.execute("DROP TRIGGER fail_checkpoint")
         self.assertEqual(self.session.snapshot().payload.map_grid_id, first.map_grid_id)
         self.assertEqual((await self.catalog()).entries[0].version, 1)
@@ -442,8 +579,9 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         saved = self.mapping._storage.read_checkpoint(map_id)
         self.assertIs(self.mapping.raster, raster)
         self.assertEqual(saved.fixed.identity, ("ref", 1, 2))
-        with sqlite3.connect(self.root / "maps.sqlite3") as db:
-            db.execute("""CREATE TRIGGER reject_native BEFORE UPDATE ON fixed_checkpoint
+        with sqlite3.connect(self.root / "vehicle.db") as db:
+            db.execute("""CREATE TRIGGER reject_native BEFORE INSERT ON map_checkpoints
+                          WHEN NEW.fixed_payload IS NOT NULL
                           BEGIN SELECT RAISE(ABORT, 'fixture native write failure'); END""")
         with self.assertLogs("minimal_vehicle.mapping", level="ERROR"):
             session.fixed_hint = ("ref", 1, 3)
@@ -457,10 +595,10 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         active.emit(sample(45))
         old_grid = await until(lambda: self.mapping.raster)
         self.slam.native = True
-        with sqlite3.connect(self.root / "maps.sqlite3") as db:
+        with sqlite3.connect(self.root / "vehicle.db") as db:
             db.execute("DROP TRIGGER reject_native")
             db.execute(
-                "UPDATE fixed_checkpoint SET payload_sha256 = zeroblob(32) WHERE map_id = ?",
+                "UPDATE map_checkpoints SET payload_sha256 = zeroblob(32) WHERE map_id = ?",
                 (map_id,),
             )
         with self.assertLogs("minimal_vehicle.mapping", level="ERROR"):
@@ -469,9 +607,11 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.slam.active, active)
         self.assertIs(self.mapping.raster, old_grid)
         self.assertEqual((await self.catalog()).selection.generation, 2)
-        with sqlite3.connect(self.root / "maps.sqlite3") as db:
+        with sqlite3.connect(self.root / "vehicle.db") as db:
             durable = db.execute(
-                "SELECT checkpoint_id,posegraph,scan_data FROM maps WHERE id=?", (map_id,)
+                "SELECT checkpoint_key,posegraph,scan_data FROM map_checkpoints "
+                "WHERE id=(SELECT current_checkpoint_id FROM maps WHERE id=?)",
+                (map_id,),
             ).fetchone()
         self.assertEqual(durable, (saved.checkpoint_id, saved.posegraph, saved.scan_data))
 
@@ -648,7 +788,7 @@ class PerformanceTests(unittest.TestCase):
     os.environ.get("MINIMAL_VEHICLE_ROS_TEST") == "1", "requires isolated ROS 2 Humble"
 )
 class HumbleMappingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_real_sdk_create_checkpoint_restore_and_delete(self):
+    async def test_real_sdk_create_checkpoint_restore_clear_and_delete(self):
         import rclpy
         from geometry_msgs.msg import TransformStamped
         from nav_msgs.msg import Odometry
@@ -797,9 +937,9 @@ class HumbleMappingTests(unittest.IsolatedAsyncioTestCase):
                         )
                         tile = (await peer.receive("response"))["payload"]["data"]
                         self.assertEqual(len(tile["cells"]), tile["width"] * tile["height"])
-                        with sqlite3.connect(root / "maps/maps.sqlite3") as db:
+                        with sqlite3.connect(root / "vehicle.db") as db:
                             graph_bytes, scan_bytes = db.execute(
-                                "SELECT length(posegraph), length(scan_data) FROM maps"
+                                "SELECT length(posegraph), length(scan_data) FROM map_checkpoints"
                             ).fetchone()
                         self.assertGreater(min(graph_bytes, scan_bytes), 0)
                         samples = []
@@ -858,9 +998,41 @@ class HumbleMappingTests(unittest.IsolatedAsyncioTestCase):
                             changed["payload"]["map_generation"],
                             restored["payload"]["map_generation"],
                         )
-                        await peer.send(operation("map.delete", 2, "real-delete", 1, **ref))
+                        publisher.cancel()
+                        await asyncio.gather(publisher, return_exceptions=True)
+                        await peer.send(operation("map.clear", 2, "real-clear", 1, **ref))
                         self.assertTrue((await peer.receive("response"))["payload"]["ok"])
                         await peer.send(frame("map.catalog", 3))
+                        cleared = (await peer.receive("response"))["payload"]["data"]
+                        self.assertEqual(cleared["selection"]["map_ref"], ref)
+                        self.assertEqual(cleared["selection"]["generation"], 2)
+                        self.assertIsNone(cleared["entries"][0]["checkpoint_id"])
+                        self.assertEqual(cleared["entries"][0]["name"], "Humble")
+                        with sqlite3.connect(root / "vehicle.db") as db:
+                            self.assertGreater(
+                                db.execute(
+                                    "SELECT count(*) FROM map_checkpoints WHERE map_generation=0"
+                                ).fetchone()[0],
+                                0,
+                            )
+                        empty = await peer.receive(
+                            "snapshot", lambda msg: msg["payload"]["map_ref"] is None
+                        )
+                        self.assertFalse(empty["payload"]["localized"])
+                        self.assertNotIn("robot_pose", empty["payload"])
+                        publisher = asyncio.create_task(publish())
+                        rebuilt = await peer.receive(
+                            "snapshot",
+                            lambda msg: (
+                                msg["payload"].get("map_generation")
+                                not in {None, changed["payload"]["map_generation"]}
+                            ),
+                            timeout=18,
+                        )
+                        self.assertEqual(rebuilt["payload"]["map_ref"], ref)
+                        await peer.send(operation("map.delete", 4, "real-delete", 2, **ref))
+                        self.assertTrue((await peer.receive("response"))["payload"]["ok"])
+                        await peer.send(frame("map.catalog", 5))
                         catalog = (await peer.receive("response"))["payload"]["data"]
                         self.assertEqual(
                             (catalog["selection"]["state"], catalog["entries"]), ("none", [])

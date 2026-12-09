@@ -1,111 +1,43 @@
-# WHEELTEC 简化车端正式服务
+# 车辆版本化运行入口
 
-本目录是原 senior-robot deploy/start 的版本化运行入口，真实车辆 Docker/native 均通过 --control-dir 使用该入口。操作步骤见 [实车部署](../docs/operations/vehicle-deploy.md)，不另设默认安装流程。
+正式操作见[原位部署与迁移](../docs/operations/vehicle-deploy.md)。入口仍为原
+senior-robot CLI 及其 Docker 命令组，unit 仍为控制目录 hashed 名称。
+`senior-vehicle.service` 仅为配置参考，不作为第二个服务安装。
 
-生成 unit 指向 project_dir 中的 vehicle-runtime.sh/vehicle-supervise.py，并明确传递原 vehicle.json、凭据、ROS 域与已安装 overlay。代码根来自同版本 project_dir 与 contracts，生产数据根仍是原配置目录。以下固定 LIVE 路径记录现场生产数据与历史手装副本；仓库五个文件已统一放在 deploy 根目录。兼容调用仅用于既有单元交接，不能与 CLI 生成的 unit 并行启动。
+生成 unit 从 `project_dir/deploy/vehicle-runtime.sh` 调用同目录 supervisor，明确传入
+config、device、ROS 域、overlay、项目代码、Python、ros_setup 和厂商 underlay。
+配置是原 control/config.json；数据、ROS 日志、暂存、锁和 `.runtime` 均在 control 下。
+包源码保留 `minimal_vehicle` 名称，正式入口和运行环境不使用该历史公共前缀。
+Python 搜索路径按同版本项目/契约/manager → 厂商 → ROS 拼接；启动时不继承调用者源码。
 
-## 路径与依赖
+三个子组使用同一 ROS_DOMAIN_ID：
 
-| host 与容器中的路径 | 用途 |
-| --- | --- |
-| `/home/wheeltec/ros2_shared_dir/senior-minimal-vehicle` | 下文 `LIVE`，现有 Python 源与生产数据 |
-| `LIVE/deploy/{runtime.sh,supervise.py,stop.sh}` | 已手装的历史副本；本轮不改动，CLI 新 unit 使用 project_dir/deploy/vehicle-* |
-| `LIVE/vehicle.json` | 原车辆配置，Agent 沿同一绝对路径读取 |
-| `LIVE/minimal_vehicle`、`LIVE/contracts/src` | 保留现场原有 Python 源码搜索路径 |
-| `LIVE/<已安装雷达overlay>/local_setup.bash` | 独立雷达最后加载的环境 |
-| `LIVE/<已安装雷达overlay>/live-n10plus.yaml` | 当前雷达参数，原位保留 |
-| `/home/wheeltec/ros2_shared_dir/senior-robot-control/.venv/bin/python` | 原有车端解释器 |
-| `/home/wheeltec/ros2_shared_dir/senior-control/{device.json,config.json}` | 原配对身份/token 和 ROS 域，只读 |
-| `/opt/ros/humble/setup.bash` | Humble 环境 |
-| `/home/wheeltec/wheeltec_ros2/install/setup.bash` | 厂商 underlay，含底盘、EKF、描述与依赖 |
+1. 厂商 `turn_on_wheeltec_robot.launch.py`。
+2. 指定 overlay 的 N10Plus launch，显式 params_file 指向同安装的 live-n10plus.yaml。
+3. 同版本 `minimal_vehicle.agent`，读取同一 control/config.json。
 
-需要 Linux、bash、Python 3.10+、fcntl、可读 `/proc`、Docker、host systemd，以及现有
-车端 Python/ROS 依赖。这里不重新安装源码。服务以 host root 操作 Docker，运维沿用
-`sudo`，不改变 Docker 权限或用户组。上表共享目录当前同名，迁移前仍须核对 bind mount。
+token 从原 device.json 私有文件读取，只进入 Agent 环境；unit/env 文件和硬件子组
+没有 token。不自动开启 IMU 校正、导航或第二个硬件 owner。
 
-配对目录必须私有。device.json 须为非软链普通文件、无 group/other 权限、不超过
-4096 字节、与配对目录同属主，robot_id 与 vehicle.json 相符。token 只读到 supervisor
-内存，仅注入 Agent 子进程环境，不传给底盘/雷达，不写 argv、unit 或日志。
-root/同 UID 能读取进程环境，仍在原有权限边界内。
+私有 `.runtime` 有 owner.lock、随机 run_id、current/request/stopped.json。
+停止请求必须匹配当前 run_id 和组清单；旧请求、旧回执不能确认新运行。
+先停止 Agent（保留其发零速机会），再雷达、底盘；各组依次升级信号，最长 10 秒。
+supervisor stop 最长45秒，unit 55秒，CLI 60秒；失败不会继续 restart。
+保留已退出 leader 的 PGID，核对全部 live members，zombie 不算运行资源持有者。
+只在组停机边界读进程表，正常运行不扫描进程表。
 
-## 启动接线
+证明只覆盖这三个组，不涵盖主动 setsid/setpgid 脱组的后代。真实厂商安装属于外部
+underlay，负责人须在维护窗口检查实际进程树、PGID、唯一串口 owner 和正常退出。
+缺乏权限、supervisor 强杀或后代无法确认时，不发成功回执，不扩大 kill 范围。
+禁止删除 `.runtime` 或锁强行解锁；长期失联 PID 不能据此手工补发信号。
 
-原 CLI 生成的容器调用以 project_dir/deploy/vehicle-runtime.sh 为入口，显式传入 --config、--credentials、--ros-domain、--lidar-overlay、--project-dir、--python、--ros-setup、--vendor-setup。配置与地图原位读取，supervisor 位于同一目录的 vehicle-supervise.py。
-
-现车已经安装的 runtime.sh/supervise.py/stop.sh 与 senior-minimal-vehicle.service 不随仓库路径调整自动变化。负责人接管时先按旧安装正常停止并验证证据；新的标准部署直接指向版本化项目路径，不再复制脚本到 LIVE。禁止手动并行启动两套入口。
-
-正常运行由 unit 调用，不依赖交互 shell。runtime 先 source Humble，再 source 厂商
-underlay，用原解释器运行 supervisor。可通过 `MINIMAL_VEHICLE_PYTHON`、
-`MINIMAL_VEHICLE_CONTROL_DIR`、`MINIMAL_VEHICLE_ROS_SETUP`、
-`MINIMAL_VEHICLE_VENDOR_SETUP` 显式选择安装布局，默认均为上表路径；这些变量不含凭据，
-当前 unit 不覆盖它们。使用前应核对路径，不可换成 host 的非 ROS Python。
-
-supervisor 只读现有 senior-control/config.json 的 ros_domain，缺省/null 沿用 0，
-非法值则失败。三个子组按序启动，均继承同一 ROS 域：
-
-1. `ros2 launch turn_on_wheeltec_robot turn_on_wheeltec_robot.launch.py`。
-2. 独立 bash source 指定 overlay 的 local_setup.bash，再运行
-   `ros2 launch lslidar_driver n10plus.launch.py params_file:=<同一overlay>/live-n10plus.yaml`。
-3. 原解释器 `python -Bu -m minimal_vehicle.agent --config <LIVE>/vehicle.json`。
-
-不启动厂商 wheeltec_lidar.launch.py、旧 adapter/motion/navigation 栈或诊断 Agent，
-不重新 stage 配置、不添加 IMU 校准模式。雷达与 Agent 原有重连行为不变。
-任一必要 child 提前退出（含 exit 0）即收敛其余组并以非零退出，不自动重启。
-
-## 已安装 systemd 单元迁移
-
-仓库 deploy/senior-vehicle.service 记录既有静态安装配置；现场已安装名称为 senior-minimal-vehicle.service，已经安装的实例继续由原服务管理，本轮不改实车。它不是新的默认部署步骤。负责人接管时先归档 unit/drop-in 和 enable 状态、核对实际 overlay、正常停机并确认下述回执，随后禁用静态 unit，才能执行原 CLI 的 deploy/start。CLI 会拒绝仍 active/enabled 的静态 unit 和已退休显式 profile 的 stem unit，避免并行 owner。旧 --profile 部署及生命周期入口已移除；旧实例须用其已安装服务管理方式由负责人停机、禁用、核对证据后人工交接，CLI 不识别或归档旧静态模板。
-
-原 CLI 生成的 unit 保留控制目录 hashed 身份；不自动启动共享 Docker 容器，不添加 Restart。host ExecStop 请求同版本 supervisor 并等待真实组退出，不停止容器。配置和数据不重新 stage，不复制模板速度/帧/地图。不得复制 ProtectHome=true 隐藏 wheeltec 路径。
-
-## 停机证据与机制边界
-
-私有 LIVE/.runtime/ 内保存 exclusive owner.lock、含随机 run_id 的 current.json、
-request.json 和 stopped.json。stop 请求绑定当前 run_id；仅同 run_id、同组清单的
-stopped 回执且 owner 已释放锁才确认成功。旧请求/回执不确认新运行；此前运行没有
-可信回执时，新启动拒绝。不能删除状态文件强行解锁。
-
-先给 Agent SIGTERM 并等整个组退出，让现有 Agent 有机会发零速并关闭地图；再回收
-雷达、底盘。每组依序升级信号，最多 10 秒；stop 等待 45 秒，host TimeoutStopSec=55。
-保留已退出 leader 的 PGID，核对整个组的 live members，不能仅 wait(leader)。只在组
-停机阶段边界读进程表，正常运行不扫描 `/proc`；等待中仅检查已跟踪 PGID。
-zombie 已退出且不持有硬件资源，不算 live member；直接 child 仍执行 wait 回收。
-无法确认、权限不足或 supervisor 强杀时不发成功回执，stop 非零并保留证据。
-
-**证明只覆盖三个固定组，不涵盖主动 setsid/setpgid 脱组的后代。** 仓库独立 N10Plus
-launch 仅定义一个 Node；厂商底盘 launch 在外部 underlay，本仓库无法证明其完整树
-不会脱组。迁移前负责人须检查实际 launch/包装命令和运行时 PGID，确认底盘、EKF、TF、
-雷达与其后代留在三个组内，且没有另一个未归属的硬件 owner。发现脱组/不明占用应阻止
-迁移并上报，不能扩大 kill 范围或声称已清理。这种 PGID 机制也没有跨 PID 复用的持久
-birth registry，不应对长期失联的旧 PID 手动补发信号；本实现不搬入旧 recovery 框架。
-
-## 隔离验证与验收后清理
-
-集成测试运行真实本机子进程和进程组，仅用临时 helper 替代 ROS/硬件/云端 Agent。
-覆盖 shell 启动管线、overlay 参数、ROS 域、token 隔离、顺序停机、leader 先退出仍有组
-成员、child 早退、旧回执、新运行、supervisor 丢失拒绝替换及凭据私有权限：
+隔离检查：
 
 ```sh
-python3 -B -m unittest discover -s tests/deploy -p test_minimal_vehicle_runtime.py -v
-bash -n deploy/vehicle-runtime.sh deploy/vehicle-stop.sh
-ruff check deploy/vehicle-supervise.py tests/deploy/test_minimal_vehicle_runtime.py
-systemd-analyze verify deploy/senior-vehicle.service
+python -m pytest senior_control/tests/test_control_directory_cli.py tests/deploy/test_minimal_vehicle_runtime.py senior_control/tests/test_shell_cli.py
+bash -n deploy/vehicle-runtime.sh deploy/vehicle-stop.sh bin/senior-robot.sh
 ```
 
-沙箱禁止进程表读取时须报告权限问题；macOS 的 ps 分支通过不能替代 Linux `/proc` 与
-systemd 验证。systemd verify 的本机 Docker executable/旧 unit 缺失应与语法错误区分。
-
-负责人车端迁移前记录旧 unit/enable 状态、精确清单，证明旧 owner 退出，设置原 overlay
-路径，保持原 vehicle.json、maps、驾驶设置、校准与配对不变。无控制输入时只订阅验收
-scan/odom、唯一 cmd_vel publisher 与零速，另核对云端已有认证心跳，不用 monkey patch
-生成标记。正常 stop/restart 后核实三组与硬件占用、数据未迁移，才清理旧文件。
-
-白名单候选仅为 LIVE 下的 runtime-new.sh、supervise-live.py、stop-runtime.sh、
-candidate-agent.py、stage-config.py、probe-live.py、deploy-live.sh，及确认残留的
-runtime.sh、observe.py、stop、supervisor.started、supervisor.stopped。
-须先确认新 unit/进程/回滚链不再引用这些精确路径并归档证据；此处无自动删除逻辑。
-
-保留整个 senior-control、当前 overlay（含 live-n10plus.yaml）、厂商 underlay、项目
-.venv、live Python 源、vehicle.json、驾驶设置、IMU profile/jobs、maps 及日志留存资料。
-不能按 live/new/overlay 命名或通配符清理，不能删除 .runtime 解除未确认运行。
-任何停机不明先停止迁移和清理，留给负责人查证。
+macOS ps 和 PTY 需要测试进程拥有系统读取权限；其结果不能替代 Linux `/proc`、
+systemd、真实 Docker bind、Humble SDK/硬件和云认证验证。此文档与代码更新没有部署
+到真实车辆。旧数据和安装副本保持只读归档，验收后仅按负责人核定的精确清单处理。

@@ -2,11 +2,12 @@ import type { RequestPayloads } from "../../api/generated/messages";
 import { newId } from "../../ids";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactElement } from "react";
 import { CommandError, describeCommandError, type RobotLink } from "../../api/client";
-import { readMappingCatalog, sendMapCommand, type MappingCatalog, type MapCommand } from "../../api/mapping";
+import { invalidateMap, readMappingCatalog, sendMapCommand, type MappingCatalog, type MapCommand } from "../../api/mapping";
 import type { ResponseStatus } from "../../api/protocol";
 import { ControlStatusRegion, useControlFeedback, useControlStatusSource, useControlStatusOwner } from "../devices/ControlStatusRegion";
 import { MAP_CAUSE, LOCALIZATION_CAUSE, operationFeedback, type ControlStatusItem } from "../devices/controlStatus";
 import { MapCatalog } from "./MapCatalog";
+import { useVehicleView } from "../devices/useVehicleView";
 
 // Complete utility strings keep the finite presentation states visible to Tailwind.
 const ui = {
@@ -42,6 +43,8 @@ const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "short", time
 const explain = (error: unknown) => error instanceof CommandError ? describeCommandError(error.code) : "操作结果未确认";
 
 export function MapCatalogController({ robotId, link, live, onExport, onImport, overlayTarget }: MapCatalogControllerProps): ReactElement {
+  const vehicle = useVehicleView(link.vehicle);
+  const canClear = vehicle.connected && vehicle.available && vehicle.frame?.capabilities.includes("map.clear.v1") === true;
   const [result, setResult] = useState<CatalogResult | null>(null);
   const statusOwner = useControlStatusOwner();
   const [readFailure, updateReadFailure] = useState<string | null>(null);
@@ -57,6 +60,7 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
   const scope = useRef(0);
   const readRevision = useRef(0);
   const inFlight = useRef<symbol | null>(null);
+  const lastCatalog = useRef<CatalogResult | null>(null);
   useLayoutEffect(() => {
     scope.current += 1;
     readRevision.current += 1;
@@ -72,7 +76,15 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
     async function load(): Promise<void> {
       try {
         const data = await readMappingCatalog(link, robotId);
-        if (!disposed && revision === readRevision.current) { setResult({ robotId, link, data, revision }); setReadError(null); }
+        if (!disposed && revision === readRevision.current) {
+          const previous = lastCatalog.current;
+          if (previous?.link === link && previous.robotId === robotId && previous.data.selection.generation !== data.selection.generation) {
+            const oldId = previous.data.selection.map_ref?.map_id;
+            if (oldId !== undefined) invalidateMap(link, oldId);
+          }
+          lastCatalog.current = { robotId, link, data, revision };
+          setResult(lastCatalog.current); setReadError(null);
+        }
       } catch (reason) {
         if (!disposed && revision === readRevision.current) setReadError(explain(reason));
       } finally {
@@ -90,10 +102,10 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
 
   async function mutate(...args:
     | [kind: "map.create", fields: Pick<RequestPayloads['map.create']['body'], 'name'>]
-    | [kind: "map.activate" | "map.delete", fields: Pick<RequestPayloads['map.activate']['body'], 'map_id' | 'reference_revision'>]
+    | [kind: "map.activate" | "map.delete" | "map.clear", fields: Pick<RequestPayloads['map.activate']['body'], 'map_id' | 'reference_revision'>]
   ): Promise<boolean> {
     const [kind, fields] = args;
-    if (busy || data === null || inFlight.current !== null) return false;
+    if (busy || data === null || inFlight.current !== null || (kind === "map.clear" && !canClear)) return false;
     const token = Symbol(), owner = scope.current, id = newId();
     inFlight.current = token;
     setOperation({ id, kind, status: "accepted" });
@@ -101,7 +113,9 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
     let rejected = false;
     try {
       try {
-        const reply = kind === "map.create"
+        const reply = kind === "map.clear"
+          ? await sendMapCommand(link, kind, id, { ...fields, expected_generation: data.selection.generation })
+          : kind === "map.create"
           ? await sendMapCommand(link, kind, id, { ...fields, expected_generation: data.selection.generation })
           : kind === "map.activate"
             ? await sendMapCommand(link, kind, id, { ...fields, expected_generation: data.selection.generation })
@@ -121,6 +135,7 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
       }
       if (owner !== scope.current) return false;
       setOperation({ id, kind, status });
+      if (kind === "map.clear") invalidateMap(link, fields.map_id);
       if (status !== "succeeded") return false;
       reload();
       return true;
@@ -139,7 +154,7 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
     const entry = data?.entries.find(row => row.map_ref.map_id === id);
     if (entry !== undefined) void mutate(kind, { ...entry.map_ref });
   }
-  const labels: Record<MapCommand, string> = { "map.create": "新建地图", "map.activate": "切换地图", "map.delete": "删除地图", "map.calibrate": "车辆局部匹配", "map.home": "Home 坐标更新" };
+  const labels: Record<MapCommand, string> = { "map.clear": "清空当前地图", "map.create": "新建地图", "map.activate": "切换地图", "map.delete": "删除地图", "map.calibrate": "车辆局部匹配", "map.home": "Home 坐标更新" };
   const phaseTitles: Record<string, string> = { idle: "尚无活动地图", loading: "正在切换地图，请等待…", matching: "正在匹配车辆位置", pending_calibration: "等待校准车辆位置", saving: "正在保存最新地图", failed: "建图状态异常", unavailable: "车端建图运行时未就绪" };
   const items: ControlStatusItem[] = [];
   if (!data && !readError) items.push({ id: "catalog-loading", source: "mapping", causeKey: live ? "mapping:catalog-loading" : MAP_CAUSE, severity: live ? "progress" : "warning", title: live ? "正在读取地图目录…" : "车辆未实时连接" });
@@ -169,6 +184,11 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
           onCreate={(name) => mutate("map.create", { name })}
           onActivate={(id) => target("map.activate", id)}
           onDelete={(id) => target("map.delete", id)}
+          onClear={canClear ? async (id) => {
+            const entry = data.entries.find(row => row.map_ref.map_id === id);
+            if (id !== data.selection.map_ref?.map_id || entry === undefined) return false;
+            return mutate("map.clear", { ...entry.map_ref });
+          } : undefined}
         />
       ) : (
         <section className={ui.panel} aria-label="活动地图管理">

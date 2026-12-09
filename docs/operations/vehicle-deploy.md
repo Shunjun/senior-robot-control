@@ -1,67 +1,124 @@
-# 实车部署与原命令接管
+# 实车原位部署与数据迁移
 
-实车只有简化版作为部署入口。原命令、unit 身份和配对目录保留；deploy 只安装，不启动，start 才运行。仿真仍由原 kind=simulation 分支处理，云端 Jenkins、Caddy、Compose 不参与车端部署。
+实车继续使用原 `senior-robot deploy/start/stop/status/logs`、原 Docker 命令组和
+`senior-agent-<control directory SHA256 前16位>.service`。deploy 只安装，start 才启动。
+simulation、Jenkins 和 Caddy 沿用原行为。本轮开发没有操作真实车辆。
 
-## 现场配置是唯一权威
+## 正式配置和数据
 
-在原控制目录 config.json 中增加两个必填路径：
+唯一正式配置是原 `senior-control/config.json`，示例见
+[vehicle-real.example.json](../../config/vehicle-real.example.json)。车辆话题、速度、扇区、
+`mapping` 和 `imu_calibration` 直接写在其中；`robot_id` 必须匹配原位 `device.json`。
+凭据不搬迁、不重新配对，token 只注入 Agent 子进程内存环境，不写 argv、unit 或日志。
 
-- minimal_vehicle_config：已经验收的 vehicle.json。
-- minimal_vehicle_lidar_overlay：已经安装且验通的 N10Plus overlay，须含 local_setup.bash 与 live-n10plus.yaml。
+使用唯一字段 `cloud_url`，以及 `database`（默认 `vehicle.db`）、`ros_setup`、
+`vendor_ros_setup`、`lidar_overlay`、`project_dir` 和 `ros_domain`。
+`database` 可为控制目录内的相对/绝对路径，不可指向旧 `agent.db`、配置、凭据或目录外。
+正式配置不再有 `minimal_vehicle_config`、`minimal_vehicle_lidar_overlay`、`agent_url`、
+`driving_settings_path`、`mapping.storage_path`、`imu_calibration.output_path` 或旧
+motion/safety/navigation/video 配置。仿真仍保留其独立配置结构。
 
-两者可用绝对路径，或相对于控制目录 config.json 所在目录的路径。Docker 的 project_dir 和两个新版路径均指容器中的安装位置；control-dir 仍是 host 绝对路径，必须经过现有最深可写 bind 校验。不要移动配置文件：驾驶设置、地图、IMU profile/jobs 的相对路径以 vehicle.json 所在目录解析。
+运行先加载配置指定的 `ros_setup`，再加载厂商 underlay；只有雷达 child 最后加载指定
+overlay。runtime 不硬编码 ROS setup，新示例使用 `/opt/ros/humble/setup.bash`。
+overlay 须有 `local_setup.bash` 和 `live-n10plus.yaml`；原生引擎使用
+`mapping.native_executable` 指定的已验证绝对可执行路径。它们是程序资产。
+安装环境须有同版本项目、contracts、车辆包、ROS Python 依赖；启用 mapping 还需
+slam_toolbox、ament_index_python 和 tf2_ros。本 CLI 不下载或构建资产。
 
-保留原 project_dir、vendor_ros_setup、ros_domain、配对身份和实际数据。统一目录继续用 device.json。robot_id 必须与原凭据一致，token 只读到 supervisor 内存并只传给 Agent 环境，不写 unit、argv、agent.env 或日志。不需要重新配对或创建 Linux 账户。
+驾驶版本、IMU 成功测量/作业、地图/选择/操作回执统一保存在该 DB。
+地图暂存 `.mapping`、SLAM 临时文件 `.tmp`、ROS `ros-home/ros-log`、锁和 `.runtime`
+均在控制目录下。网页 IMU 作业接口的 `duration_seconds` 固定为 10，读取时重建，
+没有增加作业时长列；完整测量仍保存实际 duration_s。
 
-vehicle.json 必须提供 agent_url、robot_id、scan_topic、twist_topic、scan_sectors 三项角度与 driving 五项限速；可选 odom_topic、driving_maximum、driving_settings_path、mapping、imu_calibration 仍使用原值。缺少值就修正现场配置，不能从样例生成速度、地图或 TF 帧，也不能把旧 motion/safety/navigation 配置直接转换成这些字段。
-
-新版代码与 contracts 使用 project_dir 的同一版本；不要继续从现场临时 LIVE 源树加载 Agent。原 .venv 须使用本次版本的 vehicle-manager，并已安装匹配的 contracts/minimal_vehicle 及 Python 依赖，能导入 rclpy、sensor_msgs、nav_msgs、geometry_msgs。需要安装时，在原 ROS Python 环境中安装 ./contracts 与 ./minimal_vehicle，不替换原凭据和数据。启用 mapping 还需已有 slam_toolbox、ament_index_python、tf2_ros；原 native_executable 可执行文件保持原路径。已有可用 overlay/native 引擎无须重编译；不存在时先由负责人另行构建安装，本 CLI 不下载、编译或回退驱动。
-
-运行环境先 source /opt/ros/humble/setup.bash，再 source 厂商 underlay；只有雷达 child 最后 source 指定 overlay，并运行 n10plus.launch.py params_file:=<overlay>/live-n10plus.yaml。保持现有串口、屏蔽角和 frame；确保没有第二个串口 owner。本次不启用 IMU 校正底盘或旧导航运动模式。
+Docker 的 `project_dir`、ROS setup、overlay/native 路径指容器中的程序安装。
+命令的 `--control-dir` 是宿主目录；原最深可写 bind mount 决定容器控制根。
+运行、校验、config、device、database、日志、锁和停止回执使用同一个映射根。
+相对数据库路径会随该根映射。共享容器须已运行；CLI 不启动、停止或杀死共享容器。
 
 ## 原命令
 
-本机使用：
-
 ```sh
-senior-robot deploy --control-dir /absolute/original-control --dry-run
-sudo senior-robot deploy --control-dir /absolute/original-control
-sudo senior-robot start --control-dir /absolute/original-control
-sudo senior-robot stop --control-dir /absolute/original-control
-senior-robot status --control-dir /absolute/original-control
-senior-robot logs --control-dir /absolute/original-control
+senior-robot deploy --control-dir /absolute/senior-control --dry-run
+sudo senior-robot deploy --control-dir /absolute/senior-control
+sudo senior-robot start --control-dir /absolute/senior-control
+sudo senior-robot stop --control-dir /absolute/senior-control
+senior-robot status --control-dir /absolute/senior-control
+senior-robot logs --control-dir /absolute/senior-control
 ```
 
-Docker 使用原 docker 命令组；共享容器须由负责人提前启动，本 CLI 不启动或停止它：
+Docker 在相同命令前加 `docker`，例如：
 
 ```sh
-senior-robot docker deploy --control-dir /absolute/original-control --dry-run
-sudo senior-robot docker deploy --control-dir /absolute/original-control
-sudo senior-robot docker start --control-dir /absolute/original-control
-sudo senior-robot docker stop --control-dir /absolute/original-control
-senior-robot docker status --control-dir /absolute/original-control
+senior-robot docker deploy --control-dir /absolute/senior-control --dry-run
+sudo senior-robot docker deploy --control-dir /absolute/senior-control
+sudo senior-robot docker start --control-dir /absolute/senior-control
+sudo senior-robot docker stop --control-dir /absolute/senior-control
+senior-robot docker status --control-dir /absolute/senior-control
+senior-robot docker logs --control-dir /absolute/senior-control
 ```
 
-保留 --container NAME、默认 ros2 与原容器映射；Docker 不支持 --profile。实车只使用 --control-dir（或其原默认目录）；显式 real --profile 的 deploy/start/stop/status/doctor/logs 均拒绝，不再提供兼容部署或生命周期回退。--profile 仅保留独立仿真与配对用途，即使文件名为 config.json 也不能绕过此限制。原 Python CLI 的 --container 也只使用已经运行的容器。
+保留原 `--container` 和默认 ros2。实车不支持显式 `--profile` 生命周期；仿真独立。
+dry-run 只读输入并输出计划，不创建 DB、目录、备份或迁移回执，不启动/停止/reload。
+Docker dry-run 仍 inspect 既有容器并用其原解释器校验。
 
-dry-run 只读配置、输出完整生成 unit 和路径；不调用启动、停止、安装、reload，也不连接云端或 ROS。Docker 预览仍按原契约 inspect 已运行容器并在其原解释器中校验。doctor 只加载运行环境和验证依赖，不起硬件、SLAM 或 Agent。生成 unit 指向 project_dir/deploy 的版本化 runtime/supervisor，不再部署独立旧 agent。
+## 一次性升级旧双配置
 
-## 已安装服务升级和现场静态 unit 接管
+由负责人在维护窗口记录原 config、unit/drop-in、agent.env、enable 状态、实际数据、
+overlay/native 安装来源及校验结果。保留旧数据文件、`agent.db` 和 `device.json`。
+**不能直接移动 ROS install 树**：其中可能包含绝对前缀、RPATH、包索引或符号链接。
+若现有 overlay/native 位于旧数据根，先在旧数据根之外构建/安装并验证，或使用其它
+能验证包索引、依赖和运行位置的方案；不能把旧数据根保留为正式运行依赖。
+在旧 config 中设置新的 `lidar_overlay`，如需替换 native，在其内联 `mapping` 中设置
+已验证的 `native_executable`；旧字段保留至本次事务完成，以识别原单位。
+`project_dir` 必须切到本次新发布目录。例如原实车使用
+`/home/wheeltec/ros2_shared_dir/senior-robot-release-eee638ba`，应把它记录为一次性输入
+`previous_project_dir`，并将 `project_dir` 改为已安装、已验证的新 release 根。
+Docker 中这两个项目根都填写容器内路径；控制目录内相对 `lidar_overlay` 会按
+bind mount 转为容器路径，控制目录外的绝对安装路径保持原值。
+临时旧根只用于重新渲染并逐字节核验完整旧 unit，包括 ExecStart、ExecStop 和
+WorkingDirectory；启动、停止及环境检查始终使用 `project_dir`，不会执行旧根代码。
+成功事务自动从正式 config 中剥离 `previous_project_dir`，不新增 deploy 命令。
+纯新版 release A 到 B 再部署也使用此一次性输入；不改变的话可省略。
+不要仅复制目录后宣称可重定位；本地假 ROS 测试不能替代现场验证。
 
-统一目录 unit 身份仍由规范控制目录路径的 SHA256 前16位决定。部署程序只升级本控制目录的精确已知 unit/环境内容，并验证类型、权限、属主及 systemd 链接归属；未知或不完整配置拒绝替换。不再识别、归档或升级旧显式 profile 静态模板及其 /etc 环境文件。
+使用原安装的 stop 正常停机。检查 host inactive/failed、MainPID=0、ControlPID=0、
+旧 IPC 消失、所有原锁释放。旧联合 runtime 必须有 version=2 且 resources 和
+unconfirmed_cleanup 为空的 module-recovery.json。已有外部 supervisor 必须保留
+匹配 run_id/组清单、groups_exited=true 的 stopped.json，且 owner.lock 释放。
+不能删除锁或 `.runtime` 绕过停止证据。
 
-升级前由负责人用原 stop 停机。仅 inactive/failed、MainPID=0、ControlPID=0 不足以证明硬件已经退出：还须原锁释放、旧 IPC 消失，存在的 module-recovery.json 是版本2且无 resources/unconfirmed_cleanup。旧联合 runtime 升级必须有该清理账本；不知道如何证明时停止迁移，不删除锁/账本绕过。旧显式 profile 实例须由负责人使用其已安装服务管理方式正常停机、禁用，并核对外部 adapter/硬件与启用状态；不能依赖已退休的 --profile stop。control-dir 的 deploy/start 会拒绝仍 active/enabled 的已安装旧 stem 单元，socket、锁或清理证据残留也会阻止接管。未知归属留待人工交接，不隐式停止或删除旧服务。
+历史静态 `senior-minimal-vehicle.service` 和旧显式 profile unit 必须由其原安装方式
+正常停止、核对并禁用；CLI 不生成这种名称的新服务，也不猜测未知 unit 的归属。
+支持原控制目录 hashed unit 的两类精确历史内容：原联合 service_runtime，及上一版
+外部 vehicle.json 的 versioned runtime；unit、环境、权限、属主、系统链接必须匹配。
+未知/篡改/孤立 artifact 拒绝覆盖。历史内容识别在代码中标注 `//Compatible`。
 
-现车已经运行的 senior-minimal-vehicle.service 本轮不操作。实际接管必须在维护窗口先记录其 unit/drop-in、enable、overlay、启动布局和 PGID，正常停止并确认同一 run_id 的三组 stopped 回执与 owner.lock 释放，再禁用该静态 unit。deploy/start 会拒绝仍 active 或 enabled 的静态 unit，不能生成并行服务接管它。静态 unit 文件仍作为项目版本化的既有安装记录，不是第二套默认安装流程。
+随后仍执行同一个 deploy。读取旧 vehicle.json 的实际 `agent_url` 作为唯一
+`cloud_url`，保留原话题/速度/帧和指定 `ros_setup`；仅旧配置完全没有 ros_setup 时
+沿用旧 wrapper 当时使用的 Humble underlay 默认值。来源只读，路径相对原 vehicle.json
+解析；地图 SQLite、驾驶 JSON、IMU profile/jobs 经 Stage 1 importer 进入控制目录内
+暂存 DB。import 数据和迁移标记同事务提交；不存在的来源不记作已导入。
 
-新 unit 不自动重启。停止按 Agent → 雷达 → 底盘顺序确认整个 PGID，CLI 等待60秒、unit 停机55秒、supervisor stop 等待45秒；失败不会继续 restart。进程组机制不涵盖主动 setsid/setpgid 脱组的后代，负责人须核对实际厂商 launch 后代归属及唯一硬件 owner。无法确认就保留证据，不扩大 kill 范围。
+安装 DB、内联 config、agent.env 和 unit 属于同一部署事务。旧存在的文件以
+`.previous` 保留；原 config 和 unit 可逐字核查，旧数据文件和 agent.db 从不改写。
+已有目标 DB先通过 SQLite backup 复制到暂存 DB，导入只修改暂存副本。
+导入/安装/reload 失败恢复原 config/DB/环境/unit/链接，不启动旧或新硬件。
+成功后再次部署只使用内联 config，不再读旧数据根，import marker 防止重入。
 
-已知旧文件替换前保留 .previous 证据，失败恢复原文件/链接且不自动启动旧硬件。已有 .previous 或孤立 artifact 时拒绝再次覆盖，由负责人先审查恢复/归档；不自动清理证据。deploy 不改 enable 策略、不启动车端。之后手动 start 使用同一安装计划，配置变更须先重新预览和部署。
+已有 `.previous` 会阻止覆盖回滚证据。失败后检查原文件已恢复，保留并审查备份，
+不要直接重试覆盖；成功后在维护验收完成前也保留这些文件。进程中断/断电可能留下
+部分已安装文件及 `.previous`，本实现不会自动猜测恢复或自动启动。由负责人保持
+停机，对照备份逐项恢复 config/DB/环境/unit（原先不存在的 DB须撤下归档），恢复
+原链接并 daemon-reload，然后重新核对停止证据和整个计划，再决定 start。
 
-## 数据、状态与验收
+## 状态与验证边界
 
-保留整个原控制目录、vehicle.json、地图目录/maps.sqlite3 与其 WAL/SHM/固定扩展、驾驶设置、IMU profile/lock/jobs、日志、overlay 和厂商 underlay。旧 agent.db 不作为新版地图导入。禁止删除 .runtime 解锁。已安装副本的临时脚本仅在 unit、进程和回滚链均无引用并归档后按精确清单清理，不能按 live/new/overlay 通配符删除。
+status 分开显示 Process、Runtime、ROS IPC、Cloud；active 和旧日志不证明云认证或
+硬件就绪。新 runtime 不使用旧 agent IPC。Runtime 的 stopped 需当前回执和释放锁。
+停机按 Agent → 雷达 → 底盘回收整个 PGID；child 提前退出即收敛其余组，不自动重启。
+详见[运行与监督边界](../../deploy/vehicle-deploy.md)。
 
-status 分开显示 Process、Runtime、ROS IPC、Cloud。新版不用旧 agent.sock identity；service active 不代表硬件就绪或认证成功，旧 connection_opened 日志不能作为新版证据。当前 Cloud 明确 unverified，Runtime 只在匹配当前 run_id/组清单的停机回执与锁证据成立时显示 stopped；缺证据如实 unverified。
-
-维护窗口验收只订阅 scan/odom、检查唯一 cmd_vel publisher 与零速，核对真实云认证心跳、正常 stop/restart 后三组退出及数据未变。离线测试和静态 unit active 均不能替代这些现场证据。详见 deploy/vehicle-deploy.md 的监督边界。
+本地测试使用临时目录、真实本机进程和假 ROS/云端，不替代 Linux systemd/Docker、
+真实 Humble/厂商 launch、串口、TF、云认证和资产可重定位验收。现场由负责人核对
+唯一硬件 owner、cmd_vel publisher、正常停止后整个组退出及数据一致性。本轮不连接
+车辆，不改 simulation、Jenkins、Caddy，不启用额外车控门槛。

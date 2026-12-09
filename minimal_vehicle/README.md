@@ -16,19 +16,19 @@ python3 -m pip install ./contracts ./minimal_vehicle
 
 N10Plus UART 雷达可按 [独立雷达驱动说明](../driver/lidar/README.md) 构建并单独启动。
 先加载 Humble/随车 underlay，最后加载本仓雷达 overlay，确认只有一个驱动使用
-`/dev/wheeltec_lidar`；默认保持 `/scan` 和 `laser` frame。`minimal-vehicle-chassis`
+`/dev/wheeltec_lidar`；默认保持 `/scan` 和 `laser` frame。`senior-vehicle-chassis`
 不会自动拉起该雷达入口，底盘、TF 与 Agent 仍沿用各自启动方式。
 
-使用已有云端配对流程产生的 `robot_id` 和设备令牌。在启动车端的进程环境中设置 `MINIMAL_VEHICLE_TOKEN` 为设备令牌。准备 JSON 配置文件，话题、雷达安装角度、扇区及速度数值按实际硬件填写。下例给出字段和单位，数值仅为示例。
+沿用原 senior-control/device.json 的配对身份；supervisor 读取令牌并仅注入 Agent。正式 senior-control/config.json 内联车辆字段，完整配置见 config/vehicle-real.example.json；下例仅展示车辆部分，话题、角度和速度必须使用实际硬件值。
 
 ```json
 {
-  "agent_url": "wss://robot.example/ws/agent",
+  "cloud_url": "wss://robot.example/ws/agent",
   "robot_id": "paired-robot-id",
   "scan_topic": "/scan",
   "odom_topic": "/odom",
   "twist_topic": "/cmd_vel",
-  "driving_settings_path": "vehicle.driving.json",
+  "database": "vehicle.db",
   "scan_sectors": {
     "yaw_offset_rad": 0.0,
     "front_half_angle_rad": 0.35,
@@ -45,7 +45,7 @@ N10Plus UART 雷达可按 [独立雷达驱动说明](../driver/lidar/README.md) 
 ```
 
 ```sh
-minimal-vehicle --config /path/to/vehicle.json
+senior-robot start --control-dir /path/to/senior-control
 ```
 
 雷达的每束角度加上 `yaw_offset_rad` 后进入车身坐标，车头为 0，车尾为 π。前后扇区半宽以弧度配置。每次扫描按 `range_min` 与 `range_max` 取有效的扇区最短距离，并更新两个方向。有采样则持续按最后一帧处理，新帧方向为空时该方向恢复配置速度上限。五档曲线使用 `high_linear_mps` 作为 V。手柄转向直接乘所选档位角速度上限。手柄倒车按所选档位换算后再受 `reverse_linear_mps` 约束。
@@ -56,7 +56,7 @@ minimal-vehicle --config /path/to/vehicle.json
 
 配置 `odom_topic` 后，车端从 `nav_msgs/msg/Odometry` 上报原始父子坐标系、时间戳和 x/y/yaw。雷达预览每次推送最多生成 96 个点，使用原始扫描坐标系。任一路有数据即可独立上报，地图和 SLAM 定位可缺省。每个样本在车端首次收到时确定 2 秒展示期限，重复快照保留采集时刻和期限。两路各用自己的来源 ID 和序号，Agent 重连时继续沿用。展示时间字段不参与底盘输出，限速始终用最后一次完整扫描。
 
-`driving` 是初值和恢复默认值，首次启动版本为 0。可选 `driving_maximum` 使用同一组速度字段提供网页可选上限，缺省以初始配置的速度为上限。成功保存会递增版本并按最近仍有效的归一化手柄输入重算输出。版本不符或保存失败会保留当前值。兼容字段 `degraded_linear_mps` 只存储和回传。已有持久文件会在启动时读取。默认路径是配置文件旁的 `<配置文件名>.driving.json`，可用 `driving_settings_path` 指定绝对路径或相对于配置文件目录的路径，父目录须已存在并可写。
+`driving` 是初值和恢复默认值，首次启动版本为 0。可选 `driving_maximum` 使用同一组速度字段提供网页可选上限，缺省以初始配置的速度为上限。成功保存会递增版本并按最近仍有效的归一化手柄输入重算输出。版本不符或保存失败会保留当前值。兼容字段 `degraded_linear_mps` 只存储和回传。保存值以类型化版本写入控制目录的 database（默认 vehicle.db），重启继续读取。旧驾驶 JSON 只在停止实例的部署迁移中只读导入，正式配置不再包含 driving_settings_path。
 
 状态快照包含车端软件急停与手动控制状态。网页轮速显示使用配置里程计消息的实测有符号线速度，单位为 m/s。尚未收到实测值时显示不可用。俯仰、横滚和独立车身速度估计仍需要各自确定数据接口。
 
@@ -64,21 +64,20 @@ CPU 和内存每秒读取一次 Linux `/proc/stat` 和 `/proc/meminfo`。CPU 使
 
 ## 手动静止 IMU 零偏测量（阶段 1）
 
-此命令只测算并保存 Z 轴陀螺仪零偏，不改变运行中的网页 Yaw 或建图。保存后需在下次底盘启动时显式选择下方的校准模式才会应用；普通 `minimal-vehicle` Agent 和原厂商启动入口不自动读取该文件。命令只订阅原始 IMU 和轮速里程计，不创建 Twist 发布者、不调用服务、不连接云端，也不要求设备令牌。请在已有 ROS 2 环境、正确 ROS_DOMAIN_ID 中手动运行，不需要启动车端 Agent。
+此命令只测算并保存 Z 轴陀螺仪零偏，不改变运行中的网页 Yaw 或建图。保存后需在下次底盘启动时显式选择下方的校准模式才会应用；普通 `senior-vehicle` Agent 和原厂商启动入口不自动读取该文件。命令只订阅原始 IMU 和轮速里程计，不创建 Twist 发布者、不调用服务、不连接云端，也不要求设备令牌。请在已有 ROS 2 环境、正确 ROS_DOMAIN_ID 中手动运行，不需要启动车端 Agent。
 
 ```sh
-minimal-vehicle-imu-calibrate --config /path/to/vehicle.json --duration 30
+senior-vehicle-imu-calibrate --config /path/to/senior-control/config.json --duration 30
 # 等价模块入口；--help 不需要安装 ROS
-python3 -m minimal_vehicle.imu_calibrate --config /path/to/vehicle.json --duration 30
+python3 -m minimal_vehicle.imu_calibrate --config /path/to/senior-control/config.json --duration 30
 ```
 
-复用 JSON 中的 `robot_id` 和 `odom_topic`；`odom_topic` 应指向原始轮速里程计（现场为 `/odom`），而不是融合后的 `/odom_combined`。默认 IMU 输入为 `/imu/data_raw`，默认输出为配置文件旁的 `<配置文件名>.imu-calibration.json`。可选配置如下，路径相对于车辆配置目录，父目录须存在且可写；输出不能覆盖车辆配置或驾驶设置文件。
+复用 JSON 中的 `robot_id` 和 `odom_topic`；`odom_topic` 应指向原始轮速里程计（现场为 `/odom`），而不是融合后的 `/odom_combined`。默认 IMU 输入为 `/imu/data_raw`，成功测量写入同一 vehicle.db 并保留历史。可选配置如下；旧 output_path JSON 仅为停止部署时的只读导入来源。
 
 ```json
 {
   "imu_calibration": {
     "raw_topic": "/imu/data_raw",
-    "output_path": "vehicle.imu-calibration.json",
     "expected_frame_id": "imu_link"
   }
 }
@@ -96,12 +95,12 @@ python3 -m minimal_vehicle.imu_calibrate --config /path/to/vehicle.json --durati
 
 ```sh
 # 原厂商默认启动链，不读取校准文件
-minimal-vehicle-chassis
+senior-vehicle-chassis
 
 # 在已授权切换底盘启动方式后，替代原底盘入口运行；不要与原底盘实例并行启动
-minimal-vehicle-chassis --calibrated-imu --config /path/to/vehicle.json
+senior-vehicle-chassis --calibrated-imu --config /path/to/senior-control/config.json
 # 等价模块入口
-python3 -m minimal_vehicle.chassis --calibrated-imu --config /path/to/vehicle.json
+python3 -m minimal_vehicle.chassis --calibrated-imu --config /path/to/senior-control/config.json
 ```
 
 未启用时直接包含厂商 `turn_on_wheeltec_robot.launch.py`。启用时从 ament 安装路径复用 `base_serial.launch.py` 与 `robot_mode_description.launch.py` 的默认配置，包括状态发布者和静态 TF；不包含厂商总入口或 `wheeltec_ekf.launch.py`，而是只启动一个同名 `ekf_filter_node`。这个 EKF 先加载厂商安装版 `config/ekf.yaml`，仅覆盖 `imu0=/minimal_vehicle/imu_corrected` 和 `imu0_config` 的索引11（Z角速）为true，其余14项为false；原 wheel inputs、frame、TF发布配置以及输出 `/odom_combined` 保持厂商默认值。负责人负责实际启动方式切换，本项目不自动停止、修改或部署任何服务，也不探测或驱逐已经运行的其他底盘实例。
@@ -112,7 +111,7 @@ IMU订阅使用sensor-data QoS（best effort），兼容原传感器的best effo
 
 网页普通轮速及其里程计仍来自配置的 `/odom`；建图继续使用 `odom_combined → base_footprint` 的TF。此功能没有修改网页、云协议或地图逻辑。校正角速加轮速仍可能有残余零偏、温漂或滑移，真实效果须现场测量，不能据静止UI数值不变宣称永久无漂移。
 
-只验证校正节点、不启动底盘时，可在已隔离的ROS环境运行 `minimal-vehicle-imu-correct --config PATH`（或 `python3 -m minimal_vehicle.imu_correct --config PATH`）。两个新入口的 `--help` 均无需ROS。
+只验证校正节点、不启动底盘时，可在已隔离的ROS环境运行 `senior-vehicle-imu-correct --config PATH`（或 `python3 -m minimal_vehicle.imu_correct --config PATH`）。两个新入口的 `--help` 均无需ROS。
 
 ### 隔离 Humble 回放验证
 
@@ -136,11 +135,9 @@ ROS_DOMAIN_ID=187 MINIMAL_VEHICLE_IMU_EKF_TEST=1 \
 
 两种成功响应均为 `ImuCalibrationStatus`：`job_id: string|null`、`state`、`duration_seconds: 10`、`reason: string|null`、`summary: null|{sample_count,bias_z_rad_s}`、`applied: false`。state 为idle/waiting/sampling/saved/failed/interrupted/unknown；waiting表示已登记待子进程执行，sampling包含等待首帧静止轮速与实际采样，10秒不是从点击开始到结束的硬期限。summary只在saved提供，零偏单位rad/s；失败保留旧profile但不把旧摘要当成本次结果。reason枚举为busy、sampling_failed、storage_failed、worker_failed、service_interrupted；无详细ROS异常、绝对路径或凭据。saved只说明保存，下次使用校正模式启动读取；不证明已应用。
 
-作业属于Agent服务实例，不属于单个WS连接。每个已接受ID和终态保存在canonical profile旁的`.jobs.json`，本版不淘汰已记录ID；服务重启只对账、不自动重跑。保存前先持久化拟写内容与SHA-256、旧profile摘要，再原子保存profile并落终态。进程在保存边界退出时，当前profile精确匹配拟写摘要且不同于旧摘要，才恢复saved；证据不足（包括新旧字节本就相同）为interrupted，不将存在的旧文件当成功证明。账本损坏或身份不符不会静默清空重采。
+作业属于 Agent 服务实例，稳定 job_id、终态和摘要保存在统一 DB 的 imu_calibration_jobs，成功测量另存 imu_calibrations 历史。采样阶段持数据库旁固定 .lock 并通过继承 FD 交给受控 worker，不长持 SQL 写事务；成功测量和作业终态短事务提交。失败或中断不覆盖最近成功测量，同一 ID 不重新采样。网页仍固定10秒，worker 监督时限仍为25秒；这些时限不参与普通车控。
 
-CLI与网页都将输出解析为canonical路径，并在该profile旁固定`.lock`文件上持OS advisory独占锁，覆盖采样、profile保存和网页终态记录；不锁被replace的profile本身、不删除锁文件解锁。网页父进程通过继承同一锁FD交给受控Python子进程，单独初始化ROS context；采样与文件写入不堵住Agent心跳/控制接收循环。网页worker有25秒监督上限（包含等首帧和采样），服务关闭会终止并回收它；WS关闭不终止它。所有这些时限仅作用于手动校准，不参与一般车控。
-
-部署前提是一台车使用一个固定canonical profile；不同别名/软链接指向同一profile时仍共享锁，CLI会保存到真实目标而保留软链接。必须同步更新CLI与Agent到本版，旧版无锁CLI无法被网页强制约束。profile、锁和账本父目录须已存在可写，不能用删除账本或锁文件解除忙状态。此阶段未修改底盘启动或imu_correct，也不自动重启、激活、停车或发命令。
+正式配置、只读旧数据导入、失败回滚和程序资产路径详见[实车部署](../docs/operations/vehicle-deploy.md)。
 
 ## 独立建图
 
@@ -149,7 +146,6 @@ CLI与网页都将输出解析为canonical路径，并在该profile旁固定`.lo
 ```json
 {
   "mapping": {
-    "storage_path": "vehicle.maps",
     "map_frame": "fixture_map",
     "odom_frame": "fixture_odom",
     "base_frame": "fixture_base",
@@ -162,9 +158,9 @@ CLI与网页都将输出解析为canonical路径，并在该profile旁固定`.lo
 }
 ```
 
-`storage_path` 和三项 frame 为必填。存储路径可用绝对路径或相对于配置文件目录的路径。车端在专用目录内创建 `maps.sqlite3`，该目录须由该车端实例独占。其余字段的默认值见示例。分辨率单位为米，更新周期与 SDK 调用超时单位为秒。超时须大于两倍的更新周期。省略整个 `mapping` 即按遥控和独立遥测模式运行。
+三项 frame 为必填。地图、栅格、位姿图、固定数据、选择和操作回执保存到同一个 database；不再配置 storage_path。地图暂存和 SLAM 临时文件留在 control 目录内。其余字段的默认值见示例。分辨率单位为米，更新周期与 SDK 调用超时单位为秒。超时须大于两倍的更新周期。省略整个 `mapping` 即按遥控和独立遥测模式运行。
 
-加载 ROS 环境后使用上面的 `minimal-vehicle --config ...` 入口。车端按地图选择启动并管理 `async_slam_toolbox_node`，给每次选择分配私有扫描、栅格、位姿和服务地址。恢复时先由该会话从持久位姿图生成栅格，然后接入扫描。续建采用 SDK 的首节点匹配方式，恢复后开始移动前应把车放在原建图起点附近。
+加载 ROS 环境后使用上面的 `senior-robot start --control-dir ...` 入口。车端按地图选择启动并管理 `async_slam_toolbox_node`，给每次选择分配私有扫描、栅格、位姿和服务地址。恢复时先由该会话从持久位姿图生成栅格，然后接入扫描。续建采用 SDK 的首节点匹配方式，恢复后开始移动前应把车放在原建图起点附近。
 
 在已安装 Humble `slam_toolbox 2.6.10` 的构建环境中，可以构建单进程原生入口。
 
@@ -174,7 +170,7 @@ cmake -S minimal_vehicle/native/humble -B "$build" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$build" --target minimal_vehicle_humble --parallel 2
 ```
 
-在车端原配置的 `mapping.native_executable` 填写构建后可执行文件的绝对路径，`minimal-vehicle --config ...` 会在原有 `SlamSession` 中启动该入口。省略此字段继续启动 stock SDK。两者沿用原有私有 DDS 地址、雷达输入和位姿输出。
+在车端原配置的 `mapping.native_executable` 填写构建后可执行文件的绝对路径，`senior-robot start --control-dir ...` 会在原有 `SlamSession` 中启动该入口。省略此字段继续启动 stock SDK。两者沿用原有私有 DDS 地址、雷达输入和位姿输出。
 
 没有固定扩展的已保存图使用 SDK 栅格读写。原生入口下，新会话在产生可显示的稳定栅格后改用该栅格。当前无标定 profile 时会积累自由证据，稳定表面保留未标定行为。固定 checkpoint 载入成功后直接显示重建的固定栅格。雷达及里程计显示继续独立更新。
 

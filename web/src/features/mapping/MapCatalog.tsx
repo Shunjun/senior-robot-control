@@ -1,4 +1,4 @@
-import { useState, type ReactElement } from "react";
+import { useRef, useState, type ReactElement } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "../../components/ui/Button";
 import type { MapPhase } from "../../api/mapping";
@@ -77,6 +77,7 @@ interface MapCatalogProps {
   onCreate: (name: string) => Promise<boolean>;
   onActivate: (id: string) => void;
   onDelete: (id: string) => void;
+  onClear?: ((id: string) => Promise<boolean>) | undefined;
   onExport?: (() => void) | undefined;
   onImport?: (() => void) | undefined;
   statusManaged?: boolean;
@@ -91,11 +92,16 @@ export function MapCatalog({
   onCreate,
   onActivate,
   onDelete,
+  onClear,
   onExport,
   onImport,
   overlayTarget,
   statusManaged = false,
 }: MapCatalogProps): ReactElement {
+  const [clearing, setClearing] = useState<string | null>(null);
+  const [clearPending, setClearPending] = useState(false);
+  const clearLock = useRef(false);
+  const clearRequest = useRef(onClear);
   const [name, setName] = useState("");
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
@@ -137,6 +143,13 @@ export function MapCatalog({
         >
           <strong>{current.name}</strong>
           <p className={ui.note}>当前地图 · Home 独立保存</p>
+          {onClear && <div className={ui.actions}>
+            <Button disabled={busy || clearPending} onClick={() => {
+              clearRequest.current = onClear;
+              setClearing(current.map_id);
+            }}>清空当前地图</Button>
+          </div>}
+          {onClear && <p className={ui.note}>清空栅格，保留名称和 ID，从零定位与建图。</p>}
           {onExport && (
             <Button disabled={busy} onClick={onExport}>
               导出地图包
@@ -207,6 +220,26 @@ export function MapCatalog({
           </Button>
         )}
       </details>
+      {clearing !== null && current?.map_id === clearing && createPortal(
+        <div className={ui.modal} onKeyDown={(event) => {
+          if (event.key === "Escape" && !clearLock.current) setClearing(null);
+        }}>
+          <section className={ui.dialog} role="alertdialog" data-control-operation="map.clear" aria-modal="true" aria-label="清空当前地图确认" aria-describedby="clear-map-description">
+            <h2>清空当前地图</h2>
+            <p id="clear-map-description">清空“{current.name}”的当前栅格？地图名称和 ID 保留，清空后从零开始定位和建图。</p>
+            <p>这不会删除地图。删除会将地图从列表移除，历史记录仍保留。</p>
+            <div className={ui.dialogActions}>
+              <Button autoFocus disabled={clearPending} onClick={() => setClearing(null)}>取消</Button>
+              <Button variant="primary" busy={clearPending} disabled={busy} onClick={async () => {
+                if (busy || clearLock.current || !onClear) return;
+                clearLock.current = true;
+                setClearPending(true);
+                try { if (await clearRequest.current?.(clearing)) setClearing(null); }
+                finally { clearLock.current = false; setClearPending(false); }
+              }}>{clearPending ? "正在清空…" : "确认清空并重新建图"}</Button>
+            </div>
+          </section>
+        </div>, overlayTarget ?? document.body)}
       {(creating || deleting !== null) &&
         createPortal(
           <div
@@ -231,7 +264,7 @@ export function MapCatalog({
                   删除“
                   {entries.find((entry) => entry.map_id === deleting)?.name}”？
                   {deleting === activeId ? "当前建图会话将先停止。" : ""}
-                  此操作不可恢复。
+                  地图将从列表移除，历史记录保留。
                 </p>
               ) : (
                 <>

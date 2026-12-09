@@ -94,7 +94,7 @@ async def test_discovered_reaped_child_keeps_service_owner_and_observer(
 
     from vehicle_core.owned_processes import OwnedProcesses, identity
 
-    profile = real_profile(service_root)
+    profile = legacy_helper_profile(service_root)
     monkeypatch.setenv(
         "PYTHONPATH",
         os.pathsep.join(
@@ -356,33 +356,32 @@ async def test_second_owner_cannot_replace_running_control_socket(service_root):
             await asyncio.gather(task, return_exceptions=True)
 
 
-def real_profile(root, *, domain=None):
-    from vehicle_manager.profile import load_profile
+def legacy_helper_profile(root):
+    from vehicle_manager.profile import VehicleProfile
 
     setup = root / "setup.bash"
     setup.write_text("")
-    (root / "config.json").write_text(
-        json.dumps(
-            {
-                "kind": "real",
-                "ros_setup": str(setup),
-                "ros_domain": domain,
-                "vendor_ros_setup": str(setup),
-                "motion_profile": str(Path("config/hardware-motion.json").resolve()),
-                "safety_parameters": str(Path("config/hardware-safety.yaml").resolve()),
-            }
-        )
-    )
     credentials = root / "device.json"
     credentials.write_text('{"robot_id":"robot-a","device_token":"private-token"}')
     credentials.chmod(0o600)
-    return load_profile(root / "config.json", control_dir=root)
+    # //Compatible: these helpers consume a runtime profile, not the new deployment JSON.
+    return VehicleProfile(
+        kind="real",
+        credentials=credentials,
+        control_dir=root,
+        database=root / "agent.db",
+        socket=root / "agent.sock",
+        ros_setup=setup,
+        vendor_ros_setup=setup,
+        motion_profile=Path("config/hardware-motion.json").resolve(),
+        safety_parameters=Path("config/hardware-safety.yaml").resolve(),
+    )
 
 
 def test_adapter_command_sources_runtime_overlay_without_motion_launch(service_root):
     from senior_robot.platform_runtime import _adapter_command
 
-    profile = real_profile(service_root)
+    profile = legacy_helper_profile(service_root)
     command = _adapter_command(profile, "robot-a")
     assert 'source "$1"' in command[2]
     assert str(profile.ros_setup) in command
@@ -411,7 +410,7 @@ def test_adapter_command_sources_runtime_overlay_without_motion_launch(service_r
 def test_motion_launch_uses_project_python_for_env_shebang(service_root):
     from senior_robot.platform_runtime import _motion_command
 
-    profile = real_profile(service_root)
+    profile = legacy_helper_profile(service_root)
     system_bin = service_root / "system-bin"
     system_bin.mkdir()
     system_python = system_bin / "python3"
@@ -540,7 +539,7 @@ async def test_camera_leaf_recovers_without_restarting_helper_owners(service_roo
     """Real helper/children; only ROS sourcing and readiness are substituted."""
     import senior_robot.service_runtime as helper
 
-    profile = real_profile(service_root)
+    profile = legacy_helper_profile(service_root)
     monkeypatch.setenv("PYTHONPATH", str(Path.cwd()))
     sleeper = """
 import json, os, sys, time

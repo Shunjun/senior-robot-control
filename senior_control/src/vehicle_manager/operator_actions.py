@@ -83,7 +83,7 @@ def docker_action(
     import re
     import stat
 
-    from vehicle_manager import deployment, minimal_runtime
+    from vehicle_manager import deployment, vehicle_runtime
     from vehicle_manager.profile import load_profile
 
     try:
@@ -129,7 +129,7 @@ def docker_action(
         elif action == "unit":
             print(contents, end="")
         elif action == "preview":
-            minimal_runtime.validate(runtime)
+            vehicle_runtime.validate(runtime)
             print(f"Environment: {root / 'agent.env'}")
             print(f"Service: {root / unit} (linked by systemd on the host)")
             print(f"Runtime data directory: {mapped}")
@@ -137,16 +137,16 @@ def docker_action(
         elif isinstance(request, DockerReadRequest) and action == "install":
             # The host checks Linux/root and link ownership before this request.
             # Re-check the mounted original directory/credentials, preserving UID.
-            if not minimal_runtime.host_stopped(request.properties):
+            if not vehicle_runtime.host_stopped(request.properties):
                 raise ValueError("host service shutdown has not been confirmed")
             if (
                 mapped / unit
             ).exists() and "ProjectLink=true" not in request.properties.splitlines():
                 raise ValueError("unlinked deployment artifacts require recovery")
             deployment.private_directory(mapped)
-            minimal_runtime.validate(runtime)
-            minimal_runtime.check_environment(runtime)
-            minimal_runtime.stopped(runtime)
+            vehicle_runtime.validate(runtime)
+            vehicle_runtime.check_environment(runtime)
+            vehicle_runtime.stopped(runtime)
             from vehicle_manager.agent.pairing import read_credentials
 
             read_credentials(mapped / "device.json")
@@ -161,7 +161,7 @@ def docker_action(
                 profile=profile,
                 runtime_root=mapped,
                 docker_executable=docker,
-                confirm_stopped=lambda legacy: minimal_runtime.stopped(
+                confirm_stopped=lambda legacy: vehicle_runtime.stopped(
                     runtime, require_legacy=legacy
                 ),
             )
@@ -170,7 +170,7 @@ def docker_action(
                     json.dumps(
                         [
                             DeploymentArtifact(
-                                name=file.name,
+                                name=str(file.relative_to(mapped)),
                                 device=file.stat().st_dev,
                                 inode=file.stat().st_ino,
                             ).model_dump(mode="json")
@@ -183,7 +183,20 @@ def docker_action(
                 raise
         elif isinstance(request, DockerRollbackRequest):
             receipt = request.receipt
-            if len(receipt) != 2 or {entry.name for entry in receipt} != {"agent.env", unit}:
+            names = {entry.name for entry in receipt}
+            if runtime.database is None:
+                raise ValueError("deployment rollback requires a database")
+            migration = {
+                "agent.env",
+                unit,
+                "config.json",
+                str(runtime.database.relative_to(mapped)),
+            }
+            if len(receipt) != len(names) or names not in (
+                {"agent.env", unit},
+                {"agent.env", unit, "config.json"},
+                migration,
+            ):
                 raise ValueError("invalid deployment receipt")
             for entry in reversed(receipt):
                 file = mapped / entry.name
@@ -195,9 +208,9 @@ def docker_action(
                     raise ValueError("deployment artifact changed; refusing rollback")
             deployment.rollback_artifacts([mapped / entry.name for entry in receipt])
         elif isinstance(request, DockerReadRequest) and action == "start-check":
-            minimal_runtime.validate(runtime)
+            vehicle_runtime.validate(runtime)
             if "ActiveState=active" not in request.properties.splitlines():
-                minimal_runtime.stopped(runtime)
+                vehicle_runtime.stopped(runtime)
         elif action in {"pair", "pair-preflight", "doctor", "status"}:
             if isinstance(request, DockerPairRequest):
                 url, name = request.cloud_url, request.name
@@ -212,13 +225,13 @@ def docker_action(
                 from vehicle_manager.agent.pairing import read_credentials
 
                 read_credentials(runtime.credentials)
-                minimal_runtime.validate(runtime)
-                minimal_runtime.check_environment(runtime)
+                vehicle_runtime.validate(runtime)
+                vehicle_runtime.check_environment(runtime)
                 print(
                     "Existing configuration and identity verified; hardware and cloud unverified."
                 )
             elif isinstance(request, DockerStatusRequest):
-                return minimal_runtime.status(unit, runtime, properties=request.properties)
+                return vehicle_runtime.status(unit, runtime, properties=request.properties)
 
         else:
             raise ValueError("unknown Docker operator action")

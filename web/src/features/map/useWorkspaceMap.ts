@@ -1,5 +1,6 @@
 import { useControlConnected } from "../devices/useVehicleView";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { mapInvalidation, subscribeMapInvalidation } from "../../api/mapping";
 
 import type { RobotLink } from "../../api/client";
 import type { MapRef, RobotSnapshot } from "../../api/protocol";
@@ -78,9 +79,10 @@ export function useWorkspaceMap(link: RobotLink, snapshot: RobotSnapshot, { enab
   const connected = useControlConnected(link.vehicle, snapshot.connected);
   const mapId = ref?.map_id;
   const revision = ref?.reference_revision;
+  const invalidation = useSyncExternalStore(subscribeMapInvalidation, () => mapInvalidation(link, mapId), () => 0);
   //Compatible: a snapshot without a reference nonce can only scope a known raster by its ID.
   const referenceScope = generation ?? dataGeneration;
-  const scope = useMemo(() => ({}), [link, robotId, mapId, revision, referenceScope, snapshot.display_order?.client, snapshot.display_order?.generation, snapshot.display_order?.epoch, connected]);
+  const scope = useMemo(() => ({}), [link, robotId, mapId, revision, referenceScope, invalidation, snapshot.display_order?.client, snapshot.display_order?.generation, snapshot.display_order?.epoch, connected]);
   const request = useMemo<MapRead>(() => ({ dataGeneration, catalog }), [dataGeneration, catalog, refresh]);
   const queueRead = useRef<((read: MapRead) => void) | null>(null);
   // A retired scope can still have a request or a release on the workspace lane.

@@ -275,20 +275,20 @@ def execute(
                 and "Requires=docker.service" in (ports.unit_root / unit).read_text().splitlines()
             ):
                 raise ValueError("selected unit is Docker-managed; use the Docker command group")
-            from vehicle_manager import deployment, minimal_runtime
+            from vehicle_manager import deployment, vehicle_runtime
 
             if command == "status":
-                return minimal_runtime.status(unit, profile)
+                return vehicle_runtime.status(unit, profile)
             if command == "start":
                 installed = ports.unit_root / unit
-                owned = minimal_runtime.root(profile) / unit
+                owned = vehicle_runtime.root(profile) / unit
                 if not installed.is_symlink() or installed.resolve() != owned:
                     raise ValueError("start requires the selected project's installed unit link")
-                minimal_runtime.host_guard(unit, unit_root=ports.unit_root)
+                vehicle_runtime.host_guard(unit, unit_root=ports.unit_root)
                 runtime_root = deployment._runtime_root(profile)
                 expected = deployment.render_service(
                     profile,
-                    str(minimal_runtime.root(profile).stat().st_uid),
+                    str(vehicle_runtime.root(profile).stat().st_uid),
                     container_root=runtime_root,
                 )
                 if (ports.unit_root / unit).read_text() != expected:

@@ -84,7 +84,7 @@ class HumbleImuReplayTests(unittest.TestCase):
                     )
                 )
                 save_calibration(
-                    Path(str(config) + ".imu-calibration.json"),
+                    root / "vehicle.db",
                     Calibration(
                         robot_id="replay",
                         source_topic=raw_topic,

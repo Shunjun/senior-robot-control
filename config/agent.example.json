@@ -1,9 +1,29 @@
 {
   "kind": "real",
-  "project_dir": "/home/wheeltec/ros2_shared_dir/senior-robot-control",
-  "cloud_url": "wss://example.com/ws/agent",
+  "project_dir": "/opt/senior-control",
   "container": "ros2",
-  "motion_profile": "hardware-motion.json",
-  "safety_parameters": "hardware-safety.yaml",
-  "vendor_ros_setup": "/home/wheeltec/wheeltec_ros2/install/setup.bash"
+  "cloud_url": "wss://your-cloud.example/ws/agent",
+  "database": "vehicle.db",
+  "ros_setup": "/opt/ros/humble/setup.bash",
+  "ros_domain": 0,
+  "lidar_overlay": "/opt/senior-assets/lidar-overlay",
+  "vendor_ros_setup": "/home/wheeltec/wheeltec_ros2/install/setup.bash",
+  "robot_id": "existing-paired-robot-id",
+  "scan_topic": "/scan",
+  "odom_topic": "/odom",
+  "twist_topic": "/cmd_vel",
+  "scan_sectors": {
+    "yaw_offset_rad": 0.0,
+    "front_half_angle_rad": 0.35,
+    "rear_half_angle_rad": 0.35
+  },
+  "driving": {
+    "low_linear_mps": 0.2,
+    "high_linear_mps": 0.5,
+    "low_angular_rps": 0.5,
+    "high_angular_rps": 1.0,
+    "reverse_linear_mps": 0.2
+  },
+  "mapping": {"map_frame": "map", "odom_frame": "odom", "base_frame": "base_link"},
+  "imu_calibration": {"raw_topic": "/imu/data_raw"}
 }

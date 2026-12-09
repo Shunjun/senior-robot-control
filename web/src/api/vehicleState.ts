@@ -4,7 +4,7 @@ import type { InputFor, RequestPayloads, RequestResults } from "./generated/mess
 import type { OutputImuCalibrationStatus } from "./generated/messages";
 /** Versioned vehicle UI contract. New routes require an explicit car capability. */
 export type Mode = 'unknown' | 'idle' | 'manual' | 'task' | 'braking' | 'obstacle_hold' | 'feedback_stop' | 'execution_fault' | 'estop';
-export type Capability = 'runtime.v1' | 'motion.intent.v1' | 'settings.v1' | 'task.execution.v1' | 'logs.v1' | 'learning.v1' | 'task.names.v1' | 'imu.calibration.v1';
+export type Capability = 'runtime.v1' | 'motion.intent.v1' | 'settings.v1' | 'task.execution.v1' | 'logs.v1' | 'learning.v1' | 'task.names.v1' | 'imu.calibration.v1' | 'map.clear.v1';
 export type Action = 'acquire' | 'estop_reset' | 'fault_recover';
 export type TaskAction = RequestPayloads['task.execution.command']['action'];
 export type Level = OutputLogEntry['level'];
@@ -131,7 +131,7 @@ export const EMPTY_VIEW: VehicleView = Object.freeze({
   rtt_ms: null
 });
 const MODES: readonly Mode[] = ['unknown', 'idle', 'manual', 'task', 'braking', 'obstacle_hold', 'feedback_stop', 'execution_fault', 'estop'];
-const CAPS: readonly Capability[] = ['runtime.v1', 'motion.intent.v1', 'settings.v1', 'task.execution.v1', 'logs.v1', 'learning.v1', 'task.names.v1', 'imu.calibration.v1'];
+const CAPS: readonly Capability[] = ['runtime.v1', 'motion.intent.v1', 'settings.v1', 'task.execution.v1', 'logs.v1', 'learning.v1', 'task.names.v1', 'imu.calibration.v1', 'map.clear.v1'];
 const LEVELS: readonly Level[] = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'];
 const ACTIONS: readonly Action[] = ['acquire', 'estop_reset', 'fault_recover'];
 const TASK_ACTIONS: readonly TaskAction[] = ['pause', 'resume', 'cancel', 'takeover'];

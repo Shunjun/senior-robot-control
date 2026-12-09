@@ -2,15 +2,15 @@
 
 import argparse
 import copy
-import json
 import math
 import re
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from minimal_vehicle.imu_calibrate import CaptureConfig
-from minimal_vehicle.imu_calibration import Calibration
+from minimal_vehicle.imu_calibration import Calibration, latest_calibration
 
 if TYPE_CHECKING:
     from sensor_msgs.msg import Imu
@@ -39,7 +39,8 @@ class Correction:
         config = CaptureConfig.read(path)
         if absolute_topic(config.raw_topic) == CORRECTED_TOPIC:
             raise ValueError("corrected IMU output must differ from the raw source topic")
-        record = Calibration(**json.loads(config.output_path.read_text(encoding="utf-8")))
+        config.prepare_database()
+        record = latest_calibration(config.output_path, robot_id=config.robot_id)
         if (record.robot_id, record.source_topic) != (config.robot_id, config.raw_topic):
             raise ValueError("calibration vehicle/topic mismatch; recalibration required")
         if config.expected_frame_id is not None and record.frame_id != config.expected_frame_id:
@@ -97,7 +98,7 @@ def main() -> None:
         run(Correction.read(args.config))
     except KeyboardInterrupt:
         pass
-    except (OSError, ValueError, TypeError, KeyError, ImportError) as exc:
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ImportError) as exc:
         parser.exit(1, f"IMU correction failed: {exc}\n")
 
 

@@ -1,8 +1,7 @@
 """Versioned driving settings persisted independently of vehicle configuration."""
 
 import asyncio
-import os
-import tempfile
+import sqlite3
 from pathlib import Path
 from sys import float_info
 
@@ -21,6 +20,7 @@ from senior_contracts.settings import (
     SettingsSnapshot,
 )
 
+from minimal_vehicle.database import Database, now_us
 from minimal_vehicle.drive import Drive, DriveConfig
 
 SettingsRequest = SettingsGetEnvelope | SettingsApplyRequest | SettingsResultEnvelope
@@ -33,6 +33,20 @@ class SavedDriving(StrictModel):
 
     version: int = Field(ge=0, le=MAX_SAFE_WEB_INTEGER)
     driving: DrivingValues
+
+
+def insert_driving(
+    db: sqlite3.Connection,
+    robot_id: str,
+    state: SavedDriving,
+    saved_at_us: int | None = None,
+) -> None:
+    values = state.driving.model_dump()
+    db.execute(
+        f"INSERT INTO driving_settings (robot_id, version, {', '.join(values)}, saved_at_us) "
+        f"VALUES ({', '.join('?' for _ in range(len(values) + 3))})",
+        (robot_id, state.version, *values.values(), saved_at_us),
+    )
 
 
 def drive_config(values: DrivingValues) -> DriveConfig:
@@ -56,9 +70,11 @@ class DrivingSettings:
         defaults: DrivingValues,
         drive: Drive,
         *,
+        robot_id: str,
         maximum: DrivingValues | None = None,
     ) -> None:
-        self._path = path
+        self._database = Database(path)
+        self._robot_id = robot_id
         self._drive = drive
         self._lock = asyncio.Lock()
         self._results: dict[
@@ -81,10 +97,7 @@ class DrivingSettings:
         )
         if not self._within_limits(defaults):
             raise ValueError("driving defaults exceed configured limits")
-        try:
-            self._state = SavedDriving.model_validate_json(path.read_bytes())
-        except FileNotFoundError:
-            self._state = SavedDriving(version=0, driving=defaults)
+        self._state = self._read() or SavedDriving(version=0, driving=defaults)
         if not self._within_limits(self._state.driving):
             raise ValueError("saved driving settings exceed configured limits")
         self._drive.update_config(drive_config(self._state.driving))
@@ -161,7 +174,11 @@ class DrivingSettings:
         state = SavedDriving(version=self._state.version + 1, driving=values)
         try:
             await asyncio.to_thread(self._write, state)
-        except OSError:
+        except VersionConflict:
+            self._state = self._read() or self._state
+            self._drive.update_config(drive_config(self._state.driving))
+            return ErrorCode.CONFLICT, "version_conflict"
+        except (OSError, sqlite3.Error):
             return ErrorCode.UNAVAILABLE, "persistence_failed"
 
         self._state = state
@@ -169,13 +186,30 @@ class DrivingSettings:
         return None, "applied"
 
     def _write(self, state: SavedDriving) -> None:
-        descriptor, temporary = tempfile.mkstemp(dir=self._path.parent)
-        try:
-            with os.fdopen(descriptor, "wb") as output:
-                output.write(state.model_dump_json().encode())
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, self._path)
-        except BaseException:
-            Path(temporary).unlink(missing_ok=True)
-            raise
+        with self._database.connect(write=True) as db:
+            latest = db.execute(
+                "SELECT max(version) FROM driving_settings WHERE robot_id=?", (self._robot_id,)
+            ).fetchone()[0]
+            if (latest if latest is not None else 0) != state.version - 1:
+                raise VersionConflict
+            insert_driving(db, self._robot_id, state, now_us())
+
+    def _read(self) -> SavedDriving | None:
+        with self._database.connect() as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute(
+                "SELECT * FROM driving_settings WHERE robot_id=? ORDER BY version DESC LIMIT 1",
+                (self._robot_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return SavedDriving(
+            version=row["version"],
+            driving=DrivingValues.model_validate(
+                {key: row[key] for key in DrivingValues.model_fields}
+            ),
+        )
+
+
+class VersionConflict(ValueError):
+    """Another connection already saved the expected version."""

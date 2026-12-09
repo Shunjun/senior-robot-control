@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import signal
+import sqlite3
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -266,6 +267,36 @@ async def run_vehicle(
     config_path: Path | None = None,
 ) -> None:
     """Run ROS IO and the WebSocket agent on one event loop."""
+    from minimal_vehicle.data_import import import_legacy
+    from minimal_vehicle.database import Database, database_path
+
+    root_dir = config_dir or settings_path.parent
+    database = Database(database_path(config, root_dir))
+    # //Compatible: the previous paths are read-only import sources at startup.
+    options = config.get("imu_calibration", {})
+    legacy_imu = root_dir / options.get(
+        "output_path",
+        (config_path.name if config_path else "vehicle.json") + ".imu-calibration.json",
+    )
+    legacy_maps = (
+        root_dir / config["mapping"]["storage_path"] / "maps.sqlite3"
+        if "mapping" in config and "storage_path" in config["mapping"]
+        else None
+    )
+    # //Compatible: standalone historical configs import only at their persistence boundary.
+    # Formal real deployments import in the stopped deployment transaction instead.
+    if config.get("kind") != "real":
+        import_legacy(
+            database,
+            robot_id=robot_id,
+            source_topic=options.get("raw_topic", "/imu/data_raw"),
+            maps=legacy_maps,
+            driving=settings_path,
+            calibration=legacy_imu if "imu_calibration" in config else None,
+            jobs=Path(str(legacy_imu.resolve()) + ".jobs.json")
+            if "imu_calibration" in config
+            else None,
+        )
     driving = DrivingValues.model_validate(config["driving"])
     maximum = (
         DrivingValues.model_validate(config["driving_maximum"])
@@ -286,13 +317,16 @@ async def run_vehicle(
         if "imu_calibration" in config and config_path is not None:
             imu_jobs = ImuJobs(config_path)
         drive = Drive(drive_config(driving), ros.publish)
-        settings = DrivingSettings(settings_path, driving, drive, maximum=maximum)
+        settings = DrivingSettings(
+            database.path, driving, drive, robot_id=robot_id, maximum=maximum
+        )
         telemetry = Telemetry()
         if "mapping" in config:
             parameters = dict(config["mapping"])
-            root = (config_dir or settings_path.parent) / parameters.pop("storage_path")
+            root = root_dir / parameters.pop("storage_path", ".mapping")
+            root.mkdir(mode=0o700, exist_ok=True)
             slam = SlamIO(SlamConfig(**parameters))
-            mapping = await Mapping.open(root, slam)
+            mapping = await Mapping.open(root, slam, database=database, robot_id=robot_id)
         performance = Performance()
         agent = Agent(
             url,
@@ -348,8 +382,8 @@ def main() -> None:
         )
         if settings_path.resolve() == config_path:
             raise ValueError("driving_settings_path must differ from the vehicle configuration")
-        token = os.environ["MINIMAL_VEHICLE_TOKEN"]
-        url = config["agent_url"]
+        token = os.environ["SENIOR_VEHICLE_TOKEN"]
+        url = config["cloud_url"]
         robot_id = config["robot_id"]
     except (OSError, KeyError, ValueError, TypeError) as exc:
         parser.error(str(exc))
@@ -375,7 +409,15 @@ def main() -> None:
         asyncio.run(run())
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
-    except (AuthenticationError, ImportError, OSError, KeyError, ValueError, TypeError) as exc:
+    except (
+        AuthenticationError,
+        ImportError,
+        OSError,
+        sqlite3.Error,
+        KeyError,
+        ValueError,
+        TypeError,
+    ) as exc:
         parser.exit(1, f"{exc}\n")
 
 

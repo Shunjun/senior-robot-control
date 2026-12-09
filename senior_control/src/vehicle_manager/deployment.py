@@ -93,6 +93,7 @@ def _project(profile: VehicleProfile) -> Path:
     return profile.project_dir
 
 
+# //Compatible: recognize the original environment exactly; never write it for a new runtime.
 def _legacy_environment(profile: VehicleProfile, runtime_root: Path) -> str:
     cloud = urlsplit(profile.cloud_url or "")
     if cloud.scheme != "wss" or not cloud.hostname or cloud.username or cloud.password:
@@ -211,7 +212,7 @@ def _legacy_render_service(
 def environment(profile: VehicleProfile, runtime_root: Path) -> str:
     # No token or obsolete agent database/socket wiring.
     return (
-        "# Managed by senior-robot minimal vehicle deployment\n"
+        "# Managed by senior-robot vehicle deployment\n"
         "PYTHONDONTWRITEBYTECODE=1\nPYTHONUNBUFFERED=1\n"
     )
 
@@ -219,10 +220,20 @@ def environment(profile: VehicleProfile, runtime_root: Path) -> str:
 def runtime_profile(profile: VehicleProfile, runtime_root: Path) -> VehicleProfile:
     if profile.control_dir is None or runtime_root == profile.control_dir:
         return profile
+    if profile.database is None:
+        raise ValueError("deployment requires a database")
     return profile.model_copy(
         update={
             "control_dir": runtime_root,
             "credentials": runtime_root / "device.json",
+            "socket": runtime_root / "agent.sock",
+            "database": runtime_root / profile.database.relative_to(profile.control_dir),
+            "lidar_overlay": (
+                runtime_root / profile.lidar_overlay.relative_to(profile.control_dir)
+                if profile.lidar_overlay is not None
+                and profile.lidar_overlay.is_relative_to(profile.control_dir)
+                else profile.lidar_overlay
+            ),
         }
     )
 
@@ -235,12 +246,12 @@ def render_service(
     docker_executable: str | None = None,
     start_container: bool = False,
 ) -> str:
-    from vehicle_manager import minimal_runtime
+    from vehicle_manager import vehicle_runtime
 
     project = _project(profile)
-    env_file = minimal_runtime.root(profile) / "agent.env"
-    runtime = runtime_profile(profile, container_root or minimal_runtime.root(profile))
-    config, overlay = minimal_runtime.paths(runtime)
+    env_file = vehicle_runtime.root(profile) / "agent.env"
+    runtime = runtime_profile(profile, container_root or vehicle_runtime.root(profile))
+    config, overlay = vehicle_runtime.paths(runtime)
     for path in (config, overlay, runtime.credentials, project):
         _path_text(path)
     domain = runtime.ros_domain if runtime.ros_domain is not None else 0
@@ -248,7 +259,7 @@ def render_service(
         raise ValueError("ros_domain must be in 0..232")
     python = str(project / ".venv/bin/python")
     scripts = project / "deploy"
-    run = minimal_runtime.arguments(runtime)
+    run = vehicle_runtime.arguments(runtime)
     stop = [
         python,
         "-B",
@@ -258,13 +269,12 @@ def render_service(
         str(config.parent),
     ]
     lines = [
-        "# Managed by senior-robot minimal vehicle deployment",
+        "# Managed by senior-robot vehicle deployment",
         "[Unit]",
-        "Description=Senior minimal vehicle",
-        "After=network-online.target senior-minimal-vehicle.service",
+        "Description=Senior vehicle controller",
+        "After=network-online.target",
         "Wants=network-online.target",
         f"ConditionPathExists={_argument(env_file)}",
-        "Conflicts=senior-minimal-vehicle.service",
         "",
         "[Service]",
         "Type=simple",
@@ -284,7 +294,7 @@ def render_service(
         lines += ["ProtectSystem=strict", "ProtectHome=read-only"]
         lines += [
             "ReadWritePaths="
-            + " ".join(_argument(path) for path in minimal_runtime.writable_directories(runtime))
+            + " ".join(_argument(path) for path in vehicle_runtime.writable_directories(runtime))
         ]
     lines += [
         "ExecStart=" + _command(run),
@@ -301,7 +311,7 @@ def render_service(
 
 
 def _runtime_root(profile: VehicleProfile) -> Path:
-    from vehicle_manager.minimal_runtime import root
+    from vehicle_manager.vehicle_runtime import root
 
     if profile.container is None:
         return root(profile)
@@ -312,17 +322,17 @@ def _runtime_root(profile: VehicleProfile) -> Path:
 
 
 def _validate_paths(profile: VehicleProfile, runtime_root: Path, *, max_path: int) -> None:
-    from vehicle_manager import minimal_runtime
+    from vehicle_manager import vehicle_runtime
 
     _project(profile)
-    _path_text(minimal_runtime.root(profile))
+    _path_text(vehicle_runtime.root(profile))
     runtime = runtime_profile(profile, runtime_root)
-    for path in (*minimal_runtime.paths(runtime), runtime.credentials):
+    for path in (*vehicle_runtime.paths(runtime), runtime.credentials):
         _path_text(path)
 
 
 def preflight(profile: VehicleProfile, runtime_root: Path, action: str) -> None:
-    from vehicle_manager import minimal_runtime
+    from vehicle_manager import vehicle_runtime
 
     runtime = runtime_profile(profile, runtime_root)
     if profile.container:
@@ -335,7 +345,7 @@ def preflight(profile: VehicleProfile, runtime_root: Path, action: str) -> None:
                 str(_project(profile) / ".venv/bin/python"),
                 "-B",
                 "-m",
-                "vehicle_manager.minimal_runtime",
+                "vehicle_manager.vehicle_runtime",
                 action,
             ],
             input=runtime.model_dump_json(),
@@ -344,21 +354,21 @@ def preflight(profile: VehicleProfile, runtime_root: Path, action: str) -> None:
             timeout=20,
         )
         if result.returncode:
-            raise ValueError("container minimal runtime preflight failed")
+            raise ValueError("container vehicle runtime preflight failed")
     else:
-        minimal_runtime.validate(runtime)
+        vehicle_runtime.validate(runtime)
         if action in {"stopped", "legacy-stopped"}:
-            minimal_runtime.stopped(runtime, require_legacy=action == "legacy-stopped")
+            vehicle_runtime.stopped(runtime, require_legacy=action == "legacy-stopped")
         elif action == "check":
-            minimal_runtime.check_environment(runtime)
+            vehicle_runtime.check_environment(runtime)
 
 
 def deploy(profile: VehicleProfile, unit: str, *, dry_run: bool, ports: DeploymentPorts) -> int:
-    from vehicle_manager import minimal_runtime
+    from vehicle_manager import vehicle_runtime
 
     if profile.kind != "real" or profile.control_dir is None:
         raise ValueError("real vehicle deployment requires --control-dir")
-    root = minimal_runtime.root(profile)
+    root = vehicle_runtime.root(profile)
     runtime_root = _runtime_root(profile)
     _validate_paths(profile, runtime_root, max_path=ports.max_path)
     contents = render_service(profile, str(root.stat().st_uid), container_root=runtime_root)
@@ -381,7 +391,7 @@ def deploy(profile: VehicleProfile, unit: str, *, dry_run: bool, ports: Deployme
         raise ValueError("installed service is not the selected project's owned link")
     if not existing and (os.path.lexists(unit_file) or os.path.lexists(root / "agent.env")):
         raise ValueError("unlinked deployment artifacts require recovery before deployment")
-    minimal_runtime.host_guard(unit, replacing=existing, unit_root=ports.unit_root)
+    vehicle_runtime.host_guard(unit, replacing=existing, unit_root=ports.unit_root)
     preflight(profile, runtime_root, "stopped")
     if profile.container is None and not os.access(_project(profile) / ".venv/bin/python", os.X_OK):
         raise ValueError("project .venv/bin/python is unavailable")
@@ -414,13 +424,13 @@ def deploy(profile: VehicleProfile, unit: str, *, dry_run: bool, ports: Deployme
 
 
 def doctor(profile: VehicleProfile, *, ports: DeploymentPorts) -> int:
-    from vehicle_manager import minimal_runtime
+    from vehicle_manager import vehicle_runtime
 
     try:
-        private_directory(minimal_runtime.root(profile))
+        private_directory(vehicle_runtime.root(profile))
         preflight(profile, _runtime_root(profile), "check")
     except (OSError, ValueError, subprocess.SubprocessError):
-        print("Minimal runtime preflight failed; check explicit config, overlay and pairing.")
+        print("Vehicle runtime preflight failed; check inline config, overlay and pairing.")
         return 1
     print("Configuration, overlay and paired identity verified; hardware and cloud unverified.")
     return 0
@@ -439,9 +449,13 @@ def install_artifacts(
     confirm_stopped: Callable[[bool], None] | None = None,
 ) -> list[Path]:
     """Replace only exact owned plans, retaining durable previous files for review."""
-    from vehicle_manager import minimal_runtime
+    from vehicle_manager import deployment_upgrade as upgrade
+    from vehicle_manager import vehicle_runtime
 
-    files = [(root / "agent.env", env, 0o600), (root / unit, contents, 0o644)]
+    files: list[tuple[Path, str | Path, int]] = [
+        (root / "agent.env", env, 0o600),
+        (root / unit, contents, 0o644),
+    ]
     exists = [os.path.lexists(file) for file, _, _ in files]
     if any(exists):
         if not all(exists) or profile is None:
@@ -457,32 +471,47 @@ def install_artifacts(
             if os.path.lexists(file.with_name(file.name + ".previous")):
                 raise ValueError("previous deployment evidence exists; review/archive before retry")
         runtime_root = runtime_root or root
-        previous = (root / unit).read_text()
-        known = [contents]
-        if profile.control_dir is not None:
-            known.extend(
-                _legacy_render_service(
-                    profile,
-                    str(root.stat().st_uid),
-                    container_root=runtime_root,
-                    start_container=start,
-                    docker_executable=docker_executable,
-                )
-                for start in (False, True)
-            )
-        if previous not in known:
-            raise ValueError("unit contents are not an exact known owned deployment")
-        old_environment = (root / "agent.env").read_text()
-        expected_environment = env
-        if "senior_robot.service_runtime" in previous:
-            expected_environment = _legacy_environment(profile, runtime_root)
-        if old_environment != expected_environment:
-            raise ValueError("environment is not an exact known owned deployment")
-        legacy = "senior_robot.service_runtime" in previous
+        legacy = upgrade.recognize(
+            profile, root, unit, env, contents, runtime_root, docker_executable
+        )
         if confirm_stopped is not None:
             confirm_stopped(legacy)
         else:
-            minimal_runtime.stopped(runtime_profile(profile, runtime_root), require_legacy=legacy)
+            vehicle_runtime.stopped(runtime_profile(profile, runtime_root), require_legacy=legacy)
+    staged = None
+    config = root / "config.json"
+    if profile is not None and profile._upgrade is not None:
+        if not all(exists):
+            raise ValueError("legacy import requires an exact owned stopped deployment")
+        runtime = runtime_profile(profile, runtime_root or root)
+        database = runtime.database
+        if database is None:
+            raise ValueError("legacy import requires a database")
+        for target in (config, database):
+            if os.path.lexists(target.with_name(target.name + ".previous")):
+                raise ValueError("previous config/database evidence exists; review before retry")
+            if os.path.lexists(target):
+                info = target.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_uid not in {0, root.stat().st_uid}:
+                    raise ValueError("config/database is not an owned regular file")
+        staged = upgrade.stage_database(runtime)
+        files = [(database, staged, 0o600), (config, upgrade.configuration(runtime), 0o600), *files]
+    elif profile is not None:
+        raw = json.loads(config.read_bytes())
+        # The shared config must remain portable across host/container control roots.
+        if (
+            Path(raw.get("database", "vehicle.db")).is_absolute()
+            or profile._previous_project_dir is not None
+        ):
+            info = config.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid not in {0, root.stat().st_uid}
+                or os.path.lexists(root / "config.json.previous")
+            ):
+                raise ValueError("config normalization requires an owned file without prior backup")
+            runtime = runtime_profile(profile, runtime_root or root)
+            files = [(config, upgrade.configuration(runtime), 0o600), *files]
     written = []
     backed_up = []
     try:
@@ -492,7 +521,10 @@ def install_artifacts(
                 os.link(file, backup)
                 backed_up.append(file)
                 file.unlink()
-            install_once(file, data, mode)
+            if isinstance(data, Path):
+                os.link(data, file)
+            else:
+                install_once(file, data, mode)
             written.append(file)
             os.chown(file, root.stat().st_uid, root.stat().st_gid)
     except BaseException:
@@ -501,6 +533,9 @@ def install_artifacts(
             if not os.path.lexists(file):
                 os.link(file.with_name(file.name + ".previous"), file)
         raise
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
     return written
 
 

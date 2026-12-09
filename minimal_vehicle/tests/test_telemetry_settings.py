@@ -155,6 +155,53 @@ class TelemetryTests(unittest.TestCase):
 
 
 class SettingsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_imported_version_advances_and_restart_reads_latest_with_sql_cas(self):
+        from minimal_vehicle.data_import import import_legacy
+        from minimal_vehicle.database import Database
+        from minimal_vehicle.driving_settings import DrivingSettings, SavedDriving, VersionConflict
+
+        defaults = DrivingValues(
+            low_linear_mps=0.4,
+            high_linear_mps=1,
+            low_angular_rps=0.5,
+            high_angular_rps=1.5,
+            reverse_linear_mps=0.3,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "driving.json"
+            source.write_text(SavedDriving(version=12, driving=defaults).model_dump_json())
+            original = source.read_bytes()
+            database = Database(root / "vehicle.sqlite3")
+            import_legacy(database, robot_id="robot", driving=source)
+            drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda value: None)
+            settings = DrivingSettings(database.path, defaults, drive, robot_id="robot")
+            stale = DrivingSettings(database.path, defaults, drive, robot_id="robot")
+            values = defaults.model_copy(update={"high_linear_mps": 0.8})
+            session = ControlSession("robot", 5, drive, settings=settings)
+            (reply,) = await session.receive(
+                request(
+                    "settings.apply",
+                    {
+                        "group": "driving",
+                        "request_id": "new",
+                        "expected_version": 12,
+                        "values": values.model_dump(),
+                    },
+                )
+            )
+            self.assertTrue(reply.payload.ok)
+            with self.assertRaises(VersionConflict):
+                stale._write(SavedDriving(version=13, driving=defaults))
+            restored = DrivingSettings(database.path, defaults, drive, robot_id="robot")
+            self.assertEqual(restored._state, SavedDriving(version=13, driving=values))
+            with database.connect() as db:
+                self.assertEqual(
+                    db.execute("SELECT version FROM driving_settings ORDER BY version").fetchall(),
+                    [(12,), (13,)],
+                )
+            self.assertEqual(source.read_bytes(), original)
+
     async def test_settings_on_wire_update_hold_and_restart(self):
         from minimal_vehicle.driving_settings import DrivingSettings
 
@@ -170,9 +217,9 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         )
         outputs = []
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "settings.json"
+            path = Path(directory) / "vehicle.sqlite3"
             drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), outputs.append)
-            settings = DrivingSettings(path, defaults, drive)
+            settings = DrivingSettings(path, defaults, drive, robot_id="robot")
             session = ControlSession("robot", 5, drive, settings=settings)
 
             async def reply(kind, payload, seq, *, generation=9):
@@ -210,7 +257,8 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
             conflict = await reply("settings.apply", dict(update, request_id="stale"), 6)
             self.assertEqual(conflict.error.value, "conflict")
             with patch(
-                "minimal_vehicle.driving_settings.os.replace", side_effect=OSError("write failed")
+                "minimal_vehicle.driving_settings.DrivingSettings._write",
+                side_effect=OSError("write failed"),
             ):
                 failure = await reply(
                     "settings.apply",
@@ -230,7 +278,7 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(failed_result.data.snapshot.driving_version, 1)
 
             restored_drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), outputs.append)
-            restored = DrivingSettings(path, defaults, restored_drive)
+            restored = DrivingSettings(path, defaults, restored_drive, robot_id="robot")
             session = ControlSession("robot", 5, restored_drive, settings=restored)
             restored_drive.set_input(0.5, -0.5, "high")
             self.assertEqual(outputs[-1], Velocity(0.4, -0.5))
@@ -298,7 +346,9 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         telemetry = Telemetry()
         telemetry.observe_odometry(odometry())
         with tempfile.TemporaryDirectory() as directory:
-            settings = DrivingSettings(Path(directory) / "settings.json", defaults, drive)
+            settings = DrivingSettings(
+                Path(directory) / "vehicle.sqlite3", defaults, drive, robot_id="robot"
+            )
             write = settings._write
 
             def delayed_write(state):

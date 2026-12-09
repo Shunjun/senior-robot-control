@@ -167,7 +167,7 @@ def supervise(
     (directory / "stopped.json").unlink(missing_ok=True)
     code = 0
     try:
-        config_path = config_path or live / "vehicle.json"
+        config_path = config_path or control / "config.json"
         config = read_json(config_path)
         token = credentials(control, config, credential_file)
         # //Compatible: hand-installed runtime still reads its original control config.
@@ -187,6 +187,8 @@ def supervise(
         ):
             raise ValueError("installed lidar overlay is unavailable")
         environment = dict(os.environ)
+        environment.pop("SENIOR_VEHICLE_TOKEN", None)
+        # //Compatible: retired caller credentials must never reach hardware children.
         environment.pop("MINIMAL_VEHICLE_TOKEN", None)
         environment["ROS_DOMAIN_ID"] = str(domain)
         commands = [
@@ -201,7 +203,7 @@ def supervise(
                     "-ec",
                     'source "$1/local_setup.bash"; exec ros2 launch lslidar_driver '
                     'n10plus.launch.py "params_file:=$1/live-n10plus.yaml"',
-                    "minimal-lidar",
+                    "vehicle-lidar",
                     str(overlay),
                 ],
             ),
@@ -222,7 +224,7 @@ def supervise(
                 break
             child_environment = dict(environment)
             if name == "agent":
-                child_environment["MINIMAL_VEHICLE_TOKEN"] = token
+                child_environment["SENIOR_VEHICLE_TOKEN"] = token
             child = subprocess.Popen(
                 command, cwd=project_dir or live, env=child_environment, start_new_session=True
             )
