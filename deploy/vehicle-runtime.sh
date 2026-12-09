@@ -40,15 +40,19 @@ else
              --project-dir "$project")
 fi
 # ROS setup scripts are not guaranteed to support nounset.
+# Rebuild SDK paths without inheriting caller project/source directories.
+export PYTHONPATH=
 source "$ros_setup"
 source "$vendor_setup"
 export PYTHONDONTWRITEBYTECODE=1
 export ROS_HOME="$live/ros-home" ROS_LOG_DIR="$live/ros-log"
-export PYTHONPATH="$project:$project/contracts/src:$project/senior_control/src"
+if [[ ${action:-run} == check ]]; then
+  source "$overlay/local_setup.bash"
+fi
+export PYTHONPATH="$project:$project/contracts/src:$project/senior_control/src${PYTHONPATH:+:$PYTHONPATH}"
 # Python 3.10 puts cwd before PYTHONPATH for -m/-c; it must be the versioned code root.
 cd -- "$project"
 if [[ ${action:-run} == check ]]; then
-  source "$overlay/local_setup.bash"
   exec "$python" -B -c '
 import json, sys
 from pathlib import Path
