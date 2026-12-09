@@ -97,11 +97,15 @@ unconfirmed_cleanup 为空的 module-recovery.json。已有外部 supervisor 必
 `cloud_url`，保留原话题/速度/帧和指定 `ros_setup`；仅旧配置完全没有 ros_setup 时
 沿用旧 wrapper 当时使用的 Humble underlay 默认值。来源只读，路径相对原 vehicle.json
 解析；地图 SQLite、驾驶 JSON、IMU profile/jobs 经 Stage 1 importer 进入控制目录内
-暂存 DB。import 数据和迁移标记同事务提交；不存在的来源不记作已导入。
+暂存 DB。地图仅导入 ID、名称、版本、选择与操作回执，丢弃旧图内容并推进地图及选择代次；
+选中地图下次从空图重建，不导出、不迁移旧 checkpoint。驾驶和 IMU 数据仍完整导入。
+import 数据和迁移标记同事务提交；不存在的来源不记作已导入。
 
 安装 DB、内联 config、agent.env 和 unit 属于同一部署事务。旧存在的文件以
 `.previous` 保留；原 config 和 unit 可逐字核查，旧数据文件和 agent.db 从不改写。
-已有目标 DB先通过 SQLite backup 复制到暂存 DB，导入只修改暂存副本。
+该既有部署流程对受支持的目标 DB先通过 SQLite backup 复制到暂存 DB，导入只修改暂存副本。
+它不是旧大库瘦身入口：含 `map_checkpoints` 的 `schema:1` 必须先执行下面的离线重建，
+不得让部署或运行时对旧大库做通用 backup/VACUUM。
 导入/安装/reload 失败恢复原 config/DB/环境/unit/链接，不启动旧或新硬件。
 成功后再次部署只使用内联 config，不再读旧数据根，import marker 防止重入。
 
@@ -110,6 +114,48 @@ unconfirmed_cleanup 为空的 module-recovery.json。已有外部 supervisor 必
 部分已安装文件及 `.previous`，本实现不会自动猜测恢复或自动启动。由负责人保持
 停机，对照备份逐项恢复 config/DB/环境/unit（原先不存在的 DB须撤下归档），恢复
 原链接并 daemon-reload，然后重新核对停止证据和整个计划，再决定 start。
+
+## 旧地图大库停机重建
+
+新运行时仅接受 `schema:2`，没有 `map_checkpoints` 或替代表。`maps` 只存相对文件引用、
+摘要及小元数据；相对路径以实车 `senior-control/.mapping` 为根，文件位于
+`.mapping/map-files/<随机组 ID>/`。完整图组落盘、
+目录 rename 与 fsync 后才提交 SQLite 指针，提交成功后回收旧组。正常连存只留当前完整组；
+中断留下的有归属标记且无引用的暂存/完整组在重开或下次保存时回收，不删除未知文件。
+软删除保留目录记录和最后图组；清空保留地图身份，推进代次并撤销当前引用，从空图启动。
+
+以下为现场负责人维护步骤，本次开发不执行停机、实车访问或替换：
+
+1. 确认已接受损失边界：所有既有地图 checkpoint 丢弃，包含软删除地图的旧 payload；
+   地图 ID、名称、版本、选择、软删除标记、操作回执、驾驶设置、IMU 校准和任务保留。
+   地图及选择 generation 各加一，旧回执保留原代次。配对凭据和配置文件不在复制范围，原样保留。
+2. 核对 `vehicle.db` 的实际控制根、大小、属主与 inode。若磁盘已满，先在批准范围释放无关
+   日志等空间，供旧 hot journal 的正常恢复和独立小库使用；不复制整个旧大库，不 DROP/VACUUM，
+   不删 `-journal`、`-wal`、`-shm`，不使用 immutable 打开未恢复的库。
+3. 按已有 stop 流程停止所有 DB/硬件 owner，核对进程组退出、锁释放和正常停止证据。
+   保持停机，用原属主及普通 SQLite **可写连接**打开旧库，让 SQLite 自身先恢复 hot journal：
+   `sqlite3 /实际控制根/vehicle.db 'PRAGMA quick_check; PRAGMA foreign_key_check;'`。
+   预期 quick_check 为 `ok`、外键检查无输出，随后正常关闭连接；若失败保留原库和 journal，
+   先处理空间/权限/完整性问题，不绕过恢复。确保正常关闭后没有 SQLite sidecar；工具遇到任一
+   sidecar 都拒绝，工具自身不会恢复。不要为了通过工具手删 sidecar。
+4. 在安装了新代码、依赖的离线维护环境运行
+   `python -m minimal_vehicle.rebuild_database /实际控制根/vehicle.db /实际控制根/vehicle.light.db`。
+   输出必须不存在，且与控制根同卷。工具仅只读打开已恢复的旧库，严格校验 schema、白名单列、
+   代次、外键、轻数据逐值比较和目标完整性；从不 SELECT checkpoint 表或导出其 payload，
+   不覆盖或删除输入/既有输出，不修改服务、配置或部署入口。失败保持停机并核对错误，
+   不把不完整结果安装为运行库。
+5. 独立核对新库 `PRAGMA integrity_check` 为 `ok`、`PRAGMA foreign_key_check` 无输出，
+   新库 schema 为 `schema:2` 且无 `map_checkpoints`；逐项比较上述轻表内容、地图/选择的
+   generation 加一、所有 checkpoint 引用为 NULL，并核对原库 inode、大小和修改时间未被工具改变。
+   确认新库属主、0600 权限、控制根和图目录权限及配对文件均正确。
+6. 仍保持停机，按已核对的**精确路径**在同一卷将旧库 rename 到一个不存在的退役路径，
+   再将验收后的小库 rename 为原 `vehicle.db`。不允许运行进程跨替换持有旧连接。
+   发生中断时由负责人根据 inode 明确哪个是旧库、哪个是新库，核对完成后再继续，禁止猜测启动。
+   rename 本身不释放旧大库占用；独立验证新位置和全部轻数据后，才删除明确记录的退役 inode，
+   核对无进程持有它且空间已释放。不对目录做通配删除，不动旧 journal、凭据或其他 DB。
+7. 使用原有部署/启动入口。确认保留的地图仍选中且从空图建图，首次完整保存生成文件组，
+   重复保存只保留当前完整组；检查回执、驾驶设置、IMU 校准/任务和配对仍可用，再结束维护。
+   原 `maps.sqlite3` 的导入标记保留，因此旧图不会在启动时重新导入。
 
 ## 状态与验证边界
 

@@ -5,84 +5,26 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from senior_contracts.mapping import MapCatalogEntryPayload, MapRefPayload
-
 from minimal_vehicle.database import Database, now_us
 from minimal_vehicle.imu_calibration import Calibration, calibration_from_row, insert_calibration
-from minimal_vehicle.stable_checkpoint import FixedCheckpoint
 
 
 def _maps(db: sqlite3.Connection, path: Path, robot_id: str) -> None:
-    # //Compatible: keep the legacy SQLite snapshot and all checkpoint evidence unchanged.
+    # //Compatible: read only legacy identity and receipts; intentionally discard all map payloads.
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as source:
         source.row_factory = sqlite3.Row
         source.execute("BEGIN")
-        has_fixed = source.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='fixed_checkpoint'"
-        ).fetchone()
-        for row in source.execute("SELECT * FROM maps ORDER BY rowid"):
-            MapCatalogEntryPayload(
-                map_ref=MapRefPayload(map_id=row["id"], reference_revision=0),
-                name=row["name"],
-                version=row["version"],
-                checkpoint_id=row["checkpoint_id"],
-                saved_at=row["saved_at"],
-                home_id=None,
-            )
+        for row in source.execute("SELECT id,name,version FROM maps ORDER BY rowid"):
             db.execute(
-                "INSERT INTO maps(id,name,version) VALUES (?,?,?)",
-                (row["id"], row["name"], row["version"]),
-            )
-            if row["checkpoint_id"] is None:
-                continue
-            if not row["posegraph"] or not row["scan_data"]:
-                raise ValueError("missing legacy SLAM checkpoint")
-            extension = (
-                source.execute(
-                    "SELECT payload,payload_sha256,posegraph_sha256,scan_data_sha256 "
-                    "FROM fixed_checkpoint WHERE map_id=? AND checkpoint_id=?",
-                    (row["id"], row["checkpoint_id"]),
-                ).fetchone()
-                if has_fixed
-                else None
-            )
-            if extension is not None:
-                FixedCheckpoint.from_storage(*extension, row["posegraph"], row["scan_data"])
-            saved_at = row["saved_at"]
-            geometry = json.loads(row["geometry"]) if row["geometry"] is not None else None
-            dimensions = (
-                tuple(geometry[name] for name in ("width", "height", "resolution", "x", "y", "yaw"))
-                if geometry is not None
-                else (None,) * 6
-            )
-            checkpoint = db.execute(
-                """INSERT INTO map_checkpoints
-                   (map_id,map_generation,checkpoint_key,saved_at_us,
-                    width_cells,height_cells,resolution_m,origin_x_m,origin_y_m,origin_yaw_rad,
-                    raster,posegraph,
-                    scan_data,grid_id,fixed_payload,payload_sha256,posegraph_sha256,scan_data_sha256)
-                   VALUES (?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    row["id"],
-                    row["checkpoint_id"],
-                    round(saved_at * 1_000_000) if saved_at is not None else None,
-                    *dimensions,
-                    row["raster"],
-                    row["posegraph"],
-                    row["scan_data"],
-                    row["grid_id"],
-                    *(extension if extension else (None,) * 4),
-                ),
-            ).lastrowid
-            db.execute(
-                "UPDATE maps SET current_checkpoint_id=? WHERE id=?", (checkpoint, row["id"])
+                "INSERT INTO maps(id,name,version,generation) VALUES (?,?,?,1)",
+                tuple(row),
             )
         selection = source.execute("SELECT map_id,generation FROM selection").fetchall()
         if len(selection) != 1:
             raise ValueError("invalid legacy selection")
         db.execute(
             "UPDATE map_selection SET robot_id=?,map_id=?,generation=?",
-            (robot_id, *selection[0]),
+            (robot_id, selection[0][0], selection[0][1] + 1),
         )
         for row in source.execute("SELECT id,command,generation,error FROM operations"):
             db.execute(

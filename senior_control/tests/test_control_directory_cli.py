@@ -477,11 +477,20 @@ def test_owned_stopped_upgrade_retains_identity_data_and_previous_files(control_
         assert connection.execute("SELECT version FROM driving_settings").fetchall() == [(11,)]
         assert connection.execute("SELECT map_id,generation FROM map_selection").fetchone() == (
             "saved",
-            9,
+            10,
         )
-        assert connection.execute("SELECT posegraph,scan_data FROM map_checkpoints").fetchone() == (
-            b"ab",
-            b"cd",
+        assert connection.execute(
+            "SELECT checkpoint_key,posegraph_path,scan_data_path FROM maps"
+        ).fetchone() == (
+            None,
+            None,
+            None,
+        )
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name='map_checkpoints'"
+            ).fetchone()
+            is None
         )
         assert connection.execute("SELECT operation_id FROM map_operations").fetchone() == (
             "receipt",

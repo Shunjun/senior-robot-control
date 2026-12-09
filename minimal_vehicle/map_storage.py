@@ -1,13 +1,16 @@
 """Durable catalog, operation receipts and paired raster/pose-graph checkpoints."""
 
+import logging
 import sqlite3
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
 from senior_contracts.errors import ErrorCode
 from senior_contracts.mapping import MapCatalogEntryPayload, MapRefPayload
 
+from minimal_vehicle.checkpoint_files import CheckpointFiles
 from minimal_vehicle.database import Database, now_us
 from minimal_vehicle.raster import Raster
 from minimal_vehicle.stable_checkpoint import FixedCheckpoint
@@ -53,6 +56,7 @@ class MapStorage:
         self._robot_id = robot_id
         self.database = database or Database(root / "vehicle.db")
         self._path = self.database.path
+        self._files = CheckpointFiles(root)
 
     def _connect(self, *, write: bool = False):
         return self.database.connect(write=write)
@@ -65,7 +69,8 @@ class MapStorage:
         if self._robot_id is not None:
             with self._connect(write=True) as db:
                 db.execute("UPDATE map_selection SET robot_id=? WHERE id=1", (self._robot_id,))
-        with self._connect() as db:
+        with self._connect(write=True) as db:
+            self._recover(db)
             return self._catalog(db)
 
     @staticmethod
@@ -81,8 +86,7 @@ class MapStorage:
                 home_id=None,
             )
             for map_id, name, version, key, saved_at in db.execute(
-                """SELECT m.id,m.name,m.version,c.checkpoint_key,c.saved_at_us FROM maps m
-                   LEFT JOIN map_checkpoints c ON c.id=m.current_checkpoint_id
+                """SELECT m.id,m.name,m.version,m.checkpoint_key,m.saved_at_us FROM maps m
                    WHERE m.deleted_at_us IS NULL ORDER BY m.rowid"""
             )
         }
@@ -152,19 +156,52 @@ class MapStorage:
     def read_checkpoint(self, map_id: str) -> StoredCheckpoint:
         with self._connect() as db:
             row = db.execute(
-                """SELECT c.checkpoint_key,c.posegraph,c.scan_data,c.grid_id,c.fixed_payload,
-                          c.payload_sha256,c.posegraph_sha256,c.scan_data_sha256
-                   FROM maps m JOIN map_checkpoints c ON c.id=m.current_checkpoint_id
-                   WHERE m.id=? AND m.deleted_at_us IS NULL AND c.map_generation=m.generation""",
+                """SELECT checkpoint_key,posegraph_path,scan_data_path,grid_id,
+                          payload_sha256,posegraph_sha256,scan_data_sha256
+                   FROM maps WHERE id=? AND deleted_at_us IS NULL""",
                 (map_id,),
             ).fetchone()
-        if row is None or not all(row[1:3]):
-            raise OSError("missing SLAM checkpoint")
-        key, graph, scans, grid, *extension = row
-        fixed = (
-            None if extension[0] is None else FixedCheckpoint.from_storage(*extension, graph, scans)
-        )
-        return StoredCheckpoint(key, graph, scans, grid, fixed)
+            if row is None or row[0] is None:
+                raise OSError("missing SLAM checkpoint")
+            key, graph_path, scan_path, grid, payload_hash, graph_hash, scan_hash = row
+            graph_file = self._files.member(graph_path, ".posegraph")
+            scan_file = self._files.member(scan_path, ".data")
+            if graph_file.parent != scan_file.parent or graph_file.parent.name != key:
+                raise ValueError("checkpoint group differs")
+            graph, scans = graph_file.read_bytes(), scan_file.read_bytes()
+            if (
+                not graph
+                or not scans
+                or (sha256(graph).digest(), sha256(scans).digest()) != (graph_hash, scan_hash)
+            ):
+                raise ValueError("checkpoint checksum differs")
+            fixed = None
+            if payload_hash is not None:
+                fixed_file = self._files.member(
+                    str(Path(graph_path).with_suffix(".fixed")), ".fixed"
+                )
+                fixed = FixedCheckpoint.from_storage(
+                    fixed_file.read_bytes(), payload_hash, graph_hash, scan_hash, graph, scans
+                )
+            return StoredCheckpoint(key, graph, scans, grid, fixed)
+
+    def _recover(self, db: sqlite3.Connection) -> None:
+        # Called under the same writer lock as publication, including on reopen.
+        references = {
+            row[0]
+            for row in db.execute(
+                "SELECT checkpoint_key FROM maps WHERE checkpoint_key IS NOT NULL"
+            )
+        }
+        self._files.recover(references)
+
+    def _collect_after_commit(self) -> None:
+        try:
+            with self._connect(write=True) as db:
+                self._recover(db)
+        except OSError:
+            # The new pointer is already durable. Retry owned cleanup on reopen/save.
+            logging.getLogger(__name__).warning("checkpoint cleanup deferred", exc_info=True)
 
     def extract_graph(self, map_id: str, prefix: Path) -> None:
         saved = self.read_checkpoint(map_id)
@@ -212,11 +249,11 @@ class MapStorage:
             raise OSError("slam_toolbox produced an empty checkpoint")
         if fixed is not None:
             fixed.validate(graph, scans)
+        key = uuid4().hex
         with self._connect(write=True) as db:
             current = db.execute(
-                """SELECT m.generation,c.checkpoint_key,c.fixed_payload FROM maps m
+                """SELECT m.generation,m.checkpoint_key,m.payload_sha256 FROM maps m
                    JOIN map_selection s ON s.map_id=m.id
-                   LEFT JOIN map_checkpoints c ON c.id=m.current_checkpoint_id
                    WHERE m.id=? AND m.deleted_at_us IS NULL AND s.generation=?""",
                 (map_id, expected_generation),
             ).fetchone()
@@ -226,37 +263,35 @@ class MapStorage:
                 or (fixed is not None and current[1] != expected_checkpoint_id)
             ):
                 raise ValueError("checkpoint changed or requires a fixed cut")
-            checkpoint_id = db.execute(
-                """INSERT INTO map_checkpoints
-                   (map_id,map_generation,checkpoint_key,saved_at_us,
-                    width_cells,height_cells,resolution_m,origin_x_m,origin_y_m,origin_yaw_rad,
-                    raster,posegraph,
-                    scan_data,grid_id,fixed_payload,payload_sha256,posegraph_sha256,scan_data_sha256)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    map_id,
-                    current[0],
-                    uuid4().hex,
-                    now_us(),
-                    *asdict(raster.geometry).values(),
-                    b"".join(raster.tiles),
-                    graph,
-                    scans,
-                    raster.grid_id,
-                    fixed.payload if fixed else None,
-                    fixed.proof.payload_sha256 if fixed else None,
-                    fixed.proof.posegraph_sha256 if fixed else None,
-                    fixed.proof.scan_data_sha256 if fixed else None,
-                ),
-            ).lastrowid
+            self._recover(db)
+            members = {"map.posegraph": graph, "map.data": scans}
+            if fixed is not None:
+                members["map.fixed"] = fixed.payload
+            graph_path, scan_path = self._files.install(key, members)
             db.execute(
-                "UPDATE maps SET version=version+1,current_checkpoint_id=? WHERE id=?",
-                (checkpoint_id, map_id),
+                """UPDATE maps SET version=version+1,checkpoint_key=?,saved_at_us=?,
+                   posegraph_path=?,scan_data_path=?,grid_id=?,payload_sha256=?,
+                   posegraph_sha256=?,scan_data_sha256=? WHERE id=?""",
+                (
+                    key,
+                    now_us(),
+                    graph_path,
+                    scan_path,
+                    raster.grid_id,
+                    fixed.proof.payload_sha256 if fixed else None,
+                    sha256(graph).digest(),
+                    sha256(scans).digest(),
+                    map_id,
+                ),
             )
-            return self._catalog(db)
+            catalog = self._catalog(db)
+        # A committed pointer always precedes removal of the prior complete group.
+        # Failed/interrupted installations are collected under the next writer lock.
+        self._collect_after_commit()
+        return catalog
 
     def clear(self, map_id: str, receipt: Receipt, *, expected_generation: int) -> Catalog:
-        """Stage 3 seam: advance generation and receipt, retaining all historical bytes."""
+        """Advance the fence and forget the current group before removing owned files."""
         with self._connect(write=True) as db:
             selected = db.execute("SELECT map_id,generation FROM map_selection").fetchone()
             if (
@@ -266,14 +301,18 @@ class MapStorage:
                 raise ValueError("map generation changed")
             changed = db.execute(
                 """UPDATE maps SET generation=generation+1,version=version+1,
-                   current_checkpoint_id=NULL WHERE id=? AND deleted_at_us IS NULL""",
+                   checkpoint_key=NULL,saved_at_us=NULL,posegraph_path=NULL,scan_data_path=NULL,
+                   grid_id=NULL,payload_sha256=NULL,posegraph_sha256=NULL,scan_data_sha256=NULL
+                   WHERE id=? AND deleted_at_us IS NULL""",
                 (map_id,),
             )
             if changed.rowcount != 1:
                 raise ValueError("map unavailable")
             db.execute("UPDATE map_selection SET generation=?", (receipt.generation,))
             self._record(db, receipt, map_id=map_id)
-            return self._catalog(db)
+            catalog = self._catalog(db)
+        self._collect_after_commit()
+        return catalog
 
     def complete_clear(self, receipt: Receipt) -> None:
         """Complete only this committed clear after its clean runtime starts."""
