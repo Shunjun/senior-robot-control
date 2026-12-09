@@ -160,6 +160,88 @@ class CheckpointStorageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             FixedCapture.read(self.prefix)
 
+    def test_repeated_saves_keep_one_group_and_database_small(self):
+        size = (self.root / "vehicle.db").stat().st_size
+        key = None
+        for fixed in (False, True):
+            for sequence in range(4):
+                self.graph.write_bytes(b"g" * (sequence + 1) * 1_000_000)
+                self.scan.write_bytes(b"s" * (sequence + 1) * 1_000_000)
+                if fixed:
+                    catalog = self.storage.save_fixed(
+                        "a",
+                        self.raster,
+                        self.prefix,
+                        self.fixed(sequence),
+                        expected_checkpoint_id=key,
+                        expected_generation=1,
+                    )
+                else:
+                    catalog = self.storage.save(
+                        "a", self.raster, self.prefix, expected_generation=1
+                    )
+                key = catalog.entries["a"].checkpoint_id
+                self.assertEqual(
+                    self.storage.read_checkpoint("a").posegraph, self.graph.read_bytes()
+                )
+                self.assertEqual(len(list((self.root / "map-files").iterdir())), 1)
+        self.assertLessEqual((self.root / "vehicle.db").stat().st_size, size + 8192)
+
+    def test_incomplete_files_do_not_replace_current(self):
+        self.storage.save("a", self.raster, self.prefix, expected_generation=1)
+        prior = self.storage.read_checkpoint("a")
+        self.scan.unlink()
+        with self.assertRaises(OSError):
+            self.storage.save("a", self.raster, self.prefix, expected_generation=1)
+        self.assertEqual(self.storage.read_checkpoint("a"), prior)
+
+    def test_interrupted_install_and_failed_pointer_commit_recover_only_owned_groups(self):
+        self.storage.save("a", self.raster, self.prefix, expected_generation=1)
+        prior = self.storage.read_checkpoint("a")
+        unknown = self.root / "map-files" / ("f" * 32)
+        unknown.mkdir()
+        (unknown / "user-file").write_bytes(b"keep")
+        with patch("minimal_vehicle.checkpoint_files.sync_directory", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self.storage.save("a", self.raster, self.prefix, expected_generation=1)
+        self.assertEqual(self.storage.read_checkpoint("a"), prior)
+        with self.storage.database.connect(write=True) as db:
+            db.execute("""CREATE TRIGGER reject_pointer BEFORE UPDATE OF checkpoint_key ON maps
+                        BEGIN SELECT RAISE(ABORT, 'pointer failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.storage.save("a", self.raster, self.prefix, expected_generation=1)
+        self.assertEqual(self.storage.read_checkpoint("a"), prior)
+        reopened = MapStorage(self.root)
+        reopened.open()
+        self.assertEqual(reopened.read_checkpoint("a"), prior)
+        self.assertEqual(
+            set(p.name for p in (self.root / "map-files").iterdir()),
+            {prior.checkpoint_id, unknown.name},
+        )
+
+    def test_corrupt_or_missing_published_member_is_rejected(self):
+        self.storage.save_fixed(
+            "a",
+            self.raster,
+            self.prefix,
+            self.fixed(1),
+            expected_checkpoint_id=None,
+            expected_generation=1,
+        )
+        prior = self.storage.read_checkpoint("a")
+        group = self.root / "map-files" / prior.checkpoint_id
+        for name in ("map.posegraph", "map.data", "map.fixed"):
+            path = group / name
+            original = path.read_bytes()
+            path.write_bytes(b"broken")
+            with self.assertRaises(ValueError):
+                self.storage.read_checkpoint("a")
+            path.unlink()
+            with self.assertRaises(OSError):
+                self.storage.read_checkpoint("a")
+            path.write_bytes(original)
+        self.assertEqual(self.storage.read_checkpoint("a"), prior)
+
     def test_fixed_checkpoint_failure_and_stale_cuts_preserve_paired_row(self):
         current = self.storage.save_fixed(
             "a",
@@ -204,8 +286,8 @@ class CheckpointStorageTests(unittest.TestCase):
                     expected_generation=stale_generation,
                 )
         with sqlite3.connect(self.root / "vehicle.db") as db:
-            db.execute("""CREATE TRIGGER fail_extension BEFORE INSERT ON map_checkpoints
-                        WHEN NEW.fixed_payload IS NOT NULL
+            db.execute("""CREATE TRIGGER fail_extension BEFORE UPDATE OF checkpoint_key ON maps
+                        WHEN NEW.payload_sha256 IS NOT NULL
                         BEGIN SELECT RAISE(ABORT, 'fixture extension failure'); END""")
         with self.assertRaises(sqlite3.IntegrityError):
             self.storage.save_fixed(
@@ -244,12 +326,11 @@ class CheckpointStorageTests(unittest.TestCase):
         self.assertEqual(deleted.entries, {})
         self.assertIsNone(deleted.active_id)
         with self.storage.database.connect() as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM map_checkpoints").fetchone()[0], 2)
+            key, deleted_at = db.execute("SELECT checkpoint_key,deleted_at_us FROM maps").fetchone()
+            self.assertIsNotNone(deleted_at)
+            self.assertEqual(len(list((self.root / "map-files").iterdir())), 1)
             self.assertEqual(
-                db.execute("SELECT posegraph FROM map_checkpoints ORDER BY id LIMIT 1").fetchone()[
-                    0
-                ],
-                prior.posegraph,
+                (self.root / "map-files" / key / "map.posegraph").read_bytes(), prior.posegraph
             )
         self.assertEqual(self.storage.receipt("clear").generation, 2)
         self.assertEqual(self.storage.receipt("clear").map_id, "a")
@@ -321,9 +402,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after.selection.generation, 2)
         with sqlite3.connect(self.root / "vehicle.db") as db:
             self.assertEqual(db.execute("SELECT generation FROM maps").fetchone()[0], 1)
-            self.assertEqual(
-                db.execute("SELECT posegraph FROM map_checkpoints").fetchone()[0], b"12"
-            )
+            self.assertIsNone(db.execute("SELECT checkpoint_key FROM maps").fetchone()[0])
         self.assertNotEqual(self.mapping.generation, before.map_generation)
         raw["payload"]["raster_read"] = {"read_id": pinned}
         raw["raster_owner"]["sequence"] = 2
@@ -338,8 +417,8 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.reply(operation("map.clear", 6, "missing", **ref))).ok)
         self.assertFalse((await self.reply(operation("map.clear", 7, "bool", True, **ref))).ok)
         with sqlite3.connect(self.root / "vehicle.db") as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM map_checkpoints").fetchone()[0], 1)
-            self.assertIsNone(db.execute("SELECT current_checkpoint_id FROM maps").fetchone()[0])
+            self.assertEqual(list((self.root / "map-files").iterdir()), [])
+            self.assertIsNone(db.execute("SELECT checkpoint_key FROM maps").fetchone()[0])
         await self.close_mapping()
         await self.open_mapping()
         await until(lambda: self.slam.active is not None)
@@ -349,7 +428,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         await self.reply(operation("map.delete", 8, "delete", 2, **ref))
         self.assertEqual((await self.catalog()).entries, [])
         with sqlite3.connect(self.root / "vehicle.db") as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM map_checkpoints").fetchone()[0], 1)
+            self.assertEqual(list((self.root / "map-files").iterdir()), [])
 
     async def test_clear_start_failure_is_durable_and_does_not_restore(self):
         await self.reply(operation("map.create", 2, "create", 0, name="A"))
@@ -492,7 +571,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         self.slam.active.fail_save = False
         with sqlite3.connect(self.root / "vehicle.db") as db:
             db.execute("""
-                CREATE TRIGGER fail_checkpoint BEFORE UPDATE OF current_checkpoint_id ON maps
+                CREATE TRIGGER fail_checkpoint BEFORE UPDATE OF checkpoint_key ON maps
                 BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END
             """)
         with self.assertLogs("minimal_vehicle.mapping", level="ERROR") as logs:
@@ -580,8 +659,8 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.mapping.raster, raster)
         self.assertEqual(saved.fixed.identity, ("ref", 1, 2))
         with sqlite3.connect(self.root / "vehicle.db") as db:
-            db.execute("""CREATE TRIGGER reject_native BEFORE INSERT ON map_checkpoints
-                          WHEN NEW.fixed_payload IS NOT NULL
+            db.execute("""CREATE TRIGGER reject_native BEFORE UPDATE OF checkpoint_key ON maps
+                          WHEN NEW.payload_sha256 IS NOT NULL
                           BEGIN SELECT RAISE(ABORT, 'fixture native write failure'); END""")
         with self.assertLogs("minimal_vehicle.mapping", level="ERROR"):
             session.fixed_hint = ("ref", 1, 3)
@@ -598,7 +677,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         with sqlite3.connect(self.root / "vehicle.db") as db:
             db.execute("DROP TRIGGER reject_native")
             db.execute(
-                "UPDATE map_checkpoints SET payload_sha256 = zeroblob(32) WHERE map_id = ?",
+                "UPDATE maps SET payload_sha256 = zeroblob(32) WHERE id = ?",
                 (map_id,),
             )
         with self.assertLogs("minimal_vehicle.mapping", level="ERROR"):
@@ -609,11 +688,14 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.catalog()).selection.generation, 2)
         with sqlite3.connect(self.root / "vehicle.db") as db:
             durable = db.execute(
-                "SELECT checkpoint_key,posegraph,scan_data FROM map_checkpoints "
-                "WHERE id=(SELECT current_checkpoint_id FROM maps WHERE id=?)",
+                "SELECT checkpoint_key,posegraph_path,scan_data_path FROM maps WHERE id=?",
                 (map_id,),
             ).fetchone()
-        self.assertEqual(durable, (saved.checkpoint_id, saved.posegraph, saved.scan_data))
+        self.assertEqual(durable[0], saved.checkpoint_id)
+        self.assertEqual(
+            tuple((self.root / path).read_bytes() for path in durable[1:]),
+            (saved.posegraph, saved.scan_data),
+        )
 
     async def test_snapshot_reuses_fixed_map_scan_deadline_until_switch(self):
         self.assertTrue((await self.reply(operation("map.create", 1, "first", 0, name="First"))).ok)
@@ -938,9 +1020,14 @@ class HumbleMappingTests(unittest.IsolatedAsyncioTestCase):
                         tile = (await peer.receive("response"))["payload"]["data"]
                         self.assertEqual(len(tile["cells"]), tile["width"] * tile["height"])
                         with sqlite3.connect(root / "vehicle.db") as db:
-                            graph_bytes, scan_bytes = db.execute(
-                                "SELECT length(posegraph), length(scan_data) FROM map_checkpoints"
+                            graph_path, scan_path = db.execute(
+                                "SELECT posegraph_path,scan_data_path FROM maps "
+                                "WHERE checkpoint_key IS NOT NULL"
                             ).fetchone()
+                        graph_bytes, scan_bytes = (
+                            (root / config["mapping"]["storage_path"] / path).stat().st_size
+                            for path in (graph_path, scan_path)
+                        )
                         self.assertGreater(min(graph_bytes, scan_bytes), 0)
                         samples = []
                         for _ in range(5):
@@ -1009,12 +1096,14 @@ class HumbleMappingTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNone(cleared["entries"][0]["checkpoint_id"])
                         self.assertEqual(cleared["entries"][0]["name"], "Humble")
                         with sqlite3.connect(root / "vehicle.db") as db:
-                            self.assertGreater(
+                            self.assertEqual(
                                 db.execute(
-                                    "SELECT count(*) FROM map_checkpoints WHERE map_generation=0"
+                                    "SELECT count(*) FROM maps WHERE checkpoint_key IS NOT NULL"
                                 ).fetchone()[0],
                                 0,
                             )
+                        checkpoint_dir = root / config["mapping"]["storage_path"] / "map-files"
+                        self.assertEqual(list(checkpoint_dir.iterdir()), [])
                         empty = await peer.receive(
                             "snapshot", lambda msg: msg["payload"]["map_ref"] is None
                         )

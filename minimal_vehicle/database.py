@@ -32,18 +32,12 @@ SCHEMA = (
     """CREATE TABLE maps (
         id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0,
         generation INTEGER NOT NULL DEFAULT 0, deleted_at_us INTEGER,
-        current_checkpoint_id INTEGER REFERENCES map_checkpoints(id))""",
+        checkpoint_key TEXT, saved_at_us INTEGER,
+        posegraph_path TEXT, scan_data_path TEXT, grid_id TEXT,
+        posegraph_sha256 BLOB, scan_data_sha256 BLOB, payload_sha256 BLOB)""",
     """CREATE TABLE map_selection (
         id INTEGER PRIMARY KEY CHECK(id = 1), robot_id TEXT, map_id TEXT REFERENCES maps(id),
         generation INTEGER NOT NULL)""",
-    """CREATE TABLE map_checkpoints (
-        id INTEGER PRIMARY KEY, map_id TEXT NOT NULL REFERENCES maps(id),
-        map_generation INTEGER NOT NULL, checkpoint_key TEXT NOT NULL, saved_at_us INTEGER,
-        width_cells INTEGER, height_cells INTEGER, resolution_m REAL,
-        origin_x_m REAL, origin_y_m REAL, origin_yaw_rad REAL,
-        raster BLOB, posegraph BLOB NOT NULL, scan_data BLOB NOT NULL,
-        grid_id TEXT, fixed_payload BLOB, payload_sha256 BLOB,
-        posegraph_sha256 BLOB, scan_data_sha256 BLOB)""",
     """CREATE TABLE map_operations (
         id INTEGER PRIMARY KEY, operation_id TEXT NOT NULL UNIQUE,
         map_id TEXT REFERENCES maps(id), command TEXT NOT NULL,
@@ -66,22 +60,26 @@ class Database:
         self.path = path.resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect(write=True) as db:
-            exists = db.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='schema_migrations'"
-            ).fetchone()
-            if exists is None:
+            tables = {
+                row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if not tables:
                 for statement in SCHEMA:
                     db.execute(statement)
                 db.execute("INSERT INTO map_selection VALUES (1, NULL, NULL, 0)")
                 db.execute(
                     "INSERT INTO schema_migrations(migration_key, applied_at_us) VALUES (?, ?)",
-                    ("schema:1", now_us()),
+                    ("schema:2", now_us()),
                 )
             elif (
-                db.execute(
-                    "SELECT 1 FROM schema_migrations WHERE migration_key='schema:1'"
-                ).fetchone()
-                is None
+                "schema_migrations" not in tables
+                or "map_checkpoints" in tables
+                or (
+                    db.execute(
+                        "SELECT 1 FROM schema_migrations WHERE migration_key='schema:2'"
+                    ).fetchone()
+                    is None
+                )
             ):
                 raise ValueError("unsupported vehicle database schema")
 
