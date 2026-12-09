@@ -3,15 +3,17 @@
 import copy
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-from minimal_vehicle.imu_calibration import Calibration, save_calibration
+from minimal_vehicle.imu_calibration import Calibration
 
 
 def profile(directory):
@@ -30,7 +32,7 @@ def profile(directory):
         maximum_rad_s=0.0014,
         stddev_rad_s=0.0001,
     )
-    save_calibration(Path(str(config) + ".imu-calibration.json"), record)
+    Path(str(config) + ".imu-calibration.json").write_text(json.dumps(asdict(record)))
     return config
 
 
@@ -195,7 +197,8 @@ class ChassisTests(unittest.TestCase):
                 Path(disabled.args[0][0].args[0].args[0]).name, "turn_on_wheeltec_robot.launch.py"
             )
             self.assertEqual(no_failures, [])
-            Path(str(config) + ".imu-calibration.json").unlink()
+            with sqlite3.connect(Path(directory) / "vehicle.db") as db:
+                db.execute("DELETE FROM imu_calibrations")
             with self.assertRaises(FileNotFoundError):
                 build_launch_description(share, config_path=config, calibrated=True)
 

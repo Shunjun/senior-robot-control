@@ -3,7 +3,23 @@ import type { MapRef, ResponsePayload } from "./protocol";
 import { workspaceRequest } from "./workspace";
 import type { RequestPayloads, RequestResults } from "./generated/messages";
 
-export type MapCommand = "map.create" | "map.activate" | "map.delete" | "map.calibrate" | "map.home";
+export type MapCommand = "map.create" | "map.activate" | "map.delete" | "map.calibrate" | "map.home" | "map.clear";
+
+const invalidations = new WeakMap<RobotLink, Map<string, number>>();
+const invalidationListeners = new Set<() => void>();
+export function mapInvalidation(link: RobotLink, mapId: string | undefined): number {
+  return mapId === undefined ? 0 : invalidations.get(link)?.get(mapId) ?? 0;
+}
+export function subscribeMapInvalidation(listener: () => void): () => void {
+  invalidationListeners.add(listener);
+  return () => { invalidationListeners.delete(listener); };
+}
+export function invalidateMap(link: RobotLink, mapId: string): void {
+  let maps = invalidations.get(link);
+  if (maps === undefined) { maps = new Map(); invalidations.set(link, maps); }
+  maps.set(mapId, (maps.get(mapId) ?? 0) + 1);
+  for (const listener of invalidationListeners) listener();
+}
 export type MappingCatalog = RequestResults['map.catalog']['data'];
 export type MapPhase = MappingCatalog['phase'];
 export type SavedMap = MappingCatalog['entries'][number];
@@ -54,6 +70,21 @@ export function decodeMappingCatalog(data: unknown): MappingCatalog {
 export type MapCommandArgs = { [K in MapCommand]: [kind: K, operationId: string, body: RequestPayloads[K]['body']] }[MapCommand];
 export async function sendMapCommand(link: RobotLink, ...args: MapCommandArgs): Promise<ResponsePayload> {
   const [kind, operationId, body] = args;
+  if (kind === "map.clear") {
+    const vehicle = link.vehicle?.getSnapshot();
+    if (!vehicle?.connected || !vehicle.available || !vehicle.frame?.capabilities.includes("map.clear.v1")) {
+      throw new CommandError("unavailable", "车端不支持清空当前地图");
+    }
+    try {
+      const response = await link.request(kind, { operation_id: operationId, body });
+      if (!response.ok) throw new CommandError(response.error ?? "operation_unknown", "地图操作未确认");
+      if (response.operation_id !== operationId || response.status == null) throw new CommandError("operation_unknown", "地图操作回执身份不符");
+      return response;
+    } finally {
+      // A timeout/failure may follow the committed generation boundary too.
+      invalidateMap(link, body.map_id);
+    }
+  }
   const response = kind === 'map.create' ? await link.request(kind, { operation_id: operationId, body })
     : kind === 'map.home' ? await link.request(kind, { operation_id: operationId, body })
     : kind === 'map.calibrate' ? await link.request(kind, { operation_id: operationId, body })

@@ -15,6 +15,7 @@ from senior_contracts.errors import ErrorCode
 from senior_contracts.mapping import (
     MapActivateRequest,
     MapCatalogData,
+    MapClearRequest,
     MapCreateRequest,
     MapDeleteRequest,
     MapPhase,
@@ -22,6 +23,7 @@ from senior_contracts.mapping import (
     MapSelectionPayload,
 )
 
+from minimal_vehicle.database import Database
 from minimal_vehicle.map_storage import Catalog, MapStorage, Receipt, graph_files
 from minimal_vehicle.raster import Raster, RasterReads
 from minimal_vehicle.slam_io import (
@@ -34,9 +36,9 @@ from minimal_vehicle.slam_io import (
 from minimal_vehicle.stable_checkpoint import FixedCapture
 
 LOGGER = logging.getLogger(__name__)
-MapCommand = MapCreateRequest | MapActivateRequest | MapDeleteRequest
+MapCommand = MapCreateRequest | MapActivateRequest | MapDeleteRequest | MapClearRequest
 MapOperationStatus = Literal["running", "succeeded", "failed"]
-MAP_COMMANDS = (MapCreateRequest, MapActivateRequest, MapDeleteRequest)
+MAP_COMMANDS = (MapCreateRequest, MapActivateRequest, MapDeleteRequest, MapClearRequest)
 MAP_FAILURES = (OSError, sqlite3.Error, ValueError, RuntimeError)
 
 
@@ -53,13 +55,22 @@ class Mapping:
         self._pending: dict[str, tuple[str, asyncio.Task[ErrorCode | None]]] = {}
         self._failures: dict[str, tuple[str, ErrorCode]] = {}
         self._closing = False
+        self._retired: SlamSession | None = None
+        self._runtime_blocked = False
         self._phase: MapPhase = "idle" if catalog.active_id is None else "loading"
         self.raster: Raster | None = None
         self._saved_fixed: tuple[str, int, int] | None = None
 
     @classmethod
-    async def open(cls, root: Path, slam: SlamIO) -> Mapping:
-        storage = MapStorage(root)
+    async def open(
+        cls,
+        root: Path,
+        slam: SlamIO,
+        *,
+        database: Database | None = None,
+        robot_id: str | None = None,
+    ) -> Mapping:
+        storage = MapStorage(root, database=database, robot_id=robot_id)
         catalog = await asyncio.to_thread(storage.open)
         return cls(storage, slam, catalog)
 
@@ -131,6 +142,9 @@ class Mapping:
         self._changed.set()
         await asyncio.gather(*(task for _, task in self._pending.values()), return_exceptions=True)
         async with self._lock:
+            if self._retired is not None:
+                await self._retired.close()
+                self._retired = None
             await self._slam.close()
 
     async def _start(self, map_id: str, restoring: bool) -> tuple[SlamSession, Raster | None]:
@@ -216,7 +230,11 @@ class Mapping:
                         raise SlamError("fixed map checkpoint did not produce its native cut")
                     raster = await asyncio.to_thread(occupancy_raster, frozen, sample)
                     self._catalog = await asyncio.to_thread(
-                        self._storage.save, map_id, raster, prefix
+                        self._storage.save,
+                        map_id,
+                        raster,
+                        prefix,
+                        expected_generation=self._catalog.generation,
                     )
             self.raster = raster
             self._phase = "mapping"
@@ -260,14 +278,29 @@ class Mapping:
                     LOGGER.exception("Could not complete map operation %s", request.type)
                     error = ErrorCode.UNAVAILABLE
                 if error is not None:
-                    await self._record_failure(operation_id, fingerprint, error)
+                    target = (
+                        None
+                        if isinstance(request, MapCreateRequest)
+                        else request.payload.body.map_id
+                    )
+                    await self._record_failure(
+                        operation_id,
+                        fingerprint,
+                        error,
+                        target if target in self._catalog.entries else None,
+                    )
                 return error
         finally:
             self._pending.pop(operation_id, None)
 
-    async def _record_failure(self, operation_id: str, fingerprint: str, error: ErrorCode) -> None:
-        receipt = Receipt(operation_id, fingerprint, self._catalog.generation, error)
+    async def _record_failure(
+        self, operation_id: str, fingerprint: str, error: ErrorCode, map_id: str | None = None
+    ) -> None:
+        receipt = Receipt(operation_id, fingerprint, self._catalog.generation, error, map_id)
         try:
+            existing = await asyncio.to_thread(self._storage.receipt, operation_id)
+            if existing is not None:
+                return
             await asyncio.to_thread(self._storage.record_failure, receipt)
         except sqlite3.Error:
             LOGGER.exception("Could not persist the map failure receipt")
@@ -277,8 +310,15 @@ class Mapping:
         payload = request.payload
         body = payload.body
         current = self._catalog
-        if body.expected_generation != current.generation:
+        if self._retired is not None or self._runtime_blocked:
+            return ErrorCode.UNAVAILABLE
+        # //Compatible: MapClearBody is OpenBody; require its retained selection fence
+        # locally without changing the older shared contract or dispatchers.
+        expected = getattr(body, "expected_generation", None)
+        if type(expected) is not int or expected != current.generation:
             return ErrorCode.CONFLICT
+        if isinstance(request, MapClearRequest):
+            return await self._clear(request, fingerprint)
         previous = self._slam.active
         active_id = current.active_id
         create = delete = None
@@ -334,6 +374,49 @@ class Mapping:
                     )
         else:
             self._catalog = catalog
+        return None
+
+    async def _clear(self, request: MapClearRequest, fingerprint: str) -> ErrorCode | None:
+        body = request.payload.body
+        current = self._catalog
+        entry = current.entries.get(body.map_id)
+        if (
+            body.map_id != current.active_id
+            or entry is None
+            or entry.map_ref.reference_revision != body.reference_revision
+        ):
+            return ErrorCode.CONFLICT
+        # Commit the destructive boundary before any process work. A crash or
+        # failed start must never leave a durable success or restore the old cut.
+        receipt = Receipt(
+            request.payload.operation_id,
+            fingerprint,
+            current.generation + 1,
+            ErrorCode.UNAVAILABLE,
+            body.map_id,
+        )
+        catalog = await asyncio.to_thread(
+            self._storage.clear, body.map_id, receipt, expected_generation=current.generation
+        )
+        self._retired = self._slam.active
+        self._select(catalog, None, None)
+        self._phase = "loading"
+        try:
+            if self._retired is not None:
+                await self._retired.close()
+                self._retired = None
+            # start() owns cleanup of its candidate. If cleanup itself fails,
+            # no candidate handle is returned; fence all later starts as well.
+            self._runtime_blocked = True
+            candidate, raster = await self._start(body.map_id, False)
+            self._runtime_blocked = False
+            self._select(catalog, candidate, raster)
+            await asyncio.to_thread(self._storage.complete_clear, receipt)
+        except BaseException:
+            # A failed close is quarantined: no further operation may start a
+            # second owner. A late callback only wakes an empty/new selection.
+            self._phase = "failed"
+            raise
         return None
 
     async def query(self, operation_id: str) -> tuple[MapOperationStatus, ErrorCode | None]:

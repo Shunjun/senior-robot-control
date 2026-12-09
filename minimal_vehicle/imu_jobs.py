@@ -2,25 +2,20 @@
 
 import argparse
 import asyncio
-import hashlib
-import json
 import logging
 import os
 import signal
+import sqlite3
 import sys
-from dataclasses import asdict
 from pathlib import Path
 
-from senior_contracts.imu_calibration import ImuCalibrationStatus, ImuCalibrationSummary
+from senior_contracts.imu_calibration import ImuCalibrationStatus
 
 from minimal_vehicle.imu_calibrate import CaptureConfig, capture
-from minimal_vehicle.imu_calibration import Calibration, save_calibration
 from minimal_vehicle.imu_job_storage import (
     CalibrationBusy,
     JobHistory,
-    digest,
     profile_lock,
-    sync_directory,
 )
 
 DURATION_SECONDS = 10
@@ -41,22 +36,7 @@ def reconcile(history: JobHistory, state: dict, *, reason: str = "service_interr
         current = public_status(job)
         if current.state not in ACTIVE:
             continue
-        intended = job.get("pending_hash")
-        if (
-            intended is not None
-            and intended != job.get("prior_hash")
-            and digest(history.profile) == intended
-        ):
-            record = Calibration(**job["pending_record"])
-            result = ImuCalibrationStatus(
-                job_id=current.job_id,
-                state="saved",
-                summary=ImuCalibrationSummary(
-                    sample_count=record.sample_count, bias_z_rad_s=record.bias_z_rad_s
-                ),
-            )
-        else:
-            result = ImuCalibrationStatus(job_id=current.job_id, state="interrupted", reason=reason)
+        result = ImuCalibrationStatus(job_id=current.job_id, state="interrupted", reason=reason)
         job["status"] = result.model_dump(mode="json")
         changed = True
     if changed:
@@ -83,6 +63,7 @@ class ImuJobs:
     def __init__(self, config_path: Path) -> None:
         self.config_path = config_path.resolve()
         config = CaptureConfig.read(self.config_path)
+        config.prepare_database()
         self.history = JobHistory(config.output_path, config.robot_id, config.raw_topic)
         self.history.read()
         self._guard = asyncio.Lock()
@@ -129,7 +110,6 @@ class ImuJobs:
                     receipt = ImuCalibrationStatus(job_id=job_id, state="waiting")
                     state["jobs"][job_id] = {
                         "status": receipt.model_dump(mode="json"),
-                        "prior_hash": digest(self.history.profile),
                     }
                     state["latest"] = job_id
                     await asyncio.to_thread(self.history.write, state)
@@ -234,33 +214,14 @@ def _execute_worker(config_path: Path, job_id: str, descriptor: int) -> None:
         ).model_dump(mode="json")
         history.write(state)
         return
-    # Record exact intended bytes before crossing the profile replacement boundary.
-    job["pending_record"] = asdict(record)
-    job["pending_hash"] = hashlib.sha256(
-        (json.dumps(asdict(record), allow_nan=False, indent=2) + "\n").encode()
-    ).hexdigest()
-    history.write(state)
     try:
-        save_calibration(history.profile, record)
-        sync_directory(history.profile.parent)
-    except OSError:
-        # If replace succeeded but directory fsync failed, leave prepared evidence for recovery.
-        if digest(history.profile) == job["pending_hash"]:
-            raise
-        job["status"] = ImuCalibrationStatus(
+        history.complete(state, job_id, record)
+    except (OSError, sqlite3.Error):
+        state = history.read()
+        state["jobs"][job_id]["status"] = ImuCalibrationStatus(
             job_id=job_id, state="failed", reason="storage_failed"
         ).model_dump(mode="json")
         history.write(state)
-        return
-    job["status"] = ImuCalibrationStatus(
-        job_id=job_id,
-        state="saved",
-        summary=ImuCalibrationSummary(
-            sample_count=record.sample_count,
-            bias_z_rad_s=record.bias_z_rad_s,
-        ),
-    ).model_dump(mode="json")
-    history.write(state)
 
 
 if __name__ == "__main__":

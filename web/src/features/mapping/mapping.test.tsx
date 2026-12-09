@@ -1,16 +1,71 @@
-import { testPort, testRequest } from "../../api/vehicleState.testUtils";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { runtime, testPort, testRequest } from "../../api/vehicleState.testUtils";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RobotLink } from "../../api/client";
 import type { LinkStatus, RobotSnapshot } from "../../api/protocol";
 import { MapManager } from "./MapManager";
 import { MapCatalogController } from "./MapCatalogController";
+import { sendMapCommand } from "../../api/mapping";
 import { ControlStatusOutlet, ControlStatusProvider } from "../devices/ControlStatusRegion";
 import { createRef } from "react";
 
 afterEach(cleanup);
 beforeEach(() => vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null));
+
+it("refuses the new clear request when the connected car has not declared its capability", async () => {
+  const { link, requests } = fakeLink();
+  await expect(sendMapCommand({ ...link, vehicle: testPort() }, "map.clear", "clear", {
+    map_id: "same-id", reference_revision: 0, expected_generation: 7,
+  })).rejects.toMatchObject({ code: "unavailable" });
+  expect(requests).not.toHaveBeenCalled();
+});
+
+it("clears only the current map through its real callback, preserves identity, and cancels without writes", async () => {
+  const { link } = fakeLink();
+  const port = testPort();
+  port.update(runtime({ sequence: 2, capabilities: ["runtime.v1", "map.clear.v1"] }), true);
+  const ref = { map_id: "same-id", reference_revision: 0 };
+  let data = { robot_id: "robot-alpha", entries: [{ map_ref: ref, name: "保留名称", saved_at: 1000 as number | null,
+    checkpoint_id: "old" as string | null, home_id: null, version: 1 }], selection: { map_ref: ref, generation: 7, state: "ready" }, runtime_available: true, phase: "mapping" };
+  const request = vi.fn(async (type: string, payload: unknown) => {
+    if (type === "map.catalog") return { ok: true, data };
+    const operation = payload as { operation_id: string; body: unknown };
+    expect(type).toBe("map.clear");
+    expect(operation.body).toEqual({ ...ref, expected_generation: 7 });
+    data = { ...data, entries: [{ ...data.entries[0]!, checkpoint_id: null, saved_at: null, version: 2 }],
+      selection: { ...data.selection, generation: 8, state: "matching" } };
+    return { ok: true, operation_id: operation.operation_id, status: "succeeded" };
+  });
+  link.request = testRequest(request);
+  const currentLink = { ...link, vehicle: port };
+  const { rerender } = render(<MapCatalogController robotId="robot-alpha" link={currentLink} live />);
+  fireEvent.click(await screen.findByRole("button", { name: "清空当前地图" }));
+  expect(screen.getByRole("alertdialog", { name: "清空当前地图确认" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  expect(request.mock.calls.filter(([type]) => type === "map.clear")).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "清空当前地图" }));
+  fireEvent.click(screen.getByRole("button", { name: "确认清空并重新建图" }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  expect(request.mock.calls.filter(([type]) => type === "map.clear")).toHaveLength(1);
+  expect(screen.getByRole("group", { name: "保留名称地图" })).toBeTruthy();
+  expect(screen.getByText(/same-id/)).toBeTruthy();
+  rerender(<MapCatalogController robotId="robot-alpha" link={currentLink} live={false} />);
+  expect(screen.queryByRole("button", { name: "清空当前地图" })).toBeNull();
+});
+
+it("hides new clear on an old car and disables it using existing busy state", async () => {
+  const { link } = fakeLink();
+  const port = testPort();
+  link.request = testRequest(async () => ({ ok: true, data: { robot_id: "robot-alpha", entries: [{
+    map_ref: { map_id: "a", reference_revision: 0 }, name: "A", saved_at: null, checkpoint_id: null, home_id: null, version: 1,
+  }], selection: { map_ref: { map_id: "a", reference_revision: 0 }, generation: 1, state: "matching" }, runtime_available: true, phase: "loading" } }));
+  render(<MapCatalogController robotId="robot-alpha" link={{ ...link, vehicle: port }} live />);
+  await screen.findByRole("group", { name: "A地图" });
+  expect(screen.queryByRole("button", { name: "清空当前地图" })).toBeNull();
+  act(() => port.update(runtime({ sequence: 2, capabilities: ["map.clear.v1"] }), true));
+  expect(screen.getByRole("button", { name: "清空当前地图" })).toHaveProperty("disabled", true);
+});
 
 it("retains failures from distinct catalog actions even when their error code is the same", async () => {
   const { link } = fakeLink();

@@ -1,21 +1,18 @@
-# Existing static installation reference; retire and disable before CLI takeover.
-# New deployments use the original senior-robot deploy/start generated project unit.
+# Reference only: senior-robot deploy generates senior-agent-<control hash>.service.
+# Use the original Docker command group for Docker. Do not install a second service.
 [Unit]
-Description=Independent ROS vehicle controller
-Requires=docker.service
-After=docker.service network-online.target senior-agent-7ff3ec16e7809371.service
+Description=Senior vehicle controller
+After=network-online.target
 Wants=network-online.target
-Conflicts=senior-agent-7ff3ec16e7809371.service
 
 [Service]
 Type=simple
-User=root
-ExecStartPre=/usr/bin/docker start ros2
-# Set this one installed-overlay path to the verified on-vehicle value before installation.
-Environment=MINIMAL_VEHICLE_LIDAR_OVERLAY=/home/wheeltec/ros2_shared_dir/senior-minimal-vehicle/lidar-overlay
-ExecStart=/usr/bin/docker exec ros2 /bin/bash /home/wheeltec/ros2_shared_dir/senior-minimal-vehicle/deploy/vehicle-runtime.sh run /home/wheeltec/ros2_shared_dir/senior-minimal-vehicle ${MINIMAL_VEHICLE_LIDAR_OVERLAY}
-ExecStop=/bin/bash /home/wheeltec/ros2_shared_dir/senior-minimal-vehicle/deploy/vehicle-stop.sh /home/wheeltec/ros2_shared_dir/senior-minimal-vehicle
-TimeoutStartSec=30
+User=wheeltec
+WorkingDirectory=/opt/senior-control
+EnvironmentFile=/home/wheeltec/senior-control/agent.env
+ExecStart=/bin/bash /opt/senior-control/deploy/vehicle-runtime.sh run --config /home/wheeltec/senior-control/config.json --credentials /home/wheeltec/senior-control/device.json --ros-domain 0 --lidar-overlay /opt/senior-assets/lidar-overlay --python /opt/senior-control/.venv/bin/python --project-dir /opt/senior-control --ros-setup /opt/ros/humble/setup.bash --vendor-setup /home/wheeltec/wheeltec_ros2/install/setup.bash
+ExecStop=/opt/senior-control/.venv/bin/python -B /opt/senior-control/deploy/vehicle-supervise.py stop --live-dir /home/wheeltec/senior-control
+KillMode=mixed
 TimeoutStopSec=55
 UMask=0077
 

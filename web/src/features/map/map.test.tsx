@@ -1,6 +1,6 @@
 import type { RequestArgs } from "../../api/generated/messages";
 import type { RequestReplies } from "../../api/client";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { useState, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -13,6 +13,8 @@ import {
 } from "../../api/protocol";
 import { HomeControls } from "./HomeControls";
 import { runtime, testPort, testRequest } from "../../api/vehicleState.testUtils";
+import { invalidateMap } from "../../api/mapping";
+import { useWorkspaceMap } from "./useWorkspaceMap";
 import {
   MapCanvas,
   fitView,
@@ -115,6 +117,31 @@ class FakeLink implements RobotLink {
     return () => undefined;
   }
 }
+
+it("drops the same-ID raster immediately on clear invalidation and a new selection generation", async () => {
+  const link = new FakeLink();
+  let available = true;
+  link.requestImpl = async (type) => {
+    if (!available) return { ok: false, error: "unavailable" };
+    const identity = { robot_id: "robot-alpha", map_ref: MAP_REF, grid_id: "old-grid" };
+    if (type === "map.manifest") return { ok: true, data: { ...identity, width: 1, height: 1,
+      resolution: 1, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32 } };
+    return { ok: true, data: { ...identity, tile_x: 0, tile_y: 0, width: 1, height: 1, cells: [100] } };
+  };
+  const value = snapshot({ map_generation: "a:1", map_grid_id: "old-grid" });
+  const { result, rerender } = renderHook(({ snap }) => useWorkspaceMap(link, snap,
+    { enabled: true, catalog: false, refresh: 0 }), { initialProps: { snap: value } });
+  await waitFor(() => expect(result.current.map).toBeDefined());
+  available = false;
+  act(() => invalidateMap(link, MAP_REF.map_id));
+  expect(result.current.map).toBeUndefined();
+  await waitFor(() => expect(result.current.availability).toBe("raster_unavailable"));
+  expect(result.current.map).toBeUndefined();
+  rerender({ snap: { ...value, map_generation: "a:2" } });
+  expect(result.current.map).toBeUndefined();
+  await waitFor(() => expect(result.current.availability).toBe("raster_unavailable"));
+  expect(result.current.map).toBeUndefined();
+});
 
 const flush = async (): Promise<void> => {
   await act(async () => {});

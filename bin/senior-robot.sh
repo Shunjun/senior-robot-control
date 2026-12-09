@@ -149,6 +149,7 @@ guard_retired_unit() {
 }
 guard_static() {
     local file name
+    # //Compatible: recognize the retired static owner before the original CLI takes over.
     guard_retired_unit senior-minimal-vehicle.service || return $?
     for file in /etc/systemd/system/senior-agent-*.service; do
         [[ -e "$file" || -L "$file" ]] || continue

@@ -22,11 +22,11 @@ def root(profile: VehicleProfile) -> Path:
 
 
 def paths(profile: VehicleProfile) -> tuple[Path, Path]:
-    config, overlay = profile.minimal_vehicle_config, profile.minimal_vehicle_lidar_overlay
-    if config is None or overlay is None:
-        raise ValueError("set minimal_vehicle_config and minimal_vehicle_lidar_overlay explicitly")
+    config, overlay = root(profile) / "config.json", profile.lidar_overlay
+    if overlay is None or profile.ros_setup is None:
+        raise ValueError("set lidar_overlay and ros_setup explicitly")
     if not config.is_absolute() or not overlay.is_absolute():
-        raise ValueError("minimal vehicle paths must be absolute")
+        raise ValueError("vehicle paths must be absolute")
     return config, overlay
 
 
@@ -51,37 +51,24 @@ def arguments(profile: VehicleProfile, action: str = "run") -> list[str]:
         "--project-dir",
         str(profile.project_dir),
         "--ros-setup",
-        "/opt/ros/humble/setup.bash",
+        str(profile.ros_setup),
         "--vendor-setup",
         str(profile.vendor_ros_setup),
     ]
 
 
 def check_environment(profile: VehicleProfile) -> None:
-    result = subprocess.run(arguments(profile, "check"), capture_output=True, timeout=15)
+    environment = dict(os.environ)
+    environment["SENIOR_VEHICLE_MAPPING"] = "1" if profile.mapping is not None else "0"
+    result = subprocess.run(
+        arguments(profile, "check"), env=environment, capture_output=True, timeout=15
+    )
     if result.returncode:
-        raise ValueError("minimal runtime Python/ROS environment is unavailable")
+        raise ValueError("vehicle Python/ROS environment is unavailable")
 
 
 def writable_directories(profile: VehicleProfile) -> list[Path]:
-    config, _ = paths(profile)
-    directories = {root(profile), config.parent}
-    try:
-        data = json.loads(config.read_bytes())
-        directories.add(
-            (
-                config.parent / data.get("driving_settings_path", config.name + ".driving.json")
-            ).parent
-        )
-        if "mapping" in data:
-            directories.add(config.parent / data["mapping"]["storage_path"])
-        if "imu_calibration" in data:
-            from minimal_vehicle.imu_calibrate import CaptureConfig
-
-            directories.add(CaptureConfig.read(config).output_path.parent)
-    except (OSError, ValueError, KeyError, TypeError):
-        raise ValueError("cannot determine existing vehicle data directories") from None
-    return sorted(directories)
+    return [root(profile)]
 
 
 def validate(profile: VehicleProfile) -> dict[str, object]:
@@ -89,26 +76,27 @@ def validate(profile: VehicleProfile) -> dict[str, object]:
     try:
         from senior_contracts.settings import DrivingValues
 
-        from minimal_vehicle.driving_settings import SavedDriving, drive_config
+        from minimal_vehicle.driving_settings import drive_config
         from minimal_vehicle.ros_io import ScanSectors
         from minimal_vehicle.slam_io import SlamConfig
     except ImportError:
-        raise ValueError(
-            "install the same-version contracts and minimal_vehicle Python packages"
-        ) from None
+        raise ValueError("install the same-version contracts and vehicle Python packages") from None
 
     config, overlay = paths(profile)
+    from vehicle_manager.deployment_upgrade import validate_assets
+
+    validate_assets(profile)
     try:
-        value = json.loads(config.read_bytes())
+        value = profile.model_dump(mode="json", exclude_none=True)
         if not isinstance(value, dict):
             raise ValueError
-        url = urlsplit(value["agent_url"])
+        url = urlsplit(value["cloud_url"])
         if (
             url.scheme != "wss"
             or not url.hostname
             or url.username
             or url.password
-            or any(char in value["agent_url"] for char in "\n\r\0")
+            or any(char in value["cloud_url"] for char in "\n\r\0")
         ):
             raise ValueError
         for name in ("robot_id", "scan_topic", "twist_topic"):
@@ -128,21 +116,11 @@ def validate(profile: VehicleProfile) -> dict[str, object]:
         for field in DrivingValues.model_fields:
             if field != "degraded_linear_mps" and getattr(driving, field) > getattr(maximum, field):
                 raise ValueError
-        settings = config.parent / value.get("driving_settings_path", config.name + ".driving.json")
-        if settings.resolve() == config.resolve() or not settings.parent.is_dir():
+        if profile.database is None or not profile.database.resolve().is_relative_to(root(profile)):
             raise ValueError
-        if settings.exists():
-            saved = SavedDriving.model_validate_json(settings.read_bytes())
-            drive_config(saved.driving)
-            for field in DrivingValues.model_fields:
-                if field != "degraded_linear_mps" and (
-                    getattr(saved.driving, field) > getattr(maximum, field)
-                ):
-                    raise ValueError
         if "mapping" in value:
             mapping = dict(value["mapping"])
-            storage = config.parent / mapping.pop("storage_path")
-            if not storage.is_dir():
+            if "storage_path" in mapping:
                 raise ValueError
             slam = SlamConfig(**mapping)
             if slam.native_executable is not None:
@@ -150,21 +128,26 @@ def validate(profile: VehicleProfile) -> dict[str, object]:
                 if not executable.is_absolute() or not os.access(executable, os.X_OK):
                     raise ValueError
         if "imu_calibration" in value:
-            from minimal_vehicle.imu_calibrate import CaptureConfig
-
-            CaptureConfig.read(config)
+            options = value["imu_calibration"]
+            if set(options) - {"raw_topic", "expected_frame_id"}:
+                raise ValueError
+            for field in ("raw_topic", "expected_frame_id"):
+                if field in options and (
+                    not isinstance(options[field], str) or not options[field].strip()
+                ):
+                    raise ValueError
+            if not value.get("odom_topic"):
+                raise ValueError
     except (OSError, ValueError, KeyError, TypeError):
         raise ValueError(
-            "invalid minimal_vehicle_config; check existing vehicle fields/data paths"
+            "invalid vehicle config; check inline vehicle fields and control data paths"
         ) from None
     if type(profile.ros_domain) is not int and profile.ros_domain is not None:
         raise ValueError("ros_domain must be an integer")
     if not 0 <= (profile.ros_domain or 0) <= 232:
         raise ValueError("ros_domain must be in 0..232")
     if not all((overlay / item).is_file() for item in ("local_setup.bash", "live-n10plus.yaml")):
-        raise ValueError(
-            "minimal_vehicle_lidar_overlay must be the existing installed N10Plus overlay"
-        )
+        raise ValueError("lidar_overlay must be a verified installed N10Plus overlay")
     identity = read_credentials(profile.credentials)
     directory = profile.credentials.parent.lstat()
     if (
@@ -205,18 +188,23 @@ def stopped(profile: VehicleProfile, *, require_legacy: bool = False) -> None:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             os.close(fd)
-    config, _ = paths(profile)
-    directory = config.parent / ".runtime"
+    # //Compatible: an upgrade must also prove the external supervisor stopped.
+    directories = [base / ".runtime"]
+    if profile._upgrade is not None:
+        directories.append(Path(profile._upgrade["source"]).parent / ".runtime")
+    for directory in dict.fromkeys(directories):
+        _stopped_supervisor(profile, directory)
+
+
+def _stopped_supervisor(profile: VehicleProfile, directory: Path) -> None:
     if directory.exists():
-        from importlib.util import module_from_spec, spec_from_file_location
+        from types import ModuleType
 
         assert profile.project_dir is not None
-        spec = spec_from_file_location(
-            "minimal_supervisor", profile.project_dir / "deploy/vehicle-supervise.py"
-        )
-        assert spec is not None and spec.loader is not None
-        supervisor = module_from_spec(spec)
-        spec.loader.exec_module(supervisor)
+        script = profile.project_dir / "deploy/vehicle-supervise.py"
+        supervisor = ModuleType("vehicle_supervisor")
+        # A read-only preflight must not create __pycache__ in installed assets.
+        exec(compile(script.read_bytes(), str(script), "exec"), supervisor.__dict__)
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
             raise ValueError("runtime evidence directory is not private")
@@ -227,7 +215,7 @@ def stopped(profile: VehicleProfile, *, require_legacy: bool = False) -> None:
                 supervisor.read_json(directory / "current.json"),
                 supervisor.read_json(directory / "stopped.json"),
             ):
-                raise ValueError("minimal runtime shutdown is unconfirmed")
+                raise ValueError("vehicle runtime shutdown is unconfirmed")
         finally:
             os.close(fd)
 
@@ -236,6 +224,7 @@ def host_guard(
     unit: str, *, replacing: bool = False, unit_root: Path = Path("/etc/systemd/system")
 ) -> str:
     """No automatic takeover of hand-installed or retired explicit-profile services."""
+    # //Compatible: retired static owner recognition, never a generated runtime name.
     retired = ["senior-minimal-vehicle.service"]
     retired.extend(
         file.name
@@ -341,7 +330,7 @@ def status(unit: str, profile: VehicleProfile, *, properties: str | None = None)
     except (OSError, ValueError, KeyError):
         pass
     print(f"Runtime: {evidence}")
-    print("ROS IPC: unavailable (minimal runtime does not use the legacy IPC)")
+    print("ROS IPC: unavailable (vehicle runtime does not use the legacy IPC)")
     print("Cloud: unverified (service activity is not authenticated heartbeat evidence)")
     return 0 if active == "active" else 1
 
@@ -360,7 +349,7 @@ def main() -> int:
         elif sys.argv[1:] != ["validate"]:
             return 2
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        print("Minimal runtime preflight failed.", file=sys.stderr)
+        print("Vehicle runtime preflight failed.", file=sys.stderr)
         return 1
     return 0
 

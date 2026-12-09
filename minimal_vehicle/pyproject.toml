@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "minimal-vehicle"
+name = "senior-vehicle"
 version = "0.1.0"
 description = "Independent vehicle agent for manual driving and directional distance limiting"
 readme = "README.md"
@@ -11,10 +11,10 @@ requires-python = ">=3.10"
 dependencies = ["senior-contracts==0.1.0", "pydantic>=2.8,<3", "websockets>=15,<17"]
 
 [project.scripts]
-minimal-vehicle = "minimal_vehicle.agent:main"
-minimal-vehicle-imu-calibrate = "minimal_vehicle.imu_calibrate:main"
-minimal-vehicle-imu-correct = "minimal_vehicle.imu_correct:main"
-minimal-vehicle-chassis = "minimal_vehicle.chassis:main"
+senior-vehicle = "minimal_vehicle.agent:main"
+senior-vehicle-imu-calibrate = "minimal_vehicle.imu_calibrate:main"
+senior-vehicle-imu-correct = "minimal_vehicle.imu_correct:main"
+senior-vehicle-chassis = "minimal_vehicle.chassis:main"
 
 [tool.setuptools]
 packages = ["minimal_vehicle"]

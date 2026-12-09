@@ -30,6 +30,14 @@ def feed(capture, *, duplicate=False, count=20):
 
 
 class CalibrationTests(unittest.TestCase):
+    def test_capture_config_validation_does_not_create_or_import_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "vehicle.json"
+            config.write_text(json.dumps({"robot_id": "robot", "odom_topic": "/odom"}))
+            CaptureConfig.read(config)
+            self.assertEqual(list(root.iterdir()), [config])
+
     def test_stationary_median_persists_and_reopens_via_cli(self):
         capture = measurement()
         feed(capture)
@@ -42,9 +50,7 @@ class CalibrationTests(unittest.TestCase):
             config_path.write_text(json.dumps({"robot_id": "robot", "odom_topic": "/odom"}))
             config = CaptureConfig.read(config_path)
             self.assertEqual(config.raw_topic, "/imu/data_raw")
-            self.assertEqual(
-                config.output_path, Path(directory).resolve() / "vehicle.json.imu-calibration.json"
-            )
+            self.assertEqual(config.output_path, Path(directory).resolve() / "vehicle.db")
             with (
                 patch.object(sys, "argv", ["calibrate", "--config", str(config_path)]),
                 patch("minimal_vehicle.imu_calibrate.capture", return_value=record) as run,
@@ -75,7 +81,7 @@ class CalibrationTests(unittest.TestCase):
             custom = CaptureConfig.read(config_path)
             self.assertEqual(
                 (custom.raw_topic, custom.output_path, custom.expected_frame_id),
-                ("/other/imu", Path(directory).resolve() / "custom.json", "sensor"),
+                ("/other/imu", Path(directory).resolve() / "vehicle.db", "sensor"),
             )
 
     def test_motion_aborts_and_preserves_previous_bytes(self):
@@ -146,7 +152,7 @@ class CalibrationTests(unittest.TestCase):
             ):
                 with (
                     self.subTest(robot=robot, topic=topic, frame=frame),
-                    self.assertRaisesRegex(ValueError, "mismatch"),
+                    self.assertRaises((OSError, ValueError)),
                 ):
                     load_calibration(path, robot_id=robot, source_topic=topic, frame_id=frame)
             original = path.read_bytes()

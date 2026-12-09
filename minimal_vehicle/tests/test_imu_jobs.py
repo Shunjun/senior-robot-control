@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,7 +18,8 @@ from websockets.asyncio.server import serve
 
 from minimal_vehicle.agent import Agent
 from minimal_vehicle.drive import Drive, DriveConfig
-from minimal_vehicle.imu_calibration import Calibration, save_calibration
+from minimal_vehicle.imu_calibrate import CaptureConfig
+from minimal_vehicle.imu_calibration import Calibration, latest_calibration, save_calibration
 from minimal_vehicle.imu_jobs import ImuJobs
 from minimal_vehicle.protocol import ControlSession
 
@@ -45,23 +47,23 @@ def config_file(root):
         json.dumps({"robot_id": "robot", "odom_topic": "/odom", "imu_calibration": {}})
     )
     target = Path(str(config) + ".imu-calibration.json")
-    save_calibration(
-        target,
-        Calibration(
-            robot_id="robot",
-            source_topic="/imu/data_raw",
-            frame_id="gyro",
-            bias_z_rad_s=0.0009,
-            sample_count=20,
-            duration_seconds=1,
-            stamp_span_seconds=0.95,
-            receipt_span_seconds=0.95,
-            minimum_rad_s=0.0009,
-            maximum_rad_s=0.0009,
-            stddev_rad_s=0,
-        ),
+    record = Calibration(
+        robot_id="robot",
+        source_topic="/imu/data_raw",
+        frame_id="gyro",
+        bias_z_rad_s=0.0009,
+        sample_count=20,
+        duration_seconds=1,
+        stamp_span_seconds=0.95,
+        receipt_span_seconds=0.95,
+        minimum_rad_s=0.0009,
+        maximum_rad_s=0.0009,
+        stddev_rad_s=0,
     )
-    return config, target
+    target.write_text(json.dumps(asdict(record)))
+    prepared = CaptureConfig.read(config)
+    prepared.prepare_database()
+    return config, prepared.output_path
 
 
 def command_builder(*, ready=None, release=None, fail=False, boundary=None):
@@ -73,11 +75,11 @@ def command_builder(*, ready=None, release=None, fail=False, boundary=None):
         + "\njobs.capture=measure\n"
     )
     if boundary:
-        code += "save=jobs.save_calibration\n"
+        code += "save=jobs.JobHistory.complete\n"
         code += "def crash(*args):\n"
         if boundary == "after":
             code += "    save(*args)\n"
-        code += "    os._exit(17)\njobs.save_calibration=crash\n"
+        code += "    os._exit(17)\njobs.JobHistory.complete=crash\n"
     code += "jobs.worker(Path(sys.argv[1]),sys.argv[2],int(sys.argv[3]))\n"
     return lambda config, job_id, descriptor: [
         sys.executable,
@@ -109,12 +111,87 @@ async def terminal(jobs, job_id):
 
 
 class JobTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_sql_completion_keeps_prior_measurement_and_failed_job_receipt(self):
+        from minimal_vehicle.database import Database
+
+        with tempfile.TemporaryDirectory() as directory:
+            config, target = config_file(Path(directory))
+            before = latest_calibration(target, robot_id="robot")
+            with Database(target).connect() as db:
+                db.execute("""CREATE TRIGGER reject_completion BEFORE INSERT ON imu_calibration_jobs
+                              WHEN NEW.state='saved'
+                              BEGIN SELECT RAISE(ABORT, 'fixture completion failure'); END""")
+            jobs = ImuJobs(config)
+            try:
+                with patch("minimal_vehicle.imu_jobs.worker_command", command_builder()):
+                    await jobs.start("storage-failure")
+                    outcome = await terminal(jobs, "storage-failure")
+                self.assertEqual((outcome.state, outcome.reason), ("failed", "storage_failed"))
+                self.assertEqual(latest_calibration(target, robot_id="robot"), before)
+                with Database(target).connect() as db:
+                    self.assertEqual(
+                        db.execute("SELECT count(*) FROM imu_calibrations").fetchone()[0], 1
+                    )
+                with patch(
+                    "minimal_vehicle.imu_jobs.worker_command",
+                    side_effect=AssertionError("resampled"),
+                ):
+                    self.assertEqual(await ImuJobs(config).start("storage-failure"), outcome)
+            finally:
+                await jobs.close()
+
+    async def test_legacy_profile_and_summary_job_migrate_without_resampling(self):
+        from minimal_vehicle.database import Database
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, target = config_file(root)
+            legacy = Path(str(config) + ".imu-calibration.json")
+            journal = Path(str(legacy) + ".jobs.json")
+            saved = {
+                "job_id": "old",
+                "state": "saved",
+                "summary": {
+                    "sample_count": 200,
+                    "bias_z_rad_s": 0.0009,
+                },
+            }
+            journal.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "robot_id": "robot",
+                        "source_topic": "/imu/data_raw",
+                        "latest": "old",
+                        "jobs": {"old": {"status": saved}},
+                    }
+                )
+            )
+            before = legacy.read_bytes(), journal.read_bytes()
+            jobs = ImuJobs(config)
+            with patch(
+                "minimal_vehicle.imu_jobs.worker_command", side_effect=AssertionError("resampled")
+            ):
+                self.assertEqual((await jobs.start("old")).state, "saved")
+                self.assertEqual((await ImuJobs(config).status()).job_id, "old")
+            with Database(target).connect() as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM imu_calibrations").fetchone()[0], 1
+                )
+                self.assertEqual(
+                    db.execute(
+                        "SELECT calibration_id,summary_sample_count FROM imu_calibration_jobs"
+                    ).fetchone(),
+                    (None, 200),
+                )
+            self.assertEqual((legacy.read_bytes(), journal.read_bytes()), before)
+
     async def test_real_workers_save_or_preserve_existing_profile_and_never_repeat_ids(self):
         for rejected in (False, True):
             with self.subTest(rejected=rejected), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 config, target = config_file(root)
-                before = target.read_bytes()
+                before = latest_calibration(target, robot_id="robot")
                 jobs = ImuJobs(config)
                 try:
                     with patch(
@@ -126,12 +203,12 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result.state, "failed" if rejected else "saved")
                     self.assertFalse(result.applied)
                     if rejected:
-                        self.assertEqual(target.read_bytes(), before)
+                        self.assertEqual(latest_calibration(target, robot_id="robot"), before)
                         self.assertIsNone(result.summary)
                     else:
                         self.assertEqual(result.summary.sample_count, 200)
                         self.assertAlmostEqual(
-                            json.loads(target.read_bytes())["bias_z_rad_s"], 0.0013
+                            latest_calibration(target, robot_id="robot").bias_z_rad_s, 0.0013
                         )
                     with patch(
                         "minimal_vehicle.imu_jobs.worker_command",
@@ -157,7 +234,8 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
                     {
                         "robot_id": "robot",
                         "odom_topic": "/odom",
-                        "imu_calibration": {"output_path": "alias.json"},
+                        "database": "alias.json",
+                        "imu_calibration": {},
                     }
                 )
             )
@@ -196,7 +274,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(alias.is_symlink())
                 ready.unlink()
                 release.unlink()
-                before = target.read_bytes()
+                before = latest_calibration(target, robot_id="robot")
                 with patch(
                     "minimal_vehicle.imu_jobs.worker_command",
                     command_builder(ready=ready, release=release),
@@ -211,7 +289,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertNotEqual(refused.returncode, 0)
                     self.assertIn(b"busy", refused.stderr)
-                    self.assertEqual(target.read_bytes(), before)
+                    self.assertEqual(latest_calibration(target, robot_id="robot"), before)
                     self.assertEqual((await jobs.start("different-job")).reason, "busy")
                     release.touch()
                     self.assertEqual((await terminal(jobs, "web-holds-lock")).state, "saved")
@@ -244,7 +322,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
                             stddev_rad_s=0.0,
                         ),
                     )
-                before = target.read_bytes()
+                before = latest_calibration(target, robot_id="robot")
                 jobs = ImuJobs(config)
                 try:
                     with patch(
@@ -254,10 +332,15 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
                         await jobs.start("interrupted-job")
                         outcome = await terminal(jobs, "interrupted-job")
                     self.assertEqual(
-                        outcome.state, "saved" if boundary == "after" else "interrupted"
+                        outcome.state, "interrupted" if boundary == "before" else "saved"
                     )
                     if boundary != "after":
-                        self.assertEqual(target.read_bytes(), before)
+                        self.assertEqual(latest_calibration(target, robot_id="robot"), before)
+                    from minimal_vehicle.database import Database
+
+                    with Database(target).connect() as db:
+                        count = db.execute("SELECT count(*) FROM imu_calibrations").fetchone()[0]
+                    self.assertEqual(count, {"before": 1, "after": 2, "same-bytes": 3}[boundary])
                     resumed = ImuJobs(config)
                     with patch(
                         "minimal_vehicle.imu_jobs.worker_command",

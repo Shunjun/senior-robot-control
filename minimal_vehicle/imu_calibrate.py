@@ -3,22 +3,25 @@
 import argparse
 import json
 import math
+import sqlite3
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from minimal_vehicle.database import Database, database_path
 from minimal_vehicle.imu_calibration import Calibration, StationaryCapture, save_calibration
 
 
 @dataclass(frozen=True)
 class CaptureConfig:
-    """Local subscription identity and independent profile destination."""
+    """Local subscription identity and the shared database destination."""
 
     robot_id: str
     odom_topic: str
     raw_topic: str
     output_path: Path
     expected_frame_id: str | None
+    legacy_profile: Path | None
 
     @classmethod
     def read(cls, path: Path) -> "CaptureConfig":
@@ -36,6 +39,7 @@ class CaptureConfig:
                 raise ValueError("robot_id, odom_topic and raw_topic must be nonempty strings")
         if frame_id is not None and (not isinstance(frame_id, str) or not frame_id.strip()):
             raise ValueError("expected_frame_id must be a nonempty string")
+        # //Compatible: output_path names the legacy import source only.
         output = path.parent / options.get("output_path", path.name + ".imu-calibration.json")
         protected = [
             path,
@@ -45,7 +49,30 @@ class CaptureConfig:
             raise ValueError(
                 "calibration output must differ from vehicle config and driving settings"
             )
-        return cls(robot_id, odom_topic, raw_topic, output, frame_id)
+        return cls(
+            robot_id,
+            odom_topic,
+            raw_topic,
+            database_path(config, path.parent),
+            frame_id,
+            None if config.get("kind") == "real" else output,
+        )
+
+    def prepare_database(self) -> Database:
+        """Import at a persistence boundary; parsing config remains read-only."""
+        from minimal_vehicle.data_import import import_legacy
+
+        database = Database(self.output_path)
+        if self.legacy_profile is None:
+            return database
+        import_legacy(
+            database,
+            robot_id=self.robot_id,
+            source_topic=self.raw_topic,
+            calibration=self.legacy_profile,
+            jobs=Path(str(self.legacy_profile.resolve()) + ".jobs.json"),
+        )
+        return database
 
 
 def _stamp_ns(message) -> int:
@@ -119,6 +146,7 @@ def main() -> None:
         if not math.isfinite(args.duration) or args.duration <= 0:
             raise ValueError("duration must be finite and positive")
         config = CaptureConfig.read(args.config)
+        config.prepare_database()
         print(
             "Keep vehicle and support surface stationary; measuring only, with no control output.",
             flush=True,
@@ -130,7 +158,7 @@ def main() -> None:
         with profile_lock(target):
             record = capture(config, args.duration)
             save_calibration(target, record)
-    except (OSError, ValueError, TypeError, KeyError, ImportError) as exc:
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ImportError) as exc:
         parser.exit(1, f"calibration failed: {exc}\n")
     except KeyboardInterrupt:
         parser.exit(130, "calibration cancelled; previous profile retained\n")

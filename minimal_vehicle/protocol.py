@@ -399,6 +399,8 @@ class ControlSession:
             capabilities.append("settings.v1")
         mapping = self._mapping
         raster = mapping.raster if mapping is not None else None
+        if mapping is not None:
+            capabilities.append("map.clear.v1")
         ref = mapping.ref if mapping is not None and raster is not None else None
         generation = mapping.generation if mapping is not None and raster is not None else None
         observation = mapping.observation if mapping is not None else None

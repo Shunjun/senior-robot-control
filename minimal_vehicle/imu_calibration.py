@@ -1,12 +1,12 @@
 """Manual stationary gyro measurement and device-bound local records."""
 
-import json
 import math
-import os
+import sqlite3
 import statistics
-import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+from minimal_vehicle.database import Database, now_us
 
 WHEEL_TOLERANCE = 0.005
 ODOM_MAX_GAP = 0.5
@@ -70,7 +70,7 @@ def load_calibration(
     frame_id: str,
 ) -> Calibration:
     """Read a record only for the requested vehicle, topic and observed IMU frame."""
-    record = Calibration(**json.loads(path.read_text(encoding="utf-8")))
+    record = latest_calibration(path, robot_id=robot_id)
     if (record.robot_id, record.source_topic, record.frame_id) != (
         robot_id,
         source_topic,
@@ -80,22 +80,54 @@ def load_calibration(
     return record
 
 
+# //Compatible: keep the existing model and JSON names at the storage boundary.
+CALIBRATION_COLUMNS = {
+    "duration_seconds": "duration_s",
+    "stamp_span_seconds": "stamp_span_s",
+    "receipt_span_seconds": "receipt_span_s",
+    "minimum_rad_s": "min_rad_s",
+    "maximum_rad_s": "max_rad_s",
+}
+
+
+def calibration_from_row(row: sqlite3.Row) -> Calibration:
+    return Calibration(
+        **{
+            name: row[CALIBRATION_COLUMNS.get(name, name)]
+            for name in Calibration.__dataclass_fields__
+        }
+    )
+
+
+def insert_calibration(
+    db: sqlite3.Connection, record: Calibration, saved_at_us: int | None = None
+) -> int:
+    values = asdict(record)
+    columns = ", ".join(CALIBRATION_COLUMNS.get(name, name) for name in values)
+    marks = ", ".join("?" for _ in values)
+    row_id = db.execute(
+        f"INSERT INTO imu_calibrations ({columns}, saved_at_us) VALUES ({marks}, ?)",
+        (*values.values(), saved_at_us),
+    ).lastrowid
+    assert row_id is not None
+    return row_id
+
+
 def save_calibration(path: Path, record: Calibration) -> None:
-    """Atomically replace a record after complete successful measurement."""
-    data = json.dumps(asdict(record), allow_nan=False, indent=2) + "\n"
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, delete=False
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    """Append a successful measurement; failed transactions preserve the prior row."""
+    with Database(path).connect(write=True) as db:
+        insert_calibration(db, record, now_us())
+
+
+def latest_calibration(path: Path, *, robot_id: str) -> Calibration:
+    with Database(path).connect() as db:
+        db.row_factory = sqlite3.Row
+        row = db.execute(
+            "SELECT * FROM imu_calibrations WHERE robot_id=? ORDER BY id DESC LIMIT 1", (robot_id,)
+        ).fetchone()
+    if row is None:
+        raise FileNotFoundError("no saved IMU calibration for vehicle")
+    return calibration_from_row(row)
 
 
 class StationaryCapture:
