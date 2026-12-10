@@ -99,10 +99,13 @@ def test_snapshot_geometry_rejects_nonfinite_and_oversized_input():
     }
     from pydantic import ValidationError
 
+    points = [{"x": 0.0, "y": 0.0}] * 180
+    assert len(SnapshotPayload.model_validate({**base, "scan_points": points}).scan_points) == 180
+
     for geometry in (
         {"robot_pose": {"x": float("nan"), "y": 0.0, "yaw": 0.0}},
         {"scan_points": [{"x": 0.0, "y": float("inf")}]},
-        {"scan_points": [{"x": 0.0, "y": 0.0}] * 97},
+        {"scan_points": [*points, {"x": 0.0, "y": 0.0}]},
     ):
         with pytest.raises(ValidationError):
             SnapshotPayload.model_validate({**base, **geometry})
