@@ -1,12 +1,13 @@
 """Independent, display-only local sensor observations."""
 
 from collections.abc import Callable
-from math import atan2, cos, hypot, isfinite, nextafter, sin
+from math import atan2, cos, floor, hypot, isfinite, nextafter, sin, tau
 from secrets import token_hex
 from time import monotonic
 from typing import TYPE_CHECKING, TypeVar
 
 from senior_contracts.snapshot import (
+    MAX_LIDAR_PREVIEW_POINTS,
     LocalLidar,
     LocalObservations,
     LocalOdometry,
@@ -24,7 +25,6 @@ if TYPE_CHECKING:
 
 DISPLAY_SECONDS = 2.0
 LIDAR_DISPLAY_SECONDS = 0.5
-PREVIEW_POINTS = 96
 Sample = TypeVar("Sample", bound=LocalSensorSample)
 
 
@@ -102,16 +102,21 @@ class Telemetry:
 
 
 def scan_preview(message: "LaserScan") -> tuple[int, list[ScanPointPayload]]:
-    """Sample an even preview in the laser frame and retain the full hit count."""
-    rays = list(scan_returns(message))
-    count = len(rays)
-    if count > PREVIEW_POINTS:
-        rays = [
-            rays[index * (count - 1) // (PREVIEW_POINTS - 1)] for index in range(PREVIEW_POINTS)
-        ]
+    """Select the return nearest the center of each 2° bin in the laser frame."""
+    bin_width = tau / MAX_LIDAR_PREVIEW_POINTS
+    bins: dict[int, tuple[float, float, float]] = {}
+    count = 0
+    for angle, distance in scan_returns(message):
+        count += 1
+        center = floor(angle / bin_width + 0.5)
+        index = center % MAX_LIDAR_PREVIEW_POINTS
+        center_distance = abs(angle - center * bin_width)
+        previous = bins.get(index)
+        if previous is None or center_distance < previous[0]:
+            bins[index] = (center_distance, angle, distance)
     return count, [
         ScanPointPayload(x=distance * cos(angle), y=distance * sin(angle))
-        for angle, distance in rays
+        for _, angle, distance in bins.values()
     ]
 
 

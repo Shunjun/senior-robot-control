@@ -1890,7 +1890,7 @@ it("validates bounded finite live map telemetry and defaults legacy snapshots", 
     { robot_pose: null, scan_points: [] },
   );
   const pose = { x: 1, y: -2, yaw: 0.4 };
-  const points = Array.from({ length: 96 }, (_, x) => ({ x, y: 2 }));
+  const points = Array.from({ length: 180 }, (_, x) => ({ x, y: 2 }));
   expect(
     parse({ robot_pose: pose, scan_points: points })?.payload,
   ).toMatchObject({ robot_pose: pose, scan_points: points });

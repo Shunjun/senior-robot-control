@@ -21,6 +21,8 @@ from senior_contracts.recovery import ModuleRecoverySnapshot
 from senior_contracts.tasks import TaskSummaryPayload
 from senior_contracts.transport import EnvelopeBase
 
+MAX_LIDAR_PREVIEW_POINTS = 180
+
 
 class BodyAverage(OpenBody):
     vx: float
@@ -145,7 +147,7 @@ class ScanLayerPayload(StrictModel):
     expires_at: float = Field(ge=0)
     remaining_s: float = Field(ge=0, le=0.5)
     hit_count: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-    preview_count: int = Field(ge=0, le=96)
+    preview_count: int = Field(ge=0, le=MAX_LIDAR_PREVIEW_POINTS)
     display_mode: Literal["preview"]
     valid: bool
 
@@ -205,7 +207,7 @@ class LocalOdometry(LocalSensorSample):
 
 
 class LocalLidar(LocalSensorSample):
-    points: list[ScanPointPayload] = Field(max_length=96)
+    points: list[ScanPointPayload] = Field(max_length=MAX_LIDAR_PREVIEW_POINTS)
 
 
 class LocalObservations(StrictModel):
@@ -288,7 +290,9 @@ class SnapshotPayload(StrictModel):
     # //Compatible: older vehicles do not report measured dimensions.
     vehicle_dimensions: VehicleDimensions | None = None
     navigation_block_reason: str | None = Field(default=None, max_length=256)
-    scan_points: list[ScanPointPayload] = Field(default_factory=list, max_length=96)
+    scan_points: list[ScanPointPayload] = Field(
+        default_factory=list, max_length=MAX_LIDAR_PREVIEW_POINTS
+    )
     # //Compatible: legacy points do not establish qualified current coverage.
     scan_layer: ScanLayerPayload | None = None
     # //Compatible: earlier vehicles report only qualified map overlays.
