@@ -58,8 +58,8 @@ export function useControlStatusSource(source: ControlStatusItem["source"], item
   return context !== null;
 }
 
-interface ControlStatusOutletProps { workspaceRef: RefObject<HTMLDivElement | null> }
-export function ControlStatusOutlet({ workspaceRef }: ControlStatusOutletProps): ReactElement {
+interface ControlStatusOutletProps { workspaceRef: RefObject<HTMLDivElement | null>; compact?: boolean }
+export function ControlStatusOutlet({ workspaceRef, compact = false }: ControlStatusOutletProps): ReactElement {
   const items = useContext(ItemsContext);
   const context = useContext(StatusContext);
   const id = useId();
@@ -74,21 +74,6 @@ export function ControlStatusOutlet({ workspaceRef }: ControlStatusOutletProps):
   const first = selected[0];
   const summary = first ? `${first.severity}:${first.causeKey}:${first.title}` : "";
   const present = selected.map(item => `${item.severity}:${item.causeKey}:${item.title}`).join("\n");
-  useLayoutEffect(() => {
-    const element = outletElement.current;
-    // The outlet is a direct workspace child; parent host refs attach after child layout effects on first mount.
-    const workspace = workspaceRef.current ?? element?.parentElement;
-    if (!workspace) return;
-    if (!first || dialogHost) { workspace.style.removeProperty("--control-status-bottom"); return; }
-    //Compatible: nonvisual renderers have no layout observer; browsers also observe initially hidden workspaces.
-    if (!element || typeof ResizeObserver === "undefined") return;
-    const update = () => {
-      if (element.clientWidth > 0) workspace.style.setProperty("--control-status-bottom", `${element.getBoundingClientRect().bottom - workspace.getBoundingClientRect().top + 12}px`);
-    };
-    const observer = new ResizeObserver(update);
-    observer.observe(element); update();
-    return () => { observer.disconnect(); workspace.style.removeProperty("--control-status-bottom"); };
-  }, [workspaceRef, dialogHost, first !== undefined]);
   useEffect(() => {
     if (seen.current.scope !== context?.scope) seen.current = { scope: context?.scope, summaries: new Set(), spoken: null };
     const current = new Set(present.split("\n"));
@@ -137,8 +122,8 @@ export function ControlStatusOutlet({ workspaceRef }: ControlStatusOutletProps):
       for (const [dialog, previous] of described) { if (previous === null) dialog.removeAttribute("aria-describedby"); else dialog.setAttribute("aria-describedby", previous); }
     };
   }, [workspaceRef, descriptionId]);
-  const content = <div ref={outletElement} id={id} data-control-status-outlet className={dialogHost ? "relative z-[1] mb-3 min-w-0" : "pointer-events-none absolute left-[var(--edge)] right-[var(--edge)] top-[calc(var(--edge)_+_46px)] z-[41] max-w-[620px] min-[760.001px]:max-[1050.001px]:max-w-[calc(100%_-_330px)]"}>
-    <ControlStatusRegion items={visibleItems} descriptionId={descriptionId} />
+  const content = <div ref={outletElement} id={id} data-control-status-outlet className={dialogHost ? "relative z-[1] mb-3 min-w-0" : compact ? "min-w-0 w-full" : "min-w-0 overflow-y-auto overscroll-contain"}>
+    <ControlStatusRegion items={visibleItems} descriptionId={descriptionId} compact={compact && dialogHost === null} />
     <span className="sr-only" role={announcement?.role ?? "status"} aria-atomic="true">{announcement?.text ?? ""}</span>
   </div>;
   return dialogHost ? createPortal(content, dialogHost) : content;
@@ -154,22 +139,62 @@ const icons = { error: AlertTriangle, warning: AlertTriangle, progress: LoaderCi
 const labels = { error: "错误", warning: "需关注", progress: "进行中", info: "提示" };
 const detailLabels = { errorCode: "错误码", status: "状态", operationKind: "操作", operationId: "操作编号" } as const;
 
-export function ControlStatusRegion({ items, announce = false, descriptionId }: { items: readonly ControlStatusItem[]; announce?: boolean; descriptionId?: string }): ReactElement | null {
+interface ControlStatusRegionProps {
+  items: readonly ControlStatusItem[];
+  announce?: boolean;
+  descriptionId?: string;
+  compact?: boolean;
+}
+
+export function ControlStatusRegion({ items, announce = false, descriptionId, compact = false }: ControlStatusRegionProps): ReactElement | null {
   const id = useId();
   const all = selectControlStatus(items);
   const recovery = all.filter(item => item.source === "recovery");
   const selected = all.filter(item => item.source !== "recovery");
   const recoverySummary = recovery[0];
-  const first = selected[0] ?? recoverySummary;
+  const first = compact ? all[0] : selected[0] ?? recoverySummary;
   if (!first) return null;
   const Icon = icons[first.severity] ?? Info;
+  const recoveryAction = recoverySummary && <button type="button" onClick={recoverySummary.onActivate} className={`flex w-full min-w-0 items-center gap-2 rounded-md border bg-graphite-900/95 px-3 py-2 text-left ${tones[recoverySummary.severity]}`}>
+    <AlertTriangle size={15} className="shrink-0" aria-hidden="true" />
+    <span className="truncate">{recoverySummary.title}</span>
+    {recovery.length > 1 && <span className="shrink-0">另 {recovery.length - 1} 项</span>}
+  </button>;
+  const detailRows = selected.map(item => (
+    <article key={item.causeKey} className="border-b border-line-soft py-2.5 last:border-0">
+      <p className="m-0 break-words leading-relaxed text-ink">{item.onActivate ? <button type="button" className="cursor-pointer text-left underline" onClick={item.onActivate}>{item.title}</button> : item.title}</p>
+      {item.suggestion && <p className="m-0 mt-1 break-words leading-relaxed text-ink-dim">{item.suggestion}</p>}
+      {item.related?.map(related => <p key={related.id} className="m-0 mt-1 text-ink-dim">{related.title}</p>)}
+      {[item, ...(item.related ?? [])].filter(value => value.details).map(value => <dl key={value.id} className="m-0 mt-2 flex flex-wrap gap-x-4 gap-y-1 text-ink-dim">
+        {(Object.keys(detailLabels) as Array<keyof typeof detailLabels>).map(key => value.details?.[key] ? (
+          <div key={key} className="min-w-0"><dt className="inline">{detailLabels[key]} · </dt><dd className="m-0 inline break-all font-data">{value.details[key]}</dd></div>
+        ) : null)}
+      </dl>)}
+    </article>
+    ));
+
+  if (compact) {
+    return (
+      <section aria-label="控制页状态" className="pointer-events-auto min-w-0 text-xs text-ink">
+        <details>
+          <summary id={descriptionId} aria-controls={id} className={`flex h-7 min-w-0 cursor-pointer list-none items-center gap-1.5 rounded-md border bg-graphite-900/95 px-2 [&::-webkit-details-marker]:hidden ${tones[first.severity]}`}>
+            <Icon size={13} className="shrink-0" aria-hidden="true" />
+            <span className="sr-only">{labels[first.severity]}：</span>
+            <span className="min-w-0 flex-1 truncate" title={first.title}>{first.title}</span>
+            {all.length > 1 && <span className="shrink-0 text-ink-dim">另 {all.length - 1} 项</span>}
+            <ChevronDown size={12} className="shrink-0" aria-hidden="true" />
+          </summary>
+          <div id={id} className="absolute right-0 top-full mt-2 max-h-[var(--notice-details-height,144px)] w-[var(--map-info-width,240px)] overflow-auto overscroll-contain rounded-md border border-line bg-graphite-900 px-2 shadow-workspace-toast">
+            {recoveryAction}
+            {detailRows}
+          </div>
+        </details>
+      </section>
+    );
+  }
   return (
     <section aria-label="控制页状态" className="pointer-events-auto min-w-0 text-xs text-ink">
-      {recoverySummary && <button type="button" onClick={recoverySummary.onActivate} className={`flex w-full min-w-0 items-center gap-2 rounded-md border bg-graphite-900/95 px-3 py-2 text-left ${tones[recoverySummary.severity]}`}>
-        <AlertTriangle size={15} className="shrink-0" aria-hidden="true" />
-        <span className="truncate">{recoverySummary.title}</span>
-        {recovery.length > 1 && <span className="shrink-0">另 {recovery.length - 1} 项</span>}
-      </button>}
+      {recoveryAction}
       {selected.length > 0 && <details className={`group rounded-md border bg-graphite-900/95 shadow-workspace-toast ${tones[first.severity]}`}>
         <summary id={descriptionId} className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 [&::-webkit-details-marker]:hidden" aria-controls={id}>
           <Icon size={15} className="shrink-0" aria-hidden="true" />
@@ -181,18 +206,7 @@ export function ControlStatusRegion({ items, announce = false, descriptionId }: 
           <ChevronDown size={14} className="shrink-0 group-open:rotate-180" aria-hidden="true" />
         </summary>
         <div id={id} className="max-h-[min(22vh,220px)] overflow-y-auto overscroll-contain border-t border-line px-3 [@media(max-height:500px)]:max-h-[80px]">
-          {selected.map(item => (
-            <article key={item.causeKey} className="border-b border-line-soft py-2.5 last:border-0">
-              <p className="m-0 break-words leading-relaxed text-ink">{item.onActivate ? <button type="button" className="cursor-pointer text-left underline" onClick={item.onActivate}>{item.title}</button> : item.title}</p>
-              {item.suggestion && <p className="m-0 mt-1 break-words leading-relaxed text-ink-dim">{item.suggestion}</p>}
-              {item.related?.map(related => <p key={related.id} className="m-0 mt-1 text-ink-dim">{related.title}</p>)}
-              {[item, ...(item.related ?? [])].filter(value => value.details).map(value => <dl key={value.id} className="m-0 mt-2 flex flex-wrap gap-x-4 gap-y-1 text-ink-dim">
-                {(Object.keys(detailLabels) as Array<keyof typeof detailLabels>).map(key => value.details?.[key] ? (
-                  <div key={key} className="min-w-0"><dt className="inline">{detailLabels[key]} · </dt><dd className="m-0 inline break-all font-data">{value.details[key]}</dd></div>
-                ) : null)}
-              </dl>)}
-            </article>
-          ))}
+          {detailRows}
         </div>
       </details>}
       {/* //Compatible: independent consumers retain a single local announcement. */}

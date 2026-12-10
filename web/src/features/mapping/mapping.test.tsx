@@ -27,7 +27,7 @@ it("clears only the current map through its real callback, preserves identity, a
   port.update(runtime({ sequence: 2, capabilities: ["runtime.v1", "map.clear.v1"] }), true);
   const ref = { map_id: "same-id", reference_revision: 0 };
   let data = { robot_id: "robot-alpha", entries: [{ map_ref: ref, name: "保留名称", saved_at: 1000 as number | null,
-    checkpoint_id: "old" as string | null, home_id: null, version: 1 }], selection: { map_ref: ref, generation: 7, state: "ready" }, runtime_available: true, phase: "mapping" };
+    checkpoint_id: "old" as string | null, home_id: null, version: 1 }], selection: { map_ref: ref, generation: 7, state: "ready" }, runtime_available: true, phase: "saving" };
   const request = vi.fn(async (type: string, payload: unknown) => {
     if (type === "map.catalog") return { ok: true, data };
     const operation = payload as { operation_id: string; body: unknown };
@@ -40,7 +40,9 @@ it("clears only the current map through its real callback, preserves identity, a
   link.request = testRequest(request);
   const currentLink = { ...link, vehicle: port };
   const { rerender } = render(<MapCatalogController robotId="robot-alpha" link={currentLink} live />);
-  fireEvent.click(await screen.findByRole("button", { name: "清空当前地图" }));
+  const clear = await screen.findByRole("button", { name: "清空当前地图" });
+  expect(screen.queryByText("正在保存最新地图")).toBeNull();
+  fireEvent.click(clear);
   expect(screen.getByRole("alertdialog", { name: "清空当前地图确认" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "取消" }));
   expect(request.mock.calls.filter(([type]) => type === "map.clear")).toHaveLength(0);
@@ -145,7 +147,7 @@ it("keeps one failed-create outlet inside a short-screen native map dialog and r
     expect(within(dialog).getByLabelText("新地图名称")).toHaveProperty("value", "保留名称");
     expect(request.mock.calls.filter(([type]) => type === "map.create")).toHaveLength(1);
     fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
-    await waitFor(() => expect(document.querySelector(".workspace-workspace > [data-control-status-outlet]")).not.toBeNull());
+    await waitFor(() => expect(document.querySelector(".workspace-workspace [data-control-hud] .workspace-preview-head [data-control-status-outlet]")).not.toBeNull());
   } finally { vi.unstubAllGlobals(); }
 });
 

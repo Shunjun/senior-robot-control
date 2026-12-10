@@ -24,6 +24,7 @@ from senior_contracts.snapshot import (
     SnapshotEnvelope,
     SnapshotPayload,
     UIManualAuthority,
+    VehicleDimensions,
     VehicleUI,
 )
 from senior_contracts.tasks import OperationQueryRequest
@@ -80,6 +81,7 @@ class ControlSession:
         mapping: Mapping | None = None,
         performance: Performance | None = None,
         imu_jobs: ImuJobs | None = None,
+        vehicle_dimensions: VehicleDimensions | None = None,
     ) -> None:
         self.robot_id = robot_id
         self.epoch = epoch
@@ -89,6 +91,7 @@ class ControlSession:
         self._mapping = mapping
         self._performance = performance
         self._imu_jobs = imu_jobs
+        self._vehicle_dimensions = vehicle_dimensions
         self._map_reads = mapping.open_reads(epoch) if mapping is not None else None
         self.authority: Authority | None = None
         self._generation = 0
@@ -476,6 +479,7 @@ class ControlSession:
                 collected_at=now,
                 navigation_ready=False,
                 robot_pose=observation.pose if observation is not None else None,
+                vehicle_dimensions=self._vehicle_dimensions,
                 scan_layer=scan_layer,
                 scan_points=scan_points,
                 local_observations=self._telemetry.snapshot()

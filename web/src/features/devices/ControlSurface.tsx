@@ -43,22 +43,22 @@ import { MAP_CAUSE, LOCALIZATION_CAUSE, operationFeedback, recoveryStatusItems, 
 // Complete utility strings keep the finite presentation states visible to Tailwind.
 const ui = {
   workspace: [
-    "workspace-workspace [--edge:16px] [--bottom:84px] relative w-full h-full min-h-full overflow-hidden",
+    "workspace-workspace [--edge:16px] [--bottom:84px] relative w-full h-full min-h-full overflow-hidden [--status-top:65px] [--map-info-width:240px] [--notice-details-height:136px] [--right-rail-top:calc(var(--status-top)_+_var(--notice-details-height)_+_16px)] max-[760.001px]:[--status-top:60px] max-[760.001px]:[--map-info-width:132px] max-[760.001px]:[--notice-details-height:108px]",
     "isolate bg-none bg-map-unknown [&[data-primary=video]_.workspace-map-viewport]:absolute [&[data-primary=video]_.workspace-map-viewport]:inset-auto [&[data-primary=video]_.workspace-map-viewport]:left-[var(--edge)] [&[data-primary=video]_.workspace-map-viewport]:bottom-[var(--bottom)] [&[data-primary=video]_.workspace-map-viewport]:w-[250px]",
     "[&[data-primary=video]_.workspace-map-viewport]:h-[155px] [&[data-primary=video]_.workspace-map-viewport]:border [&[data-primary=video]_.workspace-map-viewport]:border-solid [&[data-primary=video]_.workspace-map-viewport]:border-workspace-video-viewport-border-color [&[data-primary=video]_.workspace-map-viewport]:rounded-preview [&[data-primary=video]_.workspace-map-viewport]:overflow-hidden [&[data-primary=video]_.workspace-map-viewport]:z-[3] [&[data-primary=video]_.workspace-map-viewport]:bg-none",
     "[&[data-primary=video]_.workspace-map-viewport]:bg-graphite-900 [&[data-primary=video]_.workspace-map-viewport]:shadow-workspace-video-viewport [&[data-primary=video]_.workspace-video-viewport]:inset-0 [&[data-primary=video]_.workspace-video-viewport]:w-auto [&[data-primary=video]_.workspace-video-viewport]:h-auto [&[data-primary=video]_.workspace-video-viewport]:border-0 [&[data-primary=video]_.workspace-video-viewport]:border-none [&[data-primary=video]_.workspace-video-viewport]:border-current",
     "[&[data-primary=video]_.workspace-video-viewport]:[border-radius:0] [&[data-primary=video]_.workspace-video-viewport]:z-[0] [&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:w-[315px] [&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:p-[19px] [&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:z-[11] [&[data-task-picking=true]_.workspace-operations]:hidden [&[data-nav-picking=true]_.workspace-operations]:hidden min-[1500px]:[&[data-primary=video]_.workspace-map-viewport]:w-[300px] min-[1500px]:[&[data-primary=video]_.workspace-map-viewport]:h-[180px]",
-    "max-[760.001px]:[--edge:12px] max-[760.001px]:[--bottom:80px] max-[760.001px]:[&[data-primary=video]_.workspace-map-viewport]:w-[180px] max-[760.001px]:[&[data-primary=video]_.workspace-map-viewport]:h-[125px] max-[460.001px]:[&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:left-[var(--edge)] max-[460.001px]:[&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:w-auto max-[460.001px]:[&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:max-h-[calc(100%_-_var(--bottom)_-_var(--control-status-bottom,72px))] max-[460.001px]:[&[data-primary=video]_.workspace-map-viewport]:w-[127px]",
+    "max-[760.001px]:[--edge:12px] max-[760.001px]:[--bottom:80px] max-[760.001px]:[&[data-primary=video]_.workspace-map-viewport]:w-[180px] max-[760.001px]:[&[data-primary=video]_.workspace-map-viewport]:h-[125px] max-[460.001px]:[&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:left-[var(--edge)] max-[460.001px]:[&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:w-auto max-[460.001px]:[&[data-mode=tasks]_.workspace-operations:has([data-task-stage=editor])]:max-h-[calc(100%_-_var(--bottom)_-_var(--right-rail-top))] max-[460.001px]:[&[data-primary=video]_.workspace-map-viewport]:w-[127px]",
     "max-[460.001px]:[&[data-primary=video]_.workspace-map-viewport]:h-[90px] max-[460.001px]:[&[data-primary=video]_.workspace-map-viewport]:top-[65px] max-[460.001px]:[&[data-primary=video]_.workspace-map-viewport]:bottom-auto max-[460.001px]:[&[data-mode=manual]_.workspace-video-viewport]:top-auto max-[460.001px]:[&[data-mode=manual]_.workspace-video-viewport]:bottom-[calc(var(--bottom)_+_var(--drive-card-height,_250px)_+_12px)] max-[460.001px]:[&[data-mode=manual][data-primary=video]_.workspace-map-viewport]:top-auto max-[460.001px]:[&[data-mode=manual][data-primary=video]_.workspace-map-viewport]:bottom-[calc(var(--bottom)_+_var(--drive-card-height,_250px)_+_12px)] max-[460.001px]:[&[data-primary=video]_.workspace-video-viewport]:inset-0",
     "max-[460.001px]:[&[data-primary=video]_.workspace-video-viewport]:w-auto max-[460.001px]:[&[data-primary=video]_.workspace-video-viewport]:h-auto",
     "max-[460.001px]:[--bottom:7rem]",
-    "[&_:is(.map-pose-banner,.tasks-picking,.workspace-status)]:top-[var(--control-status-bottom,65px)] max-[760.001px]:[&_:is(.map-pose-banner,.tasks-picking,.workspace-status)]:top-[var(--control-status-bottom,60px)]",
-    "max-[460.001px]:[&:not([data-mode=manual])_.workspace-operations]:max-h-[min(58%,calc(100%_-_var(--bottom)_-_var(--control-status-bottom,72px)))]",
-    "max-[460.001px]:[&:not([data-mode=manual])_.workspace-video-viewport]:top-[var(--control-status-bottom,65px)] max-[460.001px]:[&:not([data-mode=manual])[data-primary=video]_.workspace-map-viewport]:top-[var(--control-status-bottom,65px)]"
+    "[&_:is(.map-pose-banner,.tasks-picking)]:top-[var(--status-top)] [&_:is(.map-pose-banner,.tasks-picking)]:pointer-events-auto",
+    "max-[460.001px]:[&:not([data-mode=manual])_.workspace-operations]:max-h-[min(58%,calc(100%_-_var(--bottom)_-_var(--right-rail-top)))]",
+    "max-[460.001px]:[&:not([data-mode=manual])_.workspace-video-viewport]:top-[var(--status-top)] max-[460.001px]:[&:not([data-mode=manual])[data-primary=video]_.workspace-map-viewport]:top-[var(--status-top)]"
   ].join(" "),
   previewHead: [
     "workspace-preview-head absolute top-[var(--edge)] left-[var(--edge)] right-[var(--edge)] flex items-center gap-3",
-    "z-[6] pointer-events-none [&_button]:pointer-events-auto max-[760.001px]:gap-[5px]"
+    "z-[6] pointer-events-none [&_button]:pointer-events-auto max-[760.001px]:gap-[5px] [&_summary]:pointer-events-auto"
   ].join(" "),
   viewName: [
     "workspace-view-name text-xs text-workspace-view-name-color bg-none bg-workspace-view-name-background-color pt-2 pr-3 pb-2",
@@ -70,13 +70,16 @@ const ui = {
     "workspace-badge pt-1 pr-[7px] pb-1 pl-[7px] rounded-xs bg-none bg-workspace-badge-background-color",
     "text-workspace-badge-color text-xs max-[460.001px]:hidden"
   ].join(" "),
+  notice: "min-w-0 w-[min(33vw,360px)] max-[460.001px]:flex-1",
+  hud: "absolute inset-0 z-[13] pointer-events-none",
   grow: [
-    "workspace-grow flex-1"
+    "workspace-grow flex-1 max-[460.001px]:hidden"
   ].join(" "),
   mapViewport: [
     "workspace-map-viewport absolute inset-0 [&>div]:h-full [&>div>section]:h-full"
   ].join(" "),
-  localObservations: "absolute right-[var(--edge)] top-[var(--control-status-bottom,65px)] z-[6] max-w-[calc(100%_-_2*var(--edge))] rounded-input border border-line bg-graphite-900 px-3 py-2 text-xs text-white",
+  localObservations: "break-words rounded-input border border-line bg-graphite-900 px-3 py-2 text-xs text-white",
+  localInformation: "absolute right-[var(--edge)] top-[calc(var(--status-top)_+_var(--notice-details-height)_+_8px)] z-[13] w-[var(--map-info-width)] min-w-0 max-h-[calc(100%_-_var(--status-top)_-_var(--notice-details-height)_-_var(--bottom)_-_var(--drive-card-height,250px)_-_16px)] overflow-auto pointer-events-auto",
   swap: [
     "workspace-swap absolute right-2 top-2 z-[8] [&_button]:w-[32px] [&_button]:h-[30px] [&_button]:pt-[5px]",
     "[&_button]:pr-[5px] [&_button]:pb-[5px] [&_button]:pl-[5px] [&_button]:bg-none [&_button]:bg-map-tool [&_button]:border [&_button]:border-solid [&_button]:border-workspace-swap-border-color",
@@ -87,16 +90,14 @@ const ui = {
     "border-solid border-workspace-video-viewport-border-color rounded-preview overflow-hidden z-[3] bg-none bg-graphite-900 shadow-workspace-video-viewport",
     "min-[1500px]:w-[300px] min-[1500px]:h-[180px] max-[760.001px]:w-[180px] max-[760.001px]:h-[125px] max-[460.001px]:w-[127px] max-[460.001px]:h-[90px] max-[460.001px]:top-[65px] max-[460.001px]:bottom-auto"
   ].join(" "),
-  status: [
-    "workspace-status absolute left-[var(--edge)] top-[65px] w-[310px] max-h-[calc(100%_-_var(--bottom)_-_var(--control-status-bottom,65px))] overflow-auto z-[13]",
-    "max-[760.001px]:w-[280px] max-[760.001px]:top-15 max-[460.001px]:w-[260px]"
-  ].join(" "),
+  statusRail: "absolute left-[var(--edge)] top-[var(--status-top)] bottom-[var(--bottom)] z-[13] w-[310px] max-w-[calc(100%_-_var(--map-info-width)_-_3*var(--edge))] overflow-auto pointer-events-none max-[760.001px]:w-[280px] [[data-camera=true]_&]:bottom-[calc(var(--bottom)_+_163px)] min-[1500px]:[[data-camera=true]_&]:bottom-[calc(var(--bottom)_+_188px)] max-[760.001px]:[[data-camera=true]_&]:bottom-[calc(var(--bottom)_+_133px)] max-[460.001px]:bottom-[calc(var(--bottom)_+_var(--drive-card-height,250px)_+_8px)] max-[460.001px]:[[data-camera=true]_&]:top-[calc(var(--status-top)_+_98px)]",
+  status: "workspace-status min-h-0 self-start max-h-full overflow-auto pointer-events-auto",
   operations: [
-    "workspace-operations absolute right-[var(--edge)] bottom-[var(--bottom)] w-[286px] max-h-[calc(100%_-_var(--bottom)_-_72px)] overflow-auto z-[7]",
-    "rounded-card bg-none bg-card border border-solid border-line shadow-ui-card [scrollbar-width:thin]",
+    "workspace-operations absolute right-[var(--edge)] bottom-[var(--bottom)] w-[286px] max-h-[calc(100%_-_var(--bottom)_-_var(--right-rail-top))] overflow-auto z-[7]",
+    "rounded-card bg-none bg-card border border-solid border-line shadow-ui-card pointer-events-auto [scrollbar-width:thin]",
     "[scrollbar-color:#63675c_transparent] pt-[19px] pr-[19px] pb-[19px] pl-[19px] backdrop-blur-[15px] [&>div[hidden]]:hidden min-[1500px]:w-[310px]",
     "max-[760.001px]:w-[235px] max-[760.001px]:pt-3.5 max-[760.001px]:pr-3.5 max-[760.001px]:pb-3.5 max-[760.001px]:pl-3.5 max-[460.001px]:w-[202px] max-[460.001px]:pt-3 max-[460.001px]:pr-3",
-    "max-[460.001px]:pb-3 max-[460.001px]:pl-3 max-[460.001px]:max-h-[58%] max-[460.001px]:[&[data-manual=true]]:left-[var(--edge)] max-[460.001px]:[&[data-manual=true]]:w-auto max-[460.001px]:[&[data-manual=true]]:overflow-visible max-[460.001px]:[&[data-manual=true]]:max-h-[calc(100%_-_var(--bottom)_-_72px)]"
+    "max-[460.001px]:pb-3 max-[460.001px]:pl-3 max-[460.001px]:max-h-[58%] max-[460.001px]:[&[data-manual=true]]:left-[var(--edge)] max-[460.001px]:[&[data-manual=true]]:w-auto max-[460.001px]:[&[data-manual=true]]:overflow-visible max-[460.001px]:[&[data-manual=true]]:max-h-[calc(100%_-_var(--bottom)_-_var(--right-rail-top))]"
   ].join(" "),
   bottomBar: [
     "workspace-bottom-bar absolute left-[var(--edge)] right-[var(--edge)] bottom-3 grid grid-cols-[minmax(0,_1fr)_auto_minmax(0,_1fr)] items-end",
@@ -213,27 +214,15 @@ function useLocalObservations(snapshot: RobotSnapshot, connected: boolean): Outp
   return odometry || lidar ? { ...(odometry && { odometry }), ...(lidar && { lidar }) } : undefined;
 }
 
-function LocalObservationPanel({ odometry, lidar }: OutputLocalObservations): ReactElement | null {
-  if (!odometry && !lidar) return null;
-  const scale = Math.max(1, ...(lidar?.points.map(point => Math.hypot(point.x, point.y)) ?? []));
+function LocalOdometryPanel({ odometry }: { odometry: OutputLocalOdometry }): ReactElement {
   return (
     <section aria-label="局部传感器" className={ui.localObservations}>
-      {odometry && <div aria-label="里程计位姿">
+      <div aria-label="里程计位姿">
         <div>{odometry.frame} → {odometry.child_frame}</div>
         <div className="font-mono tabular-nums">
           X {odometry.pose.x.toFixed(2)} m · Y {odometry.pose.y.toFixed(2)} m · {Math.round(odometry.pose.yaw * 180 / Math.PI)}°
         </div>
-      </div>}
-      {lidar && <div className="mt-1">
-        <div>雷达 · {lidar.frame}</div>
-        <svg role="img" aria-label="局部雷达预览" viewBox="-50 -50 100 100" className="mx-auto block h-24 w-24">
-          <circle cx="0" cy="0" r="45" fill="none" stroke="currentColor" opacity=".3" />
-          <path d="M-4 0H4 M0-4V4" stroke="currentColor" />
-          {lidar.points.map((point, index) => (
-            <circle key={index} cx={point.x / scale * 44} cy={-point.y / scale * 44} r="1.5" fill="#f4bb53" />
-          ))}
-        </svg>
-      </div>}
+      </div>
     </section>
   );
 }
@@ -249,6 +238,7 @@ const MODES: ReadonlyArray<[WorkspaceMode, string]> = [
 ];
 
 /** Metres per cell for the empty grid shown until a map layer reaches the browser. */
+const ORIGIN_POSE: Pose = { x: 0, y: 0, yaw: 0 };
 const PLACEHOLDER_RESOLUTION = 0.05;
 
 function describePose(pose: Pose | null): string {
@@ -350,8 +340,8 @@ export function ControlSurface({
     pose: Pose | null;
     headingReady: boolean;
   }>({ refKey, pose: null, headingReady: false });
-  const statusScope = useMemo(() => ({ mode, active }), [robotId, link, connected, snapshot.display_order?.client, snapshot.display_order?.epoch, snapshot.display_order?.generation, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, snapshot.map_grid_id, active, mode]);
-  const [feedbacks, publishFeedbacks] = useControlFeedback<Record<string, WorkspaceFeedback> | null>(null, [statusScope]);
+  const statusScope = useMemo(() => ({ mode, active }), [robotId, link, connected, snapshot.display_order?.client, snapshot.display_order?.epoch, snapshot.display_order?.generation, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, active, mode]);
+  const [feedbacks, publishFeedbacks] = useControlFeedback<Record<string, WorkspaceFeedback> | null>(null, [statusScope, snapshot.map_grid_id]);
   function setFeedback(value: WorkspaceFeedback | null): void {
     publishFeedbacks(previous => value === null ? null : { ...previous, [value.details?.operationKind ?? "workspace"]: value });
   }
@@ -391,6 +381,7 @@ export function ControlSurface({
   const map = occupancy ?? placeholder;
   const activeMap = occupancy !== undefined && displayOnly !== true;
   const currentRaster = activeMap && availability === "ready";
+  const updatingRaster = activeMap && availability === "loading";
   const mappingEdits = snapshot.mapping_protocol_version === 2;
   const pickMap = activeMap || mappingEdits ? map : { ...map, map_ref: null };
   const currentScan = useCurrentScan(snapshot);
@@ -405,8 +396,13 @@ export function ControlSurface({
     map.map_ref !== null &&
     snapshot.map_ref.map_id === map.map_ref.map_id &&
     snapshot.map_ref.reference_revision === map.map_ref.reference_revision;
-  const localOdometry = !liveMapTelemetry || snapshot.robot_pose == null ? localObservations?.odometry : undefined;
-  const localLidar = !liveMapTelemetry || currentScan.length === 0 ? localObservations?.lidar : undefined;
+  const mappedRobot = liveMapTelemetry ? (snapshot.robot_pose ?? null) : null;
+  const localScan = localObservations?.lidar;
+  const originPreview = occupancy === undefined && connected && snapshot.connected && !snapshot.stale &&
+    (snapshot.map_ref === null || availability === "raster_unavailable");
+  const displayedRobot = mappedRobot ?? (originPreview ? ORIGIN_POSE : null);
+  const displayedScan = mappedRobot !== null ? currentScan : originPreview ? (localScan?.points ?? []) : [];
+  const localOdometry = mappedRobot === null ? localObservations?.odometry : undefined;
 
   //Compatible: older vehicles advertise navigation eligibility only in the map manifest.
   const readyToNavigate = snapshot.navigation_ready ?? navigationReady;
@@ -580,6 +576,7 @@ export function ControlSurface({
     setNavPick(null);
   }
 
+  const [mapDetailsTarget, setMapDetailsTarget] = useState<HTMLDivElement | null>(null);
   const [toolbarTarget, setToolbarTarget] = useState<HTMLDivElement | null>(
     null,
   );
@@ -593,9 +590,9 @@ export function ControlSurface({
   const cameraFailure = snapshot.module_recovery?.modules.find(row => row.module_id.startsWith("camera_") && (row.phase === "exhausted" || row.phase === "cleanup_blocked"));
   const recoveryScopeKey = recoveryScope ?? `${robotId}:${snapshot.display_order?.epoch ?? 0}:${snapshot.module_recovery?.service_run_id ?? ""}`;
   const statusItems: ControlStatusItem[] = recoveryStatusItems(snapshot.module_recovery, recoveryScopeKey, onRecoveryLogs);
-  if (availability !== "ready" && message) statusItems.push({ id: "map", source: "map", causeKey: availability === "waypoints_unavailable" ? "map:waypoints" : MAP_CAUSE, severity: availability === "loading" ? "progress" : availability === "raster_unavailable" || availability === "waypoints_unavailable" ? "error" : "warning", title: message, ...(availability === "missing_reference" ? { suggestion: "到地图管理新建或切换地图。" } : {}) });
+  if (availability !== "ready" && !updatingRaster && message) statusItems.push({ id: "map", source: "map", causeKey: availability === "waypoints_unavailable" ? "map:waypoints" : MAP_CAUSE, severity: availability === "loading" ? "progress" : availability === "raster_unavailable" || availability === "waypoints_unavailable" ? "error" : "warning", title: message, ...(availability === "missing_reference" ? { suggestion: "到地图管理新建或切换地图。" } : {}) });
   if (occupancy && !displayOnly && (!snapshot.localized || snapshot.robot_pose == null)) statusItems.push({ id: "localization", source: "navigation", causeKey: LOCALIZATION_CAUSE, severity: "warning", title: "等待车辆定位，可校准车辆位置" });
-  if (mode === "navigation" && !directNavigation) {
+  if (mode === "navigation" && !directNavigation && !(updatingRaster && readyToNavigate === true)) {
     const reason = snapshot.navigation_block_reason;
     const fromMap = reason === "map or localization unavailable" || reason === "map or localization generation changed";
     const mapQualification = fromMap || (!activeMap && reason == null && snapshot.navigation_ready !== false);
@@ -618,23 +615,28 @@ export function ControlSurface({
       workspace={workspace}
       map={map}
       unavailable={message}
-      mapIssue={availability}
+      mapIssue={updatingRaster ? "updating_raster" : availability}
       mapCanvasProps={
         mode === "tasks"
           ? {
               mini: cameraOn && view === "video",
               toolbarTarget:
                 cameraOn && view === "video" ? null : toolbarTarget,
-              robot: liveMapTelemetry ? (snapshot.robot_pose ?? null) : null,
-              scanPoints: liveMapTelemetry ? currentScan : [],
+              robot: displayedRobot,
+              robotDimensions: snapshot.vehicle_dimensions,
+              showDetails: false,
+              scanPoints: displayedScan,
             }
           : {
               toolbarTarget:
                 cameraOn && view === "video" ? null : toolbarTarget,
               mini: cameraOn && view === "video",
               map,
-              robot: liveMapTelemetry ? (snapshot.robot_pose ?? null) : null,
-              scanPoints: liveMapTelemetry ? currentScan : [],
+              robot: displayedRobot,
+              robotDimensions: snapshot.vehicle_dimensions,
+              detailsTarget: mapDetailsTarget,
+              showDetails: mode === "mapping",
+              scanPoints: displayedScan,
               interactionsEnabled: connected && activeMap,
               pickEnabled:
                 mode === "navigation" && navPick !== null && activeMap &&
@@ -655,30 +657,8 @@ export function ControlSurface({
           data-mode={mode}
           data-nav-picking={mode === "navigation" && navPick !== null}
           data-primary={cameraOn ? view : "map"}
+          data-camera={cameraOn}
         >
-          <div className={ui.previewHead}>
-            <span className={ui.viewName}>
-              {view === "video" && cameraOn
-                ? "前视摄像头"
-                : occupancy ? "当前地图" : "等待地图"}
-            </span>
-            {view !== "video" && occupancy && (
-              <span className={ui.badge}>
-                {snapshot.stale ? "非实时" : (snapshot.mapping_protocol_version ?? 0) >= 1 ? "自动保存" : "实时地图"}
-              </span>
-            )}
-            <div className={ui.grow} />
-            <Switch
-              label="摄像头"
-              checked={cameraOn}
-              disabled={!!cameraFailure || !connected}
-              onChange={(next) => {
-                setCameraOn(next);
-                if (!next) setView("map");
-              }}
-            />
-          </div>
-          <ControlStatusOutlet workspaceRef={workspaceElement} />
           <div className={ui.mapViewport}>
             {mapView}
             {cameraOn && view === "video" && (
@@ -689,10 +669,6 @@ export function ControlSurface({
               </div>
             )}
           </div>
-          {(!cameraOn || view === "map") && <LocalObservationPanel
-            {...(localOdometry && { odometry: localOdometry })}
-            {...(localLidar && { lidar: localLidar })}
-          />}
           {cameraOn && (
             <div className={ui.videoViewport}>
               <VideoPanel
@@ -716,24 +692,57 @@ export function ControlSurface({
               )}
             </div>
           )}
-          <div
-            className={ui.status}
-            hidden={
-              !statusOpen ||
-              navPick !== null ||
-              (mode === "tasks" && pickingBanner != null)
-            }
-          >
-            <StatusOverlay
-              onClose={onStatusClose}
-              snapshot={snapshot}
-              port={link.vehicle}
-              tab={statusTab}
-              onTabChange={setStatusTab}
-              performanceExpired={performanceExpired}
-              visible={active && statusOpen}
+          <div data-control-hud className={ui.hud}>
+          <div className={ui.previewHead}>
+            <span className={ui.viewName}>
+              {view === "video" && cameraOn
+                ? "前视摄像头"
+                : occupancy ? "当前地图" : originPreview ? "雷达预览 · 车辆为原点" : "等待地图"}
+            </span>
+            {view !== "video" && occupancy && (
+              <span className={ui.badge}>
+                {snapshot.stale ? "非实时" : (snapshot.mapping_protocol_version ?? 0) >= 1 ? "自动保存" : "实时地图"}
+              </span>
+            )}
+            <div className={ui.notice}>
+              <ControlStatusOutlet workspaceRef={workspaceElement} compact />
+            </div>
+            <div className={ui.grow} />
+            <Switch
+              label="摄像头"
+              checked={cameraOn}
+              disabled={!!cameraFailure || !connected}
+              onChange={(next) => {
+                setCameraOn(next);
+                if (!next) setView("map");
+              }}
             />
           </div>
+          <div data-control-status-rail className={ui.statusRail}>
+            <div
+              className={ui.status}
+              hidden={
+                !statusOpen ||
+                navPick !== null ||
+                (mode === "tasks" && pickingBanner != null)
+              }
+            >
+              <StatusOverlay
+                onClose={onStatusClose}
+                snapshot={snapshot}
+                port={link.vehicle}
+                tab={statusTab}
+                onTabChange={setStatusTab}
+                performanceExpired={performanceExpired}
+                visible={active && statusOpen}
+              />
+            </div>
+          </div>
+          {(!cameraOn || view === "map") && localOdometry && (
+            <div className={ui.localInformation}>
+              <LocalOdometryPanel odometry={localOdometry} />
+            </div>
+          )}
           {mode === "tasks" && pickingBanner}
           {mode === "navigation" && navPick !== null && (
             <PosePicker
@@ -831,6 +840,8 @@ export function ControlSurface({
               </>
             )}
             {mode === "mapping" && (
+              <>
+              <div ref={setMapDetailsTarget} className="mb-3 min-w-0" />
               <MapManager
                 key={recoveryScopeKey}
                 compact
@@ -839,6 +850,7 @@ export function ControlSurface({
                 snapshot={snapshot}
                 link={link}
               />
+              </>
             )}
           </div>
           <section className={ui.bottomBar} aria-label="视图底部工具">
@@ -894,6 +906,7 @@ export function ControlSurface({
               </div>
             </div>
           </section>
+          </div>
         </div>
       )}
     />

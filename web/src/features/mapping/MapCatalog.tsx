@@ -105,13 +105,11 @@ export function MapCatalog({
   const [name, setName] = useState("");
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
-  const labels: Record<MapPhase, string> = {
+  const labels: Record<Exclude<MapPhase, "mapping" | "saving">, string> = {
     loading: "正在切换地图，请等待…",
     idle: "尚无活动地图",
     unavailable: "车端建图运行时未就绪",
     failed: "建图状态异常",
-    mapping: "持续建图 · 自动保存",
-    saving: "正在保存最新地图",
     matching: "正在匹配车辆位置",
     pending_calibration: "等待校准车辆位置",
   };
@@ -125,7 +123,7 @@ export function MapCatalog({
       </header>
       <p className={ui.description}>地图自动保存，无手动保存步骤。</p>
       {/* //Compatible: direct catalog callers retain phase feedback without a controller. */}
-      {!statusManaged && status !== "mapping" && (
+      {!statusManaged && status !== "mapping" && status !== "saving" && (
         <p className={ui.warning} role="status">
           {labels[status]}
         </p>

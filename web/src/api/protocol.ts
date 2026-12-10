@@ -116,10 +116,11 @@ export type ModulePerformance = OutputModulePerformance;
 export type PerformanceReading = OutputPerformancePayload;
 
 //Compatible: normalized browser state fills legacy defaults and keeps explicit null telemetry.
-export type SnapshotPayload = Omit<OutputSnapshotPayload, "vehicle_ui" | "tasks" | "robot_pose" | "navigation_block_reason" | "last_synced_at" | "route_progress"> & {
+export type SnapshotPayload = Omit<OutputSnapshotPayload, "vehicle_ui" | "tasks" | "robot_pose" | "vehicle_dimensions" | "navigation_block_reason" | "last_synced_at" | "route_progress"> & {
   vehicle_ui?: VehicleFrame;
   tasks?: TaskSummary[];
   robot_pose?: RobotPose | null;
+  vehicle_dimensions?: NonNullable<OutputSnapshotPayload["vehicle_dimensions"]>;
   navigation_block_reason?: string | null;
   last_synced_at: number;
   route_progress?: RouteProgress;
@@ -232,6 +233,14 @@ function parseRobotPose(value: unknown): RobotPose | null | undefined {
   return { x: value["x"], y: value["y"], yaw: value["yaw"] };
 }
 
+function parseVehicleDimensions(value: unknown) {
+  if (!isRecord(value)) return undefined;
+  const length = value["length_m"];
+  const width = value["width_m"];
+  if (!isFiniteNumber(length) || !isFiniteNumber(width) || length <= 0 || width <= 0) return undefined;
+  return { length_m: length, width_m: width };
+}
+
 function parseScanPoints(value: unknown): MapPoint[] | null {
   //Compatible: legacy snapshots may omit or null the scan overlay.
   if (value === undefined || value === null) return [];
@@ -324,6 +333,7 @@ function parseSnapshotPayload(value: unknown): SnapshotPayload | null {
   }
   const robotPose = parseRobotPose(value["robot_pose"]);
   const scanPoints = parseScanPoints(value["scan_points"]);
+  const vehicleDimensions = parseVehicleDimensions(value["vehicle_dimensions"]);
   if (robotPose === undefined || scanPoints === null) return null;
   const scanLayer = parseScanLayer(value["scan_layer"], scanPoints.length);
   if (scanLayer === null) return null;
@@ -379,6 +389,7 @@ function parseSnapshotPayload(value: unknown): SnapshotPayload | null {
     tasks,
     home_revision: homeRevision,
     robot_pose: robotPose,
+    ...(vehicleDimensions === undefined ? {} : { vehicle_dimensions: vehicleDimensions }),
     navigation_block_reason: navigationBlockReason,
     scan_points: scanPoints,
     ...(scanLayer === undefined ? {} : { scan_layer: scanLayer }),

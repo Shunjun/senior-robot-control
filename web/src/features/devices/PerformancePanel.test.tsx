@@ -30,7 +30,19 @@ it("shows received resource counters and expires an unchanged sample even while 
     request,
     subscribe: () => () => {}, subscribeStatus: () => () => {} };
   const snapshot = { ...frame.payload, robot_id: "robot" };
-  const { rerender } = render(<ControlSurface robotId="robot" link={link} snapshot={snapshot} statusOpen />);
+  const { container, rerender } = render(<ControlSurface robotId="robot" link={link} snapshot={snapshot} statusOpen />);
+  const hud = container.querySelector("[data-control-hud]");
+  const notices = hud?.querySelector(".workspace-preview-head [data-control-status-outlet]");
+  const statusRail = hud?.querySelector("[data-control-status-rail]");
+  expect(notices?.querySelector("summary")).not.toBeNull();
+  expect(notices?.querySelector("details")?.open).toBe(false);
+  expect(statusRail?.contains(screen.getByLabelText("车辆状态浮层"))).toBe(true);
+  expect(screen.queryByText("地图显示详情")).toBeNull();
+  const mapTools = screen.getByRole("button", { name: "居中车辆" }).closest(".workspace-map-tools");
+  expect(mapTools).not.toBeNull();
+  fireEvent.click(notices!.querySelector("summary")!);
+  expect(notices?.querySelector("details")?.open).toBe(true);
+  expect(statusRail?.contains(screen.getByLabelText("车辆状态浮层"))).toBe(true);
   fireEvent.click(screen.getByRole("button", { name:"性能" }));
   expect(screen.getByLabelText("整机 CPU 读数").textContent).toBe("25.0%");
   expect(screen.getByText("512 MiB")).toBeTruthy();

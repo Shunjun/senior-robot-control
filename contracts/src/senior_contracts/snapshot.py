@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import (
     ConfigDict,
     Field,
+    FiniteFloat,
     SerializerFunctionWrapHandler,
     model_serializer,
     model_validator,
@@ -164,6 +165,13 @@ class RobotPosePayload(ScanPointPayload):
     yaw: float
 
 
+class VehicleDimensions(StrictModel):
+    """Overall chassis length and width in metres, including the wheels."""
+
+    length_m: FiniteFloat = Field(gt=0)
+    width_m: FiniteFloat = Field(gt=0)
+
+
 class LocalSensorSample(StrictModel):
     frame: ShortText
     source_id: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -277,6 +285,8 @@ class SnapshotPayload(StrictModel):
     navigation_ready: bool = False
     # //Compatible: legacy snapshots have no live geometry.
     robot_pose: RobotPosePayload | None = None
+    # //Compatible: older vehicles do not report measured dimensions.
+    vehicle_dimensions: VehicleDimensions | None = None
     navigation_block_reason: str | None = Field(default=None, max_length=256)
     scan_points: list[ScanPointPayload] = Field(default_factory=list, max_length=96)
     # //Compatible: legacy points do not establish qualified current coverage.
@@ -304,6 +314,7 @@ class SnapshotPayload(StrictModel):
             "module_recovery",
             "performance",
             "mapping_protocol_version",
+            "vehicle_dimensions",
             "vehicle_ui",
             "manual_controller_generation",
             "manual_agent_epoch",

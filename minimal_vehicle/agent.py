@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 from senior_contracts.settings import DrivingValues
+from senior_contracts.snapshot import VehicleDimensions
 from senior_contracts.transport import HeartbeatReply, HeartbeatRequest
 from senior_contracts.wire import (
     DEVICE_REVOKED_CLOSE_CODE,
@@ -36,7 +37,7 @@ from minimal_vehicle.telemetry import Telemetry
 
 LOGGER = logging.getLogger(__name__)
 HEARTBEAT_INTERVAL_SECONDS = 1.0
-MAP_SNAPSHOT_INTERVAL_SECONDS = 0.25
+MAP_SNAPSHOT_INTERVAL_SECONDS = 0.1
 INITIAL_RETRY_SECONDS = 1.0
 MAX_RETRY_SECONDS = 16.0
 OPEN_TIMEOUT_SECONDS = 5.0
@@ -61,6 +62,7 @@ class Agent:
         mapping: Mapping | None = None,
         performance: Performance | None = None,
         imu_jobs: ImuJobs | None = None,
+        vehicle_dimensions: VehicleDimensions | None = None,
     ) -> None:
         if not robot_id or len(robot_id) > 128 or not token:
             raise ValueError("a valid robot ID and a device token are required")
@@ -73,6 +75,7 @@ class Agent:
         self._mapping = mapping
         self._performance = performance
         self._imu_jobs = imu_jobs
+        self._vehicle_dimensions = vehicle_dimensions
         self._reply_tasks: set[asyncio.Task[None]] = set()
 
     async def run(self) -> None:
@@ -136,6 +139,7 @@ class Agent:
             mapping=self._mapping,
             performance=self._performance,
             imu_jobs=self._imu_jobs,
+            vehicle_dimensions=self._vehicle_dimensions,
         )
         loop = asyncio.get_running_loop()
         deadline = loop.time() + HEARTBEAT_WINDOW_SECONDS
@@ -157,12 +161,9 @@ class Agent:
             next_report = loop.time()
             next_snapshot_poll = next_report
             previous_scan = False
+            poll_scan = self._mapping is not None or self._telemetry is not None
             while True:
-                wake_at = (
-                    min(next_report, next_snapshot_poll)
-                    if self._mapping is not None
-                    else next_report
-                )
+                wake_at = min(next_report, next_snapshot_poll) if poll_scan else next_report
                 await asyncio.sleep(max(0.0, wake_at - loop.time()))
                 now = loop.time()
                 if now >= deadline:
@@ -185,10 +186,12 @@ class Agent:
                     await socket.send(heartbeat.model_dump_json())
                     next_report = now + HEARTBEAT_INTERVAL_SECONDS
                 if heartbeat_due or now >= next_snapshot_poll:
-                    map_scan = control.has_map_scan()
-                    if heartbeat_due or map_scan or previous_scan:
+                    has_scan = control.has_map_scan() or (
+                        self._telemetry is not None and self._telemetry.has_recent_scan()
+                    )
+                    if heartbeat_due or has_scan or previous_scan:
                         await socket.send(serialize_envelope(control.snapshot()).decode())
-                    previous_scan = map_scan
+                    previous_scan = has_scan
                     next_snapshot_poll = now + MAP_SNAPSHOT_INTERVAL_SECONDS
 
         async def receive() -> None:
@@ -297,6 +300,10 @@ async def run_vehicle(
             if "imu_calibration" in config
             else None,
         )
+    dimensions = config.get("vehicle_dimensions")
+    vehicle_dimensions = (
+        VehicleDimensions.model_validate(dimensions) if dimensions is not None else None
+    )
     driving = DrivingValues.model_validate(config["driving"])
     maximum = (
         DrivingValues.model_validate(config["driving_maximum"])
@@ -320,13 +327,13 @@ async def run_vehicle(
         settings = DrivingSettings(
             database.path, driving, drive, robot_id=robot_id, maximum=maximum
         )
-        telemetry = Telemetry()
         if "mapping" in config:
             parameters = dict(config["mapping"])
             root = root_dir / parameters.pop("storage_path", ".mapping")
             root.mkdir(mode=0o700, exist_ok=True)
             slam = SlamIO(SlamConfig(**parameters))
             mapping = await Mapping.open(root, slam, database=database, robot_id=robot_id)
+        telemetry = Telemetry(slam.project_local_scan if slam is not None else None)
         performance = Performance()
         agent = Agent(
             url,
@@ -338,6 +345,7 @@ async def run_vehicle(
             mapping=mapping,
             performance=performance,
             imu_jobs=imu_jobs,
+            vehicle_dimensions=vehicle_dimensions,
         )
         ros_task = asyncio.create_task(
             ros.run(drive, telemetry, forward_scan=slam.forward_scan if slam else None)
