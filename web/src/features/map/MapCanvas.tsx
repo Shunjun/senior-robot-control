@@ -1124,6 +1124,10 @@ const MARKER_LABEL = {
   draft: "待确认",
 } as const;
 
+const VEHICLE_ICON_VIEW_BOX = "-26 -30 52 60";
+// Visible wheel-and-body bounds of the shared icon, including the outline stroke.
+const VEHICLE_OUTLINE_VIEW_BOX = "-17.6 -20.6 35.2 41.2";
+
 interface MarkerProps {
   kind: keyof typeof MARKER_LABEL;
   pose: Pose;
@@ -1145,18 +1149,14 @@ function Marker({ kind, pose, view, dimensions }: MarkerProps): ReactElement {
     >
       <title>{MARKER_LABEL[kind]}</title>
       {kind === "robot" ? (
-        <>
-          {dimensions && (
-            <rect
-              x={-length / 2} y={-width / 2} width={length} height={width}
-              fill="#ffb27a" fillOpacity={0.18} stroke="#e98c53" strokeWidth={1}
-            />
-          )}
-          <image
-            href={vehicleMarker} x={-width / 2} y={-length / 2}
-            width={width} height={length} transform="rotate(90)"
-          />
-        </>
+        <svg
+          x={-width / 2} y={-length / 2}
+          width={width} height={length}
+          viewBox={dimensions ? VEHICLE_OUTLINE_VIEW_BOX : VEHICLE_ICON_VIEW_BOX}
+          preserveAspectRatio="none" transform="rotate(90)"
+        >
+          <image href={vehicleMarker} x={-26} y={-30} width={52} height={60} />
+        </svg>
       ) : (
         <>
           <circle r={9} />

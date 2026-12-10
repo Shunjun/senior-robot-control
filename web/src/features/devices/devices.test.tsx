@@ -2247,9 +2247,14 @@ it("draws radar and the sized vehicle at the origin on the map surface without a
   expect(screen.queryByLabelText("局部雷达预览")).toBeNull();
   expect(screen.getByText("雷达预览 · 车辆为原点")).toBeTruthy();
   const marker = container.querySelector('[data-marker="robot"]');
-  expect(marker?.querySelector("image")).not.toBeNull();
-  expect(marker?.querySelector("rect")?.getAttribute("width")).toBe("30");
-  expect(marker?.querySelector("rect")?.getAttribute("height")).toBe("20");
+  const vehicleOutline = marker?.querySelector("svg");
+  expect(vehicleOutline?.querySelector("image")).not.toBeNull();
+  expect(marker?.querySelector("rect")).toBeNull();
+  expect(vehicleOutline?.getAttribute("width")).toBe("20");
+  expect(vehicleOutline?.getAttribute("height")).toBe("30");
+  fireEvent.click(screen.getByRole("button", { name: "放大" }));
+  expect(Number(vehicleOutline?.getAttribute("width"))).toBeGreaterThan(20);
+  expect(Number(vehicleOutline?.getAttribute("height"))).toBeGreaterThan(30);
   expect(screen.getByLabelText("当前扫描预览").querySelectorAll("circle")).toHaveLength(1);
 
   rerender(view({ ...unlocalized, local_observations: { lidar } }));
