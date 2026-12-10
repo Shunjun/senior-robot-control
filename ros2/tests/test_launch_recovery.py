@@ -681,7 +681,7 @@ def _check_command_guard_core_recovery(monkeypatch, tmp_path):
         normal = rig.core
         clock = N(now=rig.now)
         node = production_command_owner(clock)
-        requests, _ = wire_owner(monkeypatch, rig.run)
+        requests, owner_lock = wire_owner(monkeypatch, rig.run)
         monkeypatch.setattr(
             "senior_perception.learning_runtime.LearningClient", learning_client.LearningClient
         )
@@ -689,10 +689,13 @@ def _check_command_guard_core_recovery(monkeypatch, tmp_path):
         first = rig.new_core()
         until(first._learning_client, lambda: first._learning_client.record is not None)
         rig.core = first
-        rig.step(rig.now + 0.05)
-        assert first._learning_client.read_only and not first.startup.active
-        assert not rig.run.owner.record.action.consumed
-        assert State in requests and Attach not in requests and Reserve not in requests
+        # The fixture calls the owner on the test thread as well as through the client worker.
+        with owner_lock:
+            rig.step(rig.now + 0.05)
+            assert first._learning_client.read_only and not first.startup.active
+            assert not rig.run.owner.record.action.consumed
+            assert State in requests and Attach not in requests and Reserve not in requests
+        first._learning_client.close()
         # An initial ordinary heartbeat still leaves the explicitly started owner
         # free to run its original one-time learning action.
         rig.core = normal
