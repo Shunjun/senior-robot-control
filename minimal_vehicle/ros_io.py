@@ -4,6 +4,7 @@ import asyncio
 import math
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from minimal_vehicle.drive import Drive, Velocity
@@ -11,6 +12,7 @@ from minimal_vehicle.drive import Drive, Velocity
 if TYPE_CHECKING:
     from sensor_msgs.msg import LaserScan
 
+    from minimal_vehicle.imu_runtime import CalibrationApplication, CalibrationRequest
     from minimal_vehicle.telemetry import Telemetry
 
 PUBLISH_INTERVAL_SECONDS = 0.05
@@ -154,6 +156,40 @@ class RosIO:
         except Exception:
             rclpy.shutdown()
             raise
+
+    def configure_imu(self, config_path: Path) -> "CalibrationApplication":
+        """Reuse this node and context for retained calibration and one matching ack."""
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from turn_on_wheeltec_robot.msg import ImuCalibration
+
+        from minimal_vehicle.imu_calibrate import CaptureConfig
+        from minimal_vehicle.imu_runtime import (
+            APPLIED_TOPIC,
+            REQUEST_TOPIC,
+            CalibrationApplication,
+        )
+
+        config = CaptureConfig.read(config_path)
+        config.prepare_database()
+        qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self._imu_publisher = self._node.create_publisher(ImuCalibration, REQUEST_TOPIC, qos)
+
+        def send(fields: "CalibrationRequest") -> None:
+            self._imu_publisher.publish(ImuCalibration(**fields))
+
+        application = CalibrationApplication(config, send)
+        self._imu_subscription = self._node.create_subscription(
+            ImuCalibration,
+            APPLIED_TOPIC,
+            application.receive,
+            qos,
+        )
+        application.select()
+        return application
 
     def publish(self, velocity: Velocity) -> None:
         """Send a command to the configured Twist topic."""

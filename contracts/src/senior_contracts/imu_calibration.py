@@ -40,10 +40,13 @@ class ImuCalibrationStatus(StrictModel):
         | None
     ) = None
     summary: ImuCalibrationSummary | None = None
-    applied: Literal[False] = False
+    # //Compatible: old false responses remain valid; deploy readers before this writer.
+    applied: bool = False
 
     @model_validator(mode="after")
     def consistent(self) -> "ImuCalibrationStatus":
+        if self.applied and self.state != "saved":
+            raise ValueError("only a saved IMU result can be confirmed applied")
         if (self.state == "saved") != (self.summary is not None):
             raise ValueError("IMU summary belongs only to a saved result")
         if (self.state == "idle") != (self.job_id is None):

@@ -3,6 +3,7 @@
 import math
 import sqlite3
 import statistics
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -128,6 +129,25 @@ def latest_calibration(path: Path, *, robot_id: str) -> Calibration:
     if row is None:
         raise FileNotFoundError("no saved IMU calibration for vehicle")
     return calibration_from_row(row)
+
+
+def matching_calibration(
+    path: Path, *, robot_id: str, source_topic: str, frame_id: str
+) -> tuple[int, Calibration] | None:
+    """Select the newest valid committed row for this observed device, not another IMU."""
+    with closing(sqlite3.connect(path)) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute(
+            """SELECT * FROM imu_calibrations
+               WHERE robot_id=? AND source_topic=? AND frame_id=? ORDER BY id DESC""",
+            (robot_id, source_topic, frame_id),
+        )
+        for row in rows:
+            try:
+                return row["id"], calibration_from_row(row)
+            except (ValueError, TypeError):
+                continue
+    return None
 
 
 class StationaryCapture:

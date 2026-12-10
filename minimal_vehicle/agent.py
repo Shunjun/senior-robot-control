@@ -315,7 +315,7 @@ async def run_vehicle(
     imu_jobs = None
     try:
         if "imu_calibration" in config and config_path is not None:
-            imu_jobs = ImuJobs(config_path)
+            imu_jobs = ImuJobs(config_path, ros.configure_imu(config_path))
         drive = Drive(drive_config(driving), ros.publish)
         settings = DrivingSettings(
             database.path, driving, drive, robot_id=robot_id, maximum=maximum

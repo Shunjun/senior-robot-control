@@ -7,8 +7,10 @@ import sys
 import tempfile
 import time
 import unittest
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import patch
 
 from pydantic import ValidationError
@@ -192,7 +194,15 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
                 root = Path(directory)
                 config, target = config_file(root)
                 before = latest_calibration(target, robot_id="robot")
-                jobs = ImuJobs(config)
+                from minimal_vehicle.imu_runtime import CalibrationApplication
+
+                capture_config = CaptureConfig.read(config)
+                capture_config.prepare_database()
+                capture_config = replace(capture_config, expected_frame_id="gyro")
+                sent = []
+                app = CalibrationApplication(capture_config, sent.append)
+                app.select()
+                jobs = ImuJobs(config, app)
                 try:
                     with patch(
                         "minimal_vehicle.imu_jobs.worker_command", command_builder(fail=rejected)
@@ -202,6 +212,18 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
                         result = await terminal(jobs, "same-job")
                     self.assertEqual(result.state, "failed" if rejected else "saved")
                     self.assertFalse(result.applied)
+                    # Watcher sends once only after the successful committed worker exit.
+                    await asyncio.gather(*tuple(jobs._watchers))
+                    self.assertEqual(len(sent), 1 if rejected else 2)
+                    self.assertFalse((await jobs.status("same-job")).applied)
+                    if not rejected:
+                        request = dict(sent[-1])
+                        for wrong in ({"calibration_id": "wrong"}, {"request_token": "wrong"}):
+                            app.receive(SimpleNamespace(**{**request, **wrong}))
+                            self.assertFalse((await jobs.status("same-job")).applied)
+                        app.receive(SimpleNamespace(**request))
+                        self.assertTrue((await jobs.status("same-job")).applied)
+                        result = await jobs.status("same-job")
                     if rejected:
                         self.assertEqual(latest_calibration(target, robot_id="robot"), before)
                         self.assertIsNone(result.summary)
@@ -216,8 +238,9 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
                     ):
                         self.assertEqual(await jobs.start("same-job"), result)
                         resumed = ImuJobs(config)
-                        self.assertEqual(await resumed.start("same-job"), result)
-                        self.assertEqual(await resumed.status(), result)
+                        self.assertEqual((await resumed.start("same-job")).state, result.state)
+                        self.assertFalse((await resumed.status()).applied)
+                        self.assertEqual(len(sent), 1 if rejected else 2)
                         self.assertEqual((await resumed.status("absent")).state, "unknown")
                 finally:
                     await jobs.close()
@@ -447,6 +470,23 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ContractTests(unittest.TestCase):
+    def test_reader_first_contract_accepts_confirmed_saved_but_old_reader_rejects_it(self):
+        class OldStatus(ImuCalibrationStatus):
+            # //Compatible: model the deployed false-only reader for the rollout boundary.
+            applied: Literal[False] = False
+
+        value = dict(
+            job_id="job", state="saved", summary=dict(sample_count=100, bias_z_rad_s=0.0013)
+        )
+        self.assertFalse(OldStatus(**value).applied)
+        status = ImuCalibrationStatus(**value, applied=True)
+        wire = ResponsePayload(
+            request_type="imu.calibration.status", ok=True, data=status.model_dump(mode="json")
+        )
+        self.assertTrue(wire.data["applied"])
+        with self.assertRaises(ValidationError):
+            OldStatus.model_validate(status.model_dump(mode="json"))
+
     def test_strict_shared_contracts_reject_browser_parameters_and_private_result_fields(self):
         base = dict(
             v=1,

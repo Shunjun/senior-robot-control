@@ -25,6 +25,7 @@ interface Scope {
   inFlight: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
   status: ImuCalibrationStatus | null;
+  confirmations: number;
   query: (jobId?: string) => Promise<void>;
 }
 const activeJob = (status: ImuCalibrationStatus | null) => status?.state === "waiting" || status?.state === "sampling";
@@ -47,13 +48,14 @@ export function useImuCalibration(port: VehiclePort | undefined) {
     setResult({ port: scope.port, robotId: scope.robotId, status, error, querying, requestedId: pendingId(scope.robotId) });
   }
   function schedule(scope: Scope): void {
-    if (current(scope) && activeJob(scope.status)) {
+    const awaitingApplication = scope.status?.state === "saved" && !scope.status.applied && scope.confirmations++ < 30;
+    if (current(scope) && (activeJob(scope.status) || awaitingApplication)) {
       scope.timer = setTimeout(() => { void scope.query(scope.status?.job_id ?? undefined); }, 1000);
     }
   }
   useEffect(() => {
     if (!port || !robotId || !connected || !supported) return;
-    const scope: Scope = { port, robotId, active: true, inFlight: false, timer: undefined, status: null, query: async () => {} };
+    const scope: Scope = { port, robotId, active: true, inFlight: false, timer: undefined, status: null, confirmations: 0, query: async () => {} };
     context.current = scope;
     scope.query = async (jobId?: string) => {
       if (!current(scope) || scope.inFlight) return;
@@ -64,6 +66,7 @@ export function useImuCalibration(port: VehiclePort | undefined) {
       try {
         const status = await port.imuCalibrationStatus(jobId);
         if (!current(scope)) return;
+        if (jobId !== undefined && status.job_id !== jobId && status.reason !== "busy") throw new Error("IMU job identity mismatch");
         scope.status = status;
         publish(scope, status, null, false);
       } catch {
@@ -83,7 +86,10 @@ export function useImuCalibration(port: VehiclePort | undefined) {
   const busy = activeJob(status);
   function query(latest = false): void {
     const scope = context.current;
-    if (scope && current(scope)) void scope.query(latest ? undefined : pendingId(scope.robotId) ?? scope.status?.job_id ?? undefined);
+    if (scope && current(scope)) {
+      scope.confirmations = 0;
+      void scope.query(latest ? undefined : pendingId(scope.robotId) ?? scope.status?.job_id ?? undefined);
+    }
   }
   function start(): void {
     const scope = context.current;
@@ -99,10 +105,15 @@ export function useImuCalibration(port: VehiclePort | undefined) {
       return;
     }
     scope.status = null; // The new intent has no confirmed result, regardless of the previous job.
+    scope.confirmations = 0;
     publish(scope, null, null, true);
     void scope.port.imuCalibrationStart(jobId).then(
       status => {
         if (!current(scope)) return;
+        if (status.job_id !== jobId && status.reason !== "busy") {
+          publish(scope, null, "任务标识不匹配，请查询原任务。", false);
+          return;
+        }
         scope.status = status;
         publish(scope, status, null, false);
       },

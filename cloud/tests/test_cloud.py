@@ -503,6 +503,16 @@ async def test_agent_epoch_increases_across_cloud_app_restart(tmp_path: Path) ->
             {"job_id": "stable-job"},
             {"job_id": "stable-job", "state": "unknown"},
         ),
+        (
+            "imu.calibration.status",
+            {"job_id": "stable-job"},
+            {
+                "job_id": "stable-job",
+                "state": "saved",
+                "applied": True,
+                "summary": {"sample_count": 200, "bias_z_rad_s": 0.0013},
+            },
+        ),
     ],
 )
 async def test_learning_reply_is_private_and_controller_generation_is_relay_owned(
@@ -549,6 +559,8 @@ async def test_learning_reply_is_private_and_controller_generation_is_relay_owne
     await agent.send(serialize_envelope(reply))
     result = validate_envelope(await browser.receive(), robot)
     assert result.controller_generation is None and result.request_id == "calibration"
+    if data.get("applied"):
+        assert result.payload.data.applied is True
     assert await other.receive() is None
 
 

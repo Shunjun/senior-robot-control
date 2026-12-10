@@ -135,7 +135,11 @@ class JobHistory:
                     else None
                 )
                 result = ImuCalibrationStatus(
-                    job_id=key, state=status, reason=reason, summary=summary
+                    job_id=key,
+                    state=status,
+                    reason=reason,
+                    summary=summary,
+                    applied=False,
                 )
                 state["jobs"][key] = {
                     "status": result.model_dump(mode="json"),

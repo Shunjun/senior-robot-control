@@ -1,9 +1,7 @@
 """Project IMU correction and default-vendor launch boundary contracts."""
 
-import copy
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -77,72 +75,56 @@ def launch_modules():
     return modules
 
 
-class CorrectionTests(unittest.TestCase):
-    def test_saved_measurement_corrects_signed_slow_turn_without_touching_input(self):
-        from minimal_vehicle.imu_correct import Correction
+class ApplicationTests(unittest.TestCase):
+    def test_startup_commit_identity_and_memory_only_ack(self):
+        from minimal_vehicle.imu_calibrate import CaptureConfig
+        from minimal_vehicle.imu_runtime import CalibrationApplication
 
         with tempfile.TemporaryDirectory() as directory:
-            correction = Correction.read(profile(directory))
-            for raw, expected in ((0.0013, 0.0), (0.0033, 0.002), (-0.0007, -0.002)):
-                source = imu(raw)
-                before = copy.deepcopy(source)
-                corrected = correction.transform(source)
-                self.assertAlmostEqual(corrected.angular_velocity.z, expected)
-                self.assertEqual(source, before)
-                expected_message = copy.deepcopy(before)
-                expected_message.angular_velocity.z = corrected.angular_velocity.z
-                expected_message.orientation_covariance[0] = -1.0
-                self.assertEqual(corrected, expected_message)
-            for frame in ("other", ""):
-                with self.subTest(frame=frame), self.assertRaisesRegex(ValueError, "frame"):
-                    correction.transform(imu(0.0013, frame))
-
-    def test_bad_profile_identity_and_source_feedback_fail_before_ros(self):
-        from minimal_vehicle.imu_correct import Correction
-
-        with tempfile.TemporaryDirectory() as directory:
-            config = profile(directory)
-            stored = Path(str(config) + ".imu-calibration.json")
-            original = stored.read_bytes()
-            for content in (
-                None,
-                b"broken",
-                original.replace(b'"robot"', b'"other"'),
-                original.replace(b"/imu/data_raw", b"/different_imu"),
-            ):
-                if content is None:
-                    stored.unlink()
-                else:
-                    stored.write_bytes(content)
-                with self.subTest(content=content), self.assertRaises((OSError, ValueError)):
-                    Correction.read(config)
-            stored.write_bytes(original)
-            for options in (
-                {"expected_frame_id": "other"},
-                {"raw_topic": "minimal_vehicle/imu_corrected"},
-            ):
-                record = json.loads(original)
-                record["source_topic"] = options.get("raw_topic", "/imu/data_raw")
-                stored.write_text(json.dumps(record))
-                config.write_text(
-                    json.dumps(
-                        {"robot_id": "robot", "odom_topic": "/odom", "imu_calibration": options}
-                    )
-                )
-                with self.subTest(options=options), self.assertRaises(ValueError):
-                    Correction.read(config)
+            config = CaptureConfig.read(profile(directory))
+            config.prepare_database()
+            sent = []
+            app = CalibrationApplication(config, sent.append)
+            app.select()
+            self.assertEqual(len(sent), 1)
+            first = dict(sent[-1])
+            identity = int(first["calibration_id"])
+            self.assertFalse(app.applied(identity))
+            for change in ({"calibration_id": "wrong"}, {"request_token": "wrong"}):
+                app.receive(SimpleNamespace(**{**first, **change}))
+                self.assertFalse(app.applied(identity))
+            app.receive(SimpleNamespace(**first))
+            self.assertTrue(app.applied(identity))
+            app.select(identity)
+            self.assertEqual(len(sent), 1)
+            restarted = CalibrationApplication(config, sent.append)
+            restarted.select()
+            restarted.receive(SimpleNamespace(**first))
+            self.assertFalse(restarted.applied(identity))
+            self.assertNotEqual(sent[-1]["request_token"], first["request_token"])
+            with config.prepare_database().connect() as db:
+                record_id = db.execute("SELECT max(id) FROM imu_calibrations").fetchone()[0]
+            self.assertEqual(record_id, identity)
 
 
 class ChassisTests(unittest.TestCase):
-    def test_selected_mode_has_one_ekf_and_reports_corrector_exit(self):
+    def test_default_has_one_ekf_and_no_correction_process(self):
         from minimal_vehicle.chassis import build_launch_description
 
-        share = Path("/vendor/share/turn_on_wheeltec_robot")
         with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, launch_modules()):
-            config = profile(directory)
-            description, failures = build_launch_description(
-                share, config_path=config, calibrated=True
-            )
+            share = Path(directory) / "vendor/share/turn_on_wheeltec_robot"
+            (share / "config").mkdir(parents=True)
+            vendor = {
+                "imu0": "/imu/data_raw",
+                "imu0_config": [False] * 5 + [True] + [False] * 5 + [True, False, False, False],
+                "imu0_relative": True,
+                "odom0": "/odom",
+                "publish_tf": True,
+                "base_link_frame": "base_footprint",
+            }
+            (share / "config/ekf.yaml").write_text(json.dumps(vendor))
+            config = Path(directory) / "unread.json"
+            description, failures = build_launch_description(share, config_path=config)
             actions = description.args[0]
             includes = [
                 item for item in actions if type(item).__name__ == "IncludeLaunchDescription"
@@ -165,46 +147,30 @@ class ChassisTests(unittest.TestCase):
                 parameters[1],
                 {
                     "imu0": "/minimal_vehicle/imu_corrected",
-                    "imu0_config": [False] * 11 + [True, False, False, False],
                 },
             )
+            effective = json.loads(Path(parameters[0]).read_text())
+            effective.update(parameters[1])
+            self.assertEqual(effective, {**vendor, "imu0": "/minimal_vehicle/imu_corrected"})
             processes = [item for item in actions if type(item).__name__ == "ExecuteProcess"]
-            self.assertEqual(len(processes), 1)
-            self.assertEqual(
-                processes[0].kwargs["cmd"],
-                [
-                    sys.executable,
-                    "-m",
-                    "minimal_vehicle.imu_correct",
-                    "--config",
-                    str(config.resolve()),
-                ],
-            )
+            self.assertEqual(processes, [])
+            self.assertNotIn("launch_arguments", includes[0].kwargs)
+            self.assertFalse(config.exists())
             handlers = [
                 item.args[0] for item in actions if type(item).__name__ == "RegisterEventHandler"
             ]
-            handler = next(
-                item for item in handlers if item.kwargs["target_action"] is processes[0]
-            )
+            handler = handlers[0]
             result = handler.kwargs["on_exit"](
                 SimpleNamespace(returncode=1), SimpleNamespace(is_shutdown=False)
             )
             self.assertTrue(failures)
             self.assertEqual(type(result[0]).__name__, "EmitEvent")
-            disabled, no_failures = build_launch_description(share)
-            self.assertEqual(len(disabled.args[0]), 1)
-            self.assertEqual(
-                Path(disabled.args[0][0].args[0].args[0]).name, "turn_on_wheeltec_robot.launch.py"
-            )
-            self.assertEqual(no_failures, [])
-            with sqlite3.connect(Path(directory) / "vehicle.db") as db:
-                db.execute("DELETE FROM imu_calibrations")
-            with self.assertRaises(FileNotFoundError):
-                build_launch_description(share, config_path=config, calibrated=True)
+            empty, _ = build_launch_description(share, config_path=config)
+            self.assertEqual(len(empty.args[0]), len(actions))
 
     def test_installed_style_module_help_needs_no_ros(self):
         environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-        for module in ("imu_correct", "chassis"):
+        for module in ("chassis",):
             result = subprocess.run(
                 [sys.executable, "-B", "-m", f"minimal_vehicle.{module}", "--help"],
                 capture_output=True,
@@ -212,6 +178,7 @@ class ChassisTests(unittest.TestCase):
                 env=environment,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("--calibrated-imu", result.stdout)
 
 
 if __name__ == "__main__":

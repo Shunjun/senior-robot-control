@@ -722,7 +722,7 @@ it("correlates IMU replies to the exact vehicle, session, epoch, sequence and re
   const query = socket.lastSent();
   expect(query).toMatchObject({ type: "imu.calibration.status", payload: { job_id: "stable-job" } });
   socket.receive({ ...query, type: "response", payload: { request_type: "imu.calibration.status", ok: true, data: { job_id: "stable-job", state: "saved", duration_seconds: 10, reason: null, summary: { sample_count: 100, bias_z_rad_s: 0.001 }, applied: true } } });
-  await expect(status).rejects.toMatchObject({ code: "validation" });
+  await expect(status).resolves.toMatchObject({ job_id: "stable-job", state: "saved", applied: true });
   client.disconnect();
   expect(client.vehicle.getRobotId()).toBeNull();
 });
