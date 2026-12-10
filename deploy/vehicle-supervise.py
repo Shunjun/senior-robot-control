@@ -1,4 +1,4 @@
-"""Own only the three existing vehicle process groups; no hardware retry policy."""
+"""Own vehicle process groups and one optional display-only telemetry process."""
 
 import argparse
 import fcntl
@@ -219,15 +219,42 @@ def supervise(
                 ],
             ),
         ]
+        telemetry_executable = (
+            project_dir or live
+        ) / "native-install/libexec/minimal_vehicle/vehicle_telemetry_node"
+        # //Compatible: releases without the native asset keep their existing process set.
+        # Presence is decided at deployment, never an operator setting or a mapping dependency.
+        if telemetry_executable.is_file():
+            commands.insert(
+                2,
+                (
+                    "telemetry",
+                    [
+                        str(telemetry_executable),
+                        "--ros-args",
+                        "-p",
+                        "scan_topic:=" + config.get("scan_topic", "/scan"),
+                        "-p",
+                        "raw_imu_topic:="
+                        + config.get("imu_calibration", {}).get("raw_topic", "/imu/data_raw"),
+                    ],
+                ),
+            )
         for name, command in commands:
             if stopping:
                 break
             child_environment = dict(environment)
             if name == "agent":
                 child_environment["SENIOR_VEHICLE_TOKEN"] = token
-            child = subprocess.Popen(
-                command, cwd=project_dir or live, env=child_environment, start_new_session=True
-            )
+            try:
+                child = subprocess.Popen(
+                    command, cwd=project_dir or live, env=child_environment, start_new_session=True
+                )
+            except OSError:
+                if name != "telemetry":
+                    raise
+                print("Display telemetry unavailable; vehicle control continues.", file=sys.stderr)
+                continue
             children.append((name, child))
             current["groups"].append(child.pid)
             write_json(directory / "current.json", current)
@@ -236,7 +263,7 @@ def supervise(
             request = directory / "request.json"
             if request.exists() and read_json(request).get("run_id") == run_id:
                 break
-            if any(child.poll() is not None for _, child in children):
+            if any(child.poll() is not None and name != "telemetry" for name, child in children):
                 raise RuntimeError("required vehicle child exited")
             time.sleep(0.1)
     except (OSError, ValueError, RuntimeError):

@@ -9,6 +9,7 @@ export type Action = 'acquire' | 'estop_reset' | 'fault_recover';
 export type TaskAction = RequestPayloads['task.execution.command']['action'];
 export type Level = OutputLogEntry['level'];
 export type BodyReference = OutputBodyReference;
+export type VehicleTelemetry = NonNullable<OutputVehicleUI['vehicle_telemetry']>;
 //Compatible: legacy execution reports omit display metadata; known nulls are rejected.
 export type TaskExecution = Pick<OutputTaskExecutionView, 'task_id' | 'version' | 'completed' | 'total' | 'stopped_for'> & {
   name?: string;
@@ -26,6 +27,8 @@ export type VehicleFrame = Pick<OutputVehicleUI, 'schema' | 'sequence' | 'reason
   mode: Mode;
   confirmed_estop_status: 'unknown' | 'clear' | 'software_latched';
   body_reference: BodyReference | null;
+  //Compatible: older Agents have no native display telemetry extension.
+  vehicle_telemetry?: VehicleTelemetry | null;
   task: TaskExecution | null;
   allowed_actions: readonly Action[];
   capabilities: readonly Capability[];
@@ -279,6 +282,9 @@ export function decodeVehicleFrame(value: unknown): VehicleFrame {
     allowed_actions: array(r.allowed_actions, v => oneOf(v, ACTIONS), 3),
     capabilities: array(r.capabilities, v => oneOf(v, CAPS), CAPS.length)
   };
+  if ('vehicle_telemetry' in r) {
+    result.vehicle_telemetry = nullable(r.vehicle_telemetry, decodeVehicleTelemetry);
+  }
   if ('observation' in r) {
     const o = record(r.observation, ['status', 'last_sampled_steady', 'age_seconds']);
     result.observation = {
@@ -299,6 +305,19 @@ export function decodeVehicleFrame(value: unknown): VehicleFrame {
   if (result.confirmed_estop_status === 'unknown' || (result.observation && result.observation.status !== 'current')) throw new VehicleDecodeError();
   if ((result.mode === 'estop') !== (result.confirmed_estop_status !== 'clear')) throw new VehicleDecodeError();
   return result;
+}
+export function decodeVehicleTelemetry(value: unknown): VehicleTelemetry {
+  const r = record(value, ['schema', 'source_id', 'sequence', 'body_frame', 'linear_unit', 'angular_unit', 'attitude_unit', 'interval_start_ns', 'interval_end_ns', 'valid', 'reason', 'vx_mps', 'vy_mps', 'wz_rad_s', 'imu_stamp_ns', 'imu_frame', 'pitch_rad', 'roll_rad']);
+  if (r.schema !== 1) throw new VehicleDecodeError();
+  return {
+    schema: 1, source_id: text(r.source_id), sequence: count(r.sequence), body_frame: text(r.body_frame),
+    linear_unit: oneOf(r.linear_unit, ['m/s']), angular_unit: oneOf(r.angular_unit, ['rad/s']), attitude_unit: oneOf(r.attitude_unit, ['rad']),
+    interval_start_ns: nullable(r.interval_start_ns, text), interval_end_ns: text(r.interval_end_ns),
+    valid: boolean(r.valid), reason: text(r.reason, 512),
+    vx_mps: nullable(r.vx_mps, number), vy_mps: nullable(r.vy_mps, number), wz_rad_s: nullable(r.wz_rad_s, number),
+    imu_stamp_ns: nullable(r.imu_stamp_ns, text), imu_frame: nullable(r.imu_frame, text),
+    pitch_rad: nullable(r.pitch_rad, number), roll_rad: nullable(r.roll_rad, number)
+  };
 }
 export function decodeDriving(value: unknown): DrivingSettings {
   const r = record(value, DRIVING);

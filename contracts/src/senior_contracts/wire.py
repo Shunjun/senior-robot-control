@@ -613,6 +613,7 @@ _SNAPSHOT_OMISSIONS: tuple[ConditionalOmission, ...] = (
     ConditionalOmission("payload.tasks.*.name", "none"),
     ConditionalOmission("payload.vehicle_ui.observation", "unset"),
     ConditionalOmission("payload.vehicle_ui.module_faults", "unset"),
+    ConditionalOmission("payload.vehicle_ui.vehicle_telemetry", "unset"),
     ConditionalOmission("payload.vehicle_ui.task.name", "unset"),
     ConditionalOmission("payload.vehicle_ui.task.definition_task_id", "unset"),
     ConditionalOmission("payload.vehicle_ui.module_faults.*.lost", "unset"),
@@ -848,7 +849,10 @@ _CONTRACT_SPECS: tuple[ContractSpec, ...] = (
         "agent_to_controller",
         SnapshotEnvelope,
         SnapshotEnvelope,
-        aliases=(FieldAlias("payload.vehicle_ui.schema_version", "schema"),),
+        aliases=(
+            FieldAlias("payload.vehicle_ui.schema_version", "schema"),
+            FieldAlias("payload.vehicle_ui.vehicle_telemetry.schema_version", "schema"),
+        ),
         conditional_omissions=_SNAPSHOT_OMISSIONS,
     ),
     ContractSpec(

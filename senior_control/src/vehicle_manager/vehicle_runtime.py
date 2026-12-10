@@ -108,6 +108,14 @@ def validate(profile: VehicleProfile) -> dict[str, object]:
             raise ValueError
         if len(value["robot_id"]) > 128:
             raise ValueError
+        if profile.project_dir is not None:
+            executable = (
+                profile.project_dir
+                / "native-install/libexec/minimal_vehicle/vehicle_telemetry_node"
+            )
+            # //Compatible: old deployments without this program asset keep their process set.
+            if executable.exists() and not os.access(executable, os.X_OK):
+                raise ValueError
         ScanSectors(**value["scan_sectors"])
         driving = DrivingValues.model_validate(value["driving"])
         drive_config(driving)

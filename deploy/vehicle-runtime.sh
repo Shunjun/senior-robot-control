@@ -52,16 +52,26 @@ if [[ ${action:-run} == check ]]; then
   exec "$python" -B -c '
 import json, os, sys
 from pathlib import Path
-import rclpy, sensor_msgs.msg, nav_msgs.msg, geometry_msgs.msg, minimal_vehicle.agent
+import rclpy, sensor_msgs.msg, nav_msgs.msg, geometry_msgs.msg, std_msgs.msg, minimal_vehicle.agent
 from ament_index_python.packages import get_package_prefix
 overlay = Path(sys.argv[2]).resolve()
 for package in ("lslidar_driver", "lslidar_msgs"):
     if not Path(get_package_prefix(package)).resolve().is_relative_to(overlay):
         raise ValueError("lidar package is not from the selected overlay")
 get_package_prefix("turn_on_wheeltec_robot")
+native = Path(sys.argv[3]) / "native-install/libexec/minimal_vehicle/vehicle_telemetry_node"
+# //Compatible: old program installations do not contain the display telemetry asset.
+if native.exists():
+    import subprocess
+    get_package_prefix("slam_toolbox")
+    if not os.access(native, os.X_OK):
+        raise ValueError("telemetry program is not executable")
+    linked = subprocess.run(["ldd", str(native)], capture_output=True, text=True, check=True)
+    if "not found" in linked.stdout:
+        raise ValueError("telemetry program dependencies are unavailable")
 if os.environ.get("SENIOR_VEHICLE_MAPPING") == "1" or "mapping" in json.loads(Path(sys.argv[1]).read_bytes()):
     import tf2_ros
     get_package_prefix("slam_toolbox")
-' "$config" "$overlay"
+' "$config" "$overlay" "$project"
 fi
 exec "$python" -Bu "$script_dir/vehicle-supervise.py" run "${arguments[@]}"

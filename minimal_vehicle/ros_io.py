@@ -133,6 +133,7 @@ class RosIO:
         from rclpy.qos import qos_profile_sensor_data
         from rclpy.signals import SignalHandlerOptions
         from sensor_msgs.msg import LaserScan
+        from std_msgs.msg import String
 
         self._rclpy = rclpy
         self._sectors = sectors
@@ -142,6 +143,7 @@ class RosIO:
         self._odom_type = Odometry
         self._scan_qos = qos_profile_sensor_data
         self._twist_type = Twist
+        self._telemetry_type = String
 
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
         try:
@@ -180,7 +182,14 @@ class RosIO:
             self._scan_qos,
         )
         odometry = None
+        vehicle_telemetry = None
         try:
+            vehicle_telemetry = self._node.create_subscription(
+                self._telemetry_type,
+                "/senior/vehicle_telemetry",
+                telemetry.observe_vehicle_telemetry,
+                1,
+            )
             if self._odom_topic is not None:
                 odometry = self._node.create_subscription(
                     self._odom_type,
@@ -196,6 +205,8 @@ class RosIO:
             self._node.destroy_subscription(subscription)
             if odometry is not None:
                 self._node.destroy_subscription(odometry)
+            if vehicle_telemetry is not None:
+                self._node.destroy_subscription(vehicle_telemetry)
 
     def close(self) -> None:
         """Destroy ROS entities and shut down the context."""
