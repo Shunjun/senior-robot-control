@@ -19,18 +19,15 @@ from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload
 
 from minimal_vehicle.raster import Geometry, Raster
 from minimal_vehicle.stable_checkpoint import FixedCapture
-from minimal_vehicle.telemetry import scan_preview
+from minimal_vehicle.telemetry import LIDAR_DISPLAY_SECONDS, scan_preview
 
 if TYPE_CHECKING:
     from builtin_interfaces.msg import Time as TimeMessage
     from geometry_msgs.msg import Point, PoseWithCovarianceStamped, Quaternion, Transform, Vector3
     from nav_msgs.msg import OccupancyGrid
+    from rclpy.time import Time
     from sensor_msgs.msg import LaserScan
     from std_msgs.msg import String
-
-SCAN_DISPLAY_SECONDS = 0.5
-# ROS may deliver the corresponding odom TF a few callbacks after a scan.
-SCAN_QUEUE_SIZE = 16
 
 
 @dataclass(frozen=True)
@@ -42,8 +39,8 @@ class MappedScan:
 
     @property
     def expires_at(self) -> float:
-        deadline = self.sampled_at + SCAN_DISPLAY_SECONDS
-        if deadline - self.sampled_at > SCAN_DISPLAY_SECONDS:
+        deadline = self.sampled_at + LIDAR_DISPLAY_SECONDS
+        if deadline - self.sampled_at > LIDAR_DISPLAY_SECONDS:
             deadline = nextafter(deadline, self.sampled_at)
         return deadline
 
@@ -138,22 +135,22 @@ def _map_pose(anchor: RobotPosePayload, base: Transform) -> RobotPosePayload:
     )
 
 
-def _map_scan(sample: ReceivedScan, anchor: RobotPosePayload, laser: Transform) -> MappedScan:
-    hits, points = scan_preview(sample.message)
+def _project_scan_points(
+    points: list[ScanPointPayload], pose: RobotPosePayload, laser: Transform
+) -> list[ScanPointPayload]:
     x, y, z, w = _rotation(laser.rotation)
     # Transform the laser plane using its full rotation, including inverted mounting.
     xx, xy = 1 - 2 * (y * y + z * z), 2 * (x * y - w * z)
     yx, yy = 2 * (x * y + w * z), 1 - 2 * (x * x + z * z)
-    c, s = cos(anchor.yaw), sin(anchor.yaw)
-    ox = anchor.x + c * laser.translation.x - s * laser.translation.y
-    oy = anchor.y + s * laser.translation.x + c * laser.translation.y
+    c, s = cos(pose.yaw), sin(pose.yaw)
+    ox = pose.x + c * laser.translation.x - s * laser.translation.y
+    oy = pose.y + s * laser.translation.x + c * laser.translation.y
     a, b = c * xx - s * yx, c * xy - s * yy
     d, e = s * xx + c * yx, s * xy + c * yy
-    projected = [
+    return [
         ScanPointPayload(x=ox + a * point.x + b * point.y, y=oy + d * point.x + e * point.y)
         for point in points
     ]
-    return MappedScan(sample.sequence, sample.sampled_at, hits, projected)
 
 
 class SlamIO:
@@ -217,10 +214,24 @@ class SlamIO:
         # A ROS zero time requests the latest TF, which cannot qualify a stamped scan.
         if not frame or (stamp.sec == 0 and stamp.nanosec == 0):
             return None
+        return self._transform(self.config.odom_frame, frame, self._time_type.from_msg(stamp))
+
+    def latest_transform(self, target: str, frame: str) -> Transform | None:
+        return self._transform(target, frame, self._time_type())
+
+    def project_local_scan(
+        self, frame: str, points: list[ScanPointPayload]
+    ) -> tuple[str, list[ScanPointPayload]] | None:
+        base_frame = self.config.base_frame
+        mount = self.latest_transform(base_frame, frame)
+        if mount is None:
+            return None
+        origin = RobotPosePayload(x=0, y=0, yaw=0)
+        return base_frame, _project_scan_points(points, origin, mount)
+
+    def _transform(self, target: str, frame: str, stamp: Time) -> Transform | None:
         try:
-            return self._tf.lookup_transform(
-                self.config.odom_frame, frame, self._time_type.from_msg(stamp)
-            ).transform
+            return self._tf.lookup_transform(target, frame, stamp).transform
         except (self._transform_error, ValueError):
             return None
 
@@ -268,8 +279,7 @@ class SlamSession:
         self._source_id = token_hex(32)
         self._sdk_pose: PoseWithCovarianceStamped | None = None
         self._map_from_odom: RobotPosePayload | None = None
-        self._scans: tuple[ReceivedScan, ...] = ()
-        self._processed_scan = 0
+        self._scan: ReceivedScan | None = None
         self.observation: MappedObservation | None = None
         self._namespace = f"/mv_slam_{uuid4().hex}"
         self._scan_topic = self._namespace + "/scan"
@@ -428,9 +438,8 @@ class SlamSession:
 
     def forward_scan(self, message: LaserScan) -> None:
         if self.alive:
-            sequence = self._scans[-1].sequence + 1 if self._scans else 1
-            sample = ReceivedScan(sequence, monotonic(), message)
-            self._scans = (*self._scans[1 - SCAN_QUEUE_SIZE :], sample)
+            sequence = self._scan.sequence + 1 if self._scan is not None else 1
+            self._scan = ReceivedScan(sequence, monotonic(), message)
             if self._forwarding:
                 self._publisher.publish(message)
 
@@ -439,41 +448,42 @@ class SlamSession:
             self._sdk_pose = message
 
     def update_observation(self) -> None:
-        """Project the latest TF-qualified scan once from a real session-local SLAM pose."""
+        """Draw the latest scan from the same pose used for the map marker."""
         try:
             self._update_anchor()
             anchor = self._map_from_odom
-            if anchor is not None:
-                self._project_scans(anchor)
+            previous = self.observation
+            if anchor is None or previous is None:
+                return
+
+            config = self._io.config
+            base = self._io.latest_transform(config.odom_frame, config.base_frame)
+            pose = _map_pose(anchor, base) if base is not None else previous.pose
+            scan = self._display_scan(pose, previous)
+            if pose != previous.pose or scan is not previous.scan:
+                self.observation = MappedObservation(self._source_id, pose, scan)
         except ValueError:
             # Malformed geometry must not bring down the SDK executor.
             return
 
-    def _project_scans(self, anchor: RobotPosePayload) -> None:
-        now = monotonic()
-        latest_pose = None
-        for sample in reversed(self._scans):
-            if sample.sequence <= self._processed_scan:
-                break
-            header = sample.message.header
-            base = self._io.odom_transform(self._io.config.base_frame, header.stamp)
-            if base is None:
-                continue
-            pose = _map_pose(anchor, base)
-            if latest_pose is None:
-                latest_pose = pose
-            if now - sample.sampled_at >= SCAN_DISPLAY_SECONDS:
-                self._processed_scan = sample.sequence
-                break
-            laser = self._io.odom_transform(header.frame_id, header.stamp)
-            if laser is not None:
-                scan = _map_scan(sample, anchor, laser)
-                self._processed_scan = sample.sequence
-                self.observation = MappedObservation(self._source_id, pose, scan)
-                return
-        if latest_pose is not None:
-            previous = self.observation.scan if self.observation is not None else None
-            self.observation = MappedObservation(self._source_id, latest_pose, previous)
+    def _display_scan(
+        self, pose: RobotPosePayload, previous: MappedObservation
+    ) -> MappedScan | None:
+        sample = self._scan
+        if sample is None or monotonic() - sample.sampled_at >= LIDAR_DISPLAY_SECONDS:
+            return None
+        scan = previous.scan
+        if scan is not None and scan.sequence == sample.sequence and pose == previous.pose:
+            return scan
+        laser = self._io.latest_transform(
+            self._io.config.base_frame, sample.message.header.frame_id
+        )
+        if laser is None:
+            return None
+        hits, points = scan_preview(sample.message)
+        return MappedScan(
+            sample.sequence, sample.sampled_at, hits, _project_scan_points(points, pose, laser)
+        )
 
     def _update_anchor(self) -> None:
         message = self._sdk_pose

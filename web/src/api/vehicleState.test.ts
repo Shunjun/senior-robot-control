@@ -30,16 +30,18 @@ describe('vehicle transport boundary', () => {
       'import json',
       'from senior_contracts.imu_calibration import ImuCalibrationStatus, ImuCalibrationSummary',
       'rows=[ImuCalibrationStatus(state="idle"),ImuCalibrationStatus(job_id="job",state="waiting"),ImuCalibrationStatus(job_id="job",state="sampling"),ImuCalibrationStatus(job_id="job",state="saved",summary=ImuCalibrationSummary(sample_count=100,bias_z_rad_s=-0.001)),ImuCalibrationStatus(job_id="job",state="failed",reason="sampling_failed"),ImuCalibrationStatus(job_id="job",state="interrupted",reason="service_interrupted"),ImuCalibrationStatus(job_id="job",state="unknown",reason="busy")]',
+      'rows.append(ImuCalibrationStatus(job_id="job",state="saved",applied=True,summary=ImuCalibrationSummary(sample_count=100,bias_z_rad_s=-0.001)))',
       'print(json.dumps([row.model_dump(mode="json") for row in rows]))',
     ].join('\n')], { cwd: '..', env: { ...process.env, PYTHONPATH: 'contracts/src' }, encoding: 'utf8' }));
-    expect(values.map(value => decodeImuCalibrationStatus(value).state)).toEqual(['idle', 'waiting', 'sampling', 'saved', 'failed', 'interrupted', 'unknown']);
-    expect(values.every(value => decodeImuCalibrationStatus(value).applied === false)).toBe(true);
+    expect(values.map(value => decodeImuCalibrationStatus(value).state)).toEqual(['idle', 'waiting', 'sampling', 'saved', 'failed', 'interrupted', 'unknown', 'saved']);
+    expect(values.map(value => decodeImuCalibrationStatus(value).applied)).toEqual([false, false, false, false, false, false, false, true]);
   });
   it('validates the exact IMU DTO and never accepts saved as applied', () => {
     const saved = { job_id: 'job', state: 'saved', duration_seconds: 10, reason: null, summary: { sample_count: 100, bias_z_rad_s: -0.001 }, applied: false };
     expect(decodeImuCalibrationStatus(saved)).toEqual(saved);
+    expect(decodeImuCalibrationStatus({ ...saved, applied: true }).applied).toBe(true);
     for (const invalid of [
-      { ...saved, applied: true }, { ...saved, duration_seconds: 30 }, { ...saved, job_id: null },
+      { ...saved, state: "sampling", applied: true, summary: null }, { ...saved, duration_seconds: 30 }, { ...saved, job_id: null },
       { ...saved, summary: null }, { ...saved, state: 'sampling' }, { ...saved, reason: 'busy' },
       { ...saved, summary: { sample_count: 99, bias_z_rad_s: 0 } },
       { ...saved, summary: { sample_count: 100, bias_z_rad_s: Infinity } },
@@ -216,15 +218,19 @@ it('decodes the approved scan identity and rejects unsafe or inconsistent displa
     sampled_at: 10, expires_at: 10.5, remaining_s: .2,
     hit_count: 5400, preview_count: 1, display_mode: 'preview', valid: true,
   };
-  const parse = (scan_layer: unknown) => parseInbound(JSON.stringify({
+  const parse = (scan_layer: unknown, scan_points = [{ x: 1, y: 2 }]) => parseInbound(JSON.stringify({
     v: 1, robot_id: 'robot', session_id: 'cloud', connection_epoch: 1,
     request_id: 'scan', seq: 0, expires_at: 2000, type: 'snapshot', payload: {
       connected: true, localized: true, map_ref: layer.map_ref, home: null,
       task_revision: 0, runnable_task_ids: [], execution_status: 'idle', collected_at: 10,
-      stale: false, last_synced_at: 10, scan_points: [{ x: 1, y: 2 }], scan_layer,
+      stale: false, last_synced_at: 10, scan_points, scan_layer,
     },
   }));
   expect(parse(layer)).toMatchObject({ payload: { scan_layer: layer } });
+  const denseScan = Array.from({ length: 180 }, (_, index) => ({ x: index / 10, y: 2 }));
+  expect(parse({ ...layer, preview_count: denseScan.length }, denseScan)?.payload)
+    .toHaveProperty('scan_points', denseScan);
+  expect(parse({ ...layer, preview_count: 181 }, [...denseScan, { x: 1, y: 1 }])).toBeNull();
   const extended = parse({ ...layer, frame: 'map', map_ref: { ...layer.map_ref, extra: true } });
   expect(extended?.payload).toHaveProperty('scan_layer', layer);
   for (const patch of [

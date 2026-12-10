@@ -17,6 +17,7 @@ from minimal_vehicle.imu_job_storage import (
     JobHistory,
     profile_lock,
 )
+from minimal_vehicle.imu_runtime import CalibrationApplication
 
 DURATION_SECONDS = 10
 WORKER_TIMEOUT_SECONDS = 25
@@ -60,7 +61,10 @@ def worker_command(config_path: Path, job_id: str, descriptor: int) -> list[str]
 class ImuJobs:
     """One service instance; socket reconnections only reuse this manager and its journal."""
 
-    def __init__(self, config_path: Path) -> None:
+    def __init__(
+        self, config_path: Path, application: CalibrationApplication | None = None
+    ) -> None:
+        self.application = application
         self.config_path = config_path.resolve()
         config = CaptureConfig.read(self.config_path)
         config.prepare_database()
@@ -84,11 +88,15 @@ class ImuJobs:
         if selected is None:
             return ImuCalibrationStatus(state="idle")
         job = state["jobs"].get(selected)
-        return (
-            public_status(job)
-            if job is not None
-            else ImuCalibrationStatus(job_id=selected, state="unknown")
+        if job is None:
+            return ImuCalibrationStatus(job_id=selected, state="unknown")
+        result = public_status(job)
+        result.applied = (
+            result.state == "saved"
+            and self.application is not None
+            and self.application.applied(job.get("calibration_id"))
         )
+        return result
 
     async def status(self, job_id: str | None = None) -> ImuCalibrationStatus:
         """Query one ID, or current/latest, with no job creation or automatic retry."""
@@ -106,7 +114,7 @@ class ImuJobs:
                     state = await asyncio.to_thread(self.history.read)
                     await asyncio.to_thread(reconcile, self.history, state)
                     if job_id in state["jobs"]:
-                        return public_status(state["jobs"][job_id])
+                        return self._status(job_id)
                     receipt = ImuCalibrationStatus(job_id=job_id, state="waiting")
                     state["jobs"][job_id] = {
                         "status": receipt.model_dump(mode="json"),
@@ -135,7 +143,7 @@ class ImuJobs:
             except CalibrationBusy:
                 state = await asyncio.to_thread(self.history.read)
                 if job_id in state["jobs"]:
-                    return public_status(state["jobs"][job_id])
+                    return self._status(job_id)
                 latest = state["jobs"].get(state["latest"])
                 if latest is not None and public_status(latest).state in ACTIVE:
                     return public_status(latest).model_copy(update={"reason": "busy"})
@@ -160,11 +168,14 @@ class ImuJobs:
                 except asyncio.TimeoutError:
                     process.kill()
                     await process.wait()
-            await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 self._status,
                 job_id,
                 "service_interrupted" if self._closing else "worker_failed",
             )
+            if result.state == "saved" and not self._closing and self.application is not None:
+                state = self.history.read()
+                self.application.select(state["jobs"][job_id]["calibration_id"])
         finally:
             self._workers.pop(job_id, None)
 

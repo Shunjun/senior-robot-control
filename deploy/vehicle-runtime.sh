@@ -42,9 +42,7 @@ export PYTHONDONTWRITEBYTECODE=1
 export TMPDIR="$control/.tmp"
 if [[ ${action:-run} == run ]]; then mkdir -p -- "$TMPDIR"; fi
 export ROS_HOME="$live/ros-home" ROS_LOG_DIR="$live/ros-log"
-if [[ ${action:-run} == check ]]; then
-  source "$overlay/local_setup.bash"
-fi
+source "$overlay/local_setup.bash"
 export PYTHONPATH="$project:$project/contracts/src:$project/senior_control/src${PYTHONPATH:+:$PYTHONPATH}"
 # Python 3.10 puts cwd before PYTHONPATH for -m/-c; it must be the versioned code root.
 cd -- "$project"
@@ -55,10 +53,15 @@ from pathlib import Path
 import rclpy, sensor_msgs.msg, nav_msgs.msg, geometry_msgs.msg, std_msgs.msg, minimal_vehicle.agent
 from ament_index_python.packages import get_package_prefix
 overlay = Path(sys.argv[2]).resolve()
-for package in ("lslidar_driver", "lslidar_msgs"):
+for package in ("lslidar_driver", "lslidar_msgs", "turn_on_wheeltec_robot"):
     if not Path(get_package_prefix(package)).resolve().is_relative_to(overlay):
-        raise ValueError("lidar package is not from the selected overlay")
-get_package_prefix("turn_on_wheeltec_robot")
+        raise ValueError("driver package is not from the selected overlay")
+from turn_on_wheeltec_robot.msg import ImuCalibration
+import turn_on_wheeltec_robot.msg
+if not Path(turn_on_wheeltec_robot.msg.__file__).resolve().is_relative_to(overlay):
+    raise ValueError("chassis message is not from selected overlay")
+if not (Path(get_package_prefix("turn_on_wheeltec_robot")) / "lib/turn_on_wheeltec_robot/wheeltec_robot_node").is_file():
+    raise ValueError("chassis executable missing")
 native = Path(sys.argv[3]) / "native-install/libexec/minimal_vehicle/vehicle_telemetry_node"
 # //Compatible: old program installations do not contain the display telemetry asset.
 if native.exists():

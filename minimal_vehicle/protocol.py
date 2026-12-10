@@ -24,6 +24,7 @@ from senior_contracts.snapshot import (
     SnapshotEnvelope,
     SnapshotPayload,
     UIManualAuthority,
+    VehicleDimensions,
     VehicleUI,
 )
 from senior_contracts.tasks import OperationQueryRequest
@@ -80,6 +81,7 @@ class ControlSession:
         mapping: Mapping | None = None,
         performance: Performance | None = None,
         imu_jobs: ImuJobs | None = None,
+        vehicle_dimensions: VehicleDimensions | None = None,
     ) -> None:
         self.robot_id = robot_id
         self.epoch = epoch
@@ -89,6 +91,7 @@ class ControlSession:
         self._mapping = mapping
         self._performance = performance
         self._imu_jobs = imu_jobs
+        self._vehicle_dimensions = vehicle_dimensions
         self._map_reads = mapping.open_reads(epoch) if mapping is not None else None
         self.authority: Authority | None = None
         self._generation = 0
@@ -433,9 +436,6 @@ class ControlSession:
             fault_revision=0,
             confirmed_estop_status="software_latched" if latched else "clear",
             body_reference=None,
-            vehicle_telemetry=self._telemetry.vehicle_telemetry
-            if self._telemetry is not None
-            else None,
             # //Compatible: the browser uses measured odometry when no body estimate is present.
             wheel_linear_mps=self._telemetry.wheel_linear_mps
             if self._telemetry is not None
@@ -455,6 +455,9 @@ class ControlSession:
                 age_seconds=0.0,
             ),
         )
+        # //Compatible: keep reported wheel speed available without the native telemetry asset.
+        if self._telemetry is not None and self._telemetry.vehicle_telemetry is not None:
+            ui.vehicle_telemetry = self._telemetry.vehicle_telemetry
         return SnapshotEnvelope(
             v=1,
             type="snapshot",
@@ -479,6 +482,7 @@ class ControlSession:
                 collected_at=now,
                 navigation_ready=False,
                 robot_pose=observation.pose if observation is not None else None,
+                vehicle_dimensions=self._vehicle_dimensions,
                 scan_layer=scan_layer,
                 scan_points=scan_points,
                 local_observations=self._telemetry.snapshot()

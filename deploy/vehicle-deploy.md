@@ -8,16 +8,21 @@ senior-robot CLI 及其 Docker 命令组，unit 仍为控制目录 hashed 名称
 config、device、ROS 域、overlay、项目代码、Python、ros_setup 和厂商 underlay。
 配置是原 control/config.json；数据、ROS 日志、暂存、锁和 `.runtime` 均在 control 下。
 包源码保留 `minimal_vehicle` 名称，正式入口和运行环境不使用该历史公共前缀。
-Python 搜索路径按同版本项目/契约/manager → 厂商 → ROS 拼接；启动时不继承调用者源码。
+Python 搜索路径按同版本项目/契约/manager → 所选驱动 overlay → 厂商 → ROS 拼接；启动时不继承调用者源码。
 
 三个子组使用同一 ROS_DOMAIN_ID：
 
-1. 厂商 `turn_on_wheeltec_robot.launch.py`。
+1. 原 `senior-vehicle-chassis --config` 入口，组合项目 chassis overlay 的串口、车型描述和单个原厂参数 EKF。
 2. 指定 overlay 的 N10Plus launch，显式 params_file 指向同安装的 live-n10plus.yaml。
 3. 同版本 `minimal_vehicle.agent`，读取同一 control/config.json。
 
 token 从原 device.json 私有文件读取，只进入 Agent 环境；unit/env 文件和硬件子组
-没有 token。不自动开启 IMU 校正、导航或第二个硬件 owner。
+没有 token。IMU 校准沿已有配置和数据库生效，不增加操作开关、导航或第二个硬件 owner。
+
+既有驱动 overlay 还须构建 `driver/chassis` 的 `turn_on_wheeltec_robot`，
+并保留独立使用的厂商 serial、wheeltec_robot_msg 和车型描述 underlay。
+运行和环境检查均 source 该 overlay；检查底盘包、消息模块和可执行文件来源。
+原始话题不变，EKF 输入改为同一 C++ 节点的 corrected 话题；更新记录不会重启 EKF。
 
 私有 `.runtime` 有 owner.lock、随机 run_id、current/request/stopped.json。
 停止请求必须匹配当前 run_id 和组清单；旧请求、旧回执不能确认新运行。

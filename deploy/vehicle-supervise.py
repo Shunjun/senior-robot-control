@@ -194,7 +194,14 @@ def supervise(
         commands = [
             (
                 "chassis",
-                ["ros2", "launch", "turn_on_wheeltec_robot", "turn_on_wheeltec_robot.launch.py"],
+                [
+                    sys.executable,
+                    "-Bu",
+                    "-m",
+                    "minimal_vehicle.chassis",
+                    "--config",
+                    str(config_path),
+                ],
             ),
             (
                 "lidar",

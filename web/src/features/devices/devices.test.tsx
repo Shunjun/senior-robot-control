@@ -722,7 +722,7 @@ it("correlates IMU replies to the exact vehicle, session, epoch, sequence and re
   const query = socket.lastSent();
   expect(query).toMatchObject({ type: "imu.calibration.status", payload: { job_id: "stable-job" } });
   socket.receive({ ...query, type: "response", payload: { request_type: "imu.calibration.status", ok: true, data: { job_id: "stable-job", state: "saved", duration_seconds: 10, reason: null, summary: { sample_count: 100, bias_z_rad_s: 0.001 }, applied: true } } });
-  await expect(status).rejects.toMatchObject({ code: "validation" });
+  await expect(status).resolves.toMatchObject({ job_id: "stable-job", state: "saved", applied: true });
   client.disconnect();
   expect(client.vehicle.getRobotId()).toBeNull();
 });
@@ -1890,7 +1890,7 @@ it("validates bounded finite live map telemetry and defaults legacy snapshots", 
     { robot_pose: null, scan_points: [] },
   );
   const pose = { x: 1, y: -2, yaw: 0.4 };
-  const points = Array.from({ length: 96 }, (_, x) => ({ x, y: 2 }));
+  const points = Array.from({ length: 180 }, (_, x) => ({ x, y: 2 }));
   expect(
     parse({ robot_pose: pose, scan_points: points })?.payload,
   ).toMatchObject({ robot_pose: pose, scan_points: points });
@@ -2222,7 +2222,7 @@ describe("device unpairing", () => {
   });
 });
 
-it("shows independent framed observations without a map and after a raster failure", async () => {
+it("draws radar and the sized vehicle at the origin on the map surface without a raster", async () => {
   const link = new FakeLink();
   link.requestImpl = async () => { throw new CommandError("unavailable", "no raster"); };
   const sample = {
@@ -2236,6 +2236,7 @@ it("shows independent framed observations without a map and after a raster failu
   const lidar = { ...sample, frame: "laser", source_id: "b".repeat(64), points: [{ x: 0.3, y: -0.25 }] };
   const unlocalized = snapshot("robot-alpha", {
     map_ref: null, localized: false, navigation_ready: false,
+    vehicle_dimensions: { length_m: 0.6, width_m: 0.4 },
     local_observations: { odometry, lidar },
   });
   const view = (report: RobotSnapshot) =>
@@ -2243,14 +2244,22 @@ it("shows independent framed observations without a map and after a raster failu
   const { container, rerender } = render(view(unlocalized));
   expect(screen.getByText("odom_combined → base_footprint")).toBeTruthy();
   expect(screen.getByText(/X 1.25 m · Y -0.50 m/)).toBeTruthy();
-  expect(screen.getByText("雷达 · laser")).toBeTruthy();
-  expect(screen.getByLabelText("局部雷达预览").querySelectorAll("circle")).toHaveLength(2);
-  expect(container.querySelector('[data-marker="robot"]')).toBeNull();
-  expect(screen.queryByLabelText("当前扫描预览")).toBeNull();
+  expect(screen.queryByLabelText("局部雷达预览")).toBeNull();
+  expect(screen.getByText("雷达预览 · 车辆为原点")).toBeTruthy();
+  const marker = container.querySelector('[data-marker="robot"]');
+  const vehicleOutline = marker?.querySelector("svg");
+  expect(vehicleOutline?.querySelector("image")).not.toBeNull();
+  expect(marker?.querySelector("rect")).toBeNull();
+  expect(vehicleOutline?.getAttribute("width")).toBe("20");
+  expect(vehicleOutline?.getAttribute("height")).toBe("30");
+  fireEvent.click(screen.getByRole("button", { name: "放大" }));
+  expect(Number(vehicleOutline?.getAttribute("width"))).toBeGreaterThan(20);
+  expect(Number(vehicleOutline?.getAttribute("height"))).toBeGreaterThan(30);
+  expect(screen.getByLabelText("当前扫描预览").querySelectorAll("circle")).toHaveLength(1);
 
   rerender(view({ ...unlocalized, local_observations: { lidar } }));
   expect(screen.queryByText("odom_combined → base_footprint")).toBeNull();
-  expect(screen.getByLabelText("局部雷达预览")).toBeTruthy();
+  expect(screen.queryByLabelText("局部雷达预览")).toBeNull();
   const newPose = { ...odometry, sequence: 2, sampled_at: 21, expires_at: 22 };
   rerender(view({
     ...unlocalized, map_ref: { map_id: "unreadable", reference_revision: 3 },
@@ -2263,7 +2272,7 @@ it("shows independent framed observations without a map and after a raster failu
   expect(screen.getByRole("button", { name: "在地图上设置目标" })).toHaveProperty("disabled", true);
 });
 
-it("expires an independent lane at its first deadline despite a repeated report", () => {
+it("expires independent odometry at its first deadline despite a repeated report", () => {
   vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
   try {
     const link = new FakeLink();
@@ -2278,7 +2287,7 @@ it("expires an independent lane at its first deadline despite a repeated report"
           ...stamp, source_id: "a".repeat(64), frame: "odom_combined", child_frame: "base_link",
           pose: { x: 0, y: 0, yaw: 0 },
         },
-        lidar: { ...stamp, remaining_s: 0.8, source_id: "b".repeat(64),
+        lidar: { ...stamp, expires_at: 20.5, remaining_s: 0.5, source_id: "b".repeat(64),
           frame: "laser", points: [{ x: 0.3, y: 0.1 }] },
       },
     });
@@ -2289,7 +2298,11 @@ it("expires an independent lane at its first deadline despite a repeated report"
     rerender(view());
     act(() => vi.advanceTimersByTime(150));
     expect(screen.queryByLabelText("里程计位姿")).toBeNull();
-    expect(screen.getByLabelText("局部雷达预览")).toBeTruthy();
+    expect(screen.queryByLabelText("局部雷达预览")).toBeNull();
+    expect(screen.getByLabelText("当前扫描预览")).toBeTruthy();
+    act(() => vi.advanceTimersByTime(151));
+    expect(screen.queryByLabelText("当前扫描预览")).toBeNull();
+    expect(screen.getByText("车辆", { selector: "title" })).toBeTruthy();
   } finally {
     cleanup();
     vi.useRealTimers();
@@ -2446,6 +2459,7 @@ it("reads 99 tiles once and keeps the map visible while reading only the changed
   activeGrid = "D";
   link.emit({ ...current, map_grid_id: activeGrid });
   expect(marker()).not.toBeNull();
+  expect(screen.queryByText("正在读取当前地图…")).toBeNull();
   await act(async () => releaseTile());
   await waitFor(() => expect(screen.getByRole("button", { name: "在地图上设置目标" })).toHaveProperty("disabled", false));
   expect(counts()).toHaveLength(100);

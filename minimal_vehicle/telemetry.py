@@ -1,12 +1,14 @@
 """Independent, display-only local sensor observations."""
 
-from math import atan2, cos, hypot, isfinite, nextafter, sin
+from collections.abc import Callable
+from math import atan2, cos, floor, hypot, isfinite, nextafter, sin, tau
 from secrets import token_hex
 from time import monotonic
 from typing import TYPE_CHECKING, TypeVar
 
 from pydantic import ValidationError
 from senior_contracts.snapshot import (
+    MAX_LIDAR_PREVIEW_POINTS,
     LocalLidar,
     LocalObservations,
     LocalOdometry,
@@ -24,14 +26,21 @@ if TYPE_CHECKING:
     from std_msgs.msg import Header, String
 
 DISPLAY_SECONDS = 2.0
-PREVIEW_POINTS = 96
+LIDAR_DISPLAY_SECONDS = 0.5
 Sample = TypeVar("Sample", bound=LocalSensorSample)
 
 
 class Telemetry:
     """Retain independent sensor samples and lazily build the latest scan preview."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        project_scan: Callable[
+            [str, list[ScanPointPayload]], tuple[str, list[ScanPointPayload]] | None
+        ]
+        | None = None,
+    ) -> None:
+        self._project_scan = project_scan
         self._odom_source = token_hex(32)
         self._lidar_source = token_hex(32)
         self._odometry: LocalOdometry | None = None
@@ -75,19 +84,23 @@ class Telemetry:
     def observe_scan(self, message: "LaserScan") -> None:
         """Retain the latest scan without projecting its preview points yet."""
         sequence = self._scan[0].sequence + 1 if self._scan else 1
-        sample = _metadata(message.header, self._lidar_source, sequence)
+        sample = _metadata(message.header, self._lidar_source, sequence, LIDAR_DISPLAY_SECONDS)
         if sample is not None:
             self._scan = (sample, message)
             self._lidar = None
+
+    def has_recent_scan(self) -> bool:
+        return self._scan is not None and self._scan[0].expires_at > monotonic()
 
     def snapshot(self) -> LocalObservations | None:
         """Build or reuse the preview, retaining the deadlines of both samples."""
         if self._scan is not None and self._lidar is None:
             sample, message = self._scan
             _, points = scan_preview(message)
+            projected = self._project_scan(sample.frame, points) if self._project_scan else None
+            frame, points = projected or (sample.frame, points)
             self._lidar = LocalLidar(
-                **sample.model_dump(),
-                points=points,
+                **sample.model_dump(exclude={"frame"}), frame=frame, points=points
             )
         if self._odometry is None and self._lidar is None:
             return None
@@ -100,16 +113,21 @@ class Telemetry:
 
 
 def scan_preview(message: "LaserScan") -> tuple[int, list[ScanPointPayload]]:
-    """Sample an even preview in the laser frame and retain the full hit count."""
-    rays = list(scan_returns(message))
-    count = len(rays)
-    if count > PREVIEW_POINTS:
-        rays = [
-            rays[index * (count - 1) // (PREVIEW_POINTS - 1)] for index in range(PREVIEW_POINTS)
-        ]
+    """Select the return nearest the center of each 2° bin in the laser frame."""
+    bin_width = tau / MAX_LIDAR_PREVIEW_POINTS
+    bins: dict[int, tuple[float, float, float]] = {}
+    count = 0
+    for angle, distance in scan_returns(message):
+        count += 1
+        center = floor(angle / bin_width + 0.5)
+        index = center % MAX_LIDAR_PREVIEW_POINTS
+        center_distance = abs(angle - center * bin_width)
+        previous = bins.get(index)
+        if previous is None or center_distance < previous[0]:
+            bins[index] = (center_distance, angle, distance)
     return count, [
         ScanPointPayload(x=distance * cos(angle), y=distance * sin(angle))
-        for angle, distance in rays
+        for _, angle, distance in bins.values()
     ]
 
 
@@ -122,12 +140,14 @@ def _with_remaining(sample: Sample | None, now: float) -> Sample | None:
     return sample.model_copy(update={"remaining_s": remaining})
 
 
-def _metadata(header: "Header", source_id: str, sequence: int) -> LocalSensorSample | None:
+def _metadata(
+    header: "Header", source_id: str, sequence: int, duration: float = DISPLAY_SECONDS
+) -> LocalSensorSample | None:
     stamp = header.stamp.sec * 1_000_000_000 + header.stamp.nanosec
     if not 0 < len(header.frame_id) <= 128 or not 0 <= stamp < 10**19:
         return None
     now = monotonic()
-    deadline = now + DISPLAY_SECONDS
+    deadline = now + duration
     return LocalSensorSample(
         frame=header.frame_id,
         source_id=source_id,

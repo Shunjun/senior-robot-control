@@ -80,10 +80,9 @@ class NativeTelemetryTests(unittest.IsolatedAsyncioTestCase):
 
     def test_previous_ui_payload_stays_readable_and_omits_the_extension(self):
         drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda _: None)
-        ui = json.loads(serialize_envelope(ControlSession("robot", 5, drive).snapshot()))[
-            "payload"
-        ]["vehicle_ui"]
-        ui.pop("vehicle_telemetry")
+        session = ControlSession("robot", 5, drive, telemetry=Telemetry())
+        ui = json.loads(serialize_envelope(session.snapshot()))["payload"]["vehicle_ui"]
+        self.assertNotIn("vehicle_telemetry", ui)
         previous = VehicleUI.model_validate(ui)
         self.assertNotIn("vehicle_telemetry", previous.model_dump(by_alias=True))
         self.assertIsNone(previous.vehicle_telemetry)

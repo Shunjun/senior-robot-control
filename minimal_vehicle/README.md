@@ -54,7 +54,9 @@ senior-robot start --control-dir /path/to/senior-control
 
 ## 独立遥测与驾驶设置
 
-配置 `odom_topic` 后，车端从 `nav_msgs/msg/Odometry` 上报原始父子坐标系、时间戳和 x/y/yaw。雷达预览每次推送最多生成 96 个点，使用原始扫描坐标系。任一路有数据即可独立上报，地图和 SLAM 定位可缺省。每个样本在车端首次收到时确定 2 秒展示期限，重复快照保留采集时刻和期限。两路各用自己的来源 ID 和序号，Agent 重连时继续沿用。展示时间字段不参与底盘输出，限速始终用最后一次完整扫描。
+配置 `odom_topic` 后，车端上报原始里程计的父子坐标系、采样时间和 x/y/yaw。雷达预览最多 180 个点，每 2° 选择一个真实回波。部署时先更新云端和网页读方，再更新车端。有车身到雷达的 TF 时，局部点转换到车身坐标；否则保留雷达坐标。没有可用地图时，网页在原地图画布上以车辆为原点绘制局部点。里程计的展示期限是 2 秒，雷达点是 500 ms，均从车端首次收到样本时计，重复上报不会延长时限。雷达点有效期间约每 100 ms 推送一次车辆状态。展示期限不参与底盘限速。
+
+实车可在 `senior-control/config.json` 配置 `vehicle_dimensions`，其中 `length_m` 和 `width_m` 分别为含车轮的实测车长和车宽，单位均为米。车端把尺寸放在车辆状态快照中，地图存在与否均可上报。网页按地图比例绘制车身范围，缺少尺寸时显示示意图。旧云端会拒绝含新字段的消息，车端启用尺寸上报前需先发布支持该字段的云端版本。
 
 `driving` 是初值和恢复默认值，首次启动版本为 0。可选 `driving_maximum` 使用同一组速度字段提供网页可选上限，缺省以初始配置的速度为上限。成功保存会递增版本并按最近仍有效的归一化手柄输入重算输出。版本不符或保存失败会保留当前值。兼容字段 `degraded_linear_mps` 只存储和回传。保存值以类型化版本写入控制目录的 database（默认 vehicle.db），重启继续读取。旧驾驶 JSON 只在停止实例的部署迁移中只读导入，正式配置不再包含 driving_settings_path。
 
@@ -87,31 +89,23 @@ python3 -m minimal_vehicle.imu_calibrate --config /path/to/senior-control/config
 
 默认测量 30 秒，`--duration` 必须为有限正数。命令最多等待一个请求时长以接收首帧有效轮速，再从该帧开始计时。采样期间轮速线速度 x 和角速度 z 的绝对值须不超过 0.005 m/s 和 0.005 rad/s，独立轮速消息的接收间隔及结束时年龄不得超过 0.5 秒。IMU Z 角速须有限，只有时间戳严格递增的消息计入样本；至少需要每请求秒 10 个独立样本（向上取整，且至少两个），首末 IMU 的消息时间跨度和本地接收时间跨度均须达到请求时长的 90%。这些资格仅作用于手动测量。
 
-成功后输出 JSON，包含 `applied: false`、保存路径、robot ID、原始话题、frame、格式版本、Z 零偏（rad/s）、样本数、时长/覆盖跨度，以及最小值、最大值和总体标准差（rad/s）。估计值取 Z 角速中位数。文件通过同目录临时文件和原子替换保存；运动、数据不足、frame 不符、取消或写入失败时保留旧文件。记录读取接口要求 robot ID、话题和 frame 一致；这些是当前逻辑设备身份，无法识别沿用相同名称的硬件更换，更换 IMU 后须重新校准。不要将固定零偏校准理解为永久无漂移或绝对航向校准。
+成功后输出 JSON，包含 `applied: boolean`、保存路径、robot ID、原始话题、frame、格式版本、Z 零偏（rad/s）、样本数、时长/覆盖跨度，以及最小值、最大值和总体标准差（rad/s）。估计值取 Z 角速中位数。文件通过同目录临时文件和原子替换保存；运动、数据不足、frame 不符、取消或写入失败时保留旧文件。记录读取接口要求 robot ID、话题和 frame 一致；这些是当前逻辑设备身份，无法识别沿用相同名称的硬件更换，更换 IMU 后须重新校准。不要将固定零偏校准理解为永久无漂移或绝对航向校准。
 
-## 校准 IMU 底盘启动（阶段 2，显式选择）
+## IMU 底盘启动与运行中应用
 
-项目提供可从安装 wheel 执行的底盘入口，需要现有 Humble `rclpy`、`launch`、`launch_ros`、`ament_index_python`、`sensor_msgs` 和 `robot_localization`，以及已安装的厂商底盘与描述包。在同一 ROS Python 环境重新安装 `./minimal_vehicle` 后使用。它只覆盖厂商默认模式（`robot_nav=false`、`carto_slam=false`），不提供其他导航或建图模式切换。
+正式 supervisor 沿现有 CLI 启动项目 chassis，只有一个 C++ 串口底盘和一个 EKF，不需要校准模式或额外设置。校准配置与数据库只由 Agent 读取；launcher 保留原 `--config` 调用形式但不读取其内容，也不注入校准启动参数。入口需要现有 Humble、launch、launch_ros、ament_index_python、sensor_msgs 和 robot_localization，以及所选驱动 overlay 与厂商描述包。
 
 ```sh
-# 原厂商默认启动链，不读取校准文件
-senior-vehicle-chassis
-
-# 在已授权切换底盘启动方式后，替代原底盘入口运行；不要与原底盘实例并行启动
-senior-vehicle-chassis --calibrated-imu --config /path/to/senior-control/config.json
+senior-vehicle-chassis --config /path/to/senior-control/config.json
 # 等价模块入口
-python3 -m minimal_vehicle.chassis --calibrated-imu --config /path/to/senior-control/config.json
+python3 -m minimal_vehicle.chassis --config /path/to/senior-control/config.json
 ```
 
-未启用时直接包含厂商 `turn_on_wheeltec_robot.launch.py`。启用时从 ament 安装路径复用 `base_serial.launch.py` 与 `robot_mode_description.launch.py` 的默认配置，包括状态发布者和静态 TF；不包含厂商总入口或 `wheeltec_ekf.launch.py`，而是只启动一个同名 `ekf_filter_node`。这个 EKF 先加载厂商安装版 `config/ekf.yaml`，仅覆盖 `imu0=/minimal_vehicle/imu_corrected` 和 `imu0_config` 的索引11（Z角速）为true，其余14项为false；原 wheel inputs、frame、TF发布配置以及输出 `/odom_combined` 保持厂商默认值。负责人负责实际启动方式切换，本项目不自动停止、修改或部署任何服务，也不探测或驱逐已经运行的其他底盘实例。
+入口复用项目 chassis overlay 的 `base_serial.launch.py`、`robot_mode_description.launch.py` 和原厂 `config/ekf.yaml`，仅覆盖 EKF 的 `imu0=/minimal_vehicle/imu_corrected`。同一个 C++ 串口节点保留 raw IMU 和轮速。没有匹配记录时完整透传；存在记录时仅在 corrected 输出扣除 Z 零偏并设置 `orientation_covariance[0]=-1`，原始积分姿态继续保留在 raw。Agent 启动发送最新已提交匹配记录，成功保存后发送一次更新，EKF 不重启。
 
-校正进程用同一解释器执行 `python -m minimal_vehicle.imu_correct --config ...`，启动前读取阶段1的 profile 并核对 robot ID、原话题和可选预期 frame；缺失、损坏或不符时明确失败，整个校准启动不会开始。每条实际 IMU 的 frame 都必须与记录一致。输出固定 `/minimal_vehicle/imu_corrected`，原始输入不能与它同名（相对名字也按根命名空间解析），避免反馈。只对 `angular_velocity.z` 减去存档零偏，保留消息时间、frame、其他角速、加速度和原协方差；将 `orientation_covariance[0]` 置为 -1，声明原始 orientation 不可使用。EKF也显式关闭yaw融合，不能继续从旧姿态读入漂移。原始话题不覆盖，校正不学习新偏置、不冻结姿态、不发送任何速度命令。
+请求与回执均使用 reliable、transient_local、keep_last(1)。Agent 复用现有 ROS node，首个 corrected publish 后驱动回传一次精确记录 ID 和请求 token。Agent 内存匹配后才显示 applied；不写文件、不逐帧读库、不检查 ROS 图，也不持续确认健康。该回执仅证明驱动曾发布一帧，不证明 EKF 已消费或进程持续存活。
 
-IMU订阅使用sensor-data QoS（best effort），兼容原传感器的best effort或reliable发布；校正输出使用volatile/reliable、深度10，可被Humble EKF的reliable或best effort订阅接收。校正进程或项目EKF意外退出时，launch会关闭其整个启动树，并使项目入口以非零状态报告原因；正常退出流程不误报。运行期间更换profile文件不会热更新，需在下次启动读取。不要另行启动一个校正进程与此入口重复发布。
-
-网页普通轮速及其里程计仍来自配置的 `/odom`；建图继续使用 `odom_combined → base_footprint` 的TF。此功能没有修改网页、云协议或地图逻辑。校正角速加轮速仍可能有残余零偏、温漂或滑移，真实效果须现场测量，不能据静止UI数值不变宣称永久无漂移。
-
-只验证校正节点、不启动底盘时，可在已隔离的ROS环境运行 `senior-vehicle-imu-correct --config PATH`（或 `python3 -m minimal_vehicle.imu_correct --config PATH`）。两个新入口的 `--help` 均无需ROS。
+校准减小 Z 轴零偏造成的后续漂移，已有的航向状态会保留。网页轮速、Pitch/Roll、转向指示和建图消费路径不变。
 
 ### 隔离 Humble 回放验证
 
@@ -122,7 +116,8 @@ ROS_DOMAIN_ID=187 MINIMAL_VEHICLE_IMU_EKF_TEST=1 \
   python3 -B -m unittest discover -s minimal_vehicle/tests -p test_imu_ekf_ros.py -v
 ```
 
-回放包含静止、有偏原始yaw、正向与反向0.01 rad/s慢转，输出实际Odometry和TF的各段航向斜率。静止要求对照原yaw融合仍漂、校正链路斜率绝对值小于0.0002 rad/s；转动段斜率须在目标值±0.002 rad/s内。这些是合成回放断言，不是实车验收阈值。测试未启用或缺少rclpy时明确skip；在本机无Humble环境时不能将skip当实际EKF通过。上车切换与真实静止/已知角度转动验收需另行授权并记录前后漂移率。
+回放在两个对照 EKF 中使用相同的融合配置，先验证无记录时轨迹一致，再运行中提交偏置。测试输出静止和正反慢转时的 Odometry/TF 斜率，并检查静止漂移减小和提交时航向连续。夹具结果与实际车端观测分开记录。
+
 
 ## 网页 IMU 校准作业（后端接口）
 
@@ -133,7 +128,7 @@ ROS_DOMAIN_ID=187 MINIMAL_VEHICLE_IMU_EKF_TEST=1 \
 - `imu.calibration.start`：`{"job_id":"客户端稳定随机ID"}`。网页测量固定10秒。首次请求耐久登记后立即返回waiting，不等采样；同ID始终返回原作业，终态也不重采。不同ID遇活动任务返回该活动任务、`reason="busy"`；若是CLI持锁而无活动网页作业，返回所请求ID的unknown/busy，不登记新任务。
 - `imu.calibration.status`：`{}` 查询当前/最近；`{"job_id":"原ID"}` 只查该ID。没有历史且不指定ID为idle；指定ID找不到为unknown并保留所查ID。status绝不创建或重跑作业。运输超时、断线、换页面后应只查询原ID，不自行新建采样。
 
-两种成功响应均为 `ImuCalibrationStatus`：`job_id: string|null`、`state`、`duration_seconds: 10`、`reason: string|null`、`summary: null|{sample_count,bias_z_rad_s}`、`applied: false`。state 为idle/waiting/sampling/saved/failed/interrupted/unknown；waiting表示已登记待子进程执行，sampling包含等待首帧静止轮速与实际采样，10秒不是从点击开始到结束的硬期限。summary只在saved提供，零偏单位rad/s；失败保留旧profile但不把旧摘要当成本次结果。reason枚举为busy、sampling_failed、storage_failed、worker_failed、service_interrupted；无详细ROS异常、绝对路径或凭据。saved只说明保存，下次使用校正模式启动读取；不证明已应用。
+两种成功响应均为 `ImuCalibrationStatus`：`job_id: string|null`、`state`、`duration_seconds: 10`、`reason: string|null`、`summary: null|{sample_count,bias_z_rad_s}`、`applied: boolean`。state 为idle/waiting/sampling/saved/failed/interrupted/unknown；waiting表示已登记待子进程执行，sampling包含等待首帧静止轮速与实际采样，10秒不是从点击开始到结束的硬期限。summary只在saved提供，零偏单位rad/s；失败保留旧profile但不把旧摘要当成本次结果。reason枚举为busy、sampling_failed、storage_failed、worker_failed、service_interrupted；无详细ROS异常、绝对路径或凭据。saved只说明保存；只有当前运行对该任务所保存的精确校准行产生有效样本回执，applied才为true。网页保存后继续有界查询，超时可手动刷新，不通过计时器推断应用。
 
 作业属于 Agent 服务实例，稳定 job_id、终态和摘要保存在统一 DB 的 imu_calibration_jobs，成功测量另存 imu_calibrations 历史。采样阶段持数据库旁固定 .lock 并通过继承 FD 交给受控 worker，不长持 SQL 写事务；成功测量和作业终态短事务提交。失败或中断不覆盖最近成功测量，同一 ID 不重新采样。网页仍固定10秒，worker 监督时限仍为25秒；这些时限不参与普通车控。
 
@@ -176,11 +171,11 @@ cmake --build "$build" --target minimal_vehicle_humble --parallel 2
 
 固定地图的保存回调在同一原生 owner gate 内写 SDK 图、固定 checkpoint、栅格和摘要收据。车端校验收据后用现有 SQLite 事务提交，固定证据变化会推进 checkpoint，即使 grid ID 相同。恢复先载入 SDK 图，再核对准确锚表并重建固定栅格。若匹配的扩展损坏，激活失败并保留上一提交。stock 会话可读 SDK 图，已有固定扩展受存储保护。
 
-实时主地图使用该会话的 `pose` 消息和同时间戳的底盘 TF 对齐地图与里程计坐标。每帧雷达预览只查询该采样时刻的 TF，最多投影 96 个点。车体 Yaw 是地图坐标系中绕 Z 轴的航向角。位姿和扫描更新可以沿用相同的栅格版本。地图扫描的展示期限从车端接收时起最多 0.5 秒，重复发送保留原截止时间。切图后只接收新会话的地图位姿和扫描。原始里程计和雷达独立上报。
+实时主地图使用 SLAM 位姿和对应的里程计 TF 对齐坐标系，再根据最新里程计更新地图箭头。雷达预览以当前显示的车辆位姿和雷达安装 TF 投影到地图，最多 180 个点。雷达和里程计无需使用同一个采样时间戳。雷达点的期限从车端接收时起最多 500 ms，重复发送或箭头移动不会延长期限。超过期限后只隐藏雷达点，切图时旧会话的投影不会移到新地图。
 
 保存时短暂停止该 SLAM 会话接收扫描，用同一份冻结的位姿图生成栅格并写出 SDK 的 `.posegraph` 和 `.data`。三项数据在同一事务提交，成功后更新目录版本和快照栅格。遥控、心跳和两路本地遥测在此期间继续运行。SDK 或存储失败时可用 `map.catalog` 检查 phase，已有提交可用新的操作 ID 再次激活。新建但还没收到有效栅格的地图出现在目录，快照在首个提交后发布地图引用和栅格版本。
 
-支持 `map.catalog`、`map.create`、`map.activate`、`map.delete`、地图操作的 `operation.query`，以及 `map.manifest` 和 32×32 的 `map.tile`。Raster v1 使用 relay 提供的来源信息固定读版本，按行优先顺序提供每页最多 128 个 SHA-256 摘要。仅发生栅格内容或几何变化时更新 grid ID，Web 可以取回摘要发生变化的图块。独立 odom 和雷达仍按原始坐标系发布。地图 home、清空、校准、地图包导入导出、自动导航、任务、视频、日志设置和故障恢复返回 `unavailable`。
+支持 `map.catalog`、`map.create`、`map.activate`、`map.delete`、地图操作的 `operation.query`，以及 `map.manifest` 和 32×32 的 `map.tile`。Raster v1 使用 relay 提供的来源信息固定读版本，按行优先顺序提供每页最多 128 个 SHA-256 摘要。仅发生栅格内容或几何变化时更新 grid ID，Web 可以取回摘要发生变化的图块。独立 odom 保留原始坐标系。地图 home、清空、校准、地图包导入导出、自动导航、任务、视频、日志设置和故障恢复返回 `unavailable`。
 
 ## 本地验证
 
@@ -197,3 +192,7 @@ source /opt/ros/humble/setup.bash
 ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=190 MINIMAL_VEHICLE_ROS_TEST=1 \
   PYTHONPATH="contracts/src:${PYTHONPATH}" python3 -B -m unittest discover -s minimal_vehicle/tests -v
 ```
+
+### IMU 状态读方优先升级
+
+//Compatible: 旧 false 响应继续可读，新增 true 只允许 saved 且带合法 summary。必须先发布使用新共享契约的云与 Web，确认旧缓存页面已刷新，再发布会产生 true 的车端；既有发布流程即可，无新增开关。旧云会在严格 DTO 验证拒绝 true，旧 Web 也会拒绝 true，因此任意新旧版本混用不兼容，单独升级车端不安全。本变更不部署任何组件。

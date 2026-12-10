@@ -15,10 +15,13 @@ DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 HELPER = """import json, os, signal, subprocess, sys, time
 from pathlib import Path
 root = Path(os.environ["TEST_ROOT"])
-role = "telemetry" if "vehicle_telemetry_node" in sys.argv[0] else (
-    "agent" if "--config" in sys.argv else (
-    "lidar" if "lslidar_driver" in sys.argv else "chassis")
-)
+name = Path(sys.argv[0]).name
+if name == "vehicle_telemetry_node":
+    role = "telemetry"
+elif name == "agent.py":
+    role = "agent"
+else:
+    role = "lidar" if "lslidar_driver" in sys.argv else "chassis"
 from importlib.metadata import version
 assert version("ros2cli") == "0.0.1"
 import ros2cli, vendor_probe
@@ -53,6 +56,12 @@ if role == "lidar" and os.environ.get("TEST_LEADER_EXIT"):
     time.sleep(.3)
     sys.exit(0)
 if role == os.environ.get("TEST_FAIL_ROLE"):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        rows = [json.loads(line) for line in (root / "events").read_text().splitlines()]
+        if len({row["role"] for row in rows if row["event"] == "started"}) == 3:
+            break
+        time.sleep(.02)
     time.sleep(.3)
     sys.exit(7)
 while True:
@@ -87,6 +96,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
         package.mkdir()
         (package / "__init__.py").touch()
         (package / "agent.py").write_text(HELPER)
+        (package / "chassis.py").write_text(HELPER)
         self.overlay = self.live / "installed-overlay"
         self.overlay.mkdir()
         self.overlay_python = self.overlay / "python"
@@ -208,7 +218,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertIsNone(started["lidar"]["token"])
         self.assertIsNone(started["chassis"]["token"])
         self.assertEqual({row["domain"] for row in rows}, {"183"})
-        self.assertEqual(started["lidar"]["overlay"], "selected")
+        self.assertEqual({row["overlay"] for row in rows}, {"selected"})
         self.assertEqual({row["tmpdir"] for row in rows}, {str(self.control / ".tmp")})
         self.assertEqual({row["ros_home"] for row in rows}, {str(self.control / "ros-home")})
         self.assertEqual({row["ros_log"] for row in rows}, {str(self.control / "ros-log")})
@@ -216,7 +226,10 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertIn(
             "params_file:=" + str(self.overlay / "live-n10plus.yaml"), started["lidar"]["argv"]
         )
-        self.assertIn("turn_on_wheeltec_robot.launch.py", started["chassis"]["argv"])
+        self.assertEqual(Path(started["chassis"]["argv"][0]).name, "chassis.py")
+        self.assertNotIn("--calibrated-imu", started["chassis"]["argv"])
+        self.assertIn("--config", started["chassis"]["argv"])
+        self.assertIn(str(self.control / "config.json"), started["chassis"]["argv"])
         current = self.state("current.json")
         self.assertEqual(self.stop().returncode, 0)
         self.assertEqual(self.process.wait(timeout=5), 0)
@@ -235,7 +248,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
         rows = wait_until(lambda: self.events() if len(self.events()) >= 4 else None)
         telemetry = next(row for row in rows if row["role"] == "telemetry")
         self.assertIsNone(telemetry["token"])
-        self.assertIsNone(telemetry["overlay"])
+        self.assertEqual(telemetry["overlay"], "selected")
         self.assertIn("scan_topic:=/scan", telemetry["argv"])
         self.assertIn("raw_imu_topic:=/imu/data_raw", telemetry["argv"])
         self.assert_sdk_paths(rows, self.live)
@@ -307,6 +320,9 @@ class RuntimeIntegrationTest(unittest.TestCase):
         agent = next(row for row in started if row["role"] == "agent")
         self.assertEqual(agent["token"], "secret-test")
         self.assertIn(str(config), agent["argv"])
+        chassis = next(row for row in started if row["role"] == "chassis")
+        self.assertIn(str(config), chassis["argv"])
+        self.assertEqual(Path(chassis["argv"][0]).parent, project / "minimal_vehicle")
         self.assertEqual(self.stop().returncode, 0)
         self.assertEqual(self.process.wait(timeout=10), 0)
         self.assertEqual(before, {path: path.read_bytes() for path in before})
@@ -324,6 +340,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
             package.mkdir(exist_ok=True)
             (package / "__init__.py").touch()
             (package / "agent.py").write_text('raise RuntimeError("old project source")\n')
+            (package / "chassis.py").write_text('raise RuntimeError("old project source")\n')
         for relative, module, source in (
             (".", "project_probe", "versioned-project"),
             ("contracts/src", "contract_probe", "versioned-contracts"),
@@ -340,13 +357,16 @@ class RuntimeIntegrationTest(unittest.TestCase):
             paths = row["pythonpath"].split(os.pathsep)
             prefix = [str(self.overlay_python)] if row["role"] == "lidar" else []
             self.assertEqual(
-                paths, prefix + roots + [str(self.vendor_python), str(self.ros_python)]
+                paths,
+                prefix
+                + roots
+                + [str(self.overlay_python), str(self.vendor_python), str(self.ros_python)],
             )
             self.assertEqual(row["ros2cli_version"], "0.0.1")
             self.assertEqual(row["setup_input"], "")
             self.assertEqual(Path(row["ros2cli"]), self.ros_python / "ros2cli.py")
             self.assertEqual(Path(row["vendor"]), self.vendor_python / "vendor_probe.py")
-            python = sys.executable if row["role"] == "agent" else sys._base_executable
+            python = sys._base_executable if row["role"] == "lidar" else sys.executable
             self.assertEqual(Path(row["python"]).resolve(), Path(python).resolve())
 
     def test_versioned_environment_check_loads_overlay_without_starting_runtime(self):
@@ -385,9 +405,17 @@ class RuntimeIntegrationTest(unittest.TestCase):
             "assert (project_probe.SOURCE, contract_probe.SOURCE, manager_probe.SOURCE) == (\n"
             "    'versioned-project', 'versioned-contracts', 'versioned-manager')\n"
             "def get_package_prefix(name):\n"
-            "    if name.startswith('lslidar_'): return os.environ['EXPECTED_OVERLAY']\n"
+            "    if name.startswith('lslidar_') or name == 'turn_on_wheeltec_robot':\n"
+            "        return os.environ['EXPECTED_OVERLAY']\n"
             "    return '/vendor'\n"
         )
+        chassis = self.overlay_python / "turn_on_wheeltec_robot"
+        chassis.mkdir()
+        (chassis / "__init__.py").write_text("")
+        (chassis / "msg.py").write_text("class ImuCalibration: pass\n")
+        binary = self.overlay / "lib/turn_on_wheeltec_robot/wheeltec_robot_node"
+        binary.parent.mkdir(parents=True)
+        binary.touch()
         self.env["EXPECTED_OVERLAY"] = str(self.overlay)
         config, identity = self.control / "config.json", self.control / "device.json"
         before = {

@@ -12,7 +12,8 @@ import {
 import { createPortal } from "react-dom";
 
 import { ZoomIn, ZoomOut, LocateFixed, Maximize } from "lucide-react";
-import type { MapRef } from "../../api/protocol";
+import type { MapRef, SnapshotPayload } from "../../api/protocol";
+import vehicleMarker from "../../assets/vehicle-marker.svg";
 
 // Complete utility strings keep the finite presentation states visible to Tailwind.
 const ui = {
@@ -52,7 +53,7 @@ const ui = {
     "[&_summary]:bg-none [&_summary]:bg-map-map-details-background-color [&_summary]:pt-1.5 [&_summary]:pr-[9px] [&_summary]:pb-1.5 [&_summary]:pl-[9px] [&_summary]:border [&_summary]:border-solid",
     "[&_summary]:border-line [&_summary]:rounded-input [&_summary]:w-[max-content] [&[open]]:bg-none [&[open]]:bg-map-map-details-background-color-2 [&[open]]:border [&[open]]:border-solid [&[open]]:border-line",
     "[&[open]]:rounded-md [&[open]]:pt-2.5 [&[open]]:pr-2.5 [&[open]]:pb-2.5 [&[open]]:pl-2.5 [&[open]]:max-w-[260px] max-[760.001px]:top-15.5 max-[760.001px]:left-3",
-    "max-[460.001px]:top-13 max-[460.001px]:left-3 max-[460.001px]:[&_summary]:text-xs max-[460.001px]:[&_summary]:pt-1.5 max-[460.001px]:[&_summary]:pr-1.5 max-[460.001px]:[&_summary]:pb-1.5 max-[460.001px]:[&_summary]:pl-1.5"
+    "max-[460.001px]:top-13 max-[460.001px]:left-3 max-[460.001px]:[&_summary]:text-xs max-[460.001px]:[&_summary]:pt-1.5 max-[460.001px]:[&_summary]:pr-1.5 max-[460.001px]:[&_summary]:pb-1.5 max-[460.001px]:[&_summary]:pl-1.5 [&[data-docked=true]]:static [&[data-docked=true]]:max-w-full [&[data-docked=true]]:break-all"
   ].join(" "),
   layers: [
     "map-layers flex flex-wrap gap-2 border-0 border-none border-current pt-2",
@@ -123,9 +124,6 @@ const ui = {
   marker: [
     "map-marker [&_circle]:[stroke-width:2.5] [&_path]:[fill:none] [&_path]:[stroke-width:3] [&_path]:[stroke-linecap:round] [&_path]:[stroke-linejoin:round]"
   ].join(" "),
-  robotArrow: [
-    "map-robot-arrow"
-  ].join(" "),
   zone_keep_out: [
     "map-zone-keep-out fill-red-wash stroke-red"
   ].join(" "),
@@ -136,7 +134,7 @@ const ui = {
     "map-zone-observe fill-teal-wash stroke-teal"
   ].join(" "),
   marker_robot: [
-    "map-marker-robot [&_circle]:fill-teal-wash [&_circle]:stroke-teal [&_path]:stroke-teal [&_.map-robot-arrow]:fill-amber [&_.map-robot-arrow]:stroke-map-marker-robot-stroke [&_.map-robot-arrow]:[stroke-width:1.6]"
+    "map-marker-robot"
   ].join(" "),
   marker_home: [
     "map-marker-home [&_circle]:fill-graphite-950 [&_circle]:stroke-ink [&_path]:stroke-ink"
@@ -447,6 +445,7 @@ export interface MapCanvasProps {
   /** Initial viewport. Without it the map is fitted to the surface. */
   view?: MapView;
   robot?: Pose | null;
+  robotDimensions?: SnapshotPayload["vehicle_dimensions"];
   /** Fresh laser hits already transformed into the map frame. */
   scanPoints?: readonly Point[];
   home?: Pose | null;
@@ -464,6 +463,8 @@ export interface MapCanvasProps {
   compact?: boolean;
   mini?: boolean;
   toolbarTarget?: HTMLElement | null;
+  detailsTarget?: HTMLElement | null;
+  showDetails?: boolean;
   taskRoute?: readonly Point[];
   waypointMarkers?: readonly WaypointMarker[];
   highlightedWaypoint?: string | null;
@@ -515,6 +516,7 @@ export function MapCanvas({
   stale,
   view: initialView,
   robot = null,
+  robotDimensions,
   scanPoints = [],
   home = null,
   goal = null,
@@ -529,6 +531,8 @@ export function MapCanvas({
   compact = false,
   mini = false,
   toolbarTarget = null,
+  detailsTarget = null,
+  showDetails = true,
   taskRoute = [],
   waypointMarkers = [],
   highlightedWaypoint = null,
@@ -838,6 +842,23 @@ export function MapCanvas({
         </button>
         <button
           type="button"
+          className={ui.tool}
+          aria-label="居中车辆"
+          disabled={stale || robot === null}
+          onClick={() => {
+            if (robot) {
+              fittedToSurface.current = true;
+              setPlacement((current) => ({
+                ...current,
+                center: { x: robot.x, y: robot.y },
+              }));
+            }
+          }}
+        >
+          <LocateFixed size={18} />
+        </button>
+        <button
+          type="button"
           aria-label="适应窗口"
           className={ui.tool}
           onClick={fit}
@@ -852,16 +873,8 @@ export function MapCanvas({
     </div>
   );
 
-  return (
-    <section
-      className={ui.mapPanel}
-      data-stale={stale}
-      data-compact={compact}
-      data-mini={mini}
-    >
-      {toolbarTarget ? createPortal(toolbar, toolbarTarget) : toolbar}
-
-      <details className={ui.mapDetails}>
+  const details = (
+    <details className={ui.mapDetails} data-docked={detailsTarget !== null}>
         <summary>地图显示详情</summary>
         <p className={ui.geometryNote}>地图 {map.map_ref ? `${map.map_ref.map_id} · r${map.map_ref.reference_revision}` : "尚未就绪"}</p>
         {map.grid === undefined && (
@@ -886,29 +899,25 @@ export function MapCanvas({
             ))}
           </fieldset>
         )}
-        <button
-          type="button"
-          className={ui.tool}
-          aria-label="居中车辆"
-          disabled={stale || robot === null}
-          onClick={() => {
-            if (robot) {
-              fittedToSurface.current = true;
-              setPlacement((current) => ({
-                ...current,
-                center: { x: robot.x, y: robot.y },
-              }));
-            }
-          }}
-        >
-          <LocateFixed size={18} />
-        </button>
+
         {!stale && robot !== null && (
           <p className={ui.geometryNote}>
             实际轮廓尺寸不可用，车辆位置以箭头表示。
           </p>
         )}
-      </details>
+    </details>
+  );
+
+  return (
+    <section
+      className={ui.mapPanel}
+      data-stale={stale}
+      data-compact={compact}
+      data-mini={mini}
+    >
+      {toolbarTarget ? createPortal(toolbar, toolbarTarget) : toolbar}
+
+      {showDetails && (detailsTarget ? createPortal(details, detailsTarget) : details)}
       {stale && (
         <p className={ui.staleBanner}>
           缓存地图 · 非实时。{!interactionsEnabled && "不能在这张图上下达目标。"}
@@ -1080,7 +1089,7 @@ export function MapCanvas({
             </g>
           )}
           {!stale && robot !== null && (
-            <Marker kind="robot" pose={robot} view={view} />
+            <Marker kind="robot" pose={robot} view={view} dimensions={robotDimensions} />
           )}
         </svg>
       </div>
@@ -1115,18 +1124,23 @@ const MARKER_LABEL = {
   draft: "待确认",
 } as const;
 
-function Marker({
-  kind,
-  pose,
-  view,
-}: {
+const VEHICLE_ICON_VIEW_BOX = "-26 -30 52 60";
+// Visible wheel-and-body bounds of the shared icon, including the outline stroke.
+const VEHICLE_OUTLINE_VIEW_BOX = "-17.6 -20.6 35.2 41.2";
+
+interface MarkerProps {
   kind: keyof typeof MARKER_LABEL;
   pose: Pose;
   view: MapView;
-}): ReactElement {
+  dimensions?: MapCanvasProps["robotDimensions"];
+}
+
+function Marker({ kind, pose, view, dimensions }: MarkerProps): ReactElement {
   const at = worldToScreen(view, pose);
   // The screen's y axis is flipped, so a counter-clockwise yaw is a negative SVG rotation.
   const degrees = (-pose.yaw * 180) / Math.PI;
+  const length = dimensions ? dimensions.length_m * view.zoom : 54;
+  const width = dimensions ? dimensions.width_m * view.zoom : 46;
   return (
     <g
       data-marker={kind}
@@ -1135,10 +1149,14 @@ function Marker({
     >
       <title>{MARKER_LABEL[kind]}</title>
       {kind === "robot" ? (
-        <path
-          d="M 13 0 L -11 -9 L -6 0 L -11 9 Z"
-          className={ui.robotArrow}
-        />
+        <svg
+          x={-width / 2} y={-length / 2}
+          width={width} height={length}
+          viewBox={dimensions ? VEHICLE_OUTLINE_VIEW_BOX : VEHICLE_ICON_VIEW_BOX}
+          preserveAspectRatio="none" transform="rotate(90)"
+        >
+          <image href={vehicleMarker} x={-26} y={-30} width={52} height={60} />
+        </svg>
       ) : (
         <>
           <circle r={9} />

@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import (
     ConfigDict,
     Field,
+    FiniteFloat,
     SerializerFunctionWrapHandler,
     model_serializer,
     model_validator,
@@ -19,6 +20,8 @@ from senior_contracts.navigation import RouteProgress
 from senior_contracts.recovery import ModuleRecoverySnapshot
 from senior_contracts.tasks import TaskSummaryPayload
 from senior_contracts.transport import EnvelopeBase
+
+MAX_LIDAR_PREVIEW_POINTS = 180
 
 
 class BodyAverage(OpenBody):
@@ -177,7 +180,7 @@ class ScanLayerPayload(StrictModel):
     expires_at: float = Field(ge=0)
     remaining_s: float = Field(ge=0, le=0.5)
     hit_count: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-    preview_count: int = Field(ge=0, le=96)
+    preview_count: int = Field(ge=0, le=MAX_LIDAR_PREVIEW_POINTS)
     display_mode: Literal["preview"]
     valid: bool
 
@@ -195,6 +198,13 @@ class ScanLayerPayload(StrictModel):
 
 class RobotPosePayload(ScanPointPayload):
     yaw: float
+
+
+class VehicleDimensions(StrictModel):
+    """Overall chassis length and width in metres, including the wheels."""
+
+    length_m: FiniteFloat = Field(gt=0)
+    width_m: FiniteFloat = Field(gt=0)
 
 
 class LocalSensorSample(StrictModel):
@@ -230,7 +240,7 @@ class LocalOdometry(LocalSensorSample):
 
 
 class LocalLidar(LocalSensorSample):
-    points: list[ScanPointPayload] = Field(max_length=96)
+    points: list[ScanPointPayload] = Field(max_length=MAX_LIDAR_PREVIEW_POINTS)
 
 
 class LocalObservations(StrictModel):
@@ -310,8 +320,12 @@ class SnapshotPayload(StrictModel):
     navigation_ready: bool = False
     # //Compatible: legacy snapshots have no live geometry.
     robot_pose: RobotPosePayload | None = None
+    # //Compatible: older vehicles do not report measured dimensions.
+    vehicle_dimensions: VehicleDimensions | None = None
     navigation_block_reason: str | None = Field(default=None, max_length=256)
-    scan_points: list[ScanPointPayload] = Field(default_factory=list, max_length=96)
+    scan_points: list[ScanPointPayload] = Field(
+        default_factory=list, max_length=MAX_LIDAR_PREVIEW_POINTS
+    )
     # //Compatible: legacy points do not establish qualified current coverage.
     scan_layer: ScanLayerPayload | None = None
     # //Compatible: earlier vehicles report only qualified map overlays.
@@ -337,6 +351,7 @@ class SnapshotPayload(StrictModel):
             "module_recovery",
             "performance",
             "mapping_protocol_version",
+            "vehicle_dimensions",
             "vehicle_ui",
             "manual_controller_generation",
             "manual_agent_epoch",

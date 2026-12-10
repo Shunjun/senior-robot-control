@@ -353,7 +353,7 @@ export const VehicleSettings = memo(function VehicleSettings({
     failed: "校准失败，保留上次记录。",
     interrupted: "校准已中断，未确认本次保存；不会自动重新采样。",
     unknown: "未找到原任务的确认结果，请查询结果或明确重新开始采样。",
-    saved: "已保存，下次使用校正模式启动时读取。",
+    saved: imu.status?.applied ? "已保存，当前运行已确认应用。" : "已保存，等待运行中的 IMU 样本确认。",
     unsupported: "当前车端不支持 IMU 校准。",
     offline: "车辆离线，连接后仅查询原任务或最近状态。",
     loading: "正在查询车辆校准状态…",
@@ -605,7 +605,7 @@ export const VehicleSettings = memo(function VehicleSettings({
                 {!imu.unavailable && imu.status?.reason && <p className="!mb-0 !mt-1">{imuReasons[imu.status.reason]}</p>}
                 {!imu.unavailable && imu.otherJob && <p className="!mb-0 !mt-1">当前显示车辆的另一项任务，不是本次新建任务。</p>}
                 {!imu.unavailable && imu.error && <p className="!mb-0 !mt-1">{imu.error}</p>}
-                {imuState === "saved" && <p className="!mb-0 !mt-1">当前运行中的校正状态未确认。</p>}
+                {imuState === "saved" && !imu.status?.applied && <p className="!mb-0 !mt-1">尚未确认应用，可刷新校准状态继续查询。</p>}
               </div>
             </div>
             <div className={ui.actions}>
