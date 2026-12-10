@@ -10,6 +10,7 @@ import type { InputControlAcquireRequest, InputFor, OutputMapRefPayload, OutputH
 
 export const PROTOCOL_VERSION = 1;
 export const MAX_MESSAGE_BYTES = 65536;
+const MAX_LIDAR_PREVIEW_POINTS = 180;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
@@ -244,7 +245,7 @@ function parseVehicleDimensions(value: unknown) {
 function parseScanPoints(value: unknown): MapPoint[] | null {
   //Compatible: legacy snapshots may omit or null the scan overlay.
   if (value === undefined || value === null) return [];
-  if (!Array.isArray(value) || value.length > 96) return null;
+  if (!Array.isArray(value) || value.length > MAX_LIDAR_PREVIEW_POINTS) return null;
   const points: MapPoint[] = [];
   for (const point of value) {
     if (!isRecord(point) || !isFiniteNumber(point["x"]) || !isFiniteNumber(point["y"])) return null;
@@ -298,7 +299,7 @@ function parseScanLayer(value: unknown, pointCount: number): ScanLayer | null | 
       !isFiniteNumber(sample) || sample < 0 || !isFiniteNumber(expiry) ||
       expiry < sample || expiry - sample > .5 ||
       !isFiniteNumber(remaining) || remaining < 0 || remaining > .5 ||
-      !isCount(hits) || !Number.isSafeInteger(hits) || !isCount(preview) || preview > 96 ||
+      !isCount(hits) || !Number.isSafeInteger(hits) || !isCount(preview) || preview > MAX_LIDAR_PREVIEW_POINTS ||
       preview > hits || preview !== pointCount || value["display_mode"] !== "preview" ||
       typeof value["valid"] !== "boolean" || (!value["valid"] && preview !== 0)) return null;
   //Compatible: ignore extensions and retain only validated scan metadata.
@@ -552,7 +553,7 @@ export function parseVideoInbound(raw: unknown): VideoSignalEnvelope | null {
     expires_at: data["expires_at"],
   };
   const payload = data["payload"];
-  if ((data["type"] === "video.offer" || data["type"] === "video.answer") && isText(payload["sdp"], 16_384)) {
+  if ((data["type"] === "video.offer" || data["type"] === "video.answer") && isText(payload["sdp"], 16_180)) {
     return { ...base, type: data["type"], payload: { sdp: payload["sdp"] } };
   }
   if (
