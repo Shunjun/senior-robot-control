@@ -13,7 +13,6 @@ dependencies = ["senior-contracts==0.1.0", "pydantic>=2.8,<3", "websockets>=15,<
 [project.scripts]
 senior-vehicle = "minimal_vehicle.agent:main"
 senior-vehicle-imu-calibrate = "minimal_vehicle.imu_calibrate:main"
-senior-vehicle-imu-correct = "minimal_vehicle.imu_correct:main"
 senior-vehicle-chassis = "minimal_vehicle.chassis:main"
 
 [tool.setuptools]

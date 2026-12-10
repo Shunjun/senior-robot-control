@@ -1,11 +1,10 @@
-"""Launch the default vendor chassis, optionally with the project's calibrated IMU input."""
+"""Launch one vendor chassis and EKF with default-preserving C++ IMU correction."""
 
 import argparse
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from minimal_vehicle.imu_correct import CORRECTED_TOPIC, Correction
+CORRECTED_TOPIC = "/minimal_vehicle/imu_corrected"
 
 if TYPE_CHECKING:
     from launch import LaunchDescription
@@ -14,19 +13,12 @@ if TYPE_CHECKING:
 def build_launch_description(
     vendor_share: Path,
     *,
-    config_path: Path | None = None,
-    calibrated: bool = False,
+    config_path: Path,
 ) -> tuple["LaunchDescription", list[str]]:
-    """Build one default chassis tree; validate an opted-in profile before launch actions."""
-    if calibrated:
-        if config_path is None:
-            raise ValueError("--config is required with --calibrated-imu")
-        Correction.read(config_path)
-
+    """Keep installed wheel/TF/EKF parameters; replace only the IMU input topic."""
     from launch import LaunchDescription
     from launch.actions import (
         EmitEvent,
-        ExecuteProcess,
         IncludeLaunchDescription,
         RegisterEventHandler,
     )
@@ -38,23 +30,11 @@ def build_launch_description(
     launch_dir = vendor_share / "launch"
 
     def include(filename):
-        return IncludeLaunchDescription(PythonLaunchDescriptionSource(str(launch_dir / filename)))
+        return IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(launch_dir / filename)),
+        )
 
     failures: list[str] = []
-    if not calibrated:
-        return LaunchDescription([include("turn_on_wheeltec_robot.launch.py")]), failures
-
-    assert config_path is not None
-    corrector = ExecuteProcess(
-        cmd=[
-            sys.executable,
-            "-m",
-            "minimal_vehicle.imu_correct",
-            "--config",
-            str(config_path.resolve()),
-        ],
-        output="screen",
-    )
     ekf = Node(
         package="robot_localization",
         executable="ekf_node",
@@ -63,7 +43,6 @@ def build_launch_description(
             str(vendor_share / "config" / "ekf.yaml"),
             {
                 "imu0": CORRECTED_TOPIC,
-                "imu0_config": [False] * 11 + [True, False, False, False],
             },
         ],
         remappings=[("/odometry/filtered", "/odom_combined")],
@@ -82,36 +61,27 @@ def build_launch_description(
 
     return LaunchDescription(
         [
-            RegisterEventHandler(
-                OnProcessExit(target_action=corrector, on_exit=stop_on_exit("IMU correction"))
-            ),
-            RegisterEventHandler(OnProcessExit(target_action=ekf, on_exit=stop_on_exit("EKF"))),
+            RegisterEventHandler(OnProcessExit(on_exit=stop_on_exit("Chassis launch process"))),
             include("base_serial.launch.py"),
             include("robot_mode_description.launch.py"),
-            corrector,
             ekf,
         ]
     ), failures
 
 
 def main() -> None:
-    """Use the installed vendor defaults; opt in explicitly to the single corrected EKF."""
+    """Use the installed vendor fusion parameters throughout calibration and application."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path)
-    parser.add_argument("--calibrated-imu", action="store_true")
+    # //Compatible: existing supervisor passes this path; only Agent reads calibration.
+    parser.add_argument("--config", required=True, type=Path)
     args = parser.parse_args()
     try:
-        if args.calibrated_imu:
-            if args.config is None:
-                raise ValueError("--config is required with --calibrated-imu")
-            Correction.read(args.config)
         from ament_index_python.packages import get_package_share_directory
         from launch import LaunchService
 
         description, failures = build_launch_description(
             Path(get_package_share_directory("turn_on_wheeltec_robot")),
             config_path=args.config,
-            calibrated=args.calibrated_imu,
         )
         service = LaunchService(argv=[])
         service.include_launch_description(description)

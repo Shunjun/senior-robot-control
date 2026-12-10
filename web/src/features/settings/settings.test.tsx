@@ -58,13 +58,13 @@ it("reads real port states, fences double clicks and preserves failure/saved wor
   expect(screen.getByRole("button", { name: "等待采样…" }).hasAttribute("disabled")).toBe(true);
   for (state of ["sampling", "failed", "saved"] as const) {
     fireEvent.click(screen.getByRole("button", { name: "查询原任务结果" }));
-    await screen.findByText(state === "sampling" ? "正在采样，请继续保持静止。" : state === "failed" ? "校准失败，保留上次记录。" : "已保存，下次使用校正模式启动时读取。");
+    await screen.findByText(state === "sampling" ? "正在采样，请继续保持静止。" : state === "failed" ? "校准失败，保留上次记录。" : "已保存，等待运行中的 IMU 样本确认。");
   }
   expect(screen.getByText("请让车辆与支撑面保持静止。")).toBeTruthy();
-  expect(screen.getByText("当前运行中的校正状态未确认。")).toBeTruthy();
+  expect(screen.getByText("尚未确认应用，可刷新校准状态继续查询。")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "驾驶与操控" }));
   fireEvent.click(screen.getByRole("button", { name: "IMU 校准" }));
-  expect(screen.getByText("已保存，下次使用校正模式启动时读取。")).toBeTruthy();
+  expect(screen.getByText("已保存，等待运行中的 IMU 样本确认。")).toBeTruthy();
   expect(calls.every(call => ["settings.get", "imu.calibration.status", "imu.calibration.start"].includes(call.type))).toBe(true);
 });
 
@@ -81,10 +81,10 @@ it("clears the previous saved result when a new receipt is lost and only confirm
   port.update(imuRuntime(), true);
   const view = render(<VehicleSettings enabled port={port} />);
   fireEvent.click(screen.getByRole("button", { name: "IMU 校准" }));
-  await screen.findByText("已保存，下次使用校正模式启动时读取。");
+  await screen.findByText("已保存，等待运行中的 IMU 样本确认。");
   fireEvent.click(screen.getByRole("button", { name: "开始 10 秒采样" }));
   await screen.findByText(/开始请求结果待确认/);
-  expect(screen.queryByText("已保存，下次使用校正模式启动时读取。")).toBeNull();
+  expect(screen.queryByText("已保存，等待运行中的 IMU 样本确认。")).toBeNull();
   expect(sessionStorage.getItem("imu-calibration.pending.v1:test-robot")).toBe(job);
   expect(job).not.toBe("previous-job");
   act(() => port.setConnection(false));
@@ -100,7 +100,7 @@ it("clears the previous saved result when a new receipt is lost and only confirm
   expect(screen.getByRole("button", { name: "重新开始 10 秒采样" }).hasAttribute("disabled")).toBe(false);
   confirmed = true;
   fireEvent.click(screen.getByRole("button", { name: "查询原任务结果" }));
-  await screen.findByText("已保存，下次使用校正模式启动时读取。");
+  await screen.findByText("已保存，等待运行中的 IMU 样本确认。");
   expect(calls.at(-1)).toEqual({ type: "imu.calibration.status", payload: { job_id: job } });
   expect(calls.filter(call => call.type === "imu.calibration.start")).toHaveLength(1);
 });
@@ -117,7 +117,7 @@ it("isolates delayed responses when the same transport changes vehicle or the li
   await waitFor(() => expect(late).not.toBe(old));
   await act(async () => { late!(imuStatus("idle")); old(imuStatus("saved", "old-a")); });
   expect(screen.getByText("准备就绪，等待开始采样。")).toBeTruthy();
-  expect(screen.queryByText("已保存，下次使用校正模式启动时读取。")).toBeNull();
+  expect(screen.queryByText("已保存，等待运行中的 IMU 样本确认。")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "刷新校准状态" }));
   const linkLate = late!;
   const replacement = testPort(async type => type === "settings.get" ? settingsFixture : imuStatus("idle"));
@@ -125,7 +125,7 @@ it("isolates delayed responses when the same transport changes vehicle or the li
   view.rerender(<VehicleSettings enabled port={replacement} />);
   await screen.findByText("准备就绪，等待开始采样。");
   await act(async () => { linkLate(imuStatus("saved", "old-link")); });
-  expect(screen.queryByText("已保存，下次使用校正模式启动时读取。")).toBeNull();
+  expect(screen.queryByText("已保存，等待运行中的 IMU 样本确认。")).toBeNull();
 });
 
 it("polls only server-reported nonterminal states and never starts on mount or elapsed time", async () => {
@@ -145,15 +145,15 @@ it("polls only server-reported nonterminal states and never starts on mount or e
   await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
   expect(screen.getByText("正在采样，请继续保持静止。")).toBeTruthy();
   await act(async () => { await vi.advanceTimersByTimeAsync(12000); });
-  expect(screen.queryByText("已保存，下次使用校正模式启动时读取。")).toBeNull();
+  expect(screen.queryByText("已保存，等待运行中的 IMU 样本确认。")).toBeNull();
   state = "saved";
   await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
-  expect(screen.getByText("已保存，下次使用校正模式启动时读取。")).toBeTruthy();
+  expect(screen.getByText("已保存，等待运行中的 IMU 样本确认。")).toBeTruthy();
   expect(queries[0]).toEqual({});
   expect(queries.slice(1).every(query => (query as { job_id: string }).job_id === "already-running")).toBe(true);
   const count = queries.length;
   await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
-  expect(queries).toHaveLength(count);
+  expect(queries).toHaveLength(count + 5);
 });
 
 it("does not submit when the pending identity cannot be stored before sending", async () => {
@@ -171,6 +171,42 @@ it("does not submit when the pending identity cannot be stored before sending", 
   fireEvent.click(screen.getByRole("button", { name: "开始 10 秒采样" }));
   expect(screen.getByText(/无法保存待查询任务标识/)).toBeTruthy();
   expect(starts).toBe(0);
+});
+
+it("polls saved until the same job is confirmed, then stops without another start", async () => {
+  vi.useFakeTimers();
+  let applied = false;
+  const queries: unknown[] = [];
+  const port = testPort(async (type, payload) => {
+    if (type === "settings.get") return settingsFixture;
+    expect(type).toBe("imu.calibration.status");
+    queries.push(payload);
+    return { ...imuStatus("saved", "saved-job"), applied };
+  });
+  port.update(imuRuntime(), true);
+  await act(async () => { render(<VehicleSettings enabled port={port} />); });
+  fireEvent.click(screen.getByRole("button", { name: "IMU 校准" }));
+  expect(screen.getByText("已保存，等待运行中的 IMU 样本确认。")).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  expect(screen.queryByText("已保存，当前运行已确认应用。")).toBeNull();
+  applied = true;
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  expect(screen.getByText("已保存，当前运行已确认应用。")).toBeTruthy();
+  expect(queries.slice(1)).toEqual([{ job_id: "saved-job" }, { job_id: "saved-job" }]);
+  const count = queries.length;
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(queries).toHaveLength(count);
+});
+
+it("never displays a different job's application confirmation as the pending result", async () => {
+  sessionStorage.setItem("imu-calibration.pending.v1:test-robot", "current-job");
+  const port = testPort(async type => type === "settings.get" ? settingsFixture :
+    { ...imuStatus("saved", "previous-job"), applied: true });
+  port.update(imuRuntime(), true);
+  render(<VehicleSettings enabled port={port} />);
+  fireEvent.click(screen.getByRole("button", { name: "IMU 校准" }));
+  await screen.findByText(/结果待确认，请查询原任务/);
+  expect(screen.queryByText("已保存，当前运行已确认应用。")).toBeNull();
 });
 
 it("distinguishes an existing web job from external CLI lock contention", async () => {
@@ -210,7 +246,7 @@ it("keeps legacy driving settings working and never starts unsupported or offlin
   view.rerender(<VehicleSettings enabled={false} />);
   expect(screen.getByText("车辆离线，连接后仅查询原任务或最近状态。")).toBeTruthy();
   expect(screen.getByRole("button", { name: "开始 10 秒采样" }).hasAttribute("disabled")).toBe(true);
-  expect(screen.queryByText("已保存，下次使用校正模式启动时读取。")).toBeNull();
+  expect(screen.queryByText("已保存，等待运行中的 IMU 样本确认。")).toBeNull();
 });
 
 it("converts only displayed km/h to SI, submits one group and reads effective values", async () => {

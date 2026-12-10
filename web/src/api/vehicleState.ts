@@ -150,7 +150,8 @@ function imuJobId(value: unknown): string {
 export function decodeImuCalibrationStatus(value: unknown): ImuCalibrationStatus {
   const keys = ['job_id', 'state', 'duration_seconds', 'reason', 'summary', 'applied'];
   const r = record(value, keys);
-  if (Object.keys(r).some(key => !keys.includes(key)) || r.duration_seconds !== 10 || r.applied !== false) throw new VehicleDecodeError();
+  //Compatible: accept old false-only responses and confirmed publications from new agents.
+  if (Object.keys(r).some(key => !keys.includes(key)) || r.duration_seconds !== 10 || typeof r.applied !== 'boolean') throw new VehicleDecodeError();
   const state = oneOf(r.state, ['idle', 'waiting', 'sampling', 'saved', 'failed', 'interrupted', 'unknown']);
   const job_id = nullable(r.job_id, imuJobId);
   const reason = nullable(r.reason, value => oneOf(value, ['busy', 'sampling_failed', 'storage_failed', 'worker_failed', 'service_interrupted'] as const));
@@ -160,11 +161,11 @@ export function decodeImuCalibrationStatus(value: unknown): ImuCalibrationStatus
     if (Object.keys(row).length !== 2 || sample_count < 100) throw new VehicleDecodeError();
     return { sample_count, bias_z_rad_s: number(row.bias_z_rad_s) };
   });
-  if ((state === 'idle') !== (job_id === null) || (state === 'saved') !== (summary !== null) ||
+  if ((r.applied && state !== 'saved') || (state === 'idle') !== (job_id === null) || (state === 'saved') !== (summary !== null) ||
       ((state === 'idle' || state === 'saved') && reason !== null) ||
       ((state === 'failed' || state === 'interrupted') && (reason === null || reason === 'busy')) ||
       (['waiting', 'sampling', 'unknown'].includes(state) && reason !== null && reason !== 'busy')) throw new VehicleDecodeError();
-  return { job_id, state, duration_seconds: 10, reason, summary, applied: false };
+  return { job_id, state, duration_seconds: 10, reason, summary, applied: r.applied };
 }
 export function record(value: unknown, keys?: readonly string[]): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new VehicleDecodeError();
