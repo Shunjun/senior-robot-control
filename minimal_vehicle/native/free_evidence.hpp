@@ -86,10 +86,16 @@ private:
         std::size_t operator()(Cell cell) const noexcept;
     };
 
+    struct NoReturnRun {
+        std::uint64_t last_stamp = 0;
+        unsigned count = 0;
+    };
+
     struct Confidence {
         double belief;
         unsigned count = 0;
         std::optional<std::uint64_t> first_free_ns;
+        NoReturnRun no_return{};
     };
 
     std::optional<AnchorScope> scope_;
