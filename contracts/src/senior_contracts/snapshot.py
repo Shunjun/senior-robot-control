@@ -117,8 +117,9 @@ class VehicleTelemetry(StrictModel):
     roll_rad: float | None
 
     @model_serializer(mode="wrap")
-    def serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
-        value = serialized_object(handler(self))
+    def serialize(self, handler: SerializerFunctionWrapHandler) -> JsonObject:
+        # This closed DTO serializes only explicitly typed JSON scalars.
+        value: JsonObject = handler(self)
         if "schema_version" in value:
             value["schema"] = value.pop("schema_version")
         return value
