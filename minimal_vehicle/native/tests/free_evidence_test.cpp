@@ -102,7 +102,7 @@ void replay(std::istream& input, bool profile) {
     while (input >> tag) {
         if (tag == 'D') {
             double size;
-            HitRay ray;
+            RaySegment ray;
             check(static_cast<bool>(input >> size >> ray.origin.x >> ray.origin.y
                                            >> ray.endpoint.x >> ray.endpoint.y), "bad segment");
             std::vector<Cell> cells;
@@ -123,7 +123,7 @@ void replay(std::istream& input, bool profile) {
         frame.hits.reserve(count);
         for (std::size_t i = 0; i < count; ++i) {
             std::string kind;
-            HitRay ray;
+            RaySegment ray;
             check(static_cast<bool>(input >> kind >> ray.origin.x >> ray.origin.y
                                            >> ray.endpoint.x >> ray.endpoint.y), "bad beam");
             if (kind == "hit") {

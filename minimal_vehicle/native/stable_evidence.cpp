@@ -246,10 +246,13 @@ FreeFrame prepare_rays(const GeometryScan& scan, const StableBasis& basis, const
         }
         bounds->add(a);
         bounds->add(b);
+        const Point endpoint = align.apply(*beam.endpoint_odom);
+        const RaySegment ray{map.inverse(align.apply(beam.origin_odom)), map.inverse(endpoint)};
         if (beam.kind == BeamKind::hit) {
-            const Point hit = align.apply(*beam.endpoint_odom);
-            batch.transient_hits.push_back(projection.cell_at(hit));
-            frame.hits.push_back({map.inverse(align.apply(beam.origin_odom)), map.inverse(hit)});
+            batch.transient_hits.push_back(projection.cell_at(endpoint));
+            frame.hits.push_back(ray);
+        } else {
+            frame.clears.push_back(ray);
         }
     }
     if (bounds) {

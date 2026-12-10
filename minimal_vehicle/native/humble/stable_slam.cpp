@@ -31,6 +31,8 @@
 namespace minimal_vehicle::native {
 namespace {
 
+constexpr double no_return_clear_distance_m = 5.0;
+
 using Scan = sensor_msgs::msg::LaserScan;
 using Anchors = std::map<std::string, AnchorPose2D>;
 using OwnerGate = std::recursive_mutex;
@@ -414,15 +416,19 @@ private:
         std::size_t hits = 0;
         for (std::size_t i = 0; i < scan.ranges.size(); ++i) {
             const double range = scan.ranges[i];
-            if (range >= scan.range_min && range < scan.range_max && std::isfinite(range)) {
-                const double angle = scan.angle_min + static_cast<double>(i) * scan.angle_increment;
-                const auto ray = tf2::quatRotate(rotation, tf2::Vector3(
-                    range * std::cos(angle), range * std::sin(angle), 0.0));
-                frame.beams.push_back({i, BeamKind::hit, origin, Point{origin.x + ray.x(), origin.y + ray.y()}});
-                ++hits;
-            } else {
+            const bool hit = std::isfinite(range) && range >= scan.range_min && range < scan.range_max;
+            const bool no_return = std::isinf(range) && range > 0.0;
+            if (!hit && !no_return) {
                 frame.beams.push_back({i, BeamKind::invalid, origin, std::nullopt});
+                continue;
             }
+            const double distance = hit ? range : no_return_clear_distance_m;
+            const double angle = scan.angle_min + static_cast<double>(i) * scan.angle_increment;
+            const auto ray = tf2::quatRotate(rotation, tf2::Vector3(
+                distance * std::cos(angle), distance * std::sin(angle), 0.0));
+            const auto kind = hit ? BeamKind::hit : BeamKind::clear;
+            frame.beams.push_back({i, kind, origin, Point{origin.x + ray.x(), origin.y + ray.y()}});
+            hits += hit;
         }
         const StableBasis basis{graph_->sequence, id, basis_->raw_odom};
         const auto result = evidence_->consume(evidence_->revision(), basis, frame, nullptr, sampled, false);

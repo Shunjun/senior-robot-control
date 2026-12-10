@@ -50,7 +50,7 @@ Axis traversal_axis(double origin, double endpoint, std::int64_t cell, double si
 }
 
 FrameStatus trace_segment(
-    const HitRay& ray, double size, std::vector<Cell>& cells, bool stop_at_endpoint) {
+    const RaySegment& ray, double size, std::vector<Cell>& cells, bool stop_at_endpoint) {
     if (!std::isfinite(size) || size <= 0.0) {
         return FrameStatus::invalid_ray;
     }
@@ -110,7 +110,7 @@ FrameStatus trace_segment(
 
 }  // namespace
 
-FrameStatus detail::segment_cells(const HitRay& ray, double size, std::vector<Cell>& cells) {
+FrameStatus detail::segment_cells(const RaySegment& ray, double size, std::vector<Cell>& cells) {
     cells.clear();
     return trace_segment(ray, size, cells, false);
 }
@@ -151,6 +151,16 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         }
         if (hits.size() <= max_confidence_cells) {
             hits.insert(segment.back());
+        }
+    }
+    for (const auto& clear : frame.clears) {
+        const auto status = trace_segment(clear, free_cell_size_m, segment, true);
+        if (status != FrameStatus::applied) {
+            return {status, {}};
+        }
+        free.insert(segment.begin(), segment.end());
+        if (free.size() > max_confidence_cells) {
+            return {FrameStatus::scan_capacity, {}};
         }
     }
     for (Cell cell : hits) {
