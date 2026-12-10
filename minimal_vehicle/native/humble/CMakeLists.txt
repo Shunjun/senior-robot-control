@@ -11,6 +11,8 @@ find_package(tf2_ros REQUIRED)
 find_package(slam_toolbox 2.6.10 EXACT REQUIRED)
 find_package(Boost REQUIRED COMPONENTS serialization thread)
 find_package(OpenSSL REQUIRED)
+find_package(TBB REQUIRED)
+find_package(Eigen3 REQUIRED)
 
 add_subdirectory(.. stable_native EXCLUDE_FROM_ALL)
 
@@ -31,3 +33,43 @@ ament_target_dependencies(minimal_vehicle_humble rclcpp sensor_msgs nav_msgs std
 target_link_libraries(minimal_vehicle_humble
     stable_evidence "${sdk_async}" "${sdk_common}" "${sdk_karto}"
     Boost::thread Boost::serialization OpenSSL::Crypto)
+
+# Single algorithm implementation, compiled directly from the original source files.
+# Do not add the old package's ingress/IDL/diagnostic node or map lifecycle here.
+set(motion_source "${CMAKE_CURRENT_SOURCE_DIR}/../../../ros2/src/senior_motion_estimation")
+add_library(vehicle_scan_matcher STATIC
+    "${motion_source}/src/scan_matcher.cpp" "${motion_source}/src/match_diagnostics.cpp")
+target_compile_features(vehicle_scan_matcher PUBLIC cxx_std_17)
+target_include_directories(vehicle_scan_matcher PUBLIC "${motion_source}/include")
+# Karto's SDK headers include rclcpp and Eigen even for the pure matcher target.
+ament_target_dependencies(vehicle_scan_matcher rclcpp slam_toolbox)
+target_link_libraries(vehicle_scan_matcher "${sdk_karto}" Boost::serialization Boost::thread TBB::tbb Eigen3::Eigen)
+add_library(vehicle_telemetry_core STATIC vehicle_telemetry.cpp)
+target_compile_features(vehicle_telemetry_core PUBLIC cxx_std_17)
+target_include_directories(vehicle_telemetry_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${motion_source}/include")
+add_executable(vehicle_telemetry_node vehicle_telemetry_node.cpp)
+ament_target_dependencies(vehicle_telemetry_node rclcpp sensor_msgs std_msgs tf2 tf2_ros)
+target_link_libraries(vehicle_telemetry_node vehicle_telemetry_core vehicle_scan_matcher)
+add_executable(scan_matcher_replay "${motion_source}/src/scan_matcher_replay.cpp")
+target_compile_definitions(scan_matcher_replay PRIVATE MATCH_DIAGNOSTICS)
+target_link_libraries(scan_matcher_replay vehicle_scan_matcher)
+add_executable(vehicle_telemetry_replay vehicle_telemetry_replay.cpp)
+target_link_libraries(vehicle_telemetry_replay vehicle_telemetry_core vehicle_scan_matcher)
+add_executable(vehicle_telemetry_test vehicle_telemetry_test.cpp)
+target_link_libraries(vehicle_telemetry_test vehicle_telemetry_core)
+enable_testing()
+add_test(NAME vehicle_telemetry_formulas COMMAND vehicle_telemetry_test)
+if(BUILD_TESTING)
+    find_package(ament_cmake_gtest REQUIRED)
+    ament_add_gtest(telemetry_original_matcher_tests "${motion_source}/test/test_scan_matcher.cpp")
+    target_link_libraries(telemetry_original_matcher_tests vehicle_scan_matcher)
+    ament_add_gtest(telemetry_original_diagnostics_tests "${motion_source}/test/test_match_diagnostics.cpp")
+    target_link_libraries(telemetry_original_diagnostics_tests vehicle_scan_matcher)
+    add_executable(telemetry_point_index_tests "${motion_source}/test/test_point_index.cpp")
+    target_compile_features(telemetry_point_index_tests PRIVATE cxx_std_17)
+    target_include_directories(telemetry_point_index_tests PRIVATE "${motion_source}/src")
+    add_test(NAME telemetry_original_point_index COMMAND telemetry_point_index_tests)
+    add_test(NAME telemetry_original_replay_contract COMMAND /usr/bin/python3
+        "${motion_source}/test/check_replay_cli.py" $<TARGET_FILE:scan_matcher_replay>)
+endif()
+install(TARGETS vehicle_telemetry_node RUNTIME DESTINATION libexec/minimal_vehicle)

@@ -7,7 +7,7 @@ import { X, Navigation2, Gauge } from "lucide-react";
 import { FloatingCard } from "../../components/ui/FloatingCard";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { PerformancePanel } from "./PerformancePanel";
-import { useMeasuredSpeed, useVehicleView } from "./useVehicleView";
+import { useMeasuredSpeed, useVehicleDisplayLive, useVehicleView } from "./useVehicleView";
 import { init, chartTheme } from "./charts";
 
 // Complete utility strings keep the finite presentation states visible to Tailwind.
@@ -73,7 +73,7 @@ interface StatusOverlayProps {
   visible: boolean;
 }
 interface Sample {
-  sequence: number;
+  sequence: string;
   value: number | null;
 }
 export function StatusOverlay({
@@ -88,32 +88,48 @@ export function StatusOverlay({
   const [samples, setSamples] = useState<Sample[]>([]);
   const chart = useRef<HTMLDivElement>(null);
   const chartInstance = useRef<ReturnType<typeof init> | null>(null);
+  const lastNativeSample = useRef<string | null>(null);
   const view = useVehicleView(port);
   const unit = useSpeedUnit();
   const body = view.frame?.body_reference;
   const measured = useMeasuredSpeed(view);
-  const turn =
+  const live = useVehicleDisplayLive(view);
+  //Compatible: omitted display extensions retain the previous speed/chart path.
+  const native = view.frame !== null && 'vehicle_telemetry' in view.frame;
+  const telemetry = live ? view.frame?.vehicle_telemetry : null;
+  const turn = native ? telemetry?.wz_rad_s ?? null :
     measured !== null && body && !body.stale ? body.average.wz : null;
+  const pitch = telemetry?.pitch_rad ?? null;
+  const roll = telemetry?.roll_rad ?? null;
+  // Source identity belongs to a scan, never to the snapshot heartbeat.
+  const sampleIdentity = native
+    ? (view.frame?.vehicle_telemetry
+      ? `${view.frame.vehicle_telemetry.source_id}:${view.frame.vehicle_telemetry.sequence}` : null)
+    : view.frame ? `legacy:${view.frame.sequence}` : null;
+  const speedSource = native ? "雷达区间平均" : body && !body.stale ? "车体测量" : "轮速";
+  const wheel = live ? view.frame?.wheel_linear_mps ?? null : null;
   const cpu =
     snapshot.connected && !snapshot.stale && !performanceExpired
       ? (snapshot.performance?.cpu_percent ?? null)
       : null;
   useEffect(() => {
-    if (!view.frame) return;
+    if (sampleIdentity === null) return;
+    if (native && lastNativeSample.current === sampleIdentity) return;
+    if (native) lastNativeSample.current = sampleIdentity;
     setSamples((previous) =>
-      previous.at(-1)?.sequence === view.frame!.sequence
+      previous.at(-1)?.sequence === sampleIdentity
         ? previous
         : [
             ...previous,
-            { sequence: view.frame!.sequence, value: measured },
+            { sequence: sampleIdentity, value: measured },
           ].slice(-60),
     );
-  }, [view.frame?.sequence, measured]);
+  }, [sampleIdentity, measured, native]);
   useEffect(() => {
     if (measured === null)
       setSamples((previous) =>
         previous.length && previous.at(-1)?.value !== null
-          ? [...previous, { sequence: -1, value: null }].slice(-60)
+          ? [...previous, { sequence: "unavailable", value: null }].slice(-60)
           : previous,
       );
   }, [measured]);
@@ -190,7 +206,7 @@ export function StatusOverlay({
         <div>
           <div className={ui.motionReadings}>
             <div>
-              <span className={ui.tiny}>线速度</span>
+              <span className={ui.tiny}>{native ? "雷达纵向速度" : "线速度"}</span>
               <div className={ui.speed}>
                 {measured === null
                   ? "不可用"
@@ -204,22 +220,25 @@ export function StatusOverlay({
               rad/s
             </div>
           </div>
+          <div className={ui.tiny}>
+            {speedSource}{native && ` · 轮速 ${wheel === null ? "不可用" : displaySpeed(wheel, unit).toFixed(2)} ${unit}`}
+          </div>
           <div
             className={ui.chart}
             ref={chart}
             aria-label="已收到的速度样本"
           />
-          <div className={ui.tiny}>最近速度 · 真实测量</div>
+          <div className={ui.tiny}>最近速度 · {speedSource}</div>
           <div className={ui.attitude}>
             <div className={ui.attitudeMetric}>
-              <div className={ui.gauge} data-unavailable="true">
+              <div className={ui.gauge} data-unavailable={pitch === null && roll === null}>
                 <Gauge size={54} strokeWidth={1} />
               </div>
               <div className={ui.attitudeCaption}>
                 <span>Pitch 俯仰</span>
-                <span>不可用</span>
+                <span>{pitch === null ? "不可用" : `${(pitch * 180 / Math.PI).toFixed(1)}°`}</span>
                 <span>Roll 横滚</span>
-                <span>不可用</span>
+                <span>{roll === null ? "不可用" : `${(roll * 180 / Math.PI).toFixed(1)}°`}</span>
               </div>
             </div>
             <div className={ui.attitudeMetric}>

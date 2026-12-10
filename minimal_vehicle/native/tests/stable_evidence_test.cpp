@@ -84,6 +84,33 @@ void require(bool condition, const char* message) {
     }
 }
 
+void check_clear_beams() {
+    const RasterExtent extent{{0, 0}, {110, 2}};
+    const AnchorPose2D anchor{{0.0, 0.0}, 0.0};
+    StableEvidence evidence({0.0, 0.0}, extent);
+    require(evidence.apply_graph(evidence.revision(), {1, "map", "digest", {{"a", anchor}}, extent}),
+            "could not apply the graph for the clear beam test");
+    const StableBasis basis{1, "a", anchor};
+    GeometryScan scan{
+        {{"boot", "lidar", 1, 1}, 0, 0, "map", {}, {}}, 0, 0, 0, "boot", "laser",
+        {{0, BeamKind::clear, {0.025, 0.025}, Point{5.025, 0.025}},
+         {1, BeamKind::hit, {0.025, 0.075}, Point{2.025, 0.025}}}};
+    for (unsigned i = 0; i < 3; ++i) {
+        scan.key.sequence = scan.key.ros_stamp_ns = i + 1;
+        scan.sample_steady_ns = i * 500'000'000ULL;
+        require(evidence.consume(evidence.revision(), basis, scan, nullptr, scan.sample_steady_ns, false)
+                    .status == StableFrameStatus::applied, "clear scan was not accepted");
+    }
+    const auto& grid = *evidence.raster().grid;
+    const auto pixel = [&](std::size_t x) {
+        return static_cast<OccupancyValue>(grid.pixels.at(x));
+    };
+    require(pixel(60) == OccupancyValue::free && pixel(100) == OccupancyValue::free,
+            "the 5 m clear ray did not clear its path and endpoint");
+    require(pixel(101) == OccupancyValue::unknown, "the ray cleared past 5 m");
+    require(pixel(40) == OccupancyValue::unknown, "a measured hit was incorrectly marked free");
+}
+
 void require_same_committed(const StableCheckpoint& saved, StableCheckpoint rebuilt) {
     rebuilt.graph = saved.graph;
     rebuilt.cut_revision = saved.cut_revision;
@@ -278,6 +305,7 @@ void replay(std::istream& input, bool report, const char* checkpoint = nullptr) 
 
 int main(int argc, char** argv) {
     try {
+        check_clear_beams();
         const bool checkpoint = argc == 4 && std::string_view(argv[2]) == "--checkpoint";
         if (argc != 2 && argc != 3 && !checkpoint) {
             throw std::runtime_error("usage: stable_evidence_test TRACE [QUIET_REPEATS | --checkpoint FILE]");

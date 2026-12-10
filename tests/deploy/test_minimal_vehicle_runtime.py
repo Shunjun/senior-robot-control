@@ -15,8 +15,13 @@ DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 HELPER = """import json, os, signal, subprocess, sys, time
 from pathlib import Path
 root = Path(os.environ["TEST_ROOT"])
-role = "agent" if Path(sys.argv[0]).name == "agent.py" else (
-    "lidar" if "lslidar_driver" in sys.argv else "chassis")
+name = Path(sys.argv[0]).name
+if name == "vehicle_telemetry_node":
+    role = "telemetry"
+elif name == "agent.py":
+    role = "agent"
+else:
+    role = "lidar" if "lslidar_driver" in sys.argv else "chassis"
 from importlib.metadata import version
 assert version("ros2cli") == "0.0.1"
 import ros2cli, vendor_probe
@@ -234,6 +239,39 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertEqual(self.state("stopped.json")["run_id"], current["run_id"])
         self.assertEqual((self.live / "maps/sentinel").read_text(), "production-data")
 
+    def test_display_telemetry_is_independent_and_reclaimed_without_mapping(self):
+        executable = self.live / "native-install/libexec/minimal_vehicle/vehicle_telemetry_node"
+        executable.parent.mkdir(parents=True)
+        executable.write_text(f"#!{Path(sys._base_executable).resolve()}\n" + HELPER)
+        executable.chmod(0o700)
+        self.start()
+        rows = wait_until(lambda: self.events() if len(self.events()) >= 4 else None)
+        telemetry = next(row for row in rows if row["role"] == "telemetry")
+        self.assertIsNone(telemetry["token"])
+        self.assertEqual(telemetry["overlay"], "selected")
+        self.assertIn("scan_topic:=/scan", telemetry["argv"])
+        self.assertIn("raw_imu_topic:=/imu/data_raw", telemetry["argv"])
+        self.assert_sdk_paths(rows, self.live)
+        self.assertEqual(len(self.state("current.json")["groups"]), 4)
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        stopped = [row["role"] for row in self.events() if row["event"] == "stopped"]
+        self.assertEqual(stopped[0], "agent")
+        self.assertEqual(set(stopped), {"agent", "telemetry", "lidar", "chassis"})
+
+    def test_display_telemetry_exit_does_not_stop_existing_control(self):
+        executable = self.live / "native-install/libexec/minimal_vehicle/vehicle_telemetry_node"
+        executable.parent.mkdir(parents=True)
+        executable.write_text(f"#!{Path(sys._base_executable).resolve()}\n" + HELPER)
+        executable.chmod(0o700)
+        self.start(TEST_FAIL_ROLE="telemetry")
+        wait_until(lambda: len(self.events()) >= 4)
+        time.sleep(0.7)
+        self.assertIsNone(self.process.poll())
+        self.assertFalse(any(row["event"] == "stopped" for row in self.events()))
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(self.process.wait(timeout=5), 0)
+
     def test_versioned_entry_separates_code_config_credentials_and_domain(self):
         project = self.root / "versioned project"
         project.mkdir()
@@ -339,13 +377,14 @@ class RuntimeIntegrationTest(unittest.TestCase):
             "sensor_msgs",
             "nav_msgs",
             "geometry_msgs",
+            "std_msgs",
             "ament_index_python",
         ):
             directory = project / package
             directory.mkdir()
             (directory / "__init__.py").write_text("")
         (project / "minimal_vehicle/agent.py").write_text("")
-        for package in ("sensor_msgs", "nav_msgs", "geometry_msgs"):
+        for package in ("sensor_msgs", "nav_msgs", "geometry_msgs", "std_msgs"):
             (project / package / "msg.py").write_text("")
         (project / "rclpy.py").write_text("")
         (project / "tf2_ros.py").write_text(

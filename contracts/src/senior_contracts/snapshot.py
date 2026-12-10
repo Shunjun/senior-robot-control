@@ -21,6 +21,8 @@ from senior_contracts.recovery import ModuleRecoverySnapshot
 from senior_contracts.tasks import TaskSummaryPayload
 from senior_contracts.transport import EnvelopeBase
 
+MAX_LIDAR_PREVIEW_POINTS = 180
+
 
 class BodyAverage(OpenBody):
     vx: float
@@ -91,6 +93,38 @@ class UIManualAuthority(OpenBody):
     state: Literal["prepared", "active", "closed"]
 
 
+class VehicleTelemetry(StrictModel):
+    """Display-only native sample. Nanosecond identities stay exact in JavaScript."""
+
+    model_config = ConfigDict(populate_by_name=True)
+    schema_version: Literal[1] = Field(alias="schema")
+    source_id: str
+    sequence: int
+    body_frame: str
+    linear_unit: Literal["m/s"]
+    angular_unit: Literal["rad/s"]
+    attitude_unit: Literal["rad"]
+    interval_start_ns: str | None
+    interval_end_ns: str
+    valid: bool
+    reason: str
+    vx_mps: float | None
+    vy_mps: float | None
+    wz_rad_s: float | None
+    imu_stamp_ns: str | None
+    imu_frame: str | None
+    pitch_rad: float | None
+    roll_rad: float | None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler: SerializerFunctionWrapHandler) -> JsonObject:
+        # This closed DTO serializes only explicitly typed JSON scalars.
+        value: JsonObject = handler(self)
+        if "schema_version" in value:
+            value["schema"] = value.pop("schema_version")
+        return value
+
+
 class VehicleUI(StrictModel):
     # //Compatible: existing display extensions are passed through, never used for admission.
     model_config = ConfigDict(extra="allow", populate_by_name=True)
@@ -104,6 +138,8 @@ class VehicleUI(StrictModel):
     confirmed_estop_status: str
     body_reference: BodyReference | None
     wheel_linear_mps: float | None
+    # //Compatible: previous Agents omit this display extension.
+    vehicle_telemetry: VehicleTelemetry | None = None
     task: TaskExecutionView | None
     allowed_actions: list[str]
     capabilities: list[str]
@@ -116,7 +152,7 @@ class VehicleUI(StrictModel):
         value = serialized_object(handler(self))
         if "schema_version" in value:
             value["schema"] = value.pop("schema_version")
-        for name in ("observation", "module_faults"):
+        for name in ("observation", "module_faults", "vehicle_telemetry"):
             if name not in self.model_fields_set:
                 value.pop(name, None)
         return value
@@ -145,7 +181,7 @@ class ScanLayerPayload(StrictModel):
     expires_at: float = Field(ge=0)
     remaining_s: float = Field(ge=0, le=0.5)
     hit_count: int = Field(ge=0, le=_MAX_SAFE_WEB_INTEGER)
-    preview_count: int = Field(ge=0, le=96)
+    preview_count: int = Field(ge=0, le=MAX_LIDAR_PREVIEW_POINTS)
     display_mode: Literal["preview"]
     valid: bool
 
@@ -205,7 +241,7 @@ class LocalOdometry(LocalSensorSample):
 
 
 class LocalLidar(LocalSensorSample):
-    points: list[ScanPointPayload] = Field(max_length=96)
+    points: list[ScanPointPayload] = Field(max_length=MAX_LIDAR_PREVIEW_POINTS)
 
 
 class LocalObservations(StrictModel):
@@ -288,7 +324,9 @@ class SnapshotPayload(StrictModel):
     # //Compatible: older vehicles do not report measured dimensions.
     vehicle_dimensions: VehicleDimensions | None = None
     navigation_block_reason: str | None = Field(default=None, max_length=256)
-    scan_points: list[ScanPointPayload] = Field(default_factory=list, max_length=96)
+    scan_points: list[ScanPointPayload] = Field(
+        default_factory=list, max_length=MAX_LIDAR_PREVIEW_POINTS
+    )
     # //Compatible: legacy points do not establish qualified current coverage.
     scan_layer: ScanLayerPayload | None = None
     # //Compatible: earlier vehicles report only qualified map overlays.
