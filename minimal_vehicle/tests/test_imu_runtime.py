@@ -2,6 +2,7 @@
 
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -108,6 +109,49 @@ class ApplicationTests(unittest.TestCase):
 
 
 class ChassisTests(unittest.TestCase):
+    def test_vehicle_model_loads_plain_urdf_without_xacro(self):
+        modules = launch_modules()
+        modules["launch.actions"].DeclareLaunchArgument = Action
+        modules["launch.actions"].OpaqueFunction = Action
+        substitutions = ModuleType("launch.substitutions")
+
+        class LaunchConfiguration:
+            def __init__(self, name):
+                self.name = name
+
+            def perform(self, context):
+                return context[self.name]
+
+        substitutions.LaunchConfiguration = LaunchConfiguration
+        modules[substitutions.__name__] = substitutions
+        ament = ModuleType("ament_index_python.packages")
+        modules[ament.__name__] = ament
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, modules):
+            root = Path(directory)
+            urdf = root / "urdf/senior_4wd_dl_robot.urdf"
+            urdf.parent.mkdir()
+            urdf.write_text('<robot name="senior_4wd_dl"><link name="base_link"/></robot>')
+            (root / "vehicle.yaml").write_text("car_mode: senior_4wd_dl")
+            (root / "models.yaml").write_text("robot_model: {senior_4wd_dl: {}}")
+            ament.get_package_share_directory = lambda _: directory
+            path = (
+                Path(__file__).resolve().parents[2]
+                / "driver/chassis/turn_on_wheeltec_robot/launch/robot_mode_description.launch.py"
+            )
+            launch = runpy.run_path(str(path))
+            actions = launch["spawn_robot_nodes"](
+                {
+                    "wheeltec_param_yaml": str(root / "vehicle.yaml"),
+                    "robot_model_yaml": str(root / "models.yaml"),
+                    "car_mode": "",
+                    "start_state_publisher": "true",
+                }
+            )
+            publisher = next(
+                item for item in actions if item.kwargs["name"] == "robot_state_publisher"
+            )
+            self.assertEqual(publisher.kwargs["arguments"], [str(urdf)])
+
     def test_default_has_one_ekf_and_no_correction_process(self):
         from minimal_vehicle.chassis import build_launch_description
 

@@ -8,9 +8,8 @@ from launch.actions import (
     DeclareLaunchArgument,
     OpaqueFunction,
 )
-from launch.substitutions import Command, LaunchConfiguration
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from launch_ros.parameter_descriptions import ParameterValue
 
 
 def load_yaml(file_path: Path) -> dict:
@@ -59,13 +58,7 @@ def spawn_robot_nodes(context, *args, **kwargs):
                     package="robot_state_publisher",
                     executable="robot_state_publisher",
                     name="robot_state_publisher",
-                    parameters=[
-                        {
-                            "robot_description": ParameterValue(
-                                Command(["xacro ", urdf_path]), value_type=str
-                            )
-                        }
-                    ],
+                    arguments=[urdf_path],
                 ),
             )
             actions.append(
