@@ -167,7 +167,7 @@ cmake --build "$build" --target minimal_vehicle_humble --parallel 2
 
 在车端原配置的 `mapping.native_executable` 填写构建后可执行文件的绝对路径，`senior-robot start --control-dir ...` 会在原有 `SlamSession` 中启动该入口。省略此字段继续启动 stock SDK。两者沿用原有私有 DDS 地址、雷达输入和位姿输出。
 
-没有固定扩展的已保存图使用 SDK 栅格读写。原生入口下，新会话在产生可显示的稳定栅格后改用该栅格。当前无标定 profile 时会积累自由证据，稳定表面保留未标定行为。固定 checkpoint 载入成功后直接显示重建的固定栅格。雷达及里程计显示继续独立更新。
+没有固定扩展的已保存图使用 SDK 栅格读写。原生入口下，新会话在产生可显示的稳定栅格后改用该栅格。原生入口使用 C++ 内置的 N10 Plus 墙面跟踪初值，无需新增配置字段；参数仍待目标车录制回放校准。固定 checkpoint 载入成功后直接显示重建的固定栅格。雷达及里程计显示继续独立更新。
 
 固定地图的保存回调在同一原生 owner gate 内写 SDK 图、固定 checkpoint、栅格和摘要收据。车端校验收据后用现有 SQLite 事务提交，固定证据变化会推进 checkpoint，即使 grid ID 相同。恢复先载入 SDK 图，再核对准确锚表并重建固定栅格。若匹配的扩展损坏，激活失败并保留上一提交。stock 会话可读 SDK 图，已有固定扩展受存储保护。
 

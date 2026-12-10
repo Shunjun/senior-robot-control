@@ -1,3 +1,4 @@
+#include "n10plus_geometry_profile.hpp"
 #include "stable_evidence.hpp"
 
 #include "nav_msgs/msg/occupancy_grid.hpp"
@@ -425,7 +426,8 @@ private:
             }
         }
         const StableBasis basis{graph_->sequence, id, basis_->raw_odom};
-        const auto result = evidence_->consume(evidence_->revision(), basis, frame, nullptr, sampled, false);
+        const auto result = evidence_->consume(
+            evidence_->revision(), basis, frame, &n10plus_geometry_profile, sampled, false);
         if (result.status == StableFrameStatus::applied) {
             if (!fixed_) {
                 const auto& pixels = evidence_->raster().grid->pixels;

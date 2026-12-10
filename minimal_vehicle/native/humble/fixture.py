@@ -175,7 +175,7 @@ def main(binary):
             )
             row = next(entry for entry in observations if entry.get("stamp_ns") == stamp)
             assert row["beam_count"] == row["hit_count"] == 360, row
-            assert row["geometry"] == "profile_missing", row
+            assert row["geometry"] == "none", row
             spin_for(0.31)
             return row
 

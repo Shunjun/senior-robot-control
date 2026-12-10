@@ -1,4 +1,4 @@
-#include "geometry_tracker.hpp"
+#include "n10plus_geometry_profile.hpp"
 
 #include <fstream>
 #include <iomanip>
@@ -92,6 +92,31 @@ void emit(const GeometryEvidence& evidence) {
     emit_ids('M', evidence.moved_support_ids);
 }
 
+void check_n10plus_geometry_profile() {
+    GeometryTracker wall;
+    GeometryTracker moving;
+    for (std::uint64_t i = 0; i < 9; ++i) {
+        const auto stamp = 1'000'000'000 + i * 100'000'000;
+        GeometryScan scan{
+            {{"boot", "lidar", 1, 1}, i + 1, stamp, "map", {}, {}},
+            stamp, stamp, 0, "boot", "laser", {}};
+        for (std::size_t index = 0; index < 18; ++index) {
+            scan.beams.push_back({index, BeamKind::hit, {0.0, 0.0},
+                                  Point{4.0, 0.045 * static_cast<double>(index)}});
+        }
+        const auto stationary = wall.update(scan, &n10plus_geometry_profile, stamp, false);
+        if (stationary.stable.size() != (i >= 5 ? 1u : 0u)) {
+            throw std::runtime_error("N10 Plus preset did not confirm a static wall after half a second");
+        }
+        for (auto& beam : scan.beams) {
+            beam.endpoint_odom->x += 0.12 * static_cast<double>(i);
+        }
+        if (!moving.update(scan, &n10plus_geometry_profile, stamp, false).stable.empty()) {
+            throw std::runtime_error("N10 Plus preset confirmed continuously moving geometry as static");
+        }
+    }
+}
+
 void replay(std::istream& input) {
     std::unique_ptr<GeometryTracker> tracker;
     GeometryProfile profile{};
@@ -176,6 +201,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error("could not open geometry trace");
         }
         std::ios::sync_with_stdio(false);
+        check_n10plus_geometry_profile();
         replay(input);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
