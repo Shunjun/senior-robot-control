@@ -80,6 +80,44 @@ void check_exact_corner_hit() {
     }
 }
 
+void check_no_return_needs_consecutive_frames() {
+    FreeEvidence evidence;
+    const Cell measured_obstacle{0, 0};
+    const Cell occupied_without_prior_clears{80, 0};
+    const RaySegment clear{{.025, .025}, {5.025, .025}};
+    FreeFrame frame{0, 0, {{"backend", "bridge", 1, 1}, "r", "digest", "a"},
+                    {{{.025, .025}, {2.025, .025}}}};
+    const auto prior = [&](const AnchorScope&, Cell cell) {
+        return cell == measured_obstacle || cell == occupied_without_prior_clears ? 5.0 : 0.0;
+    };
+    const auto update = [&](bool expected) {
+        ++frame.ros_stamp_ns;
+        frame.sample_steady_ns += 100'000'000;
+        const auto result = evidence.update(frame, prior);
+        check(result.status == FrameStatus::applied, "scan rejected");
+        for (const auto cell : {measured_obstacle, occupied_without_prior_clears}) {
+            const bool cleared = std::find(result.qualified.begin(), result.qualified.end(), cell)
+                != result.qualified.end();
+            check(cleared == expected, expected ? "third consecutive no-return did not clear"
+                                                 : "obstacle cleared without three consecutive no-returns");
+        }
+    };
+    for (int i = 0; i < 5; ++i) {
+        update(false);
+    }
+    frame.hits.clear();
+    frame.clears = {clear};
+    update(false);
+    update(false);
+
+    frame.clears.clear();
+    update(false);
+    frame.clears = {clear};
+    update(false);
+    update(false);
+    update(true);
+}
+
 void replay(std::istream& input, bool profile) {
     char tag;
     std::size_t count;
@@ -102,7 +140,7 @@ void replay(std::istream& input, bool profile) {
     while (input >> tag) {
         if (tag == 'D') {
             double size;
-            HitRay ray;
+            RaySegment ray;
             check(static_cast<bool>(input >> size >> ray.origin.x >> ray.origin.y
                                            >> ray.endpoint.x >> ray.endpoint.y), "bad segment");
             std::vector<Cell> cells;
@@ -123,7 +161,7 @@ void replay(std::istream& input, bool profile) {
         frame.hits.reserve(count);
         for (std::size_t i = 0; i < count; ++i) {
             std::string kind;
-            HitRay ray;
+            RaySegment ray;
             check(static_cast<bool>(input >> kind >> ray.origin.x >> ray.origin.y
                                            >> ray.endpoint.x >> ray.endpoint.y), "bad beam");
             if (kind == "hit") {
@@ -167,6 +205,7 @@ int main(int argc, char** argv) {
         if (!profile) {
             check_rejected_frames();
             check_exact_corner_hit();
+            check_no_return_needs_consecutive_frames();
         }
         replay(input, profile);
     } catch (const std::exception& error) {

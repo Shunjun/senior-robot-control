@@ -21,6 +21,11 @@ constexpr double free_belief = -1.0;
 constexpr double belief_min = -5.0;
 constexpr double belief_max = 5.0;
 
+struct FreeObservation {
+    bool measured = false;
+    bool no_return = false;
+};
+
 std::optional<Cell> quantize(Point point, double size) {
     const double x = std::floor(point.x / size);
     const double y = std::floor(point.y / size);
@@ -50,7 +55,7 @@ Axis traversal_axis(double origin, double endpoint, std::int64_t cell, double si
 }
 
 FrameStatus trace_segment(
-    const HitRay& ray, double size, std::vector<Cell>& cells, bool stop_at_endpoint) {
+    const RaySegment& ray, double size, std::vector<Cell>& cells, bool stop_at_endpoint) {
     if (!std::isfinite(size) || size <= 0.0) {
         return FrameStatus::invalid_ray;
     }
@@ -110,7 +115,7 @@ FrameStatus trace_segment(
 
 }  // namespace
 
-FrameStatus detail::segment_cells(const HitRay& ray, double size, std::vector<Cell>& cells) {
+FrameStatus detail::segment_cells(const RaySegment& ray, double size, std::vector<Cell>& cells) {
     cells.clear();
     return trace_segment(ray, size, cells, false);
 }
@@ -137,7 +142,7 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         return {FrameStatus::repeated_or_older, {}};
     }
 
-    std::unordered_set<Cell, CellHash> free;
+    std::unordered_map<Cell, FreeObservation, CellHash> free;
     std::unordered_set<Cell, CellHash> hits;
     std::vector<Cell> segment;
     for (const auto& hit : frame.hits) {
@@ -145,12 +150,26 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         if (status != FrameStatus::applied) {
             return {status, {}};
         }
-        free.insert(segment.begin(), segment.end() - 1);
+        for (auto cell = segment.begin(); cell != segment.end() - 1; ++cell) {
+            free[*cell].measured = true;
+        }
         if (free.size() > max_confidence_cells) {
             return {FrameStatus::scan_capacity, {}};
         }
         if (hits.size() <= max_confidence_cells) {
             hits.insert(segment.back());
+        }
+    }
+    for (const auto& clear : frame.clears) {
+        const auto status = trace_segment(clear, free_cell_size_m, segment, true);
+        if (status != FrameStatus::applied) {
+            return {status, {}};
+        }
+        for (Cell cell : segment) {
+            free[cell].no_return = true;
+        }
+        if (free.size() > max_confidence_cells) {
+            return {FrameStatus::scan_capacity, {}};
         }
     }
     for (Cell cell : hits) {
@@ -160,13 +179,11 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         return {FrameStatus::confidence_capacity, {}};
     }
 
-    auto count_new = [&](const auto& observed) {
-        return static_cast<std::size_t>(std::count_if(
-            observed.begin(), observed.end(), [&](Cell cell) {
-                return cells_.find(cell) == cells_.end();
-            }));
-    };
-    const auto added = same_scope ? count_new(hits) + count_new(free) : hits.size() + free.size();
+    const auto new_cell = [&](Cell cell) { return cells_.find(cell) == cells_.end(); };
+    const auto added = same_scope
+        ? std::count_if(hits.begin(), hits.end(), new_cell)
+            + std::count_if(free.begin(), free.end(), [&](const auto& entry) { return new_cell(entry.first); })
+        : hits.size() + free.size();
     if ((same_scope ? cells_.size() : 0) + added > max_confidence_cells) {
         return {FrameStatus::confidence_capacity, {}};
     }
@@ -175,20 +192,22 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     // existing confidence. The caller's prior lookup can throw.
     decltype(cells_) pending;
     pending.reserve(added);
-    auto add_priors = [&](const auto& observed) {
-        for (Cell cell : observed) {
-            if (!same_scope || cells_.find(cell) == cells_.end()) {
-                const double belief = initial_belief(frame.scope, cell);
-                if (!std::isfinite(belief)) {
-                    throw std::invalid_argument("initial free-evidence belief must be finite");
-                }
-                pending.emplace(cell, Confidence{belief, 0, std::nullopt});
+    const auto add_prior = [&](Cell cell) {
+        if (!same_scope || new_cell(cell)) {
+            const double belief = initial_belief(frame.scope, cell);
+            if (!std::isfinite(belief)) {
+                throw std::invalid_argument("initial free-evidence belief must be finite");
             }
+            pending.emplace(cell, Confidence{belief, 0, std::nullopt});
         }
     };
     if (added != 0) {
-        add_priors(hits);
-        add_priors(free);
+        for (Cell cell : hits) {
+            add_prior(cell);
+        }
+        for (const auto& entry : free) {
+            add_prior(entry.first);
+        }
     }
     FreeUpdate result{FrameStatus::applied, {}};
     result.qualified.reserve(free.size());
@@ -210,8 +229,22 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         confidence.belief = std::min(belief_max, confidence.belief + hit_weight);
     }
     const auto now = frame.sample_steady_ns;
-    for (Cell cell : free) {
+    for (const auto& [cell, observation] : free) {
         auto& confidence = cells_.find(cell)->second;
+        bool no_return_confirmed = false;
+        if (observation.no_return) {
+            // Observations of other cells cannot bridge a missing frame for this one.
+            auto& run = confidence.no_return;
+            run.count = run.last_stamp == last_ros_stamp_ns_ ? std::min(run.count + 1, clear_count) : 1;
+            run.last_stamp = frame.ros_stamp_ns;
+            no_return_confirmed = run.count == clear_count;
+            if (no_return_confirmed) {
+                result.qualified.push_back(cell);
+            }
+        }
+        if (!observation.measured) {
+            continue;
+        }
         if (!confidence.first_free_ns) {
             confidence.first_free_ns = now;
         }
@@ -220,7 +253,8 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         }
         confidence.belief = std::max(belief_min, confidence.belief - free_weight);
         const auto first = *confidence.first_free_ns;
-        if (confidence.count == clear_count && now >= first && now - first >= clear_span_ns
+        if (!no_return_confirmed && confidence.count == clear_count && now >= first
+            && now - first >= clear_span_ns
             && confidence.belief <= free_belief) {
             result.qualified.push_back(cell);
         }

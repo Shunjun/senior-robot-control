@@ -23,8 +23,8 @@ struct Point {
     double y;
 };
 
-// One validated range hit. The caller projects both points into the trigger anchor.
-struct HitRay {
+// Both points are projected into the trigger anchor.
+struct RaySegment {
     Point origin;
     Point endpoint;
 };
@@ -50,7 +50,8 @@ struct FreeFrame {
     std::uint64_t ros_stamp_ns;
     std::uint64_t sample_steady_ns;
     AnchorScope scope;
-    std::vector<HitRay> hits;
+    std::vector<RaySegment> hits;
+    std::vector<RaySegment> clears{};
 };
 
 inline constexpr double free_cell_size_m = 0.05;
@@ -85,10 +86,16 @@ private:
         std::size_t operator()(Cell cell) const noexcept;
     };
 
+    struct NoReturnRun {
+        std::uint64_t last_stamp = 0;
+        unsigned count = 0;
+    };
+
     struct Confidence {
         double belief;
         unsigned count = 0;
         std::optional<std::uint64_t> first_free_ns;
+        NoReturnRun no_return{};
     };
 
     std::optional<AnchorScope> scope_;
@@ -100,7 +107,7 @@ namespace detail {
 
 // Ordered cells, including both ends for ordinary segments. The old corner
 // tie and traversal guard are part of the replay contract.
-FrameStatus segment_cells(const HitRay& ray, double size, std::vector<Cell>& cells);
+FrameStatus segment_cells(const RaySegment& ray, double size, std::vector<Cell>& cells);
 
 }  // namespace detail
 }  // namespace minimal_vehicle::native
