@@ -455,6 +455,9 @@ class ControlSession:
                 age_seconds=0.0,
             ),
         )
+        # //Compatible: keep reported wheel speed available without the native telemetry asset.
+        if self._telemetry is not None and self._telemetry.vehicle_telemetry is not None:
+            ui.vehicle_telemetry = self._telemetry.vehicle_telemetry
         return SnapshotEnvelope(
             v=1,
             type="snapshot",

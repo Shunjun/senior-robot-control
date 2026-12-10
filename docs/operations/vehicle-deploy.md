@@ -25,6 +25,24 @@ overlay 须有 `local_setup.bash` 和 `live-n10plus.yaml`；原生引擎使用
 安装环境须有同版本项目、contracts、车辆包、ROS Python 依赖；启用 mapping 还需
 slam_toolbox、ament_index_python 和 tf2_ros。本 CLI 不下载或构建资产。
 
+雷达速度与姿态使用独立 `vehicle_telemetry_node` 程序资产，固定安装在
+`<project_dir>/native-install/libexec/minimal_vehicle/vehicle_telemetry_node`，不增加操作员配置。
+在 Ubuntu/Humble 离线验证后，以该版本源码的 `minimal_vehicle/native/humble` 为 CMake 入口，
+将 `CMAKE_INSTALL_PREFIX` 设为 `<project_dir>/native-install`；不安装旧 motion ingress 节点。
+安装、`ldd`、源码与二进制 SHA256 留证流程见
+[遥测验证记录](../testing/2026-12-10-lidar-motion-telemetry.md)。`deploy` 本身不构建此资产。
+运行时沿原配置的 `scan_topic` 与 `imu_calibration.raw_topic`（缺省 `/imu/data_raw`）订阅；
+只读取该 raw topic 的姿态，不调用校准实现，不改变其启动代码。
+车体原点固定为厂商安装树父帧 `base_footprint`，外参从扫描/IMU 各自源时刻的现有 TF 获取，
+不得把 `laser_link` 的 URDF 旋转冒充实际 `laser` 安装。安装树未提供时对应计算值留空。
+
+supervisor 在 lidar 后、Agent 前启动该独立进程，沿已有反向停止流程回收其进程组。
+该进程无 token，不加载 lidar overlay，不依赖开图；启动失败或退出不关闭已有控制进程，
+不自动重启。旧程序安装没有该资产时保留原进程集合，页面显示不可用并单列轮速。
+新 Agent 与同版本 contracts 一起安装；旧云端 `VehicleUI` 的开放扩展接缝可转发该对象，
+新浏览器同时接受省略该字段的旧 Agent，并保留旧速度/图表路径。
+只在完整离线 ROS/基准验证后把资产纳入受控发布；本次没有部署或启动实车。
+
 驾驶版本、IMU 成功测量/作业、地图/选择/操作回执统一保存在该 DB。
 地图暂存 `.mapping`、SLAM 临时文件 `.tmp`、ROS `ros-home/ros-log`、锁和 `.runtime`
 均在控制目录下。网页 IMU 作业接口的 `duration_seconds` 固定为 10，读取时重建，

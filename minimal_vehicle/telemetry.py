@@ -6,6 +6,7 @@ from secrets import token_hex
 from time import monotonic
 from typing import TYPE_CHECKING, TypeVar
 
+from pydantic import ValidationError
 from senior_contracts.snapshot import (
     MAX_LIDAR_PREVIEW_POINTS,
     LocalLidar,
@@ -14,6 +15,7 @@ from senior_contracts.snapshot import (
     LocalSensorSample,
     RobotPosePayload,
     ScanPointPayload,
+    VehicleTelemetry,
 )
 
 from minimal_vehicle.ros_io import scan_returns
@@ -21,7 +23,7 @@ from minimal_vehicle.ros_io import scan_returns
 if TYPE_CHECKING:
     from nav_msgs.msg import Odometry
     from sensor_msgs.msg import LaserScan
-    from std_msgs.msg import Header
+    from std_msgs.msg import Header, String
 
 DISPLAY_SECONDS = 2.0
 LIDAR_DISPLAY_SECONDS = 0.5
@@ -45,6 +47,15 @@ class Telemetry:
         self.wheel_linear_mps: float | None = None
         self._scan: tuple[LocalSensorSample, LaserScan] | None = None
         self._lidar: LocalLidar | None = None
+        self.vehicle_telemetry: VehicleTelemetry | None = None
+
+    def observe_vehicle_telemetry(self, message: "String") -> None:
+        """Bridge the native payload verbatim; no geometry, timing or sequence policy."""
+        try:
+            sample = VehicleTelemetry.model_validate_json(message.data)
+        except ValidationError:
+            return
+        self.vehicle_telemetry = sample
 
     def observe_odometry(self, message: "Odometry") -> None:
         """Capture measured forward speed and pose from the source odometry."""
