@@ -155,11 +155,11 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
     if (entry !== undefined) void mutate(kind, { ...entry.map_ref });
   }
   const labels: Record<MapCommand, string> = { "map.clear": "清空当前地图", "map.create": "新建地图", "map.activate": "切换地图", "map.delete": "删除地图", "map.calibrate": "车辆局部匹配", "map.home": "Home 坐标更新" };
-  const phaseTitles: Record<string, string> = { idle: "尚无活动地图", loading: "正在切换地图，请等待…", matching: "正在匹配车辆位置", pending_calibration: "等待校准车辆位置", saving: "正在保存最新地图", failed: "建图状态异常", unavailable: "车端建图运行时未就绪" };
+  const phaseTitles: Record<string, string> = { idle: "尚无活动地图", loading: "正在切换地图，请等待…", matching: "正在匹配车辆位置", pending_calibration: "等待校准车辆位置", failed: "建图状态异常", unavailable: "车端建图运行时未就绪" };
   const items: ControlStatusItem[] = [];
   if (!data && !readError) items.push({ id: "catalog-loading", source: "mapping", causeKey: live ? "mapping:catalog-loading" : MAP_CAUSE, severity: live ? "progress" : "warning", title: live ? "正在读取地图目录…" : "车辆未实时连接" });
   if (readError) items.push({ id: "catalog-read", source: "mapping", causeKey: "mapping:catalog-read", severity: "error", title: `目录更新失败：${readError}` });
-  else if (data && data.phase !== "mapping") items.push({ id: "catalog-phase", source: "mapping", causeKey: data.phase === "idle" ? MAP_CAUSE : data.phase === "matching" || data.phase === "pending_calibration" ? LOCALIZATION_CAUSE : "mapping:phase", severity: data.phase === "failed" || data.phase === "unavailable" ? "error" : data.phase === "idle" || data.phase === "pending_calibration" ? "warning" : "progress", title: phaseTitles[data.phase]! });
+  else if (data && data.phase !== "mapping" && data.phase !== "saving") items.push({ id: "catalog-phase", source: "mapping", causeKey: data.phase === "idle" ? MAP_CAUSE : data.phase === "matching" || data.phase === "pending_calibration" ? LOCALIZATION_CAUSE : "mapping:phase", severity: data.phase === "failed" || data.phase === "unavailable" ? "error" : data.phase === "idle" || data.phase === "pending_calibration" ? "warning" : "progress", title: phaseTitles[data.phase]! });
   for (const item of Object.values(feedbackOperations ?? {})) items.push({ id: item.id, source: "mapping", causeKey: `${item.kind}:${item.id}`, ...operationFeedback(item.kind, labels[item.kind], item.id, item.status, item.errorCode) });
   const aggregated = useControlStatusSource("mapping", items, live);
   return (

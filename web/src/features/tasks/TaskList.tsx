@@ -751,7 +751,7 @@ function TaskEditor({
     snapshot.map_ref.reference_revision ===
       displayedMap.map_ref.reference_revision;
   const statusItems: ControlStatusItem[] = taskFeedback ? [{ id: "task-feedback", source: "task", causeKey: "task:operation", ...taskFeedback }] : [];
-  if (!workspace) statusItems.push({ id: "task-map", source: "task", causeKey: "task:map", derivedFrom: mapIssue === "waypoints_unavailable" ? "map:waypoints" : MAP_CAUSE, severity: mapIssue === "loading" ? "progress" : "warning", title: unavailable ?? "当前地图与版本不匹配或缺少航点目录，路线查看与编辑已锁定。" });
+  if (!workspace && mapIssue !== "updating_raster") statusItems.push({ id: "task-map", source: "task", causeKey: "task:map", derivedFrom: mapIssue === "waypoints_unavailable" ? "map:waypoints" : MAP_CAUSE, severity: mapIssue === "loading" ? "progress" : "warning", title: unavailable ?? "当前地图与版本不匹配或缺少航点目录，路线查看与编辑已锁定。" });
   if (!namesSupported) statusItems.push({ id: "task-names", source: "task", causeKey: "task:names", severity: "warning", title: "车端需升级以支持独立任务名称；当前仅显示编号，可编辑已有任务的其他设置。" });
   const aggregated = useControlStatusSource("task", statusItems);
   const mapView = (

@@ -9,6 +9,7 @@ from types import SimpleNamespace as Message
 from unittest.mock import patch
 
 from senior_contracts.settings import DrivingValues
+from senior_contracts.snapshot import VehicleDimensions
 from senior_contracts.wire import serialize_envelope, validate_frame
 from websockets.asyncio.server import serve
 
@@ -95,7 +96,10 @@ class TelemetryTests(unittest.TestCase):
         telemetry = Telemetry()
         sectors = ScanSectors(0.02, 0.4, 0.4)
         drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda _: None)
-        session = ControlSession("robot", 5, drive, telemetry=telemetry)
+        dimensions = VehicleDimensions(length_m=0.62, width_m=0.54)
+        session = ControlSession(
+            "robot", 5, drive, telemetry=telemetry, vehicle_dimensions=dimensions
+        )
         self.assertIsNone(session.snapshot().payload.local_observations)
         with patch("minimal_vehicle.telemetry.monotonic", return_value=10):
             telemetry.observe_odometry(odometry())
@@ -105,6 +109,7 @@ class TelemetryTests(unittest.TestCase):
             full = validate_frame(serialize_envelope(session.snapshot()), "robot").payload
         self.assertIsNone(full.map_ref)
         self.assertFalse(full.localized)
+        self.assertEqual(full.vehicle_dimensions, dimensions)
         stored = full.local_observations
         self.assertEqual(stored.odometry.frame, "odom")
         self.assertEqual(stored.odometry.child_frame, "base_link")
@@ -117,12 +122,12 @@ class TelemetryTests(unittest.TestCase):
         self.assertAlmostEqual(stored.lidar.points[0].y, 4 * math.sin(-0.10))
         self.assertNotEqual(stored.odometry.source_id, stored.lidar.source_id)
         self.assertEqual(stored.lidar.sampled_at, 10)
-        self.assertEqual(stored.lidar.expires_at, 12)
+        self.assertEqual(stored.lidar.expires_at, 10.5)
 
-        with patch("minimal_vehicle.telemetry.monotonic", return_value=10.5):
+        with patch("minimal_vehicle.telemetry.monotonic", return_value=10.25):
             with patch("minimal_vehicle.telemetry.scan_returns") as reuse:
                 self.assertEqual(
-                    session.snapshot().payload.local_observations.lidar.remaining_s, 1.5
+                    session.snapshot().payload.local_observations.lidar.remaining_s, 0.25
                 )
                 reuse.assert_not_called()
         with patch("minimal_vehicle.telemetry.monotonic", return_value=100):

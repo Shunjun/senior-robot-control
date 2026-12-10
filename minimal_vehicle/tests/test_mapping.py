@@ -11,10 +11,11 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from struct import pack
+from time import monotonic
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
-from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload
+from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload, VehicleDimensions
 from senior_contracts.wire import serialize_envelope, validate_frame
 from test_agent import frame, intent
 from websockets.asyncio.server import serve
@@ -24,7 +25,15 @@ from minimal_vehicle.drive import Drive, DriveConfig, Velocity
 from minimal_vehicle.map_storage import MapStorage, Receipt, graph_files
 from minimal_vehicle.mapping import Mapping
 from minimal_vehicle.protocol import ControlSession
-from minimal_vehicle.slam_io import MappedObservation, MappedScan, SlamError, occupancy_raster
+from minimal_vehicle.slam_io import (
+    MappedObservation,
+    MappedScan,
+    ReceivedScan,
+    SlamError,
+    SlamIO,
+    SlamSession,
+    occupancy_raster,
+)
 from minimal_vehicle.stable_checkpoint import FixedCapture, FixedCheckpoint, FixedCutProof
 from minimal_vehicle.telemetry import Telemetry
 
@@ -697,6 +706,56 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
             (saved.posegraph, saved.scan_data),
         )
 
+    def test_latest_pose_projects_valid_scan_without_a_matching_timestamp(self):
+        rotation = NS(x=0, y=0, z=0, w=1)
+        base = NS(translation=NS(x=2, y=0), rotation=rotation)
+        mount = NS(translation=NS(x=0.25, y=0), rotation=rotation)
+        origin = RobotPosePayload(x=0, y=0, yaw=0)
+        scan = NS(
+            header=NS(stamp=NS(sec=10, nanosec=0), frame_id="laser"),
+            angle_min=0.0,
+            angle_increment=0.1,
+            range_min=0.1,
+            range_max=3.0,
+            ranges=[1.0],
+        )
+        io = NS(
+            config=NS(odom_frame="odom", base_frame="base"),
+            latest_transform=lambda target, frame: {
+                ("odom", "base"): base,
+                ("base", "laser"): mount,
+            }[(target, frame)],
+        )
+        session = SlamSession.__new__(SlamSession)
+        session._source_id = "source"
+        session._io = io
+        session._sdk_pose = None
+        session._map_from_odom = origin
+        session._scan = ReceivedScan(1, 20.0, scan)
+        session.observation = MappedObservation("source", origin)
+
+        with patch("minimal_vehicle.slam_io.monotonic", return_value=20.2):
+            session.update_observation()
+        self.assertEqual(session.observation.pose.x, 2)
+        self.assertEqual(session.observation.scan.points[0].x, 3.25)
+        local_frame, local_points = SlamIO.project_local_scan(
+            io, "laser", [ScanPointPayload(x=1, y=0)]
+        )
+        self.assertEqual(local_frame, "base")
+        self.assertEqual(local_points[0].x, 1.25)
+
+        base.translation.x = 4
+        with patch("minimal_vehicle.slam_io.monotonic", return_value=20.49):
+            session.update_observation()
+        self.assertEqual(session.observation.pose.x, 4)
+        self.assertEqual(session.observation.scan.points[0].x, 5.25)
+        self.assertEqual(session.observation.scan.expires_at, 20.5)
+
+        with patch("minimal_vehicle.slam_io.monotonic", return_value=20.5):
+            session.update_observation()
+        self.assertEqual(session.observation.pose.x, 4)
+        self.assertIsNone(session.observation.scan)
+
     async def test_snapshot_reuses_fixed_map_scan_deadline_until_switch(self):
         self.assertTrue((await self.reply(operation("map.create", 1, "first", 0, name="First"))).ok)
         previous = self.slam.active
@@ -736,6 +795,46 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(switched.localized)
         self.assertIsNone(switched.scan_layer)
         self.assertIsNone(switched.robot_pose)
+
+    async def test_agent_pushes_fresh_local_lidar_between_heartbeats_without_a_map(self):
+        telemetry = Telemetry()
+        dimensions = VehicleDimensions(length_m=0.62, width_m=0.54)
+        scan = NS(
+            angle_min=0.0,
+            angle_increment=0.1,
+            ranges=[1.0],
+            range_min=0.1,
+            range_max=3.0,
+            header=NS(frame_id="laser", stamp=NS(sec=1, nanosec=0)),
+        )
+        async with SocketPeer() as peer:
+            running = asyncio.create_task(
+                Agent(
+                    peer.url,
+                    "robot",
+                    "token",
+                    self.drive,
+                    telemetry=telemetry,
+                    vehicle_dimensions=dimensions,
+                ).run()
+            )
+            try:
+                initial = (await peer.receive("snapshot"))["payload"]
+                self.assertIsNone(initial["map_ref"])
+                self.assertEqual(initial["vehicle_dimensions"], dimensions.model_dump())
+
+                started = monotonic()
+                telemetry.observe_scan(scan)
+                report = (await peer.receive("snapshot", timeout=0.24))["payload"]
+                self.assertLess(monotonic() - started, 0.24)
+                self.assertEqual(peer.heartbeats, 1)
+                self.assertEqual(
+                    report["local_observations"]["lidar"]["points"], [{"x": 1, "y": 0}]
+                )
+                self.assertLessEqual(report["local_observations"]["lidar"]["remaining_s"], 0.5)
+            finally:
+                running.cancel()
+                await asyncio.gather(running, return_exceptions=True)
 
     async def test_agent_heartbeat_and_manual_continue_during_slow_slam(self):
         telemetry = Telemetry()
@@ -976,7 +1075,14 @@ class HumbleMappingTests(unittest.IsolatedAsyncioTestCase):
                     )
                     try:
                         empty = await peer.receive(
-                            "snapshot", lambda msg: "local_observations" in msg["payload"]
+                            "snapshot",
+                            lambda msg: (
+                                msg["payload"].get("local_observations", {}).get("odometry")
+                                and msg["payload"]["local_observations"]
+                                .get("lidar", {})
+                                .get("frame")
+                                == "fixture_base"
+                            ),
                         )
                         self.assertIsNone(empty["payload"]["map_ref"])
                         self.assertEqual(
@@ -985,7 +1091,7 @@ class HumbleMappingTests(unittest.IsolatedAsyncioTestCase):
                         )
                         self.assertEqual(
                             empty["payload"]["local_observations"]["lidar"]["frame"],
-                            "fixture_laser",
+                            "fixture_base",
                         )
                         await peer.send(operation("map.create", 1, "real-map", 0, name="Humble"))
                         self.assertTrue((await peer.receive("response"))["payload"]["ok"])
@@ -1031,7 +1137,9 @@ class HumbleMappingTests(unittest.IsolatedAsyncioTestCase):
                         self.assertGreater(min(graph_bytes, scan_bytes), 0)
                         samples = []
                         for _ in range(5):
-                            report = await peer.receive("snapshot", timeout=3)
+                            report = await peer.receive(
+                                "snapshot", lambda msg: msg["payload"].get("scan_layer"), timeout=3
+                            )
                             payload = report["payload"]
                             self.assertTrue(payload["localized"])
                             self.assertEqual(payload["map_grid_id"], grid_id)

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, PrivateAttr
+from senior_contracts.snapshot import VehicleDimensions
 
 
 class VehicleProfile(BaseModel):
@@ -31,6 +32,8 @@ class VehicleProfile(BaseModel):
     twist_topic: str | None = None
     odom_topic: str | None = None
     scan_sectors: dict[str, Any] | None = None
+    # //Compatible: legacy profiles have no measured dimensions.
+    vehicle_dimensions: VehicleDimensions | None = None
     driving: dict[str, Any] | None = None
     driving_maximum: dict[str, Any] | None = None
     mapping: dict[str, Any] | None = None
