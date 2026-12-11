@@ -169,6 +169,32 @@ class CheckpointStorageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             FixedCapture.read(self.prefix)
 
+    def test_v1_and_v2_receipts_keep_graph_and_payload_binding(self):
+        old = self.fixed(1)
+        for version in (1, 2):
+            with self.subTest(version=version):
+                payload = bytearray(old.payload)
+                payload[8:12] = pack("<I", version)
+                if version == 2:
+                    payload += pack("<I", 0)  # Empty inferred-source table.
+                    payload[12:20] = pack("<Q", len(payload))
+                fixed = FixedCheckpoint(
+                    bytes(payload), replace(old.proof, payload_sha256=sha256(payload).digest())
+                )
+                fixed.stage_restore(self.prefix)
+                pixels = self.prefix.with_suffix(".fixed-grid")
+                pixels.write_bytes(b"\x00")
+                proof = self.prefix.with_suffix(".fixed-proof")
+                proof.write_bytes(proof.read_bytes() + sha256(pixels.read_bytes()).digest())
+                self.assertEqual(FixedCapture.read(self.prefix).fixed.payload, fixed.payload)
+                self.graph.write_bytes(b"wrong graph")
+                with self.assertRaises(ValueError):
+                    FixedCapture.read(self.prefix)
+                self.graph.write_bytes(b"old graph")
+                self.prefix.with_suffix(".fixed").write_bytes(fixed.payload[:-1] + b"!")
+                with self.assertRaises(ValueError):
+                    FixedCapture.read(self.prefix)
+
     def test_repeated_saves_keep_one_group_and_database_small(self):
         size = (self.root / "vehicle.db").stat().st_size
         key = None

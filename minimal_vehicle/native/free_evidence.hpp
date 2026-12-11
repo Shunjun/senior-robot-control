@@ -52,6 +52,7 @@ struct FreeFrame {
     AnchorScope scope;
     std::vector<RaySegment> hits;
     std::vector<RaySegment> clears{};
+    std::string geometry_id{};
 };
 
 inline constexpr double free_cell_size_m = 0.05;
@@ -68,6 +69,14 @@ enum class FrameStatus {
 struct FreeUpdate {
     FrameStatus status;
     std::vector<Cell> qualified;
+    std::vector<Cell> measured{};
+    struct Inferred {
+        RaySegment ray;
+        std::vector<Cell> cells;
+        std::string ray_id{};
+        std::uint64_t path_digest = 0;
+    };
+    std::vector<Inferred> inferred{};
 };
 
 class FreeEvidence {
@@ -97,10 +106,16 @@ private:
         std::optional<std::uint64_t> first_free_ns;
         NoReturnRun no_return{};
     };
+    struct RayConfidence {
+        RaySegment ray;
+        NoReturnRun run;
+        std::string geometry_id;
+    };
 
     std::optional<AnchorScope> scope_;
     std::uint64_t last_ros_stamp_ns_ = 0;
     std::unordered_map<Cell, Confidence, CellHash> cells_;
+    std::unordered_map<std::string, RayConfidence> rays_;
 };
 
 namespace detail {
@@ -108,6 +123,11 @@ namespace detail {
 // Ordered cells, including both ends for ordinary segments. The old corner
 // tie and traversal guard are part of the replay contract.
 FrameStatus segment_cells(const RaySegment& ray, double size, std::vector<Cell>& cells);
+FrameStatus evidence_cells(const RaySegment& ray, double size, std::vector<Cell>& cells);
+std::string ray_identity(const RaySegment& ray);
+// A hit on the same oriented geometric line occludes the old ray's suffix.
+// Correspondence uses the existing raster footprint, not array indices.
+std::optional<double> occlusion_distance(const RaySegment& ray, const RaySegment& hit);
 
 }  // namespace detail
 }  // namespace minimal_vehicle::native

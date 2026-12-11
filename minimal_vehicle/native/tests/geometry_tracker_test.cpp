@@ -1,6 +1,10 @@
-#include "geometry_tracker.hpp"
+#include "n10plus_geometry_profile.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <fstream>
+#include <limits>
+#include <map>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
@@ -92,6 +96,211 @@ void emit(const GeometryEvidence& evidence) {
     emit_ids('M', evidence.moved_support_ids);
 }
 
+void check_n10plus_geometry_profile() {
+    GeometryTracker wall;
+    GeometryTracker moving;
+    for (std::uint64_t i = 0; i < 9; ++i) {
+        const auto stamp = 1'000'000'000 + i * 100'000'000;
+        GeometryScan scan{
+            {{"boot", "lidar", 1, 1}, i + 1, stamp, "map", {}, {}},
+            stamp, stamp, 0, "boot", "laser", {}};
+        for (std::size_t index = 0; index < 18; ++index) {
+            scan.beams.push_back({index, BeamKind::hit, {0.0, 0.0},
+                                  Point{4.0, 0.045 * static_cast<double>(index)}});
+        }
+        const auto stationary = wall.update(scan, &n10plus_geometry_profile, stamp, false);
+        if (stationary.stable.size() != (i >= 5 ? 1u : 0u)) {
+            throw std::runtime_error("N10 Plus preset did not confirm a static wall after half a second");
+        }
+        for (auto& beam : scan.beams) {
+            beam.endpoint_odom->x += 0.12 * static_cast<double>(i);
+        }
+        if (!moving.update(scan, &n10plus_geometry_profile, stamp, false).stable.empty()) {
+            throw std::runtime_error("N10 Plus preset confirmed continuously moving geometry as static");
+        }
+    }
+}
+
+void check_impossible_candidates_do_not_consume_capacity() {
+    GeometryTracker tracker({8, 256, 256, 1, 32});
+    GeometryTracker ambiguous({8, 256, 256, 1, 32});
+    for (std::uint64_t frame = 0; frame < 9; ++frame) {
+        const auto stamp = 1'000'000'000 + frame * 100'000'000;
+        GeometryScan scan{{{"boot", "lidar", 1, 1}, frame + 1, stamp, "map", {}, {}},
+                          stamp, stamp, 0, "boot", "laser", {}};
+        for (std::size_t i = 0; i < 18; ++i) {
+            scan.beams.push_back({i, BeamKind::hit, {0, 0}, Point{4, .045 * i}});
+        }
+        const auto wall = scan.beams;
+        // Same coarse neighbourhood, but one-point surfaces have common=0.
+        for (std::size_t i = 0; i < 9; ++i) {
+            scan.beams.push_back({scan.beams.size(), BeamKind::invalid, {0, 0}, std::nullopt});
+            scan.beams.push_back({scan.beams.size(), BeamKind::hit, {0, 0}, Point{4.2, .04 * i}});
+        }
+        const auto result = tracker.update(scan, &n10plus_geometry_profile, stamp, false);
+        if (result.status == GeometryStatus::candidate_capacity
+            || result.stable.size() != (frame >= 5 ? 1u : 0u)) {
+            throw std::runtime_error("impossible coarse candidates reset the static wall");
+        }
+        scan.beams = wall;
+        scan.beams.push_back({18, BeamKind::invalid, {0, 0}, std::nullopt});
+        for (auto beam : wall) {
+            beam.index += 19;
+            scan.beams.push_back(beam);
+        }
+        const auto duplicate = ambiguous.update(scan, &n10plus_geometry_profile, stamp, false);
+        if (!duplicate.stable.empty()
+            || (frame == 1 && duplicate.status != GeometryStatus::candidate_capacity)) {
+            throw std::runtime_error("real candidate overflow became a unique match");
+        }
+    }
+}
+
+GeometryScan complete_room(unsigned frame, double target) {
+    constexpr double pi = 3.14159265358979323846;
+    const auto stamp = frame ? 2'000'000'000ULL + (frame - 1) * 100'000'000ULL : 1'000'000'000ULL;
+    GeometryScan scan{{{"boot", "lidar", 1, 1}, frame + 1, stamp, "map", {}, {}},
+                      stamp, stamp, 0, "boot", "laser", {}};
+    for (unsigned i = 0; i < 360; ++i) {
+        const double angle = -pi + i * (2 * pi / 360);
+        const auto dx = std::cos(angle), dy = std::sin(angle);
+        const auto a = dx ? ((dx > 0 ? 5.0 : -3.0) - .15) / dx : std::numeric_limits<double>::infinity();
+        const auto b = dy ? (dy > 0 ? 4.0 : -2.0) / dy : std::numeric_limits<double>::infinity();
+        auto range = std::min(a, b);
+        if (frame && dx > 0) {
+            const auto patch = (target - .15) / dx;
+            if (patch > 0 && std::abs(patch * dy) <= .3) range = std::min(range, patch);
+        }
+        const double received = static_cast<float>(-pi) + i * static_cast<double>(static_cast<float>(2 * pi / 360));
+        range = static_cast<float>(range);
+        scan.beams.push_back({i, BeamKind::hit, {.15, 0},
+            Point{.15 + range * std::cos(received), range * std::sin(received)}});
+    }
+    return scan;
+}
+
+void check_visible_room_core_and_endpoint_age() {
+    GeometryTracker tracker;
+    std::map<std::pair<double, double>, std::uint64_t> births;
+    bool right = false, extended = false, reoccluded = false;
+    std::uint64_t right_track = 0;
+    for (unsigned frame = 0; frame < 26; ++frame) {
+        const double target = frame < 15 ? 2 + .12 * (frame ? frame - 1 : 0)
+            : (frame < 20 ? 3.56 : 1.0);
+        auto scan = complete_room(frame, target);
+        std::map<std::pair<double, double>, std::uint64_t> visible;
+        for (const auto& beam : scan.beams) {
+            const auto point = *beam.endpoint_odom;
+            const auto key = std::make_pair(point.x, point.y);
+            const auto old = births.find(key);
+            visible[key] = old == births.end() ? scan.key.ros_stamp_ns : old->second;
+        }
+        births.swap(visible);
+        const auto evidence = tracker.update(scan, &n10plus_geometry_profile, scan.sample_steady_ns, false);
+        if (!evidence.moved_support_ids.empty()) throw std::runtime_error("occlusion revoked a static core binding");
+        for (const auto& contour : evidence.stable) {
+            for (const auto point : contour.odom_surface) {
+                const auto born = births.at({point.x, point.y});
+                if (contour.first_key.ros_stamp_ns < born) {
+                    throw std::runtime_error("newly exposed endpoint inherited an older evidence window");
+                }
+            }
+            const auto contains = [&](std::size_t beam) {
+                return std::find(contour.beam_indices.begin(), contour.beam_indices.end(), beam)
+                    != contour.beam_indices.end();
+            };
+            if (contains(200) && contains(300)) {
+                if (frame < 6) throw std::runtime_error("visible core bypassed original profile qualification");
+                if (!right_track) right_track = contour.local_track_id;
+                if (right_track != contour.local_track_id) throw std::runtime_error("visible core changed identity");
+                if (!contour.support_ids.empty() && contour.support_ids != std::vector<std::string>{"right"}) {
+                    throw std::runtime_error("visible core inherited another support");
+                }
+                tracker.bind_support(contour.local_track_id, {"right"});
+                if (frame < 15) right = true;
+                if (contains(186) && frame >= 15) extended = true;
+                if (frame >= 20) reoccluded = true;
+            }
+        }
+    }
+    if (!right || !extended || !reoccluded) {
+        throw std::runtime_error("visible corner, independently aged extension or later occlusion failed");
+    }
+}
+
+void check_occluded_straight_and_noisy_line() {
+    constexpr double pi = 3.14159265358979323846;
+    // Both physical ends of a finite, tangentially sliding line are hidden.
+    // Foreground changes make a growing visible overlap; it is not an anchor.
+    for (unsigned noise = 0; noise < 3; ++noise) {
+        GeometryTracker tracker;
+        for (unsigned frame = 0; frame < 14; ++frame) {
+            const auto stamp = 1'000'000'000ULL + frame * 100'000'000ULL;
+            GeometryScan scan{{{"boot", "lidar", 1, 1}, frame + 1, stamp, "map", {}, {}},
+                              stamp, stamp, 0, "boot", "laser", {}};
+            for (unsigned i = 0; i <= 30; ++i) {
+                const double angle = i * pi / 180, dx = std::cos(angle), dy = std::sin(angle);
+                double range = 4.85 / dx;
+                if (noise == 1) range += (i % 2 ? .01 : -.01);
+                if (noise == 2 && i == 18) range += .12;
+                const double patch = (1.85 + .12 * frame) / dx;
+                if (patch * dy <= .3) range = patch;
+                if (i >= 25) range = 1.85 / dx;
+                scan.beams.push_back({i, BeamKind::hit, {.15, 0},
+                    Point{.15 + range * dx, range * dy}});
+            }
+            const auto e = tracker.update(scan, &n10plus_geometry_profile, stamp, false);
+            for (const auto& contour : e.stable) {
+                // The original path already confirms the 18..24 fragment
+                // from frame 6 when that outlier separates the contour.
+                // Preserve it, but permit no additional overlap confirmation.
+                const bool original_fragment = noise == 2 && frame >= 6
+                    && contour.beam_indices.front() == 18 && contour.beam_indices.back() == 24;
+                if (contour.beam_indices.front() < 25 && !original_fragment) {
+                    throw std::runtime_error("occluded line noise=" + std::to_string(noise)
+                        + " frame=" + std::to_string(frame) + " first=" + std::to_string(contour.beam_indices.front()));
+                }
+            }
+        }
+    }
+}
+
+void check_ordinary_slow_motion_with_unrelated_foreground() {
+    for (const bool foreground : {false, true}) {
+        for (const bool tangent : {false, true}) {
+            GeometryTracker tracker;
+            bool moved = false;
+            for (unsigned frame = 0; frame < 100; ++frame) {
+                const auto stamp = 1'000'000'000ULL + frame * 100'000'000ULL;
+                GeometryScan scan{{{"boot", "lidar", 1, 1}, frame + 1, stamp, "map", {}, {}},
+                                  stamp, stamp, 0, "boot", "laser", {}};
+                for (unsigned i = 0; i < 18; ++i) {
+                    scan.beams.push_back({i, BeamKind::hit, {0, 0},
+                        Point{4 + (tangent ? 0 : .005 * frame), .045 * i + (tangent ? .005 * frame : 0)}});
+                }
+                if (foreground) {
+                    scan.beams.push_back({18, BeamKind::invalid, {0, 0}, std::nullopt});
+                    for (unsigned i = 0; i < 18; ++i) scan.beams.push_back({19 + i, BeamKind::hit,
+                        {0, 0}, Point{2, 2 + .045 * i}});
+                }
+                const auto e = tracker.update(scan, &n10plus_geometry_profile, stamp, false);
+                if (!e.moved_support_ids.empty()) {
+                    if (tangent || frame != 86 || e.moved_support_ids != std::vector<std::string>{"slow"}) {
+                        throw std::runtime_error("ordinary cumulative baseline revocation changed");
+                    }
+                    moved = true;
+                }
+                for (const auto& contour : e.stable) {
+                    if (contour.beam_indices.front() != 0) continue;
+                    if (frame < 5) throw std::runtime_error("slow motion confirmed earlier than the original path");
+                    tracker.bind_support(contour.local_track_id, {"slow"});
+                }
+            }
+            if (moved == tangent) throw std::runtime_error("ordinary slow motion revocation boundary changed");
+        }
+    }
+}
+
 void replay(std::istream& input) {
     std::unique_ptr<GeometryTracker> tracker;
     GeometryProfile profile{};
@@ -176,6 +385,11 @@ int main(int argc, char** argv) {
             throw std::runtime_error("could not open geometry trace");
         }
         std::ios::sync_with_stdio(false);
+        check_n10plus_geometry_profile();
+        check_impossible_candidates_do_not_consume_capacity();
+        check_visible_room_core_and_endpoint_age();
+        check_occluded_straight_and_noisy_line();
+        check_ordinary_slow_motion_with_unrelated_foreground();
         replay(input);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

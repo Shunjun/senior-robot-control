@@ -23,6 +23,8 @@ struct CellOrder {
 struct MemberKey {
     std::string id;  // Support ID, or anchor ID for a free tile.
     std::optional<Cell> tile;
+    FreeLayer layer = FreeLayer::legacy;
+    std::string source{};
 
     friend bool operator<(const MemberKey& left, const MemberKey& right) noexcept {
         if (left.tile.has_value() != right.tile.has_value()) {
@@ -31,6 +33,8 @@ struct MemberKey {
         if (left.id != right.id) {
             return left.id < right.id;
         }
+        if (left.layer != right.layer) return left.layer < right.layer;
+        if (left.source != right.source) return left.source < right.source;
         return left.tile && CellOrder{}(*left.tile, *right.tile);
     }
 };
@@ -45,6 +49,9 @@ struct Record {
     std::variant<SupportGeometry, FreeTileGeometry> geometry;
     std::vector<Cell> occupied;
     FreeTileProjection free;
+    // Bit reverse entries share this immutable key across record versions.
+    // Its lifetime spans both resident and staged indices during publication.
+    std::shared_ptr<const MemberKey> identity{};
 };
 
 struct Contributors {
@@ -60,8 +67,19 @@ struct Contributors {
 using Members = std::map<MemberKey, std::unique_ptr<Record>>;
 using Anchors = std::map<std::string, Anchor>;
 using Reverse = std::map<Cell, Contributors, CellOrder>;
-using Bit = std::pair<MemberKey, std::size_t>;
-using BitReverse = std::map<Cell, std::set<Bit>, CellOrder>;
+// Only occupied cells enter this index. Ordered columns and rows let a query
+// skip both empty space and free-only records within its half-open bounds.
+using OccupiedColumns = std::map<std::int64_t, std::set<std::int64_t>>;
+using Bit = std::pair<std::shared_ptr<const MemberKey>, std::size_t>;
+struct BitOrder {
+    bool operator()(const Bit& left, const Bit& right) const noexcept {
+        const std::owner_less<std::shared_ptr<const MemberKey>> order;
+        if (order(left.first, right.first)) return true;
+        if (order(right.first, left.first)) return false;
+        return left.second < right.second;
+    }
+};
+using BitReverse = std::map<Cell, std::set<Bit, BitOrder>, CellOrder>;
 
 std::uint64_t axis_size(std::int64_t lower, std::int64_t upper) {
     if (lower >= upper) {
@@ -204,8 +222,11 @@ struct FixedRaster::State {
                 Record{support.anchor_id, support.geometry, {}, {}});
         }
         for (const auto& edit : batch.free_tiles) {
-            const MemberKey key{edit.anchor_id, edit.tile_index};
+            const MemberKey key{edit.anchor_id, edit.tile_index, edit.layer, edit.source};
             check_key(key);
+            if (edit.layer > FreeLayer::inferred || (edit.layer == FreeLayer::inferred) != !edit.source.empty()) {
+                throw std::invalid_argument("invalid free contribution source");
+            }
             if (!edit.replacement || empty(*edit.replacement)) {
                 edits[key].reset();
                 continue;
@@ -226,7 +247,7 @@ struct FixedRaster::State {
         return edits;
     }
 
-    Reverse stage_reverse(const Members& edits) const {
+    Reverse stage_reverse(const Members& edits, bool include_free = true) const {
         Reverse changed;
         const auto change_count = [](std::size_t& count, bool add) {
             if (add) {
@@ -244,8 +265,10 @@ struct FixedRaster::State {
                     ids.erase(key.id);
                 }
             }
-            for (const auto cell : value.free.free) {
-                change_count(stage_value(changed, reverse, cell).free, add);
+            if (include_free) {
+                for (const auto cell : value.free.free) {
+                    change_count(stage_value(changed, reverse, cell).free, add);
+                }
             }
         };
         for (const auto& [key, value] : edits) {
@@ -260,7 +283,9 @@ struct FixedRaster::State {
     }
 
     void invalidate_free(Members& edits, const Anchors& poses, const std::vector<Cell>& hits) const {
-        const auto staged = stage_reverse(edits);
+        // This lookup asks only whether supports occupy a cell. Free-only
+        // changes cannot affect that answer; count them once at final staging.
+        const auto staged = stage_reverse(edits, false);
         std::set<Cell, CellOrder> occupied(hits.begin(), hits.end());
         for (const auto& [key, record] : edits) {
             if (!record) {
@@ -279,7 +304,8 @@ struct FixedRaster::State {
         std::map<MemberKey, std::set<std::size_t>> clear;
         for (const auto cell : occupied) {
             if (const auto prior = bit_reverse.find(cell); prior != bit_reverse.end()) {
-                for (const auto& [key, bit] : prior->second) {
+                for (const auto& [identity, bit] : prior->second) {
+                    const auto& key = *identity;
                     if (edits.find(key) == edits.end()) {
                         clear[key].insert(bit);
                     }
@@ -324,7 +350,7 @@ struct FixedRaster::State {
         const auto adjust = [&](const MemberKey& key, const Record& record, bool add) {
             for (const auto& [target, local] : record.free.overlaps) {
                 auto& bits = stage_value(changed, bit_reverse, target);
-                Bit bit{key, local_bit(*key.tile, local)};
+                Bit bit{record.identity, local_bit(*key.tile, local)};
                 if (add) {
                     bits.insert(std::move(bit));
                 } else {
@@ -340,10 +366,127 @@ struct FixedRaster::State {
                 adjust(key, *old->second, false);
             }
             if (record) {
+                const auto old = members.find(key);
+                record->identity = old == members.end() ? std::make_shared<const MemberKey>(key)
+                                                       : old->second->identity;
                 adjust(key, *record, true);
             }
         }
         return changed;
+    }
+
+    void revoke_inferred(Members& edits, const Anchors& poses, const RasterBatch& batch) const {
+        if (batch.world_hits.empty()) return;
+        // Broad phase only: cells along the ray plus their neighbours cover
+        // the existing corridor tolerance. Exact occlusion_distance remains
+        // the authority; unusable coordinates fall back to the full hit list.
+        constexpr double spacing = free_cell_size_m * (free_tile_side / 4);
+        struct HitIndex {
+            std::vector<RaySegment> rays;
+            std::map<Cell, std::vector<std::size_t>, CellOrder> buckets;
+            std::vector<std::size_t> seen;
+            std::size_t generation = 0;
+            double scale = 1;
+            bool usable = true;
+        };
+        std::map<std::string, HitIndex> local_hits;
+        for (const auto& [id, ray] : inferred) {
+            auto [hits, added] = local_hits.try_emplace(ray.anchor_id);
+            auto& index = hits->second;
+            if (added) {
+                const auto pose = pose_for(poses, ray.anchor_id);
+                const double c = std::cos(pose.yaw), s = std::sin(pose.yaw);
+                const auto inverse = [&](Point point) {
+                    const auto x = point.x - pose.translation.x, y = point.y - pose.translation.y;
+                    return Point{c * x + s * y, -s * x + c * y};
+                };
+                for (const auto& hit : batch.world_hits) {
+                    const RaySegment local{inverse(hit.origin), inverse(hit.endpoint)};
+                    index.scale = std::max({index.scale, std::abs(local.origin.x), std::abs(local.origin.y)});
+                    const double x = std::floor(local.endpoint.x / spacing), y = std::floor(local.endpoint.y / spacing);
+                    if (!(std::abs(x) < 0x1p52 && std::abs(y) < 0x1p52)) index.usable = false;
+                    else index.buckets[{static_cast<std::int64_t>(x), static_cast<std::int64_t>(y)}].push_back(index.rays.size());
+                    index.rays.push_back(local);
+                }
+                index.seen.resize(index.rays.size());
+            }
+            std::optional<double> stop;
+            const auto& geometry = ray.ray;
+            const auto compare = [&](const RaySegment& hit) {
+                const auto distance = detail::occlusion_distance(geometry, hit);
+                if (distance && (!stop || *distance < *stop)) stop = distance;
+            };
+            const auto length = std::hypot(ray.ray.endpoint.x - ray.ray.origin.x, ray.ray.endpoint.y - ray.ray.origin.y);
+            const auto roundoff = 64 * std::numeric_limits<double>::epsilon()
+                * std::max({index.scale, length, std::abs(ray.ray.origin.x), std::abs(ray.ray.origin.y)});
+            std::vector<Cell> cells;
+            if (!index.usable || free_cell_size_m / 2 + 2 * roundoff >= spacing
+                || detail::evidence_cells(ray.ray, spacing, cells) != FrameStatus::applied) {
+                for (const auto& hit : index.rays) compare(hit);
+            } else {
+                ++index.generation;
+                for (const auto cell : cells) {
+                    for (auto x = cell.x - 1; x <= cell.x + 1; ++x) {
+                        for (auto y = cell.y - 1; y <= cell.y + 1; ++y) {
+                            const auto bucket = index.buckets.find({x, y});
+                            if (bucket == index.buckets.end()) continue;
+                            for (const auto candidate : bucket->second) {
+                                if (index.seen[candidate] == index.generation) continue;
+                                index.seen[candidate] = index.generation;
+                                compare(index.rays[candidate]);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!stop) continue;
+            const auto dx = ray.ray.endpoint.x - ray.ray.origin.x;
+            const auto dy = ray.ray.endpoint.y - ray.ray.origin.y;
+            // Visit only this source's tiles, not every persistent free tile.
+            const auto& keys = inferred_members.at(id);
+            for (const auto& key : keys) {
+                const auto entry = edits.find(key);
+                if (entry != edits.end() && !entry->second) continue;
+                const auto& old = entry == edits.end() ? *members.at(key) : *entry->second;
+                const auto& prior = std::get<FreeTileGeometry>(old.geometry).active_mask;
+                auto mask = prior;
+                for (std::size_t bit = 0; bit < mask.size() * 8; ++bit) {
+                    if (!(mask[bit / 8] & (1u << (bit % 8)))) continue;
+                    const double x = (key.tile->x * free_tile_side + static_cast<std::int64_t>(bit % free_tile_side) + .5) * resolution;
+                    const double y = (key.tile->y * free_tile_side + static_cast<std::int64_t>(bit / free_tile_side) + .5) * resolution;
+                    if (((x - ray.ray.origin.x) * dx + (y - ray.ray.origin.y) * dy) / length >= *stop) {
+                        mask[bit / 8] &= static_cast<std::uint8_t>(~(1u << (bit % 8)));
+                    }
+                }
+                if (mask == prior) continue;
+                if (empty(mask)) edits[key].reset();
+                else {
+                    auto record = std::make_unique<Record>(Record{old.anchor, old.geometry, {}, {}});
+                    std::get<FreeTileGeometry>(record->geometry).active_mask = mask;
+                    project(*record, pose_for(poses, ray.anchor_id));
+                    edits[key] = std::move(record);
+                }
+            }
+        }
+    }
+
+    OccupiedColumns stage_occupied(const Reverse& changed) const {
+        OccupiedColumns columns;
+        for (const auto& [cell, contributors] : changed) {
+            const auto prior = reverse.find(cell);
+            const bool was_occupied = prior != reverse.end() && !prior->second.support_ids.empty();
+            const bool occupied = !contributors.support_ids.empty();
+            if (was_occupied == occupied) {
+                continue;
+            }
+            auto& rows = stage_value(columns, occupied_columns, cell.x);
+            if (occupied) {
+                rows.insert(cell.y);
+            } else {
+                rows.erase(cell.y);
+            }
+        }
+        return columns;
     }
 
     RasterCommit stage_grid(const Reverse& changed, const RasterBatch& batch) const {
@@ -408,7 +551,10 @@ struct FixedRaster::State {
     Members members;
     Anchors anchors;
     Reverse reverse;
+    OccupiedColumns occupied_columns;
     BitReverse bit_reverse;
+    std::map<std::string, InferredRay> inferred;
+    std::map<std::string, std::set<MemberKey>> inferred_members;
 };
 
 FixedRaster::FixedRaster(double resolution, Point lattice_origin, RasterExtent initial_extent)
@@ -417,6 +563,14 @@ FixedRaster::FixedRaster(double resolution, Point lattice_origin, RasterExtent i
 FixedRaster::~FixedRaster() = default;
 
 bool FixedRaster::commit(const RasterBatch& batch) {
+    return commit_impl(batch, false);
+}
+
+bool FixedRaster::commit_live(const RasterBatch& batch) {
+    return commit_impl(batch, true);
+}
+
+bool FixedRaster::commit_impl(const RasterBatch& batch, bool defer_new_inferred) {
     auto& state = *state_;
     if (batch.expected_revision != state.current.revision) {
         return false;
@@ -426,10 +580,64 @@ bool FixedRaster::commit(const RasterBatch& batch) {
     }
     Anchors poses;
     auto edits = state.stage_members(batch, poses);
+    state.revoke_inferred(edits, poses, batch);
     state.invalidate_free(edits, poses, batch.transient_hits);
-    auto reverse = state.stage_reverse(edits);
-    auto next = state.stage_grid(reverse, batch);
-    auto bits = state.stage_bits(edits);
+    std::map<std::string, InferredRay> inferred;
+    std::map<std::string, std::set<MemberKey>> inferred_members;
+    for (const auto& ray : batch.inferred_rays) {
+        if (ray.id.empty() || (!state.anchors.count(ray.anchor_id) && !poses.count(ray.anchor_id))) {
+            throw std::invalid_argument("invalid inferred anchor or identity");
+        }
+        const auto prior = state.inferred.find(ray.id);
+        if (prior == state.inferred.end()) inferred.emplace(ray.id, ray);
+        else {
+            std::vector<Cell> old_path, new_path;
+            detail::evidence_cells(prior->second.ray, state.resolution, old_path);
+            detail::evidence_cells(ray.ray, state.resolution, new_path);
+            if (prior->second.anchor_id != ray.anchor_id || old_path != new_path) {
+                throw std::invalid_argument("inferred source identity collision");
+            }
+        }
+        stage_value(inferred_members, state.inferred_members, ray.id);
+    }
+    std::vector<std::string> retired;
+    for (const auto& [key, record] : edits) {
+        if (key.layer == FreeLayer::inferred) {
+            if (!state.inferred.count(key.source) && !inferred.count(key.source)) {
+                throw std::invalid_argument("missing inferred ray");
+            }
+            const auto& ray = inferred.count(key.source) ? inferred.at(key.source) : state.inferred.at(key.source);
+            if (ray.anchor_id != key.id) throw std::invalid_argument("inferred tile anchor mismatch");
+            auto& keys = stage_value(inferred_members, state.inferred_members, key.source);
+            if (record) keys.insert(key);
+            else keys.erase(key);
+        }
+    }
+    for (const auto& [id, keys] : inferred_members) if (keys.empty()) retired.push_back(id);
+    if (state.inferred.size() + inferred.size() - retired.size() > 100'000) {
+        if (!defer_new_inferred) throw std::length_error("inferred source capacity");
+        const auto old_retired = static_cast<std::size_t>(std::count_if(retired.begin(), retired.end(),
+            [&](const auto& id) { return state.inferred.count(id) != 0; }));
+        auto slots = 100'000 - (state.inferred.size() - old_retired);
+        // All input records have been validated and mandatory revocations are
+        // already staged. Keep existing sources; admit complete new sources in
+        // key order, using slots released by this very transaction first.
+        for (auto ray = inferred.begin(); ray != inferred.end();) {
+            const auto keys = inferred_members.find(ray->first);
+            if (keys->second.empty()) {
+                ++ray;  // Already retired; contributes nothing to the count.
+            } else if (slots) {
+                --slots;
+                ++ray;
+            } else {
+                for (const auto& key : keys->second) edits.erase(key);
+                inferred_members.erase(keys);
+                ray = inferred.erase(ray);
+            }
+        }
+    }
+    // Deferred additions never enter owner membership, reverse indices or the
+    // new grid. Ordinary frames take this same staging path only once.
     for (const auto& [key, record] : edits) {
         if (const auto old = state.members.find(key); old != state.members.end()) {
             stage_value(poses, state.anchors, old->second->anchor).members.erase(key);
@@ -438,11 +646,22 @@ bool FixedRaster::commit(const RasterBatch& batch) {
             stage_value(poses, state.anchors, record->anchor).members.insert(key);
         }
     }
+    auto reverse = state.stage_reverse(edits);
+    auto next = state.stage_grid(reverse, batch);
+    auto bits = state.stage_bits(edits);
+    auto occupied = state.stage_occupied(reverse);
 
     publish(state.anchors, poses, [](const Anchor&) { return false; });
     publish(state.members, edits, [](const auto& record) { return !record; });
     publish(state.reverse, reverse, [](const auto& counts) { return counts.empty(); });
     publish(state.bit_reverse, bits, [](const auto& indexed) { return indexed.empty(); });
+    publish(state.occupied_columns, occupied, [](const auto& rows) { return rows.empty(); });
+    state.inferred.merge(inferred);
+    publish(state.inferred_members, inferred_members, [](const auto&) { return false; });
+    for (const auto& id : retired) {
+        state.inferred.erase(id);
+        state.inferred_members.erase(id);
+    }
     state.current = std::move(next);
     return true;
 }
@@ -451,8 +670,9 @@ const RasterCommit& FixedRaster::current() const noexcept {
     return state_->current;
 }
 
-std::optional<FreeMask> FixedRaster::free_mask(const std::string& anchor_id, Cell tile_index) const {
-    const auto found = state_->members.find({anchor_id, tile_index});
+std::optional<FreeMask> FixedRaster::free_mask(const std::string& anchor_id, Cell tile_index,
+                                            FreeLayer layer, const std::string& source) const {
+    const auto found = state_->members.find({anchor_id, tile_index, layer, source});
     if (found == state_->members.end()) {
         return std::nullopt;
     }
@@ -460,31 +680,46 @@ std::optional<FreeMask> FixedRaster::free_mask(const std::string& anchor_id, Cel
 }
 
 std::vector<RasterFreeTile> FixedRaster::free_tiles() const {
+    std::map<MemberKey, FreeMask> masks;
+    for (const auto& tile : classified_free_tiles()) {
+        auto& mask = masks[{tile.anchor_id, tile.tile_index}];
+        for (std::size_t i = 0; i < mask.size(); ++i) mask[i] |= tile.mask[i];
+    }
+    std::vector<RasterFreeTile> result;
+    for (const auto& [key, mask] : masks) result.push_back({key.id, *key.tile, mask});
+    return result;
+}
+
+std::vector<RasterFreeTile> FixedRaster::classified_free_tiles() const {
     std::vector<RasterFreeTile> result;
     for (const auto& [key, record] : state_->members) {
         if (key.tile) {
             result.push_back({key.id, *key.tile,
-                              std::get<FreeTileGeometry>(record->geometry).active_mask});
+                              std::get<FreeTileGeometry>(record->geometry).active_mask, key.layer, key.source});
         }
     }
     return result;
 }
 
+std::vector<InferredRay> FixedRaster::inferred_rays() const {
+    std::vector<InferredRay> result;
+    for (const auto& [id, ray] : state_->inferred) result.push_back(ray);
+    return result;
+}
+
 std::optional<std::vector<std::string>> FixedRaster::nearby_supports(RasterExtent bounds,
                                                                     std::size_t limit) const {
-    const auto columns = axis_size(bounds.lower.x, bounds.upper.x);
-    const auto rows = axis_size(bounds.lower.y, bounds.upper.y);
-    if (columns > 8192 / rows) {
-        return std::nullopt;
-    }
+    axis_size(bounds.lower.x, bounds.upper.x);
+    axis_size(bounds.lower.y, bounds.upper.y);
     std::set<std::string> ids;
-    for (auto y = bounds.lower.y; y < bounds.upper.y; ++y) {
-        for (auto x = bounds.lower.x; x < bounds.upper.x; ++x) {
-            if (const auto found = state_->reverse.find({x, y}); found != state_->reverse.end()) {
-                ids.insert(found->second.support_ids.begin(), found->second.support_ids.end());
-                if (ids.size() > limit) {
-                    return std::nullopt;
-                }
+    for (auto column = state_->occupied_columns.lower_bound(bounds.lower.x);
+         column != state_->occupied_columns.end() && column->first < bounds.upper.x; ++column) {
+        for (auto row = column->second.lower_bound(bounds.lower.y);
+             row != column->second.end() && *row < bounds.upper.y; ++row) {
+            const auto& supports = state_->reverse.at({column->first, *row}).support_ids;
+            ids.insert(supports.begin(), supports.end());
+            if (ids.size() > limit) {
+                return std::nullopt;
             }
         }
     }

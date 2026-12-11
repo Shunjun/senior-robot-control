@@ -1,5 +1,6 @@
 #include "fixed_raster.hpp"
 
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <set>
@@ -13,6 +14,79 @@ namespace {
 
 using namespace minimal_vehicle::native;
 using TileKey = std::tuple<std::string, std::int64_t, std::int64_t>;
+
+void check_sparse_support_queries() {
+    FixedRaster raster(0.05, {0, 0}, {{-4, -4}, {100, 100}});
+    const RasterExtent huge{{-1'000'000'000, -1'000'000'000}, {1'000'000'000, 1'000'000'000}};
+    const auto expect = [&](RasterExtent bounds, std::vector<std::string> ids) {
+        if (raster.nearby_supports(bounds) != std::optional{ids}) {
+            throw std::runtime_error("sparse support query returned incorrect IDs");
+        }
+    };
+    expect(huge, {});
+    RasterBatch batch;
+    batch.anchor_poses.emplace("a", AnchorPose2D{{0, 0}, 0});
+    const auto support = [](std::string id, std::vector<Cell> cells) {
+        return SupportEdit{std::move(id), AnchoredSupport{"a", {0.05, std::move(cells), {}}}};
+    };
+    batch.supports.push_back(support("wall", {{-2, -2}, {-2, -1}, {-2, 0}, {-2, 60}}));
+    for (unsigned i = 0; i < 8; ++i) {
+        batch.supports.push_back(support("s" + std::to_string(i), {{2, 2}}));
+    }
+    FreeMask free{};
+    free.fill(255);
+    batch.free_tiles.push_back({"a", {1, 1}, free});
+    if (!raster.commit(batch)) throw std::runtime_error("query fixture commit failed");
+    expect({{-2, -2}, {-1, 0}}, {"wall"});
+    expect({{-3, -3}, {-2, 61}}, {});
+    expect({{-2, 1}, {-1, 60}}, {});
+    expect({{32, 32}, {64, 64}}, {});  // Free-only region.
+    expect({{2, 2}, {3, 3}}, {"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"});
+    if (raster.nearby_supports(huge)) throw std::runtime_error("nine IDs were not ambiguous");
+
+    batch = {};
+    batch.expected_revision = raster.current().revision;
+    batch.supports.push_back({"s7", std::nullopt});
+    if (!raster.commit(batch)) throw std::runtime_error("support removal failed");
+    const std::vector<std::string> retained{"s0", "s1", "s2", "s3", "s4", "s5", "s6", "wall"};
+    expect(huge, retained);
+    expect(huge, retained);
+
+    // Hold all records fixed while increasing only the unrecorded query area.
+    for (const auto bounds : {RasterExtent{{-4, -4}, {100, 100}}, huge}) {
+        const auto start = std::chrono::steady_clock::now();
+        for (unsigned i = 0; i < 20'000; ++i) expect(bounds, retained);
+        std::cerr << "sparse_query width=" << bounds.upper.x - bounds.lower.x
+                  << " repeats=20000 ns="
+                  << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now() - start).count() << '\n';
+    }
+
+    // Stale and failed edits cannot publish part of the occupied index.
+    batch.expected_revision = 0;
+    batch.supports = {{"wall", std::nullopt}};
+    if (raster.commit(batch)) throw std::runtime_error("stale index edit accepted");
+    expect(huge, retained);
+    batch.expected_revision = raster.current().revision;
+    batch.minimum_extent = huge;
+    try {
+        raster.commit(batch);
+        throw std::runtime_error("oversized index edit accepted");
+    } catch (const std::length_error&) {
+        expect(huge, retained);
+    }
+    batch.minimum_extent.reset();
+    batch.anchor_poses.emplace("a", AnchorPose2D{{0.5, 0.5}, 0});
+    batch.supports.clear();
+    if (!raster.commit(batch)) throw std::runtime_error("anchor correction failed");
+    expect({{-2, -2}, {-1, 61}}, {});
+    expect({{8, 8}, {9, 71}}, {"wall"});
+    batch = {};
+    batch.expected_revision = raster.current().revision;
+    batch.supports.push_back({"wall", std::nullopt});
+    if (!raster.commit(batch)) throw std::runtime_error("last column removal failed");
+    expect({{8, 8}, {9, 71}}, {});
+}
 
 template<class... Fields>
 void read(std::istream& input, Fields&... fields) {
@@ -158,6 +232,7 @@ int main(int argc, char** argv) {
         if (!input) {
             throw std::runtime_error("could not open raster trace");
         }
+        check_sparse_support_queries();
         replay(input);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -19,7 +19,8 @@ def _native_header(payload: bytes) -> tuple[tuple[int, str, str], Geometry, int]
     if len(payload) < _HEADER.size:
         raise ValueError("missing stable checkpoint header")
     magic, version, length, sequence = _HEADER.unpack_from(payload)
-    if magic != b"MVFIXED\0" or version != 1 or length != len(payload):
+    # //Compatible: v1 retains unclassified free masks; v2 carries explicit sources.
+    if magic != b"MVFIXED\0" or version not in (1, 2) or length != len(payload):
         raise ValueError("unsupported version or invalid checkpoint length")
     offset = _HEADER.size
 

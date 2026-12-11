@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
+#include <map>
 #include <unordered_set>
 
 namespace minimal_vehicle::native {
@@ -120,6 +121,56 @@ FrameStatus detail::segment_cells(const RaySegment& ray, double size, std::vecto
     return trace_segment(ray, size, cells, false);
 }
 
+FrameStatus detail::evidence_cells(const RaySegment& ray, double size, std::vector<Cell>& cells) {
+    cells.clear();
+    return trace_segment(ray, size, cells, true);
+}
+
+std::string detail::ray_identity(const RaySegment& ray) {
+    const auto a = quantize(ray.origin, free_cell_size_m);
+    const auto b = quantize(ray.endpoint, free_cell_size_m);
+    if (!a || !b) throw std::invalid_argument("invalid inferred ray");
+    return std::to_string(a->x) + "," + std::to_string(a->y) + ","
+        + std::to_string(b->x) + "," + std::to_string(b->y);
+}
+
+namespace {
+bool same_corridor(const RaySegment& ray, const RaySegment& hit) {
+    const double dx = ray.endpoint.x - ray.origin.x, dy = ray.endpoint.y - ray.origin.y;
+    const double length = std::hypot(dx, dy);
+    if (length == 0) return false;
+    const double ux = dx / length, uy = dy / length;
+    const double hx = hit.endpoint.x - hit.origin.x, hy = hit.endpoint.y - hit.origin.y;
+    const double roundoff = 64 * std::numeric_limits<double>::epsilon()
+        * std::max({1.0, length, std::abs(ray.origin.x), std::abs(ray.origin.y),
+                    std::abs(hit.origin.x), std::abs(hit.origin.y)});
+    const auto cross = [&](Point point) {
+        return (point.x - ray.origin.x) * uy - (point.y - ray.origin.y) * ux;
+    };
+    const double distance = (hit.endpoint.x - ray.origin.x) * ux + (hit.endpoint.y - ray.origin.y) * uy;
+    // Match the same raster-width corridor, including SDK sub-cell alignment
+    // corrections. Check the extrapolated direction as well as the hit, so a
+    // crossing beam cannot erase an independent observation of the suffix.
+    const double tolerance = free_cell_size_m / 2 + roundoff;
+    const double hit_length = std::hypot(hx, hy);
+    if (hit_length == 0) return false;
+    const double start = (hit.origin.x - ray.origin.x) * ux + (hit.origin.y - ray.origin.y) * uy;
+    return std::abs(cross(hit.origin)) <= tolerance && std::abs(cross(hit.endpoint)) <= tolerance
+        && std::abs(hx * uy - hy * ux) * length / hit_length <= tolerance
+        && hx * ux + hy * uy > 0 && distance >= -roundoff && start <= length + roundoff;
+}
+}  // namespace
+
+std::optional<double> detail::occlusion_distance(const RaySegment& ray, const RaySegment& hit) {
+    if (!same_corridor(ray, hit)) return std::nullopt;
+    const double dx = ray.endpoint.x - ray.origin.x, dy = ray.endpoint.y - ray.origin.y;
+    const double length = std::hypot(dx, dy);
+    const double distance = ((hit.endpoint.x - ray.origin.x) * dx + (hit.endpoint.y - ray.origin.y) * dy) / length;
+    if (distance <= length + 64 * std::numeric_limits<double>::epsilon() * std::max(1.0, length))
+        return std::max(0.0, distance);
+    return std::nullopt;
+}
+
 bool operator==(const AnchorScope& left, const AnchorScope& right) noexcept {
     return left.source.backend_boot == right.source.backend_boot
         && left.source.bridge_boot_id == right.source.bridge_boot_id
@@ -144,6 +195,26 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
 
     std::unordered_map<Cell, FreeObservation, CellHash> free;
     std::unordered_set<Cell, CellHash> hits;
+    std::size_t bound = 0;
+    const auto budget = [&](const RaySegment& ray) {
+        const double steps = std::ceil(std::abs(ray.endpoint.x - ray.origin.x) / free_cell_size_m)
+            + std::ceil(std::abs(ray.endpoint.y - ray.origin.y) / free_cell_size_m) + 1;
+        const auto remaining = max_confidence_cells + 1 - bound;
+        bound += std::isfinite(steps) && steps >= 0 && steps < static_cast<double>(remaining)
+            ? static_cast<std::size_t>(steps) : remaining;
+    };
+    // Allocation only: the L1 cell bound never accepts/rejects a ray. Keep
+    // all tracing, hit precedence and confidence qualification below intact.
+    for (const auto& ray : frame.hits) {
+        budget(ray);
+        if (bound == max_confidence_cells + 1) break;
+    }
+    for (const auto& ray : frame.clears) {
+        if (bound == max_confidence_cells + 1) break;
+        budget(ray);
+    }
+    if (bound) free.reserve(bound);
+    if (!frame.hits.empty()) hits.reserve(std::min(frame.hits.size(), max_confidence_cells + 1));
     std::vector<Cell> segment;
     for (const auto& hit : frame.hits) {
         const auto status = trace_segment(hit, free_cell_size_m, segment, true);
@@ -160,6 +231,8 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
             hits.insert(segment.back());
         }
     }
+    std::vector<std::vector<Cell>> clear_paths;
+    clear_paths.reserve(frame.clears.size());
     for (const auto& clear : frame.clears) {
         const auto status = trace_segment(clear, free_cell_size_m, segment, true);
         if (status != FrameStatus::applied) {
@@ -171,6 +244,7 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         if (free.size() > max_confidence_cells) {
             return {FrameStatus::scan_capacity, {}};
         }
+        clear_paths.push_back(std::move(segment));
     }
     for (Cell cell : hits) {
         free.erase(cell);
@@ -211,6 +285,49 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     }
     FreeUpdate result{FrameStatus::applied, {}};
     result.qualified.reserve(free.size());
+    result.measured.reserve(free.size());
+    // Stage only this frame's ray runs. Missing rays cannot borrow a different
+    // observation's qualified cells to restore a previously revoked suffix.
+    decltype(rays_) next_rays;
+    for (std::size_t index = 0; index < frame.clears.size(); ++index) {
+        const auto& ray = frame.clears[index];
+        auto ray_id = detail::ray_identity(ray);
+        const auto id = frame.geometry_id + ":" + ray_id;
+        if (next_rays.find(id) != next_rays.end()) continue;
+        NoReturnRun run{};
+        if (same_scope) {
+            const auto prior = rays_.find(id);
+            if (prior != rays_.end()) run = prior->second.run;
+            else {
+                for (const auto& [previous_id, previous] : rays_) {
+                    if (previous.geometry_id == frame.geometry_id && same_corridor(previous.ray, ray)
+                        && previous.run.count > run.count) run = previous.run;
+                }
+            }
+        }
+        run.count = run.last_stamp == last_ros_stamp_ns_ ? std::min(run.count + 1, clear_count) : 1;
+        run.last_stamp = frame.ros_stamp_ns;
+        if (std::any_of(frame.hits.begin(), frame.hits.end(), [&](const auto& hit) {
+                return detail::occlusion_distance(ray, hit).has_value();
+            })) run.count = 0;
+        next_rays.emplace(id, RayConfidence{ray, run, frame.geometry_id});
+        if (run.count == clear_count) {
+            FreeUpdate::Inferred observation{ray, std::move(clear_paths[index]), std::move(ray_id)};
+            observation.path_digest = 14695981039346656037ull;
+            for (const auto cell : observation.cells) {
+                for (const auto axis : {cell.x, cell.y}) {
+                    const auto bits = static_cast<std::uint64_t>(axis);
+                    for (unsigned shift = 0; shift < 64; shift += 8) {
+                        observation.path_digest = (observation.path_digest ^ ((bits >> shift) & 255)) * 1099511628211ull;
+                    }
+                }
+            }
+            observation.cells.erase(std::remove_if(observation.cells.begin(), observation.cells.end(), [&](Cell cell) {
+                return hits.find(cell) != hits.end();
+            }), observation.cells.end());
+            result.inferred.push_back(std::move(observation));
+        }
+    }
     if (same_scope) {
         if (added != 0) {
             cells_.reserve(cells_.size() + added);
@@ -253,13 +370,22 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         }
         confidence.belief = std::max(belief_min, confidence.belief - free_weight);
         const auto first = *confidence.first_free_ns;
-        if (!no_return_confirmed && confidence.count == clear_count && now >= first
+        if (confidence.count == clear_count && now >= first
             && now - first >= clear_span_ns
             && confidence.belief <= free_belief) {
-            result.qualified.push_back(cell);
+            result.measured.push_back(cell);
+            if (!no_return_confirmed) result.qualified.push_back(cell);
         }
     }
+    for (auto& observation : result.inferred) {
+        observation.cells.erase(std::remove_if(observation.cells.begin(), observation.cells.end(), [&](Cell cell) {
+            const auto found = cells_.find(cell);
+            return found == cells_.end() || found->second.no_return.count != clear_count
+                || found->second.no_return.last_stamp != frame.ros_stamp_ns;
+        }), observation.cells.end());
+    }
     last_ros_stamp_ns_ = frame.ros_stamp_ns;
+    rays_.swap(next_rays);
     return result;
 }
 

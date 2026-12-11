@@ -11,7 +11,7 @@ namespace minimal_vehicle::native {
 namespace {
 
 constexpr std::string_view magic{"MVFIXED\0", 8};
-constexpr std::uint32_t version = 1;
+constexpr std::uint32_t version = 2;
 constexpr std::size_t length_offset = 12;
 static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
 
@@ -146,7 +146,10 @@ struct Reader {
 std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) {
     Writer out;
     out.bytes.insert(out.bytes.end(), magic.begin(), magic.end());
-    out.integer(version, 4);
+    if (checkpoint.format_version != 1 && checkpoint.format_version != version) {
+        throw std::invalid_argument("unsupported checkpoint encoding version");
+    }
+    out.integer(checkpoint.format_version, 4);
     out.integer(0);  // Fill encoded length after writing all members.
     out.integer(checkpoint.graph.sequence);
     out.text(checkpoint.graph.reference_generation);
@@ -191,7 +194,24 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
         out.text(tile.anchor_id);
         out.cell(tile.tile_index);
         out.bytes.insert(out.bytes.end(), tile.mask.begin(), tile.mask.end());
+        if (checkpoint.format_version >= 2) {
+            out.integer(static_cast<std::uint8_t>(tile.layer), 1);
+            // Empty is valid for legacy and measured, but Writer::text expects nonempty.
+            out.count(tile.source.size());
+            out.bytes.insert(out.bytes.end(), tile.source.begin(), tile.source.end());
+        } else if (tile.layer != FreeLayer::legacy || !tile.source.empty()) {
+            throw std::invalid_argument("v1 cannot encode classified evidence");
+        }
     }
+    if (checkpoint.format_version >= 2) {
+        out.count(checkpoint.inferred_rays.size());
+        for (const auto& ray : checkpoint.inferred_rays) {
+            out.text(ray.id);
+            out.text(ray.anchor_id);
+            out.point(ray.ray.origin);
+            out.point(ray.ray.endpoint);
+        }
+    } else if (!checkpoint.inferred_rays.empty()) throw std::invalid_argument("v1 inferred rays");
     for (unsigned i = 0; i < 8; ++i) {
         out.bytes[length_offset + i] = static_cast<std::uint8_t>(
             static_cast<std::uint64_t>(out.bytes.size()) >> (i * 8));
@@ -206,10 +226,12 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
         throw std::invalid_argument("invalid stable checkpoint magic");
     }
     in.offset = magic.size();
-    if (in.integer(4) != version || in.integer() != bytes.size()) {
+    const auto saved_version = in.integer(4);
+    if ((saved_version != 1 && saved_version != version) || in.integer() != bytes.size()) {
         throw std::invalid_argument("unsupported version or invalid checkpoint length");
     }
     StableCheckpoint checkpoint{};
+    checkpoint.format_version = static_cast<std::uint32_t>(saved_version);
     checkpoint.graph.sequence = in.integer();
     checkpoint.graph.reference_generation = in.text();
     checkpoint.graph.anchor_digest = in.text();
@@ -255,7 +277,22 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
         in.need(tile.mask.size());
         std::copy_n(bytes.begin() + in.offset, tile.mask.size(), tile.mask.begin());
         in.offset += tile.mask.size();
+        if (saved_version >= 2) {
+            const auto layer = in.integer(1);
+            if (layer > static_cast<std::uint8_t>(FreeLayer::inferred)) throw std::invalid_argument("invalid free layer");
+            tile.layer = static_cast<FreeLayer>(layer);
+            const auto size = in.count(1);
+            in.need(size);
+            tile.source.assign(bytes.begin() + in.offset, bytes.begin() + in.offset + size);
+            in.offset += size;
+        } //Compatible: v1 masks retain their unclassified legacy source.
         checkpoint.free_tiles.push_back(std::move(tile));
+    }
+    if (saved_version >= 2) {
+        const auto count = in.count(40);
+        for (std::size_t i = 0; i < count; ++i) {
+            checkpoint.inferred_rays.push_back({in.text(), in.text(), {in.point(), in.point()}});
+        }
     }
     if (in.offset != bytes.size()) {
         throw std::invalid_argument("trailing bytes in stable checkpoint");

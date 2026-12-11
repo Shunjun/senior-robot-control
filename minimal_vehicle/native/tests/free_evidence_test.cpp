@@ -118,6 +118,30 @@ void check_no_return_needs_consecutive_frames() {
     update(true);
 }
 
+void check_inferred_source_qualification() {
+    FreeEvidence evidence;
+    FreeFrame frame{0, 0, {{"backend", "bridge", 1, 1}, "r", "digest", "a"}, {},
+                    {{{.025, .025}, {5.025, .025}}}};
+    const auto unknown = [](const AnchorScope&, Cell) { return 0.0; };
+    const auto update = [&] {
+        ++frame.ros_stamp_ns;
+        frame.sample_steady_ns += 100'000'000;
+        return evidence.update(frame, unknown);
+    };
+    check(update().inferred.empty() && update().inferred.empty(), "inferred source qualified early");
+    auto third = update();
+    check(third.inferred.size() == 1 && third.measured.empty(), "third no-return was not separately classified");
+    frame.hits = {{{.025, .025}, {2.025, .025}}};
+    frame.clears.clear();
+    check(update().inferred.empty(), "hit produced inference");
+    frame.hits.clear();
+    frame.clears = {{{.025, .025}, {5.025, .025}}};
+    check(update().inferred.empty() && update().inferred.empty(), "hit failed to reset ray qualification");
+    check(update().inferred.size() == 1, "new three-frame inference failed");
+    frame.geometry_id = "another-sensor-geometry";
+    check(update().inferred.empty(), "unrelated geometry inherited source qualification");
+}
+
 void replay(std::istream& input, bool profile) {
     char tag;
     std::size_t count;
@@ -206,6 +230,7 @@ int main(int argc, char** argv) {
             check_rejected_frames();
             check_exact_corner_hit();
             check_no_return_needs_consecutive_frames();
+            check_inferred_source_qualification();
         }
         replay(input, profile);
     } catch (const std::exception& error) {
