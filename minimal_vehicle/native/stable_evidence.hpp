@@ -48,6 +48,8 @@ struct StableCheckpoint {
     std::uint64_t raster_checksum;
     std::map<std::string, StableSupport> supports;
     std::vector<RasterFreeTile> free_tiles;
+    std::vector<InferredRay> inferred_rays{};
+    std::uint32_t format_version = 2;
 };
 
 std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint);

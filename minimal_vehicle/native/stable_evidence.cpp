@@ -234,6 +234,9 @@ FreeFrame prepare_rays(const GeometryScan& scan, const StableBasis& basis, const
     const Transform odom(basis.odom_basis);
     FreeFrame frame{scan.key.ros_stamp_ns, scan.sample_steady_ns,
                     {scan.key.source, graph.reference_generation, graph.anchor_digest, basis.anchor_id}, {}};
+    const auto field = [](const std::string& value) { return std::to_string(value.size()) + ":" + value; };
+    frame.geometry_id = field(scan.geometry_id) + field(scan.key.source_epoch)
+        + field(scan.key.raw_gid) + field(scan.key.bridge_gid);
     std::optional<Bounds> bounds;
     for (const auto& beam : scan.beams) {
         if (!beam.endpoint_odom || (beam.kind != BeamKind::hit && beam.kind != BeamKind::clear)) {
@@ -250,6 +253,7 @@ FreeFrame prepare_rays(const GeometryScan& scan, const StableBasis& basis, const
         const RaySegment ray{map.inverse(align.apply(beam.origin_odom)), map.inverse(endpoint)};
         if (beam.kind == BeamKind::hit) {
             batch.transient_hits.push_back(projection.cell_at(endpoint));
+            batch.world_hits.push_back({align.apply(beam.origin_odom), endpoint});
             frame.hits.push_back(ray);
         } else {
             frame.clears.push_back(ray);
@@ -292,11 +296,11 @@ Cells prepare_free_tiles(const Masks& masks, const StableBasis& basis, const Sta
                          bool have_supports, RasterBatch& batch) {
     Cells free_world;
     for (const auto& [index, mask] : masks) {
-        auto replacement = raster.free_mask(basis.anchor_id, index).value_or(FreeMask{});
+        auto replacement = raster.free_mask(basis.anchor_id, index, FreeLayer::measured).value_or(FreeMask{});
         for (std::size_t i = 0; i < replacement.size(); ++i) {
             replacement[i] |= mask[i];
         }
-        batch.free_tiles.push_back({basis.anchor_id, index, replacement});
+        batch.free_tiles.push_back({basis.anchor_id, index, replacement, FreeLayer::measured});
         if (have_supports) {
             const auto result = cut_projection.free_projection(
                 {resolution, index, mask}, graph.anchors.at(basis.anchor_id));
@@ -400,7 +404,7 @@ bool same_tiles(const std::vector<RasterFreeTile>& a, const std::vector<RasterFr
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
         [](const auto& left, const auto& right) {
             return left.anchor_id == right.anchor_id && left.tile_index == right.tile_index
-                && left.mask == right.mask;
+                && left.mask == right.mask && left.layer == right.layer && left.source == right.source;
         });
 }
 
@@ -469,7 +473,8 @@ StableCheckpoint StableEvidence::capture_checkpoint() const {
     graph.minimum_extent.reset();  // The raster's committed extent is authoritative.
     const auto& grid = *state.raster.current().grid;
     return {std::move(graph), state.lattice_origin, grid.extent, revision(), state.evidence_revision,
-            state.support_identity, checksum(grid), state.supports, state.raster.free_tiles()};
+            state.support_identity, checksum(grid), state.supports, state.raster.classified_free_tiles(),
+            state.raster.inferred_rays()};
 }
 
 std::unique_ptr<StableEvidence> StableEvidence::restore_checkpoint(const StableCheckpoint& checkpoint,
@@ -484,12 +489,39 @@ std::unique_ptr<StableEvidence> StableEvidence::restore_checkpoint(const StableC
     auto& state = *candidate->state_;
     RasterBatch batch;
     batch.anchor_poses = loaded.anchors;
+    // Reuse uniqueness validation for lookup, borrowing immutable checkpoint rays.
+    std::map<std::string, const InferredRay*> rays_by_id;
+    for (const auto& ray : checkpoint.inferred_rays) {
+        std::vector<Cell> cells;
+        if (ray.id.empty() || !rays_by_id.emplace(ray.id, &ray).second || !loaded.anchors.count(ray.anchor_id)
+            || detail::evidence_cells(ray.ray, resolution, cells) != FrameStatus::applied
+            || std::hypot(ray.ray.endpoint.x - ray.ray.origin.x, ray.ray.endpoint.y - ray.ray.origin.y) > 5.0 + 1e-10) {
+            throw std::invalid_argument("invalid checkpoint inferred source");
+        }
+    }
+    batch.inferred_rays = checkpoint.inferred_rays;
     for (const auto& [id, support] : checkpoint.supports) {
         validate_support(id, support, checkpoint);
         batch.supports.push_back({id, support.member});
     }
     for (const auto& tile : checkpoint.free_tiles) {
-        batch.free_tiles.push_back({tile.anchor_id, tile.tile_index, tile.mask});
+        if (tile.layer == FreeLayer::inferred) {
+            const auto found = rays_by_id.find(tile.source);
+            if (found == rays_by_id.end() || found->second->anchor_id != tile.anchor_id) {
+                throw std::invalid_argument("missing checkpoint inferred source");
+            }
+            const auto* ray = found->second;
+            std::vector<Cell> cells;
+            detail::evidence_cells(ray->ray, resolution, cells);
+            const auto allowed = observed_masks(cells);
+            const auto mask = allowed.find(tile.tile_index);
+            for (std::size_t i = 0; i < tile.mask.size(); ++i) {
+                if (tile.mask[i] & static_cast<std::uint8_t>(~(mask == allowed.end() ? 0 : mask->second[i]))) {
+                    throw std::invalid_argument("inferred mask exceeds its ray");
+                }
+            }
+        }
+        batch.free_tiles.push_back({tile.anchor_id, tile.tile_index, tile.mask, tile.layer, tile.source});
     }
     if (!state.raster.commit(batch)) {
         throw std::logic_error("new checkpoint owner rejected its initial batch");
@@ -497,11 +529,13 @@ std::unique_ptr<StableEvidence> StableEvidence::restore_checkpoint(const StableC
     auto tiles = checkpoint.free_tiles;
     std::sort(tiles.begin(), tiles.end(), [](const auto& a, const auto& b) {
         if (a.anchor_id != b.anchor_id) return a.anchor_id < b.anchor_id;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        if (a.source != b.source) return a.source < b.source;
         return CellOrder{}(a.tile_index, b.tile_index);
     });
     const auto& grid = *state.raster.current().grid;
     if (!(grid.extent == checkpoint.extent) || checksum(grid) != checkpoint.raster_checksum
-        || !same_tiles(tiles, state.raster.free_tiles())) {
+        || !same_tiles(tiles, state.raster.classified_free_tiles())) {
         throw std::invalid_argument("checkpoint raster or active mask does not match its members");
     }
     state.graph = loaded;
@@ -577,8 +611,33 @@ StableFrameResult StableEvidence::consume(std::uint64_t expected_revision, const
     auto plan = prepare_supports(geometry, profile, basis, graph, map, align, state.raster,
                                  state.projection, state.supports, next_revision, next_id);
     try {
-        const auto free_world = prepare_free_tiles(observed_masks(qualified.qualified), basis, graph,
+        const auto free_world = prepare_free_tiles(observed_masks(qualified.measured), basis, graph,
             state.raster, cut_projection, !state.supports.empty(), batch);
+        const auto field = [](const std::string& value) { return std::to_string(value.size()) + ":" + value; };
+        const auto& source = scan.key.source;
+        const auto inferred_prefix = field(basis.anchor_id) + field(source.backend_boot) + field(source.bridge_boot_id)
+            + std::to_string(source.capture_generation) + ":" + std::to_string(source.clock_generation)
+            + ":" + field(scan.geometry_id);
+        const auto inferred_suffix = field(scan.key.source_epoch) + field(scan.key.raw_gid) + field(scan.key.bridge_gid);
+        for (const auto& observation : qualified.inferred) {
+            std::string id;
+            id.reserve(inferred_prefix.size() + observation.ray_id.size() + 21 + inferred_suffix.size());
+            id += inferred_prefix;
+            id += observation.ray_id;
+            id += ':';
+            id += std::to_string(observation.path_digest);
+            id += inferred_suffix;
+            bool changed = false;
+            for (const auto& [index, mask] : observed_masks(observation.cells)) {
+                const auto prior = state.raster.free_mask(basis.anchor_id, index, FreeLayer::inferred, id);
+                auto replacement = prior.value_or(FreeMask{});
+                for (std::size_t i = 0; i < mask.size(); ++i) replacement[i] |= mask[i];
+                if (prior && replacement == *prior) continue;
+                batch.free_tiles.push_back({basis.anchor_id, index, replacement, FreeLayer::inferred, id});
+                changed = true;
+            }
+            if (changed) batch.inferred_rays.push_back({id, basis.anchor_id, observation.ray});
+        }
         remove_covered_supports(free_world, state.supports, graph, cut_projection, next_revision, plan);
         prepare_bindings(plan, tracker, geometry);
         for (const auto& [id, support] : plan.replacements) {
@@ -587,7 +646,7 @@ StableFrameResult StableEvidence::consume(std::uint64_t expected_revision, const
         for (const auto& id : plan.removals) {
             batch.supports.push_back({id, std::nullopt});
         }
-        if (!state.raster.commit(batch)) {
+        if (!state.raster.commit_live(batch)) {
             return {StableFrameStatus::stale_cut, geometry.status, plan.unresolved};
         }
     } catch (const std::length_error&) {
