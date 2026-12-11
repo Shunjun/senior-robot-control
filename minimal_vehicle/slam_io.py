@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload
 
-from minimal_vehicle.raster import Geometry, Raster
+from minimal_vehicle.raster import CellDisplay, Geometry, Raster, decode_cell_display
 from minimal_vehicle.stable_checkpoint import FixedCapture
 from minimal_vehicle.telemetry import LIDAR_DISPLAY_SECONDS, scan_preview
 
@@ -166,7 +166,7 @@ class SlamIO:
         from rclpy.time import Time
         from sensor_msgs.msg import LaserScan
         from slam_toolbox.srv import DeserializePoseGraph, Pause, SerializePoseGraph
-        from std_msgs.msg import String
+        from std_msgs.msg import String, UInt8MultiArray
         from tf2_ros import Buffer, TransformException, TransformListener
 
         self.config = config
@@ -188,6 +188,7 @@ class SlamIO:
         self.deserialize_type = DeserializePoseGraph
         self.pause_type = Pause
         self.string_type = String
+        self.byte_type = UInt8MultiArray
         self.loop = asyncio.get_running_loop()
         self.node = rclpy.create_node(
             "minimal_vehicle_slam",
@@ -272,8 +273,12 @@ class SlamSession:
         self._watch: asyncio.Task | None = None
         self._closed = False
         self._forwarding = True
+        self.pending_serialization: asyncio.Future | None = None
         self._map_seen = asyncio.Event()
         self.latest: OccupancyGrid | None = None
+        self.stable_grid: OccupancyGrid | CellDisplay | None = None
+        self.cell_owner: bool | None = False
+        self.display_changed: Callable[[], None] | None = None
         self.fixed_hint: tuple[str, int, int] | None = None
         self.restored_fixed: FixedCapture | None = None
         self._source_id = token_hex(32)
@@ -303,7 +308,15 @@ class SlamSession:
         )
         self._deserialize = None
         self._fixed_subscription = None
+        self._stable_subscription = None
+        self._cell_subscription = None
         if io.native:
+            self._stable_subscription = node.create_subscription(
+                io.grid_type, self._namespace + "/stable_map", self._receive_stable, io.grid_qos
+            )
+            self._cell_subscription = node.create_subscription(
+                io.byte_type, self._namespace + "/stable_cells_v1", self._receive_cells, io.grid_qos
+            )
             self._deserialize = node.create_client(
                 io.deserialize_type,
                 self._namespace + "/slam_toolbox/deserialize_map",
@@ -320,6 +333,9 @@ class SlamSession:
         return not self._closed and self._process is not None and self._process.returncode is None
 
     async def start(self, graph: Path | None) -> None:
+        # Until the first owner receipt, a fresh native child cannot be mistaken
+        # for historical stock merely because its SDK /map arrives first.
+        self.cell_owner = None if self._io.native and graph is None else False
         config = self._io.config
         parameters = {
             "scan_topic": self._scan_topic,
@@ -380,6 +396,7 @@ class SlamSession:
             raise SlamError("native map restore did not match the stored checkpoint")
         if mode == "fixed":
             self.restored_fixed = await asyncio.to_thread(FixedCapture.read, prefix)
+            self.cell_owner = self.restored_fixed.fixed.format_version == 3
         else:
             await self._map_seen.wait()
             if not self.alive or self.latest is None:
@@ -390,17 +407,28 @@ class SlamSession:
     def _receive_fixed(self, message: String) -> None:
         try:
             event = json.loads(message.data)
-            if event.get("kind") != "scan" or event.get("fixed") is not True:
+            if event.get("kind") != "scan":
+                return
+            # //Compatible: pre-cell native owners omit this field and retain stock behaviour.
+            owner = event.get("cell_owner", False)
+            if type(owner) is not bool:
+                return
+            self._io.loop.call_soon_threadsafe(self._store_owner, owner)
+            if event.get("fixed") is not True:
                 return
             identity = (
                 event["reference_generation"],
                 event["graph_sequence"],
-                event["evidence_revision"],
+                # //Compatible: older native owners only publish the running watermark.
+                event.get("persistent_revision", event["evidence_revision"]),
             )
             if (
                 not isinstance(identity[0], str)
                 or not identity[0]
-                or any(type(value) is not int or value <= 0 for value in identity[1:])
+                or type(identity[1]) is not int
+                or identity[1] <= 0
+                or type(identity[2]) is not int
+                or identity[2] < 0
             ):
                 return
         except (ValueError, KeyError, AttributeError, TypeError):
@@ -413,12 +441,21 @@ class SlamSession:
             if previous is not None and previous[0] == identity[0] and previous[1:] >= identity[1:]:
                 return
             self.fixed_hint = identity
-            # Subsequent evidence changes are coalesced by the SDK map event.
-            if previous is None:
+            # //Compatible: historical owners still coalesce later saves on SDK map events.
+            if previous is None or self.cell_owner is True:
+                self._changed()
+
+    def _store_owner(self, cell_owner: bool) -> None:
+        if self.alive:
+            previous = self.cell_owner
+            self.cell_owner = cell_owner
+            if previous is None and cell_owner is False and self.latest is not None:
                 self._changed()
 
     async def _watch_exit(self) -> None:
         await self._process.wait()
+        if self.pending_serialization is not None and not self.pending_serialization.done():
+            self.pending_serialization.set_exception(SlamError("SLAM exited during capture"))
         self._map_seen.set()
         self._changed()
 
@@ -430,11 +467,47 @@ class SlamSession:
         ):
             self._io.loop.call_soon_threadsafe(self._store_grid, message)
 
+    def _receive_stable(self, message: OccupancyGrid) -> None:
+        if (
+            message.header.frame_id == self._io.config.map_frame
+            and message.info.width
+            and message.info.height
+        ):
+            self._io.loop.call_soon_threadsafe(self._store_stable, message)
+
+    def _store_stable(self, message: OccupancyGrid) -> None:
+        if self.alive:
+            self.stable_grid = message
+            if self.display_changed is not None:
+                self.display_changed()
+
+    def _receive_cells(self, message) -> None:
+        try:
+            display = decode_cell_display(memoryview(message.data).tobytes())
+        except (TypeError, ValueError):
+            return
+        self._io.loop.call_soon_threadsafe(self._store_cells, display)
+
+    def _store_cells(self, display: CellDisplay) -> None:
+        if not self.alive or self.cell_owner is False:
+            return
+        previous = self.stable_grid
+        if isinstance(previous, CellDisplay) and (display.graph_sequence, display.revision) <= (
+            previous.graph_sequence,
+            previous.revision,
+        ):
+            return
+        self.cell_owner = True
+        self.stable_grid = display
+        if self.display_changed is not None:
+            self.display_changed()
+
     def _store_grid(self, message: OccupancyGrid) -> None:
         if self.alive:
             self.latest = message
             self._map_seen.set()
-            self._changed()
+            if self.cell_owner is False:
+                self._changed()
 
     def forward_scan(self, message: LaserScan) -> None:
         if self.alive:
@@ -500,7 +573,7 @@ class SlamSession:
         if self.observation is None:
             self.observation = MappedObservation(self._source_id, slam_pose)
 
-    async def _call(self, client, request):
+    def _service_result(self, client, request, *, require_response=False):
         if not self.alive or not client.service_is_ready():
             raise SlamError("slam_toolbox service is unavailable")
         result = self._io.loop.create_future()
@@ -509,15 +582,23 @@ class SlamSession:
         def completed(future) -> None:
             def deliver() -> None:
                 if not result.done():
+                    if require_response and future.cancelled():
+                        return
                     error = future.exception()
                     if error is None:
                         result.set_result(future.result())
-                    else:
+                    elif not require_response:
                         result.set_exception(error)
+                    # A client-side error cannot prove the SDK has stopped writing.
+                    # When a response is required, only child exit can release this slot.
 
             self._io.loop.call_soon_threadsafe(deliver)
 
         pending.add_done_callback(completed)
+        return result, pending
+
+    async def _call(self, client, request):
+        result, pending = self._service_result(client, request)
         try:
             return await asyncio.wait_for(result, self._io.config.service_timeout)
         except asyncio.TimeoutError as exc:
@@ -526,7 +607,10 @@ class SlamSession:
             client.remove_pending_request(pending)
 
     async def checkpoint(self, prefix: Path) -> OccupancyGrid | FixedCapture:
-        """Freeze incoming measurements, serialize, and take a raster of the frozen graph."""
+        """Capture the selected SDK graph and its paired raster."""
+        if self._io.native and self.cell_owner is True:
+            return await self._cell_checkpoint(prefix)
+        # //Compatible: stock and historical fixed owners use the paused SDK cut.
         self._forwarding = False
         resumed = False
         try:
@@ -544,7 +628,11 @@ class SlamSession:
                     for suffix in (".fixed", ".fixed-proof", ".fixed-grid")
                 ):
                     captured = await asyncio.to_thread(FixedCapture.read, prefix)
-                elif self.fixed_hint is not None or self.restored_fixed is not None:
+                elif (
+                    self.cell_owner is not False
+                    or self.fixed_hint is not None
+                    or self.restored_fixed is not None
+                ):
                     raise SlamError("SLAM did not emit a fixed cut receipt")
                 else:
                     for _ in range(2):
@@ -571,6 +659,38 @@ class SlamSession:
                 await self.close()
         return captured
 
+    async def _cell_checkpoint(self, prefix: Path) -> FixedCapture:
+        # OwnerGate serializes both the TF scan callback and the complete v3 capture.
+        if self.fixed_hint is None and self.restored_fixed is None:
+            raise SlamError("SLAM has not published a durable cell cut")
+        if self.pending_serialization is not None:
+            raise SlamError("a native capture is still in progress")
+        request = self._io.serialize_type.Request(filename=str(prefix))
+        result, pending = self._service_result(self._serialize, request, require_response=True)
+        self.pending_serialization = result
+
+        def settled(future):
+            self._serialize.remove_pending_request(pending)
+            self.pending_serialization = None
+            # A timeout abandons this capture. A late reply only releases its
+            # slot; the mapping writer alone can publish a successfully awaited cut.
+            future.exception()
+            self._changed()
+
+        result.add_done_callback(settled)
+        done, _ = await asyncio.wait((result,), timeout=self._io.config.service_timeout)
+        if not done:
+            raise SlamError("native capture timed out")
+        reply = result.result()
+        if reply.result != reply.RESULT_SUCCESS:
+            raise SlamError("slam_toolbox could not serialize the pose graph")
+        if not prefix.with_suffix(".fixed-proof").is_file():
+            raise SlamError("SLAM did not emit a fixed cut receipt")
+        captured = await asyncio.to_thread(FixedCapture.read, prefix)
+        if captured.fixed.format_version != 3:
+            raise SlamError("cell owner emitted a non-v3 cut")
+        return captured
+
     async def close(self) -> None:
         if self._closed:
             return
@@ -593,6 +713,10 @@ class SlamSession:
             node.destroy_client(self._deserialize)
         if self._fixed_subscription is not None:
             node.destroy_subscription(self._fixed_subscription)
+        if self._stable_subscription is not None:
+            node.destroy_subscription(self._stable_subscription)
+        if self._cell_subscription is not None:
+            node.destroy_subscription(self._cell_subscription)
         node.destroy_subscription(self._subscription)
         node.destroy_subscription(self._pose_subscription)
         node.destroy_publisher(self._publisher)

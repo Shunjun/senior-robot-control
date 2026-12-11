@@ -13,14 +13,14 @@ _GRID = Struct("<ddd4q4Q")
 _HASH_BYTES = 32
 
 
-def _native_header(payload: bytes) -> tuple[tuple[int, str, str], Geometry, int]:
+def _native_header(payload: bytes) -> tuple[tuple[int, str, str], Geometry, int, int]:
     # Mirrors only the native format envelope. Native reconstruction validates
     # the support and mask records before a restored stable layer is installed.
     if len(payload) < _HEADER.size:
         raise ValueError("missing stable checkpoint header")
     magic, version, length, sequence = _HEADER.unpack_from(payload)
     # //Compatible: v1 retains unclassified free masks; v2 carries explicit sources.
-    if magic != b"MVFIXED\0" or version not in (1, 2) or length != len(payload):
+    if magic != b"MVFIXED\0" or version not in (1, 2, 3) or length != len(payload):
         raise ValueError("unsupported version or invalid checkpoint length")
     offset = _HEADER.size
 
@@ -43,15 +43,15 @@ def _native_header(payload: bytes) -> tuple[tuple[int, str, str], Geometry, int]
     # Origin, extent, four watermarks/checksums and three collection counts.
     if len(payload) - offset < _GRID.size + 3 * 4:
         raise ValueError("incomplete checkpoint")
-    resolution, x, y, left, bottom, right, top, _, evidence, _, _ = _GRID.unpack_from(
+    resolution, x, y, left, bottom, right, top, _, evidence, _, checksum = _GRID.unpack_from(
         payload, offset
     )
-    if resolution != 0.05:
+    if resolution != (0.03 if version == 3 else 0.05):
         raise ValueError("incomplete checkpoint or unsupported resolution")
     grid = Geometry(
         right - left, top - bottom, resolution, x + left * resolution, y + bottom * resolution, 0.0
     )
-    return (sequence, reference, digest), grid, evidence
+    return (sequence, reference, digest), grid, evidence, checksum
 
 
 @dataclass(frozen=True)
@@ -70,6 +70,11 @@ class FixedCutProof:
 class FixedCheckpoint:
     payload: bytes
     proof: FixedCutProof
+
+    @property
+    def format_version(self) -> int:
+        _native_header(self.payload)
+        return _HEADER.unpack_from(self.payload)[1]
 
     @property
     def identity(self) -> tuple[str, int, int]:
@@ -94,6 +99,25 @@ class FixedCheckpoint:
             proof.scan_data_sha256,
         ):
             raise ValueError("graph files differ from the fixed checkpoint proof")
+
+    def validate_raster(self, raster: Raster) -> None:
+        if self.format_version != 3:
+            return  # //Compatible: historical installs retain their original paired-cut validation.
+        _, geometry, _, expected = _native_header(self.payload)
+        if raster.geometry != geometry or raster.version != 2:
+            raise ValueError("v3 raster geometry or semantic version differs from native cut")
+        value = 14695981039346656037
+        # Tile rows are traversed in native row-major order without a second dense BLOB.
+        for y in range(geometry.height):
+            for x in range(raster.columns):
+                width = min(32, geometry.width - x * 32)
+                tile = raster.tiles[(y // 32) * raster.columns + x]
+                for cell in tile[(y % 32) * width : (y % 32 + 1) * width]:
+                    if cell not in (0, 1, 2, 4):
+                        raise ValueError("candidate or invalid class in v3 durable raster")
+                    value = ((value ^ cell) * 1099511628211) & ((1 << 64) - 1)
+        if value != expected:
+            raise ValueError("v3 raster belongs to a different native evidence cut")
 
     @classmethod
     def from_storage(
@@ -146,4 +170,9 @@ class FixedCapture:
         payload = prefix.with_suffix(".fixed").read_bytes()
         fixed = FixedCheckpoint.from_storage(payload, *digests[:3], graph, scans)
         geometry = _native_header(payload)[1]
-        return cls(fixed, Raster.build(geometry, pixels, previous))
+        if fixed.format_version == 3 and 3 in pixels:
+            raise ValueError("runtime candidate in durable native cut")
+        return cls(
+            fixed,
+            Raster.build(geometry, pixels, previous, version=2 if fixed.format_version == 3 else 1),
+        )

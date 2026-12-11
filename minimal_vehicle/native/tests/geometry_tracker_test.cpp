@@ -121,6 +121,34 @@ void check_n10plus_geometry_profile() {
     }
 }
 
+void check_sparse_observations_do_not_exceed_profile_capacity() {
+    GeometryTracker tracker({2, 256, 256, 8, 32});
+    auto profile = n10plus_geometry_profile;
+    profile.min_independent_frames = 2;
+    profile.min_span_s = 10;
+    GeometryScan scan{{{"boot", "lidar", 1, 1}, 1, 1'000'000'000, "map", {}, {}},
+                      1'000'000'000, 1'000'000'000, 0, "boot", "laser", {}};
+    for (unsigned i = 0; i < 18; ++i) scan.beams.push_back({i, BeamKind::hit, {0, 0}, Point{4, .045 * i}});
+    const auto first = tracker.update(scan, &profile, scan.sample_steady_ns, false);
+    if (first.status == GeometryStatus::profile_exceeds_capacity || !first.stable.empty())
+        throw std::runtime_error("sparse profile was rejected for a removed gap reachability limit");
+    scan.key.sequence = 2;
+    scan.key.ros_stamp_ns = scan.sample_steady_ns = scan.received_steady_ns = 20'000'000'000;
+    if (tracker.update(scan, &profile, scan.sample_steady_ns, false).stable.size() != 1)
+        throw std::runtime_error("two real observations spanning ten seconds lost their wall window");
+    if (tracker.update(scan, &profile, scan.sample_steady_ns, false).status != GeometryStatus::non_independent)
+        throw std::runtime_error("removing gap accepted a duplicate wall observation");
+    scan.key.sequence = 1;
+    scan.key.ros_stamp_ns = scan.sample_steady_ns = scan.received_steady_ns = 19'000'000'000;
+    if (tracker.update(scan, &profile, scan.sample_steady_ns, false).status != GeometryStatus::non_independent)
+        throw std::runtime_error("removing gap accepted a reversed wall observation");
+    scan.key.source.backend_boot = "other-boot";
+    scan.key.sequence = 3;
+    scan.key.ros_stamp_ns = scan.sample_steady_ns = scan.received_steady_ns = 30'000'000'000;
+    if (!tracker.update(scan, &profile, scan.sample_steady_ns, false).stable.empty())
+        throw std::runtime_error("removing gap let another source borrow wall evidence");
+}
+
 void check_impossible_candidates_do_not_consume_capacity() {
     GeometryTracker tracker({8, 256, 256, 1, 32});
     GeometryTracker ambiguous({8, 256, 256, 1, 32});
@@ -319,11 +347,13 @@ void replay(std::istream& input) {
             throw std::runtime_error("missing tracker");
         }
         if (tag == 'P') {
+            //Compatible: frozen legacy traces still carry the removed gap field.
+            double legacy_gap;
             read(input, profile.profile_id, profile.evidence_digest, profile.range_sigma_m,
                  profile.odom_translation_error_m, profile.odom_yaw_error_rad,
                  profile.max_scan_distortion_m, profile.cluster_gap_m, profile.cluster_gap_per_m,
                  profile.stable_residual_m, profile.motion_residual_m, profile.min_common_fraction,
-                 profile.min_independent_frames, profile.min_span_s, profile.max_gap_s);
+                 profile.min_independent_frames, profile.min_span_s, legacy_gap);
             continue;
         }
         if (tag == 'F') {
@@ -386,6 +416,7 @@ int main(int argc, char** argv) {
         }
         std::ios::sync_with_stdio(false);
         check_n10plus_geometry_profile();
+        check_sparse_observations_do_not_exceed_profile_capacity();
         check_impossible_candidates_do_not_consume_capacity();
         check_visible_room_core_and_endpoint_age();
         check_occluded_straight_and_noisy_line();

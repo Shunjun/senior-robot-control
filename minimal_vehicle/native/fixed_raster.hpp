@@ -55,6 +55,8 @@ struct RasterBatch {
     std::vector<Cell> transient_hits;
     std::vector<InferredRay> inferred_rays{};
     std::vector<RaySegment> world_hits{};
+    // Current-cut world lattice cells, not retained historical ray sources.
+    std::vector<Cell> inferred_invalidations{};
 };
 
 struct RasterFreeTile {
@@ -76,11 +78,21 @@ struct RasterCommit {
     std::uint64_t revision = 0;
     std::shared_ptr<const FixedGrid> grid;
     std::vector<Cell> dirty_tiles;  // Lattice tile coordinates, sorted x then y.
+    bool content_changed = false;  // Admitted members/poses/extent, independent of pixels.
+};
+
+struct RasterCellEvidence {
+    bool measured = false;
+    bool inferred = false;
+    bool stable = false;
 };
 
 class FixedRaster {
 public:
-    FixedRaster(double resolution, Point lattice_origin, RasterExtent initial_extent);
+    enum class Mode { legacy_rays, cells };
+    //Compatible: historical callers retain source-qualified masks/invalidation.
+    FixedRaster(double resolution, Point lattice_origin, RasterExtent initial_extent,
+                Mode mode = Mode::legacy_rays);
     ~FixedRaster();
 
     // Single owner. A stale batch returns false; validation or capacity errors
@@ -92,6 +104,9 @@ public:
     std::vector<RasterFreeTile> free_tiles() const;
     std::vector<RasterFreeTile> classified_free_tiles() const;
     std::vector<InferredRay> inferred_rays() const;
+    RasterCellEvidence cell_evidence(Cell cell) const noexcept;
+    // Private five-state rendering basis: U=0,M=1,I=2,S=4; no candidates.
+    std::vector<std::uint8_t> classified_pixels() const;
     std::optional<std::vector<std::string>> nearby_supports(RasterExtent bounds,
                                                            std::size_t limit = 8) const;
 

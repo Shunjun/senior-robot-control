@@ -1,5 +1,6 @@
 #include "n10plus_geometry_profile.hpp"
 #include "stable_evidence.hpp"
+#include "cell_evidence.hpp"
 
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "rclcpp/any_executable.hpp"
@@ -7,6 +8,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "slam_toolbox/slam_toolbox_async.hpp"
 #include "std_msgs/msg/string.hpp"
+#include "std_msgs/msg/u_int8_multi_array.hpp"
 #include "tf2/LinearMath/Quaternion.h"
 #include "tf2/exceptions.h"
 
@@ -209,27 +211,27 @@ public:
         std::lock_guard<OwnerGate> lock(gate_);
         raster_pub_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
             "stable_map", rclcpp::QoS(1).transient_local());
+        cell_pub_ = create_publisher<std_msgs::msg::UInt8MultiArray>(
+            "stable_cells_v1", rclcpp::QoS(1).transient_local());
         observation_pub_ = create_publisher<std_msgs::msg::String>("stable_observation", 10);
         configure();
     }
 
 private:
-    static std::unique_ptr<StableEvidence> empty_evidence() {
-        return std::make_unique<StableEvidence>(Point{0.0, 0.0}, RasterExtent{{0, 0}, {1, 1}});
-    }
-
     OwnerGate& gate_;
     const std::string boot_ = new_identity();
     std::string reference_ = new_identity();
-    std::unique_ptr<StableEvidence> evidence_ = empty_evidence();
+    std::unique_ptr<MappingEvidence> evidence_ = std::make_unique<MappingEvidence>();
     std::optional<StableGraphCut> graph_;
     std::optional<BasisPin> basis_;
     std::optional<BasisPin> registered_;
     bool legacy_ = false;
-    bool fixed_ = false;
+    bool fixed_ = true;  // Fresh/cleared maps have a v3 cut even before the first confirmed obstacle.
     std::optional<std::uint64_t> published_version_;
+    std::optional<std::uint64_t> published_graph_;
     std::int64_t published_stamp_ns_ = 0;
     rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr raster_pub_;
+    rclcpp::Publisher<std_msgs::msg::UInt8MultiArray>::SharedPtr cell_pub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr observation_pub_;
 
     std::uintptr_t mapper_identity() {
@@ -285,7 +287,7 @@ private:
                 throw std::runtime_error("fixed save requires its SDK graph");
             }
             const auto captured = evidence_->capture_checkpoint();
-            const auto grid = evidence_->raster().grid;
+            const auto pixels = evidence_->persistent_pixels();
             const bool serialized = AsynchronousSlamToolbox::serializePoseGraphCallback(header, request, response);
             if (!serialized) {
                 response->result = response->RESULT_FAILED_TO_WRITE_FILE;
@@ -297,7 +299,7 @@ private:
             if (!refresh_graph() || graph_->sequence != captured.graph.sequence) {
                 throw std::runtime_error("SDK anchors changed during serialization");
             }
-            write_fixed(request->filename, encode_checkpoint(captured), grid->pixels);
+            write_fixed(request->filename, encode_checkpoint(captured), pixels);
         } catch (const std::exception& error) {
             RCLCPP_WARN(get_logger(), "Stable checkpoint save: %s", error.what());
             response->result = response->RESULT_FAILED_TO_WRITE_FILE;
@@ -325,7 +327,8 @@ private:
             basis_.reset();
             registered_.reset();
             published_version_.reset();
-            evidence_ = empty_evidence();
+            published_graph_.reset();
+            evidence_ = MappingEvidence::historical_empty();
             reference_ = new_identity();
             fixed_ = false;
             legacy_ = true;
@@ -345,8 +348,8 @@ private:
                     if (proof != fixed_proof(prefix, payload)) {
                         throw std::invalid_argument("fixed payload and SDK files differ from restore proof");
                     }
-                    auto candidate = StableEvidence::restore_checkpoint(decode_checkpoint(payload), *graph_);
-                    write_fixed(prefix, payload, candidate->raster().grid->pixels);
+                    auto candidate = MappingEvidence::restore_checkpoint(decode_checkpoint(payload), *graph_);
+                    write_fixed(prefix, payload, candidate->persistent_pixels());
                     evidence_ = std::move(candidate);
                     fixed_ = true;
                     legacy_ = false;
@@ -448,14 +451,23 @@ private:
     }
 
     void publish_raster(const rclcpp::Time& stamp) {
-        const auto& grid = *evidence_->raster().grid;
-        if (published_version_ == grid.version) {
+        const auto& grid = *evidence_->preview_grid();
+        if (published_version_ == grid.version && published_graph_ == graph_->sequence) {
+            return;
+        }
+        if (evidence_->cell_mode()) {
+            std_msgs::msg::UInt8MultiArray message;
+            message.data = encode_cell_display(grid, .03, graph_->sequence);
+            cell_pub_->publish(message);
+            published_version_ = grid.version;
+            published_graph_ = graph_->sequence;
+            published_stamp_ns_ = stamp.nanoseconds();
             return;
         }
         nav_msgs::msg::OccupancyGrid message;
         message.header.stamp = stamp;
         message.header.frame_id = map_frame_;
-        message.info.resolution = static_cast<float>(free_cell_size_m);
+        message.info.resolution = static_cast<float>(evidence_->resolution());
         message.info.width = static_cast<std::uint32_t>(grid.extent.upper.x - grid.extent.lower.x);
         message.info.height = static_cast<std::uint32_t>(grid.extent.upper.y - grid.extent.lower.y);
         message.info.origin.position.x = grid.origin.x;
@@ -468,6 +480,7 @@ private:
         }
         raster_pub_->publish(message);
         published_version_ = grid.version;
+        published_graph_ = graph_->sequence;
         published_stamp_ns_ = stamp.nanoseconds();
     }
 
@@ -481,8 +494,11 @@ private:
              << ",\"anchor_id\":" << (basis_ ? basis_->anchor_id : -1)
              << ",\"registered\":" << (registered ? "true" : "false")
              << ",\"fixed\":" << (fixed_ ? "true" : "false")
+             << ",\"cell_owner\":" << (evidence_->cell_mode() ? "true" : "false")
+             << ",\"display_revision\":" << evidence_->preview_grid()->version
              << ",\"beam_count\":" << beams << ",\"hit_count\":" << hits
              << ",\"evidence_revision\":" << evidence_->evidence_revision()
+             << ",\"persistent_revision\":" << evidence_->persistent_revision()
              << ",\"raster_stamp_ns\":" << published_stamp_ns_
              << ",\"geometry\":\"" << (result && result->geometry == GeometryStatus::profile_missing
                                         ? "profile_missing" : "none") << "\"}";

@@ -62,7 +62,7 @@ class ManifestData(ActiveMapData):
     display_only: bool = False
     waypoint_writes: bool = False
     navigation_ready: bool = False
-    raster_version: Literal[1] | None = None
+    raster_version: Literal[1, 2] | None = None
     raster_page: RasterPage | None = None
 
 

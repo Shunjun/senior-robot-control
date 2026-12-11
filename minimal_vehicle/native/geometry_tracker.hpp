@@ -2,6 +2,7 @@
 
 #include "free_evidence.hpp"
 
+#include <map>
 #include <memory>
 
 namespace minimal_vehicle::native {
@@ -50,7 +51,6 @@ struct GeometryProfile {
     double min_common_fraction;
     std::size_t min_independent_frames;
     double min_span_s;
-    double max_gap_s;
 };
 
 struct GeometryLimits {
@@ -92,6 +92,14 @@ struct GeometryEvidence {
     std::vector<std::string> moved_support_ids;
 };
 
+// Optional per-scan associations for the 3 cm cell owner. Only stable
+// contours in GeometryEvidence can qualify a surface or bind supports.
+struct CellTrackFrame {
+    std::map<std::uint64_t, std::vector<std::size_t>> beams;
+    std::vector<std::uint64_t> unmatched;
+    bool continuous = false;
+};
+
 class GeometryTracker {
 public:
     explicit GeometryTracker(GeometryLimits limits = {});
@@ -100,14 +108,19 @@ public:
     // Single owner. Points already include original odom compensation. The
     // owner resets on reference changes; map corrections never enter here.
     GeometryEvidence update(const GeometryScan& scan, const GeometryProfile* profile,
-                            std::uint64_t now_steady_ns, bool check_historical_deadline = true);
+                            std::uint64_t now_steady_ns, bool check_historical_deadline = true,
+                            CellTrackFrame* cell_tracks = nullptr);
     GeometryTracker(const GeometryTracker& other);
     void swap(GeometryTracker& other) noexcept;
     void reset() noexcept;
 
     // Call after the fixed owner commits the supporting members.
-    void bind_support(std::uint64_t local_track_id, const std::vector<std::string>& support_ids);
+    void bind_support(std::uint64_t local_track_id, const std::vector<std::string>& support_ids,
+                      bool cell_segment_proven = false);
     std::vector<std::string> bound_support_ids() const;
+    // Runtime identity only; unqualified surviving tracks can retain view
+    // evidence without displaying or confirming an unqualified contour.
+    std::vector<std::uint64_t> active_track_ids() const;
 
 private:
     struct State;

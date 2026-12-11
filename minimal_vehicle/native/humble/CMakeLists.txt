@@ -31,7 +31,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 ament_target_dependencies(minimal_vehicle_humble rclcpp sensor_msgs nav_msgs std_msgs tf2 tf2_ros slam_toolbox)
 target_link_libraries(minimal_vehicle_humble
-    stable_evidence "${sdk_async}" "${sdk_common}" "${sdk_karto}"
+    cell_evidence "${sdk_async}" "${sdk_common}" "${sdk_karto}"
     Boost::thread Boost::serialization OpenSSL::Crypto)
 
 # Single algorithm implementation, compiled directly from the original source files.

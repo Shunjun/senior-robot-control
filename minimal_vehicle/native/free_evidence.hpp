@@ -77,10 +77,14 @@ struct FreeUpdate {
         std::uint64_t path_digest = 0;
     };
     std::vector<Inferred> inferred{};
+    std::vector<Cell> inferred_cells{};
 };
 
 class FreeEvidence {
 public:
+    enum class Mode { legacy_rays, cells };
+    //Compatible: the default remains the historical 5cm/ray-source window.
+    explicit FreeEvidence(double resolution_m = free_cell_size_m, Mode mode = Mode::legacy_rays);
     // Resolve unseen cells against the immutable map cut associated with this
     // frame. Return the corresponding legacy belief, restored occupied prior
     // of 5, or unknown prior of 0, as selected by the paired cut's raster.
@@ -89,6 +93,7 @@ public:
     // Single owner, serial calls. Failure leaves the scope, stamp and
     // confidence untouched. Qualified cells are frame-local and unordered.
     FreeUpdate update(const FreeFrame& frame, const InitialBelief& initial_belief);
+    void revoke_inferred(const std::vector<Cell>& cells) noexcept;
 
 private:
     struct CellHash {
@@ -105,6 +110,8 @@ private:
         unsigned count = 0;
         std::optional<std::uint64_t> first_free_ns;
         NoReturnRun no_return{};
+        Point direction{};
+        double radius = 0;
     };
     struct RayConfidence {
         RaySegment ray;
@@ -116,6 +123,8 @@ private:
     std::uint64_t last_ros_stamp_ns_ = 0;
     std::unordered_map<Cell, Confidence, CellHash> cells_;
     std::unordered_map<std::string, RayConfidence> rays_;
+    double resolution_;
+    Mode mode_;
 };
 
 namespace detail {

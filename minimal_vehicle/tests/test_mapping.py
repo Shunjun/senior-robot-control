@@ -10,7 +10,8 @@ from array import array
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
-from struct import pack
+from struct import calcsize, pack, pack_into, unpack_from
+from threading import Event
 from time import monotonic
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -25,6 +26,7 @@ from minimal_vehicle.drive import Drive, DriveConfig, Velocity
 from minimal_vehicle.map_storage import MapStorage, Receipt, graph_files
 from minimal_vehicle.mapping import Mapping
 from minimal_vehicle.protocol import ControlSession
+from minimal_vehicle.raster import CellDisplay, Geometry, cell_raster
 from minimal_vehicle.slam_io import (
     MappedObservation,
     MappedScan,
@@ -72,11 +74,15 @@ class FixtureSession:
     def __init__(self, wake):
         self.wake = wake
         self.latest = None
+        self.stable_grid = None
+        self.display_changed = None
         self.observation = None
         self.alive = True
         self.fail_save = False
+        self.pending_serialization = None
         self.fixed_hint = None
         self.restored_fixed = None
+        self.cell_owner = False
 
     def emit(self, message):
         self.latest = message
@@ -404,6 +410,295 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
     async def catalog(self):
         return (await self.reply(frame("map.catalog", 1))).data
 
+    async def test_native_content_hint_keeps_running_watermark_separate(self):
+        session = SlamSession.__new__(SlamSession)
+        session._closed = False
+        session._process = NS(returncode=None)
+        session._io = NS(loop=asyncio.get_running_loop())
+        session.fixed_hint = None
+        session.cell_owner = False
+        session.latest = None
+        wakes = []
+        session._changed = lambda: wakes.append(True)
+        event = {
+            "kind": "scan",
+            "fixed": True,
+            "reference_generation": "owner",
+            "graph_sequence": 1,
+            "evidence_revision": 3,
+            "persistent_revision": 3,
+        }
+        session._receive_fixed(NS(data=json.dumps(event)))
+        await asyncio.sleep(0)
+        self.assertEqual(session.fixed_hint, ("owner", 1, 3))
+        for revision in range(4, 101):
+            event["evidence_revision"] = revision
+            session._receive_fixed(NS(data=json.dumps(event)))
+        await asyncio.sleep(0)
+        self.assertEqual(session.fixed_hint, ("owner", 1, 3))
+        self.assertEqual(len(wakes), 1)
+        event["graph_sequence"] = 2
+        session._receive_fixed(NS(data=json.dumps(event)))
+        await asyncio.sleep(0)
+        self.assertEqual(session.fixed_hint, ("owner", 2, 3))
+        del event["persistent_revision"]
+        session._receive_fixed(NS(data=json.dumps(event)))
+        await asyncio.sleep(0)
+        self.assertEqual(session.fixed_hint, ("owner", 2, 100))
+        event.update(graph_sequence=3, persistent_revision=0)
+        session._receive_fixed(NS(data=json.dumps(event)))
+        await asyncio.sleep(0)
+        self.assertEqual(session.fixed_hint, ("owner", 3, 0))
+
+    async def test_late_stable_conversion_is_fenced_by_clear_and_owner(self):
+        await self.reply(operation("map.create", 1, "preview", 0, name="Preview"))
+        old = self.slam.active
+        grid = sample(56)
+        entered, release = Event(), Event()
+        active, maximum = 0, 0
+
+        def convert(message, previous=None):
+            nonlocal active, maximum
+            active += 1
+            maximum = max(maximum, active)
+            try:
+                if message is grid:
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("conversion gate timed out")
+                return occupancy_raster(message, previous)
+            finally:
+                active -= 1
+
+        with patch("minimal_vehicle.mapping.occupancy_raster", convert):
+            old.stable_grid = grid
+            old.display_changed()
+            await until(entered.is_set)
+            try:
+                for value in (67, 78, 89):
+                    old.stable_grid = sample(value)
+                    old.display_changed()
+                ref = self.mapping.ref.model_dump()
+                await self.reply(operation("map.clear", 2, "clear-preview", 1, **ref))
+                current = self.slam.active
+                current.stable_grid = sample(90)
+                current.display_changed()
+            finally:
+                release.set()
+            expected = occupancy_raster(current.stable_grid)
+            await until(lambda: self.mapping.raster is not None)
+            self.assertEqual(self.mapping.raster.grid_id, expected.grid_id)
+            self.assertEqual(maximum, 1)
+            self.assertIsNone(old.display_changed)
+            self.assertIsNone(self.mapping._saved_fixed)
+
+    async def test_fresh_cell_candidates_update_display_without_stock_save(self):
+        await self.reply(operation("map.create", 1, "cells", 0, name="Cells"))
+        session = self.slam.active
+        session.cell_owner = None
+        session.latest = sample(34)
+        async with self.mapping._lock:
+            await self.mapping._save_latest()
+        self.assertIsNone(self.mapping._catalog.entries[self.mapping.ref.map_id].checkpoint_id)
+        session.cell_owner = True
+        geometry = Geometry(2, 1, 0.03, 0, 0, 0)
+        session.stable_grid = CellDisplay(1, 1, geometry, bytes([0, 0]))
+        session.display_changed()
+        await until(lambda: self.mapping.raster is not None)
+        before = self.mapping.raster.grid_id
+        session.stable_grid = CellDisplay(1, 2, geometry, bytes([0, 3]))
+        session.display_changed()
+        await until(lambda: self.mapping.raster.grid_id != before)
+        self.assertEqual(self.mapping.raster.version, 2)
+        self.assertEqual(self.mapping.raster.tiles, (bytes([0, 3]),))
+        manifest = await self.reply(
+            frame("map.manifest", 2, {"map_ref": self.mapping.ref.model_dump()})
+        )
+        self.assertEqual(manifest.data.raster_version, 2)
+        async with self.mapping._lock:
+            await self.mapping._save_latest()
+        self.assertIsNone(self.mapping._catalog.entries[self.mapping.ref.map_id].checkpoint_id)
+
+    async def test_late_cell_conversion_is_fenced_by_clear_and_owner(self):
+        await self.reply(operation("map.create", 1, "cells-late", 0, name="Cells"))
+        old = self.slam.active
+        old.cell_owner = True
+        grid = CellDisplay(1, 1, Geometry(2, 1, 0.03, 0, 0, 0), bytes([0, 3]))
+        entered, release = Event(), Event()
+
+        def convert(message, previous=None):
+            if message is grid:
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("cell conversion gate timed out")
+            return cell_raster(message, previous)
+
+        with patch("minimal_vehicle.mapping.cell_raster", convert):
+            old.stable_grid = grid
+            old.display_changed()
+            await until(entered.is_set)
+            try:
+                ref = self.mapping.ref.model_dump()
+                await self.reply(operation("map.clear", 2, "clear-cells-late", 1, **ref))
+                current = self.slam.active
+                current.cell_owner = True
+                current.stable_grid = CellDisplay(1, 1, grid.geometry, bytes([1, 0]))
+                current.display_changed()
+            finally:
+                release.set()
+            await until(lambda: self.mapping.raster is not None)
+            self.assertEqual(self.mapping.raster.grid_id, cell_raster(current.stable_grid).grid_id)
+            self.assertIsNone(old.display_changed)
+
+    def v3_capture(self, prefix, revision=None):
+        source = Path(os.environ["MV_CELL_CUT"])
+        payload = bytearray(source.with_suffix(".fixed").read_bytes())
+        # Vary only the running E in the native fixture. All masks, supports,
+        # pixel bytes and their checksum still come from the real C++ cut.
+        if revision is not None:
+            offset = calcsize("<8sIQQ")
+            for _ in range(2):
+                (size,) = unpack_from("<I", payload, offset)
+                offset += 4 + size
+            pack_into("<Q", payload, offset + calcsize("<ddd4qQ"), revision)
+        graph, scans = graph_files(prefix)
+        graph.write_bytes(b"SDK graph fixture")
+        scans.write_bytes(b"SDK scans fixture")
+        fixed = prefix.with_suffix(".fixed")
+        grid = prefix.with_suffix(".fixed-grid")
+        fixed.write_bytes(payload)
+        grid.write_bytes(source.with_suffix(".fixed-grid").read_bytes())
+        prefix.with_suffix(".fixed-proof").write_bytes(
+            b"".join(sha256(p.read_bytes()).digest() for p in (fixed, graph, scans, grid))
+        )
+        return FixedCapture.read(prefix)
+
+    @unittest.skipUnless(os.getenv("MV_CELL_CUT"), "requires explicitly generated native v3 cut")
+    async def test_v3_deadline_coalesces_and_retries_without_more_scans(self):
+        await self.reply(operation("map.create", 1, "scheduled", 0, name="Cells"))
+        session = self.slam.active
+        session.cell_owner = True
+        captures = []
+
+        async def capture(prefix):
+            revision = session.fixed_hint[2]
+            captures.append(revision)
+            return self.v3_capture(prefix, revision)
+
+        session.checkpoint = capture
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        offset = 0
+        map_id = self.mapping.ref.map_id
+        with (
+            patch.object(loop, "slow_callback_duration", float("inf")),
+            patch.object(loop, "time", lambda: clock() + offset),
+        ):
+            session.fixed_hint = ("map", 1, 10)
+            session.wake()
+            await until(lambda: self.mapping._saved_fixed == ("map", 1, 10))
+            first = self.mapping._storage.read_checkpoint(map_id)
+            for elapsed, revision in ((1, 11), (20, 12), (28, 13)):
+                offset = elapsed
+                session.fixed_hint = ("map", 1, revision)
+                session.wake()
+                await asyncio.sleep(0.015)
+            self.assertEqual(captures, [10], "dirty samples bypassed the 30s deadline")
+            with sqlite3.connect(self.root / "vehicle.db") as db:
+                db.execute("""CREATE TRIGGER reject_scheduled
+                              BEFORE UPDATE OF checkpoint_key ON maps
+                              BEGIN SELECT RAISE(ABORT, 'fixture failure'); END""")
+            with self.assertLogs("minimal_vehicle.mapping", level="ERROR"):
+                offset = 31
+                await until(lambda: self.mapping.catalog("robot").phase == "failed")
+            self.assertEqual(captures, [10, 13])
+            self.assertEqual(self.mapping._saved_fixed, ("map", 1, 10))
+            self.assertEqual(self.mapping._storage.read_checkpoint(map_id), first)
+            with sqlite3.connect(self.root / "vehicle.db") as db:
+                db.execute("DROP TRIGGER reject_scheduled")
+            offset += 2
+            await until(lambda: self.mapping._saved_fixed == ("map", 1, 13))
+            self.assertEqual(captures, [10, 13, 13])
+            saved = self.mapping._storage.read_checkpoint(map_id)
+            self.assertEqual(saved.grid_id, first.grid_id)
+            self.assertNotEqual(saved.checkpoint_id, first.checkpoint_id)
+
+            session.fixed_hint = ("map", 1, 14)
+            session.wake()
+            await asyncio.sleep(0.015)
+            ref = self.mapping.ref.model_dump()
+            self.assertTrue((await self.reply(operation("map.clear", 2, "clean", 1, **ref))).ok)
+            session.wake()
+            offset += 35
+            await asyncio.sleep(0.015)
+            self.assertEqual(captures, [10, 13, 13])
+            self.assertIsNone(self.mapping._saved_fixed)
+            self.assertIsNone(self.mapping._catalog.entries[map_id].checkpoint_id)
+
+    @unittest.skipUnless(os.getenv("MV_CELL_CUT"), "requires explicitly generated native v3 cut")
+    async def test_frozen_v3_save_never_replaces_live_candidate_preview(self):
+        await self.reply(operation("map.create", 1, "cell-save", 0, name="Cells"))
+        session = self.slam.active
+        session.cell_owner = True
+        pixels = Path(os.environ["MV_CELL_CUT"]).with_suffix(".fixed-grid").read_bytes()
+        captures = []
+
+        async def capture(prefix):
+            frozen = self.v3_capture(prefix, session.fixed_hint[2] if captures else None)
+            captures.append(frozen)
+            return frozen
+
+        session.checkpoint = capture
+        entered, release = Event(), Event()
+        save = self.mapping._storage.save_fixed
+
+        def blocked(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("v3 install gate timed out")
+            return save(*args, **kwargs)
+
+        self.mapping._storage.save_fixed = blocked
+        session.fixed_hint = ("map", 1, 1)
+        self.mapping._changed.set()
+        await until(entered.is_set)
+        frozen = captures[0]
+        later = frozen.fixed.identity[2] + 1
+        try:
+            session.fixed_hint = ("map", 1, later)
+            session.wake()
+            live = bytearray(pixels)
+            live[0] = 3
+            session.stable_grid = CellDisplay(1, 100, frozen.raster.geometry, bytes(live))
+            session.display_changed()
+            await until(
+                lambda: (
+                    self.mapping.raster is not None
+                    and self.mapping.raster.grid_id != frozen.raster.grid_id
+                )
+            )
+            displayed = self.mapping.raster
+        finally:
+            release.set()
+        await until(
+            lambda: self.mapping._catalog.entries[self.mapping.ref.map_id].checkpoint_id is not None
+        )
+        self.assertIs(self.mapping.raster, displayed)
+        stored = self.mapping._storage.read_checkpoint(self.mapping.ref.map_id)
+        self.assertEqual(stored.grid_id, frozen.raster.grid_id)
+        self.assertEqual(stored.fixed.payload, frozen.fixed.payload)
+        self.assertEqual(self.mapping._saved_fixed, frozen.fixed.identity)
+        await until(lambda: self.mapping._save_timer is not None)
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        with (
+            patch.object(loop, "slow_callback_duration", float("inf")),
+            patch.object(loop, "time", lambda: clock() + 31),
+        ):
+            await until(lambda: self.mapping._saved_fixed == ("map", 1, later))
+        self.assertEqual(len(captures), 2)
+        self.assertIs(self.mapping.raster, displayed)
+
     async def test_clear_same_identity_fences_reads_samples_and_restart(self):
         await self.reply(operation("map.create", 2, "create", 0, name="Keep name"))
         old = self.slam.active
@@ -653,8 +948,10 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         raster = self.mapping.raster
         map_id = self.mapping.ref.map_id
         first = self.mapping._storage.read_checkpoint(map_id)
+        captures = []
 
         async def save_fixed(prefix):
+            captures.append(session.fixed_hint)
             posegraph, scans = graph_files(prefix)
             posegraph.write_bytes(first.posegraph)
             scans.write_bytes(first.scan_data)
@@ -682,6 +979,68 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
             return FixedCapture(fixed, raster)
 
         session.checkpoint = save_fixed
+        # Block the actual application storage seam, not a replacement save loop.
+        entered, release = Event(), Event()
+        original_save = self.mapping._storage.save_fixed
+
+        def blocked_save(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("storage gate timed out")
+            return original_save(*args, **kwargs)
+
+        self.mapping._storage.save_fixed = blocked_save
+        before = self.mapping._catalog.entries[map_id]
+        session.fixed_hint = ("ref", 1, 1)
+        session.emit(sample(34))
+        await until(entered.is_set)
+        try:
+            session.stable_grid = sample(67)
+            session.display_changed()
+            preview = await until(
+                lambda: self.mapping.raster if self.mapping.raster is not raster else None
+            )
+            self.assertEqual(self.session.snapshot().payload.map_grid_id, preview.grid_id)
+            self.assertEqual(self.mapping._catalog.entries[map_id], before)
+            self.assertEqual(self.mapping._storage.read_checkpoint(map_id), first)
+            ref = self.mapping.ref.model_dump()
+            raw = json.loads(frame("map.manifest", 3, {"map_ref": ref, "raster_read": {}}))
+            raw["raster_owner"] = {
+                "epoch": 5,
+                "controller_generation": 1,
+                "active_controllers": [1],
+                "sequence": 1,
+            }
+            manifest = (await self.reply(json.dumps(raw))).data
+            self.assertEqual(manifest.grid_id, preview.grid_id)
+            pinned = manifest.raster_page.read_id
+            tile = json.loads(
+                frame(
+                    "map.tile",
+                    4,
+                    {
+                        "map_ref": ref,
+                        "grid_id": preview.grid_id,
+                        "tile_x": 1,
+                        "tile_y": 0,
+                        "read_id": pinned,
+                    },
+                )
+            )
+            tile["raster_owner"] = dict(raw["raster_owner"], sequence=2)
+            self.assertEqual((await self.reply(json.dumps(tile))).data.cells[-1], 67)
+            session.stable_grid = sample(78)
+            session.display_changed()
+            await until(lambda: self.mapping.raster is not preview)
+            raw["payload"]["raster_read"] = {"read_id": pinned}
+            raw["raster_owner"]["sequence"] = 3
+            self.assertEqual((await self.reply(json.dumps(raw))).data.grid_id, preview.grid_id)
+            preview = self.mapping.raster
+            session.emit(sample(99))
+        finally:
+            release.set()
+        await until(lambda: self.mapping._catalog.entries[map_id].version == 2)
+        self.mapping._storage.save_fixed = original_save
         for revision in (1, 2):
             session.fixed_hint = ("ref", 1, revision)
             session.emit(sample(34))
@@ -691,18 +1050,53 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
         saved = self.mapping._storage.read_checkpoint(map_id)
-        self.assertIs(self.mapping.raster, raster)
+        self.assertIs(self.mapping.raster, preview)
+        self.assertEqual(saved.grid_id, raster.grid_id)
         self.assertEqual(saved.fixed.identity, ("ref", 1, 2))
+        count = len(captures)
+        session._io = NS(loop=asyncio.get_running_loop())
+        session._changed = session.wake
+        session._store_fixed = lambda identity: SlamSession._store_fixed(session, identity)
+        for running in range(3, 101):
+            SlamSession._receive_fixed(
+                session,
+                NS(
+                    data=json.dumps(
+                        {
+                            "kind": "scan",
+                            "fixed": True,
+                            "reference_generation": "ref",
+                            "graph_sequence": 1,
+                            "evidence_revision": running,
+                            "persistent_revision": 2,
+                        }
+                    )
+                ),
+            )
+            session.emit(sample(34))
+        await asyncio.sleep(0.03)
+        self.assertEqual(len(captures), count, "saved content hint was checkpointed again")
         with sqlite3.connect(self.root / "vehicle.db") as db:
             db.execute("""CREATE TRIGGER reject_native BEFORE UPDATE OF checkpoint_key ON maps
                           WHEN NEW.payload_sha256 IS NOT NULL
                           BEGIN SELECT RAISE(ABORT, 'fixture native write failure'); END""")
         with self.assertLogs("minimal_vehicle.mapping", level="ERROR"):
+            session.stable_grid = sample(88)
+            session.display_changed()
+            newer = await until(
+                lambda: self.mapping.raster if self.mapping.raster is not preview else None
+            )
             session.fixed_hint = ("ref", 1, 3)
             session.emit(sample(34))
             await until(lambda: self.mapping.catalog("robot").phase == "failed")
         self.assertEqual(self.mapping._storage.read_checkpoint(map_id), saved)
-        self.assertIs(self.mapping.raster, raster)
+        self.assertIs(self.mapping.raster, newer)
+        with sqlite3.connect(self.root / "vehicle.db") as db:
+            db.execute("DROP TRIGGER reject_native")
+        session.emit(sample(34))
+        await until(lambda: self.mapping._saved_fixed == ("ref", 1, 3))
+        saved = self.mapping._storage.read_checkpoint(map_id)
+        self.assertEqual(saved.fixed.identity, ("ref", 1, 3))
         ref = self.mapping.ref.model_dump()
         self.assertTrue((await self.reply(operation("map.create", 2, "other", 1, name="Other"))).ok)
         active = self.slam.active
@@ -710,7 +1104,6 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         old_grid = await until(lambda: self.mapping.raster)
         self.slam.native = True
         with sqlite3.connect(self.root / "vehicle.db") as db:
-            db.execute("DROP TRIGGER reject_native")
             db.execute(
                 "UPDATE maps SET payload_sha256 = zeroblob(32) WHERE id = ?",
                 (map_id,),

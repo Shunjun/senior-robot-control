@@ -1,0 +1,564 @@
+#include "cell_evidence.hpp"
+#include "n10plus_geometry_profile.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+
+namespace {
+using namespace minimal_vehicle::native;
+
+void require(bool value, const char* message) {
+    if (!value) throw std::runtime_error(message);
+}
+
+struct Episode {
+    AnchorPose2D pose{{0, 0}, 0};
+    StableGraphCut graph{1, "map", std::string(64, 'a'), {{"a", pose}}, {}};
+    CellEvidence core{{0, 0}, {{-50, -100}, {220, 180}}, .03};
+    GeometryScan scan{{{"boot", "laser", 1, 1}, 0, 0, "map", {}, {}}, 0, 0, 0, "boot", "laser", {}};
+
+    Episode() { require(core.apply_graph(0, graph), "initial cell graph rejected"); }
+    StableFrameStatus send(std::vector<GeometryBeam> beams, const GeometryProfile* profile = nullptr,
+                           std::uint64_t delta = 100'000'000) {
+        ++scan.key.sequence;
+        scan.key.ros_stamp_ns += delta;
+        scan.sample_steady_ns = scan.received_steady_ns = scan.key.ros_stamp_ns;
+        scan.beams = std::move(beams);
+        return core.consume(core.revision(), {graph.sequence, "a", pose}, scan, profile,
+                            scan.sample_steady_ns, false).status;
+    }
+    void wall(Point origin, double x = 4.005, unsigned offset = 0, std::uint64_t delta = 100'000'000) {
+        std::vector<GeometryBeam> beams;
+        for (unsigned i = 0; i < 68; ++i)
+            beams.push_back({i + offset, BeamKind::hit, origin, Point{x, .015 + .045 * i}});
+        require(send(std::move(beams), &n10plus_geometry_profile, delta) == StableFrameStatus::applied,
+                "wall frame rejected");
+    }
+};
+
+void check_single_origin_rotation_noise_and_second_view() {
+    // Break caught: temporal stability or a changed yaw/index must not create S.
+    Episode e;
+    for (unsigned i = 0; i < 24; ++i) {
+        // Straddle x=4.02, the boundary between 3 cm cells 133 and 134.
+        e.wall({0, 0}, 4.02 + (i % 2 ? .008 : -.008), i % 2 ? 200 : 0);
+        if (i == 4) require(!e.core.cell({133, 45}).candidate, "candidate borrowed missing temporal span");
+        if (i == 5) require(e.core.cell({133, 45}).classification() == CellClass::candidate_obstacle,
+                            "first qualified fixed wall did not expose a candidate classification");
+    }
+    require(e.core.cell({133, 45}).candidate && !e.core.cell({133, 45}).stable,
+            "fixed-origin noisy wall needs a light candidate, never a deep stable cell");
+    for (unsigned i = 0; i < 12; ++i) e.wall({.01, .005});
+    require(!e.core.cell({133, 45}).stable, "pose noise supplied a false second view");
+    for (unsigned i = 0; i < 5; ++i) e.wall({0, 2});
+    require(!e.core.cell({133, 45}).stable, "second view borrowed the first view's temporal span");
+    e.wall({0, 2});
+    require(e.core.cell({133, 45}).stable, "real second origin failed to deeply confirm the same wall");
+    require(e.core.cell({133, 45}).classification() == CellClass::stable_obstacle, "confirmed wall class stayed light");
+    require(!e.core.cell({134, 45}).stable, "adjacent noisy cell borrowed a confirmation vote");
+}
+
+void check_candidate_visibility_and_finite_ray() {
+    Episode e;
+    for (unsigned i = 0; i < 16; ++i) e.wall({0, 0});
+    const Cell wall{133, 45};
+    const Cell neighbour{133, 43};
+    require(e.core.cell(wall).candidate && e.core.cell(neighbour).candidate, "missing wall baseline");
+    // Trim the far end of a uniquely associated wall. Its current contour
+    // cannot certify a new segment; its previously seen middle stays visible.
+    auto trimmed = e.scan.beams;
+    trimmed.resize(57);
+    require(e.send(trimmed, &n10plus_geometry_profile) == StableFrameStatus::applied, "trim rejected");
+    require(e.core.cell(wall).candidate, "unqualified contour dropped the observed wall");
+    const Point origin{0, 1.365};
+    const auto pulse = [&](BeamKind kind, Point end) {
+        require(e.send({{0, kind, origin, end}}, &n10plus_geometry_profile) == StableFrameStatus::applied,
+                "visibility probe rejected");
+    };
+    pulse(BeamKind::hit, {2, 1.365});
+    require(e.core.cell(wall).candidate, "near occluder erased the wall");
+    pulse(BeamKind::clear, {5, 1.365});
+    require(e.core.cell(wall).candidate, "no-return erased the wall");
+    pulse(BeamKind::hit, {5, 1.365});
+    require(!e.core.cell(wall).candidate && e.core.cell(neighbour).candidate,
+            "penetrating finite hit must revoke only its crossed wall cell");
+    for (unsigned i = 0; i < GeometryLimits{}.max_frames; ++i)
+        pulse(BeamKind::clear, {5, 1.365});
+    require(!e.core.cell(neighbour).candidate, "lost identity retained display beyond its observation window");
+    for (unsigned i = 0; i < 16; ++i) e.wall({0, 0});
+    require(e.core.cell(wall).candidate && !e.core.cell(wall).stable, "single-origin recovery failed");
+}
+
+void check_adjacent_independent_surface_and_new_extension() {
+    // Break caught: a whole contour's view must not confirm a newly visible cell.
+    Episode e;
+    for (unsigned i = 0; i < 18; ++i) e.wall({0, 0});
+    for (unsigned i = 0; i < 6; ++i) {
+        std::vector<GeometryBeam> beams;
+        for (unsigned j = 0; j < 68; ++j)
+            beams.push_back({j, BeamKind::hit, {0, 2}, Point{4.005, .015 + .045 * j}});
+        // A separate adjacent parallel object, separated in scan index and y.
+        beams.push_back({100, BeamKind::invalid, {0, 2}, std::nullopt});
+        for (unsigned j = 0; j < 12; ++j)
+            beams.push_back({101 + j, BeamKind::hit, {0, 2}, Point{4.065, 3.405 + .045 * j}});
+        require(e.send(std::move(beams), &n10plus_geometry_profile) == StableFrameStatus::applied,
+                "adjacent surface frame rejected");
+    }
+    require(e.core.cell({133, 45}).stable, "second view did not confirm the original wall beside a new object");
+    require(e.core.cell({135, 119}).candidate && !e.core.cell({135, 119}).stable,
+            "independent adjacent object must remain a candidate without first-wall votes");
+
+    Episode parallel;
+    for (unsigned i = 0; i < 16; ++i) parallel.wall({0, 0});
+    for (unsigned i = 0; i < 10; ++i) {
+        std::vector<GeometryBeam> beams;
+        for (unsigned j = 0; j < 68; ++j)
+            beams.push_back({j, BeamKind::hit, {0, 2}, Point{4.005, .015 + .045 * j}});
+        beams.push_back({68, BeamKind::invalid, {0, 2}, std::nullopt});
+        for (unsigned j = 0; j < 12; ++j)
+            beams.push_back({69 + j, BeamKind::hit, {0, 2}, Point{4.035, 3.04 + .045 * j}});
+        require(parallel.send(std::move(beams), &n10plus_geometry_profile) == StableFrameStatus::applied,
+                "parallel contour scan rejected");
+    }
+    require(parallel.core.cell({133, 45}).stable && parallel.core.cell({134, 101}).candidate
+                && !parallel.core.cell({134, 101}).stable, "adjacent track shared the old wall's view");
+}
+
+std::vector<GeometryBeam> sampled_room(double x, std::optional<double> target = std::nullopt) {
+    const double pi = std::acos(-1.0);
+    const float first = -pi, step = 2 * pi / 360;
+    const Point origin{x + .15, 0};
+    std::vector<GeometryBeam> beams;
+    for (unsigned i = 0; i < 360; ++i) {
+        // Match the LaserScan float32 wire values used by the real SDK fixture.
+        const double generated = -pi + i * (2 * pi / 360);
+        const double dx = std::cos(generated), dy = std::sin(generated);
+        const double h = dx ? ((dx > 0 ? 5 : -3) - origin.x) / dx
+                            : std::numeric_limits<double>::infinity();
+        const double v = dy ? (dy > 0 ? 4 : -2) / dy : std::numeric_limits<double>::infinity();
+        double measured = std::min(h, v);
+        if (target && dx > 0) {
+            const double foreground = (*target - origin.x) / dx;
+            if (foreground > 0 && std::abs(foreground * dy) <= .3)
+                measured = std::min(measured, foreground);
+        }
+        const float range = measured;
+        const double angle = first + i * static_cast<double>(step);
+        beams.push_back({i, BeamKind::hit, origin,
+            Point{origin.x + range * std::cos(angle), range * std::sin(angle)}});
+    }
+    return beams;
+}
+
+void check_local_segment_second_view() {
+    Episode e;
+    // A near end alternates between two crop lengths, defeating the full
+    // contour fit while leaving the same middle samples identifiable.
+    for (unsigned i = 0; i < 26; ++i) {
+        const Point origin{0, i < 16 ? 0. : .8};
+        std::vector<GeometryBeam> beams;
+        for (unsigned j = i % 2 ? 9 : 0; j < 68; ++j)
+            beams.push_back({j, BeamKind::hit, origin,
+                Point{i % 2 ? 4.012 : 4.028, .015 + .045 * j}});
+        require(e.send(std::move(beams), &n10plus_geometry_profile) == StableFrameStatus::applied,
+                "alternating contour frame rejected");
+        if (i >= 6 && i < 16) {
+            require(e.core.cell({134,45}).candidate && !e.core.cell({134,45}).stable,
+                    "cropped stationary wall did not retain local C");
+        }
+        if (i < 21) require(!e.core.cell({134,45}).stable, "local segment upgraded early");
+    }
+    require(e.core.cell({134,45}).stable && !e.core.cell({133,45}).stable,
+            "cropped jittering wall lost real second view or duplicated its vote");
+}
+
+void check_room_view_transition_retains_only_live_track_evidence() {
+    Episode e;
+    for (unsigned i = 0; i < 15; ++i)
+        require(e.send(sampled_room(0), &n10plus_geometry_profile) == StableFrameStatus::applied,
+                "stationary room frame failed");
+    const auto first = e.core.display_grid()->pixels;
+    require(std::find(first.begin(), first.end(), 3) != first.end(), "stationary sampled room lost C");
+    require(std::find(first.begin(), first.end(), 4) == first.end(), "single room origin supplied S");
+    for (unsigned i = 0; i < 14; ++i)
+        require(e.send(sampled_room(.8), &n10plus_geometry_profile) == StableFrameStatus::applied,
+                "second sampled room frame failed");
+    const auto confirmed = e.core.persistent_pixels();
+    require(std::find(confirmed.begin(), confirmed.end(), 4) != confirmed.end(),
+            "same live room track lost its first view during temporary requalification");
+}
+
+void check_stationary_room_range_jitter() {
+    Episode e;
+    for (unsigned frame = 0; frame < 32; ++frame) {
+        auto beams = sampled_room(0, frame % 25 < 18 ? std::nullopt
+            : std::optional<double>(2 + (frame % 7) * .12));
+        for (auto& beam : beams) {
+            auto& p = *beam.endpoint_odom;
+            const auto o = beam.origin_odom;
+            const double range = std::hypot(p.x - o.x, p.y - o.y);
+            const double noise = .013 * std::sin(beam.index * 1.37 + frame * 1.73);
+            p = {p.x + noise * (p.x - o.x) / range, p.y + noise * (p.y - o.y) / range};
+        }
+        require(e.send(std::move(beams), &n10plus_geometry_profile) == StableFrameStatus::applied,
+                "noisy room frame rejected");
+        if (frame < 6) continue;
+        unsigned covered = 0;
+        // A continuous metre of the measured left wall, away from corners.
+        for (int y = -35; y < 0; ++y) {
+            covered += e.core.cell({-100,y}).candidate || e.core.cell({-101,y}).candidate;
+        }
+        require(covered >= 8, "stationary noisy wall failed local repeated-hit qualification");
+        const auto& pixels = e.core.display_grid()->pixels;
+        require(std::find(pixels.begin(), pixels.end(), 4) == pixels.end(), "stationary noisy room formed S");
+    }
+}
+
+void check_unbound_motion_retires_candidate_identity() {
+    Episode e;
+    GeometryTracker tracker;
+    for (unsigned i = 0; i < 18; ++i) {
+        e.wall({0, 0});
+        tracker.update(e.scan, &n10plus_geometry_profile, e.scan.sample_steady_ns, false);
+    }
+    const auto original = tracker.active_track_ids();
+    require(original.size() == 1, "motion control needs one unbound wall track");
+    for (unsigned i = 1; i <= 9; ++i) {
+        e.wall({0, 0}, 4.005 + .12 * i);
+        tracker.update(e.scan, &n10plus_geometry_profile, e.scan.sample_steady_ns, false);
+    }
+    const auto active = tracker.active_track_ids();
+    require(active.size() == 1 && active.front() != original.front(),
+            "confirmed motion retained a candidate identity and its old view evidence");
+}
+
+void check_full_room_unoccluded_wall_stays_candidate() {
+    Episode e;
+    require(e.send(sampled_room(0), &n10plus_geometry_profile) == StableFrameStatus::applied,
+            "full room initialization failed");
+    for (unsigned i = 0; i < 14; ++i)
+        require(e.send(sampled_room(0, 2.0 + .12 * i), &n10plus_geometry_profile)
+                    == StableFrameStatus::applied, "full room moving scan failed");
+    const double pi = std::acos(-1.0);
+    for (double angle : {10., 17., 23., 28.}) {
+        const double y = 4.85 * std::tan(angle * pi / 180);
+        bool candidate = false;
+        for (double x : {4.95, 5.0, 5.05})
+            for (double offset : {-.025, 0., .025})
+                candidate |= e.core.cell({static_cast<std::int64_t>(std::floor(x / .03)),
+                    static_cast<std::int64_t>(std::floor((y + offset) / .03))}).candidate;
+        require(candidate, "unoccluded full-room wall lost C beside a moving foreground");
+    }
+}
+
+void check_cell_inference_revocation_and_measured_retention() {
+    Episode e;
+    const auto clear = GeometryBeam{0, BeamKind::clear, {.015, .015}, Point{5.015, .015}};
+    for (unsigned i = 0; i < 2; ++i) require(e.send({clear, clear}) == StableFrameStatus::applied, "clear failed");
+    require(!e.core.cell({120, 0}).inferred, "same-frame beams supplied extra Inf votes");
+    require(e.send({clear}) == StableFrameStatus::applied, "third clear failed");
+    require(e.core.cell({120, 0}).inferred && !e.core.cell({168, 0}).inferred, "three Inf frames did not stop at 5m");
+    // Real free crosses the future tail from a different sensor origin.
+    for (unsigned i = 0; i < 3; ++i)
+        require(e.send({{0, BeamKind::hit, {3.615, -.285}, Point{3.615, .315}}}, nullptr, 500'000'000)
+                    == StableFrameStatus::applied, "measured crossing failed");
+    require(e.core.cell({120, 0}).measured, "real measured free did not qualify");
+    require(e.send({{0, BeamKind::hit, {.015, .015}, Point{2.015, .015}}}) == StableFrameStatus::applied,
+            "2m hit failed");
+    require(e.core.cell({30, 0}).inferred, "hit erased inferred front");
+    require(!e.core.cell({80, 0}).inferred && !e.core.cell({67, 0}).inferred, "2m hit left inferred endpoint/tail");
+    require(e.core.cell({120, 0}).measured && !e.core.cell({120, 0}).inferred, "tail erasure lost measured free");
+    require(e.core.cell({120, 0}).classification() == CellClass::measured_free
+                && e.core.cell({80, 0}).classification() == CellClass::unknown
+                && e.core.cell({30, 0}).classification() == CellClass::inferred_free,
+            "free classifications lost their distinct evidence semantics");
+    for (unsigned i = 0; i < 2; ++i) require(e.send({clear}) == StableFrameStatus::applied, "new clear failed");
+    require(!e.core.cell({80, 0}).inferred, "tail revived using pre-revocation Inf votes");
+    require(e.send({clear}) == StableFrameStatus::applied && e.core.cell({80, 0}).inferred,
+            "three fresh Inf frames did not requalify tail");
+    for (const auto& tile : e.core.free_tiles()) require(tile.source.empty(), "new core retained historical ray sources");
+}
+
+void check_correction_and_atomic_failure() {
+    Episode e;
+    for (unsigned i = 0; i < 18; ++i) e.wall({0, 0});
+    require(e.core.cell({133, 45}).candidate, "correction fixture needs a candidate");
+    e.graph.anchors["b"] = {{0, 0}, 0};
+    ++e.graph.sequence;
+    require(e.core.apply_graph(e.core.revision(), e.graph), "overlapping anchor rejected");
+    require(!e.core.cell({133, 45}).stable, "anchor overlap created evidence without a scan");
+    e.graph.anchors["a"] = {{.3, 0}, 0};
+    ++e.graph.sequence;
+    require(e.core.apply_graph(e.core.revision(), e.graph), "anchor correction failed");
+    require(!e.core.cell({133, 45}).candidate && !e.core.cell({143, 45}).stable,
+            "graph correction retained runtime votes or invented stable evidence");
+    const auto revision = e.core.revision();
+    const auto persistent = e.core.persistent_revision();
+    require(e.send({{0, BeamKind::clear, {0, 0}, Point{1e6, 0}}}) == StableFrameStatus::capacity,
+            "invalid oversized frame accepted");
+    require(e.core.revision() == revision && e.core.persistent_revision() == persistent,
+            "failed batch leaked a revision");
+}
+
+void check_inference_cross_anchor_and_direction() {
+    Episode e;
+    for (unsigned i = 0; i < 3; ++i)
+        require(e.send({{0, BeamKind::clear, {.015, .015}, Point{5.015, .015}}}) == StableFrameStatus::applied,
+                "cross-anchor clear failed");
+    e.graph.anchors["b"] = {{0, 0}, 0};
+    ++e.graph.sequence;
+    require(e.core.apply_graph(e.core.revision(), e.graph), "second anchor failed");
+    ++e.scan.key.sequence;
+    e.scan.key.ros_stamp_ns += 100'000'000;
+    e.scan.sample_steady_ns = e.scan.received_steady_ns = e.scan.key.ros_stamp_ns;
+    e.scan.beams = {{0, BeamKind::hit, {.015, .015}, Point{2.015, .015}}};
+    require(e.core.consume(e.core.revision(), {e.graph.sequence, "b", e.pose}, e.scan, nullptr,
+                           e.scan.sample_steady_ns).status == StableFrameStatus::applied,
+            "second anchor hit failed");
+    require(!e.core.cell({120, 0}).inferred, "other-anchor inference survived a clearing hit");
+    Episode crossed;
+    crossed.send({{0, BeamKind::clear, {.015, .015}, Point{5.015, .015}}});
+    crossed.send({{0, BeamKind::clear, {2.415, -2.985}, Point{2.415, 2.015}}});
+    crossed.send({{0, BeamKind::clear, {.015, .015}, Point{5.015, .015}}});
+    require(!crossed.core.cell({80, 0}).inferred, "crossing directions supplied a continuous same-direction run");
+}
+
+void check_instance_scale_and_persistent_reprojection() {
+    // Break caught: hardcoded 5cm traversal/quantization in a 3cm instance.
+    CellEvidence fine({0, 0}, {{0, 0}, {200, 4}}, .03);
+    CellEvidence coarse({0, 0}, {{0, 0}, {120, 4}}, .05);
+    const AnchorPose2D pose{{0, 0}, 0};
+    const StableGraphCut graph{1, "map", "digest", {{"a", pose}}, {}};
+    for (auto* core : {&fine, &coarse}) {
+        require(core->apply_graph(0, graph), "scale graph rejected");
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto stamp = (i + 1) * 100'000'000ULL;
+            GeometryScan scan{{{"boot", "laser", 1, 1}, i + 1, stamp, "map", {}, {}}, stamp, stamp, 0,
+                "boot", "laser", {{0, BeamKind::clear, {.015, .015}, Point{5.015, .015}}}};
+            require(core->consume(core->revision(), {1, "a", pose}, scan, nullptr, stamp).status
+                    == StableFrameStatus::applied, "instance clear failed");
+        }
+    }
+    require(fine.cell({150, 0}).inferred && !coarse.cell({150, 0}).inferred,
+            "two resolutions shared cell quantization");
+    Episode e;
+    for (unsigned i = 0; i < 18; ++i) e.wall({0, 0});
+    for (unsigned i = 0; i < 6; ++i) e.wall({0, 2});
+    require(e.core.cell({133, 45}).stable, "stable reprojection fixture never confirmed");
+    const auto before_correction = e.core.persistent_revision();
+    e.graph.anchors["a"] = {{.3, 0}, 0};
+    ++e.graph.sequence;
+    require(e.core.apply_graph(e.core.revision(), e.graph), "stable anchor translation failed");
+    require(!e.core.cell({133, 45}).stable && e.core.cell({143, 45}).stable,
+            "stable evidence did not follow its existing anchor");
+    require(e.core.persistent_revision() > before_correction, "anchor correction failed to mark persistent content");
+    const auto persistent = e.core.persistent_revision();
+    // Adding an identical graph cut is not a new observation or persistent edit.
+    ++e.graph.sequence;
+    require(e.core.apply_graph(e.core.revision(), e.graph), "unchanged graph rejected");
+    require(e.core.persistent_revision() == persistent, "unchanged graph triggered content save");
+}
+
+void check_pause_without_scans_preserves_wall_and_view_observations() {
+    Episode e;
+    for (unsigned i = 0; i < 3; ++i) e.wall({0, 0});
+    // No empty scan is inserted during the pause: the fourth observation is
+    // the same wall from the same physical origin, two seconds later.
+    e.wall({0, 0}, 4.005, 0, 2'000'000'000);
+    require(!e.core.cell({133, 45}).candidate, "four observations supplied five-frame wall qualification");
+    e.wall({0, 0});
+    require(e.core.cell({133, 45}).candidate && !e.core.cell({133, 45}).stable,
+            "a pause without scans erased the same wall's genuine observations");
+    for (unsigned i = 0; i < 12; ++i) e.wall({0, 0});
+    for (unsigned i = 0; i < 3; ++i) e.wall({0, 2});
+    e.wall({0, 2}, 4.005, 0, 2'000'000'000);
+    require(!e.core.cell({133, 45}).stable, "a pause supplied a missing second-view observation");
+    e.wall({0, 2});
+    require(e.core.cell({133, 45}).stable, "second-view evidence was cleared only because delivery paused");
+}
+
+void check_measured_bit_survives_stable_overlap() {
+    FixedRaster raster(.03, {0, 0}, {{0, 0}, {4, 4}}, FixedRaster::Mode::cells);
+    RasterBatch batch;
+    batch.anchor_poses["a"] = {{0, 0}, 0};
+    FreeMask bit{};
+    bit[0] = 1;
+    batch.free_tiles = {{"a", {0, 0}, bit, FreeLayer::measured}, {"a", {0, 0}, bit, FreeLayer::inferred}};
+    require(raster.commit(batch), "overlap free seed failed");
+    batch = {};
+    batch.expected_revision = raster.current().revision;
+    batch.supports = {{"s", AnchoredSupport{"a", {.03, {{0, 0}}, {{.015, .015}}}}}};
+    require(raster.commit(batch), "overlap stable seed failed");
+    auto evidence = raster.cell_evidence({0, 0});
+    require(evidence.measured && !evidence.inferred && evidence.stable,
+            "stable overlap destroyed the measured bit or retained inferred evidence");
+    batch = {};
+    batch.expected_revision = raster.current().revision;
+    batch.supports = {{"s", std::nullopt}};
+    require(raster.commit(batch), "overlap stable removal failed");
+    require(raster.cell_evidence({0, 0}).measured && raster.current().grid->pixels[0] == 0,
+            "removing stable evidence failed to reveal retained measured free");
+}
+
+void check_stable_reacquisition_does_not_duplicate_content() {
+    Episode e;
+    for (unsigned i = 0; i < 18; ++i) e.wall({0, 0});
+    for (unsigned i = 0; i < 18; ++i) e.wall({0, 2});
+    const auto saved = e.core.persistent_revision();
+    require(e.send({}, &n10plus_geometry_profile, 500'000'000) == StableFrameStatus::applied, "reacquisition pause failed");
+    for (unsigned i = 0; i < 18; ++i) e.wall({0, 0});
+    for (unsigned i = 0; i < 18; ++i) e.wall({0, 2});
+    require(e.core.persistent_revision() == saved, "reacquired stable cells duplicated persistent support content");
+    for (unsigned i = 1; i <= 12; ++i) e.wall({0, 2}, 4.005 + .12 * i);
+    require(!e.core.cell({133, 45}).stable, "reacquisition lost the existing support's motion revocation binding");
+}
+
+void check_candidate_display_is_independent_of_durable_cut() {
+    Episode e;
+    for (unsigned i = 0; i < 5; ++i) e.wall({0, 0});
+    const auto occupancy = e.core.raster().grid;
+    const auto before = e.core.display_grid();
+    const auto persistent = e.core.persistent_revision();
+    e.wall({0, 0});
+    const auto after = e.core.display_grid();
+    require(e.core.raster().grid == occupancy, "candidate changed public occupancy bytes");
+    require(after->version > before->version && after->pixels != before->pixels,
+            "candidate-only change failed to publish a new classification identity");
+    require(e.core.persistent_revision() == persistent, "candidate-only change triggered persistent save");
+    const auto cp = e.core.capture_checkpoint();
+    require(cp.supports.empty() && cp.format_version == 3 && cp.resolution_m == .03,
+            "runtime candidate leaked into durable v3 support evidence");
+    const auto restored = CellEvidence::restore_checkpoint(decode_checkpoint(encode_checkpoint(cp)), cp.graph);
+    require(!restored->cell({133, 45}).candidate && !restored->cell({133, 45}).stable,
+            "candidate came back as archived stable evidence");
+    const auto packet = encode_cell_display(*after, .03, e.graph.sequence);
+    require(packet.size() == after->pixels.size() + 68, "private display envelope has an inconsistent size");
+    if (const auto output = std::getenv("MV_CELL_CUT")) {
+        std::ofstream display(std::string(output) + ".display", std::ios::binary);
+        display.write(reinterpret_cast<const char*>(packet.data()), packet.size());
+    }
+}
+
+void check_v3_same_cut_roundtrip_and_watermarks() {
+    Episode e;
+    for (unsigned i = 0; i < 3; ++i)
+        e.send({{0, BeamKind::clear, {.015, -.585}, Point{5.015, -.585}}});
+    for (unsigned i = 0; i < 3; ++i)
+        e.send({{0, BeamKind::hit, {3.615, -.885}, Point{3.615, -.285}}}, nullptr, 500'000'000);
+    for (unsigned i = 0; i < 18; ++i) e.wall({0, 0});
+    for (unsigned i = 0; i < 6; ++i) e.wall({0, 2});
+    require(e.core.cell({40, -20}).inferred && e.core.cell({120, -20}).measured
+                && e.core.cell({133, 45}).stable, "v3 fixture does not contain I/M/S");
+    const auto cp = e.core.capture_checkpoint();
+    const auto bytes = encode_checkpoint(cp);
+    auto decoded = decode_checkpoint(bytes);
+    require(decoded.format_version == 3 && decoded.resolution_m == .03 && decoded.inferred_rays.empty(),
+            "v3 format failed to isolate cell evidence from historical ray sources");
+    auto loaded = e.graph;
+    loaded.reference_generation = "reloaded";
+    ++loaded.sequence;
+    auto restored = CellEvidence::restore_checkpoint(decoded, loaded);
+    require(restored->cell({40, -20}).inferred && restored->cell({120, -20}).measured
+                && restored->cell({133, 45}).stable, "v3 same-cut restore changed I/M/S");
+    require(restored->persistent_pixels() == e.core.persistent_pixels(), "v3 checksum does not bind durable classes");
+    auto damaged = decoded;
+    damaged.resolution_m = .05;
+    bool rejected = false;
+    try { encode_checkpoint(damaged); } catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "v3 admitted a 5cm checkpoint");
+    damaged = decoded;
+    damaged.raster_checksum ^= 1;
+    rejected = false;
+    try { CellEvidence::restore_checkpoint(damaged, loaded); } catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "v3 restored a raster checksum from a different cut");
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto stamp = 20'000'000'000ULL + i * 100'000'000;
+        GeometryScan scan{{{"newboot", "laser", 1, 1}, i + 1, stamp, "reloaded", {}, {}}, stamp, stamp, 0,
+            "newboot", "laser", {{0, BeamKind::clear, {.015, -.555}, Point{5.015, -.555}}}};
+        require(restored->consume(restored->revision(), {loaded.sequence, "a", e.pose}, scan, nullptr, stamp).status
+                    == StableFrameStatus::applied, "restored owner refused fresh inference");
+    }
+    require(restored->persistent_revision() > cp.evidence_revision,
+            "restart reused a small runtime cut revision as a persistent watermark");
+    if (const auto output = std::getenv("MV_CELL_CUT")) {
+        std::ofstream payload(std::string(output) + ".fixed", std::ios::binary);
+        payload.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        const auto pixels = e.core.persistent_pixels();
+        std::ofstream raster(std::string(output) + ".fixed-grid", std::ios::binary);
+        raster.write(reinterpret_cast<const char*>(pixels.data()), pixels.size());
+    }
+}
+
+void check_product_owner_selects_new_cells_and_retains_legacy_scale() {
+    MappingEvidence fresh;
+    require(fresh.cell_mode(), "fresh product owner did not select 3cm cells");
+    const StableGraphCut graph{1, "map", std::string(64, 'a'), {{"a", {{0, 0}, 0}}}, {}};
+    require(fresh.apply_graph(fresh.revision(), graph), "fresh facade graph rejected");
+    require(fresh.capture_checkpoint().format_version == 3 && fresh.resolution() == .03,
+            "fresh product checkpoint used historical format");
+    StableEvidence historical({0, 0}, {{0, 0}, {1, 1}});
+    require(historical.apply_graph(historical.revision(), graph), "historical fixture graph rejected");
+    for (unsigned version : {1u, 2u}) {
+        auto old = historical.capture_checkpoint();
+        old.format_version = version;
+        const auto bytes = encode_checkpoint(old);
+        auto loaded = MappingEvidence::restore_checkpoint(decode_checkpoint(bytes), graph);
+        require(!loaded->cell_mode() && loaded->resolution() == .05,
+                "historical 5cm graph was routed into a 3cm owner");
+        require(encode_checkpoint(old) == bytes, "reading historical format rewrote its source bytes");
+    }
+}
+
+void check_late_capacity_failure_keeps_staged_confirmation_out_of_archive() {
+    Episode e;
+    for (unsigned i = 0; i < 18; ++i) e.wall({0, 0});
+    for (unsigned i = 0; i < 5; ++i) e.wall({0, 2});
+    const auto before = encode_checkpoint(e.core.capture_checkpoint());
+    std::vector<GeometryBeam> beams;
+    for (unsigned i = 0; i < 68; ++i)
+        beams.push_back({i, BeamKind::hit, {0, 2}, Point{4.005, .015 + .045 * i}});
+    // Individually valid short ray; only the final combined raster extent is oversized.
+    beams.push_back({100, BeamKind::clear, {1000, 1000}, Point{1000.03, 1000}});
+    require(e.send(beams, &n10plus_geometry_profile) == StableFrameStatus::capacity,
+            "late capacity fixture did not reach the raster transaction boundary");
+    require(encode_checkpoint(e.core.capture_checkpoint()) == before && !e.core.cell({133, 45}).stable,
+            "staged S or metadata escaped a failed raster transaction");
+    e.scan.beams.pop_back();
+    require(e.core.consume(e.core.revision(), {1, "a", e.pose}, e.scan, &n10plus_geometry_profile,
+                           e.scan.sample_steady_ns).status == StableFrameStatus::applied
+                && e.core.cell({133, 45}).stable, "same-stamp retry lost the staged second-view confirmation");
+}
+}  // namespace
+
+int main() {
+    try {
+        check_candidate_visibility_and_finite_ray();
+        check_stationary_room_range_jitter();
+        check_local_segment_second_view();
+        check_single_origin_rotation_noise_and_second_view();
+        check_adjacent_independent_surface_and_new_extension();
+        check_room_view_transition_retains_only_live_track_evidence();
+        check_unbound_motion_retires_candidate_identity();
+        check_full_room_unoccluded_wall_stays_candidate();
+        check_cell_inference_revocation_and_measured_retention();
+        check_correction_and_atomic_failure();
+        check_inference_cross_anchor_and_direction();
+        check_instance_scale_and_persistent_reprojection();
+        check_pause_without_scans_preserves_wall_and_view_observations();
+        check_measured_bit_survives_stable_overlap();
+        check_stable_reacquisition_does_not_duplicate_content();
+        check_candidate_display_is_independent_of_durable_cut();
+        check_v3_same_cut_roundtrip_and_watermarks();
+        check_product_owner_selects_new_cells_and_retains_legacy_scale();
+        check_late_capacity_failure_keeps_staged_confirmation_out_of_archive();
+        std::cout << "cell evidence: candidate/view, independent surfaces, free/tail, graph/rollback passed\n";
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

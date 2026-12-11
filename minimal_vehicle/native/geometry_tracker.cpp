@@ -22,20 +22,14 @@ bool nonblank(const std::string& value) {
     return value.find_first_not_of(" \t\r\n\v\f") != std::string::npos;
 }
 
-struct TimingLimits {
-    std::uint64_t span;
-    std::uint64_t gap;
-};
-
-TimingLimits validate_profile(const GeometryProfile& profile) {
+std::uint64_t validate_profile(const GeometryProfile& profile) {
     const std::array values{
         profile.range_sigma_m, profile.odom_translation_error_m, profile.odom_yaw_error_rad,
         profile.max_scan_distortion_m, profile.cluster_gap_m, profile.cluster_gap_per_m,
         profile.stable_residual_m, profile.motion_residual_m, profile.min_common_fraction,
-        profile.min_span_s, profile.max_gap_s,
+        profile.min_span_s,
     };
     const double span = std::ceil(profile.min_span_s * 1e9);
-    const double gap = std::floor(profile.max_gap_s * 1e9);
     if (!nonblank(profile.profile_id) || profile.profile_id.size() > 128
         || profile.evidence_digest.size() != 64
         || profile.evidence_digest.find_first_not_of("0123456789abcdef") != std::string::npos
@@ -44,11 +38,11 @@ TimingLimits validate_profile(const GeometryProfile& profile) {
            })
         || !(profile.min_common_fraction > 0.0 && profile.min_common_fraction <= 1.0)
         || !(profile.stable_residual_m > 0.0 && profile.stable_residual_m < profile.motion_residual_m)
-        || profile.min_independent_frames < 2 || profile.min_span_s <= 0.0 || profile.max_gap_s <= 0.0
-        || !(span < 0x1p64 && gap < 0x1p64)) {
+        || profile.min_independent_frames < 2 || profile.min_span_s <= 0.0
+        || !(span < 0x1p64)) {
         throw std::invalid_argument("invalid geometry profile");
     }
-    return {static_cast<std::uint64_t>(span), static_cast<std::uint64_t>(gap)};
+    return static_cast<std::uint64_t>(span);
 }
 
 bool same_profile(const GeometryProfile& left, const GeometryProfile& right) {
@@ -56,7 +50,7 @@ bool same_profile(const GeometryProfile& left, const GeometryProfile& right) {
         return std::tie(p.profile_id, p.evidence_digest, p.range_sigma_m, p.odom_translation_error_m,
                         p.odom_yaw_error_rad, p.max_scan_distortion_m, p.cluster_gap_m,
                         p.cluster_gap_per_m, p.stable_residual_m, p.motion_residual_m,
-                        p.min_common_fraction, p.min_independent_frames, p.min_span_s, p.max_gap_s);
+                        p.min_common_fraction, p.min_independent_frames, p.min_span_s);
     };
     return parameters(left) == parameters(right);
 }
@@ -599,8 +593,12 @@ struct GeometryTracker::State {
             compare(*old.surface);
         }
         const auto bound = track.baseline ? std::optional{compare(*track.baseline)} : std::nullopt;
-        const auto visible = !stable ? visible_evidence(track.visible, track.partial_baseline,
-            active_profile, span, limits.samples_per_contour) : std::nullopt;
+        // A previously proved common core must not disappear while a changed
+        // full-contour window is still rebuilding. Its raw visible history
+        // continues to qualify every retained point independently.
+        const auto visible = (!stable || !window_complete(track.stable, active_profile, span))
+            ? visible_evidence(track.visible, track.partial_baseline,
+                active_profile, span, limits.samples_per_contour) : std::nullopt;
         if (stable) {
             append(track.stable, frame, limits.max_frames);
             track.motion.assign(1, frame);
@@ -619,8 +617,10 @@ struct GeometryTracker::State {
                             std::make_move_iterator(track.supports.begin()),
                             std::make_move_iterator(track.supports.end()));
                         track.supports.clear();
-                        track.identity = increment(next_id);
                     }
+                    // A candidate also owns qualified view evidence. Confirmed
+                    // motion must invalidate that identity before reacquisition.
+                    track.identity = increment(next_id);
                     track.baseline.reset();
                     track.partial_baseline.reset();
                     track.motion.assign(1, frame);
@@ -634,6 +634,9 @@ struct GeometryTracker::State {
             confirmation->contour = std::make_shared<const Cluster>(visible->contour);
             confirmation->surface = std::make_shared<const Surface>(
                 visible->contour.summarize(active_profile, limits.samples_per_contour));
+            // Candidates need the same geometric identity guard as supports;
+            // persisting a support is not a prerequisite for a runtime anchor.
+            if (!track.partial_baseline) track.partial_baseline = confirmation;
             track.partial_confirmation = std::move(confirmation);
             track.confirmed = true;
             result.stable.push_back({track.identity, visible->contour.indices, visible->contour.points,
@@ -681,18 +684,26 @@ std::vector<std::string> GeometryTracker::bound_support_ids() const {
     return {ids.begin(), ids.end()};
 }
 
-void GeometryTracker::bind_support(TrackId local_track_id, const std::vector<std::string>& support_ids) {
+std::vector<std::uint64_t> GeometryTracker::active_track_ids() const {
+    std::vector<std::uint64_t> ids;
+    ids.reserve(state_->tracks.size());
+    for (const auto& entry : state_->tracks) ids.push_back(entry.first);
+    return ids;
+}
+
+void GeometryTracker::bind_support(TrackId local_track_id, const std::vector<std::string>& support_ids,
+                                   bool cell_segment_proven) {
     if (support_ids.size() > 2048 || !std::all_of(support_ids.begin(), support_ids.end(),
         [](const std::string& id) { return id.size() <= 128 && nonblank(id); })) {
         throw std::invalid_argument("invalid support binding");
     }
-    const std::set<std::string> requested(support_ids.begin(), support_ids.end());
+    std::set<std::string> requested(support_ids.begin(), support_ids.end());
     if (requested.size() != support_ids.size()) {
         throw std::invalid_argument("invalid support binding");
     }
     auto& tracks = state_->tracks;
     const auto found = tracks.find(local_track_id);
-    if (found == tracks.end() || !found->second.confirmed) {
+    if (found == tracks.end() || (!found->second.confirmed && !cell_segment_proven)) {
         throw std::invalid_argument("binding requires a current stable contour");
     }
     for (const auto& [identity, track] : tracks) {
@@ -706,7 +717,11 @@ void GeometryTracker::bind_support(TrackId local_track_id, const std::vector<std
         return;
     }
     auto& track = found->second;
-    track.supports = support_ids;
+    if (cell_segment_proven) {
+        requested.insert(track.supports.begin(), track.supports.end());
+        if (requested.size() > 2048) throw std::length_error("cell segment support binding capacity");
+        track.supports.assign(requested.begin(), requested.end());
+    } else track.supports = support_ids;
     if (track.partial_confirmation) {
         if (!track.partial_baseline) track.partial_baseline = track.partial_confirmation;
         if (!track.baseline) track.baseline = track.partial_baseline->surface;
@@ -716,8 +731,10 @@ void GeometryTracker::bind_support(TrackId local_track_id, const std::vector<std
 }
 
 GeometryEvidence GeometryTracker::update(const GeometryScan& scan, const GeometryProfile* profile,
-                                         std::uint64_t now_steady_ns, bool check_historical_deadline) {
+                                         std::uint64_t now_steady_ns, bool check_historical_deadline,
+                                         CellTrackFrame* cell_tracks) {
     auto& current = *state_;
+    if (cell_tracks) *cell_tracks = {};
     const auto evidence = [&](GeometryStatus status) {
         return GeometryEvidence{scan.key, current.revision, status, {}, {}};
     };
@@ -725,10 +742,8 @@ GeometryEvidence GeometryTracker::update(const GeometryScan& scan, const Geometr
         reset();
         return evidence(GeometryStatus::profile_missing);
     }
-    const auto timing = validate_profile(*profile);
-    const auto intervals = current.limits.max_frames - 1;
-    if (profile->min_independent_frames > current.limits.max_frames
-        || timing.span / intervals + (timing.span % intervals != 0) > timing.gap) {
+    const auto span = validate_profile(*profile);
+    if (profile->min_independent_frames > current.limits.max_frames) {
         reset();
         return evidence(GeometryStatus::profile_exceeds_capacity);
     }
@@ -747,10 +762,6 @@ GeometryEvidence GeometryTracker::update(const GeometryScan& scan, const Geometr
             || scan.sample_steady_ns <= before->sample_steady_ns
             || scan.received_steady_ns <= before->received_steady_ns) {
             return evidence(GeometryStatus::non_independent);
-        }
-        if (scan.key.ros_stamp_ns - before->key->ros_stamp_ns > timing.gap
-            || scan.sample_steady_ns - before->sample_steady_ns > timing.gap) {
-            current.tracks.clear();
         }
     }
     auto clusters = collect_clusters(scan, *profile, current.limits.max_clusters);
@@ -796,19 +807,29 @@ GeometryEvidence GeometryTracker::update(const GeometryScan& scan, const Geometr
     }
 
     Tracks next;
+    if (cell_tracks) {
+        cell_tracks->continuous = current.previous.has_value();
+        for (const auto& [id, track] : current.tracks) {
+            if (!matches->reverse.count(id)) cell_tracks->unmatched.push_back(id);
+        }
+    }
     auto result = accepted(observations.empty() ? GeometryStatus::insufficient_or_ambiguous
                                                 : GeometryStatus::ready);
     for (std::size_t i = 0; i < observations.size(); ++i) {
         const auto& frame = observations[i];
         const auto& match = matches->forward[i];
+        // advance can move the cluster's arrays into the qualified result.
+        auto indices = cell_tracks ? (*clusters)[i].indices : std::vector<std::size_t>{};
         if (match.edges == 1 && matches->reverse.at(match.identity) == 1) {
             auto track = current.tracks.at(match.identity);
-            if (!current.advance(track, frame, (*clusters)[i], *profile, timing.span, result)) {
+            if (!current.advance(track, frame, (*clusters)[i], *profile, span, result)) {
                 result.status = GeometryStatus::insufficient_or_ambiguous;
             }
+            if (cell_tracks) cell_tracks->beams.emplace(track.identity, std::move(indices));
             next.emplace(track.identity, std::move(track));
         } else {
             const auto identity = increment(current.next_id);
+            if (cell_tracks) cell_tracks->beams.emplace(identity, std::move(indices));
             next.emplace(identity, Track{identity, frame, {frame}, {frame}, {}, false, {},
                 frame.contour ? Window{frame} : Window{}});
             result.status = GeometryStatus::insufficient_or_ambiguous;

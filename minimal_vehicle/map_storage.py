@@ -249,6 +249,7 @@ class MapStorage:
             raise OSError("slam_toolbox produced an empty checkpoint")
         if fixed is not None:
             fixed.validate(graph, scans)
+            fixed.validate_raster(raster)
         key = uuid4().hex
         with self._connect(write=True) as db:
             current = db.execute(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,7 +26,7 @@ from senior_contracts.mapping import (
 
 from minimal_vehicle.database import Database
 from minimal_vehicle.map_storage import Catalog, MapStorage, Receipt, graph_files
-from minimal_vehicle.raster import Raster, RasterReads
+from minimal_vehicle.raster import CellDisplay, Raster, RasterReads, cell_raster
 from minimal_vehicle.slam_io import (
     MappedObservation,
     SlamError,
@@ -40,6 +41,7 @@ MapCommand = MapCreateRequest | MapActivateRequest | MapDeleteRequest | MapClear
 MapOperationStatus = Literal["running", "succeeded", "failed"]
 MAP_COMMANDS = (MapCreateRequest, MapActivateRequest, MapDeleteRequest, MapClearRequest)
 MAP_FAILURES = (OSError, sqlite3.Error, ValueError, RuntimeError)
+FULL_SAVE_INTERVAL = 30.0
 
 
 class Mapping:
@@ -51,6 +53,9 @@ class Mapping:
         self._catalog = catalog
         self._lock = asyncio.Lock()
         self._changed = asyncio.Event()
+        self._display_changed = asyncio.Event()
+        self._display_task: asyncio.Task[None] | None = None
+        self._preview_owner: tuple[SlamSession, str | None] | None = None
         self._reads: set[RasterReads] = set()
         self._pending: dict[str, tuple[str, asyncio.Task[ErrorCode | None]]] = {}
         self._failures: dict[str, tuple[str, ErrorCode]] = {}
@@ -60,6 +65,9 @@ class Mapping:
         self._phase: MapPhase = "idle" if catalog.active_id is None else "loading"
         self.raster: Raster | None = None
         self._saved_fixed: tuple[str, int, int] | None = None
+        self._save_not_before = 0.0
+        self._retry_delay = 1.0
+        self._save_timer: asyncio.TimerHandle | None = None
 
     @classmethod
     async def open(
@@ -118,6 +126,7 @@ class Mapping:
 
     async def run(self) -> None:
         """Restore the selected graph, then process only the latest SDK sample."""
+        self._display_task = asyncio.create_task(self._refresh_display())
         async with self._lock:
             active = self._catalog.entries.get(self._catalog.active_id)
             if active is not None:
@@ -139,7 +148,11 @@ class Mapping:
     async def close(self) -> None:
         """Finish admitted transactions before releasing the SLAM process."""
         self._closing = True
+        self._cancel_save_timer()
         self._changed.set()
+        self._display_changed.set()
+        if self._display_task is not None:
+            await self._display_task
         await asyncio.gather(*(task for _, task in self._pending.values()), return_exceptions=True)
         async with self._lock:
             if self._retired is not None:
@@ -175,27 +188,89 @@ class Mapping:
             saved.fixed.stage_restore(prefix)
 
     def _select(self, catalog: Catalog, session: SlamSession | None, raster: Raster | None) -> None:
+        previous = self._slam.active
+        if previous is not None:
+            previous.display_changed = None
+        self._preview_owner = None
         self._catalog = catalog
         self._slam.active = session
+        if session is not None:
+            session.display_changed = self._display_changed.set
+        self._display_changed.set()
         self.raster = raster
         restored = session.restored_fixed if session is not None else None
         self._saved_fixed = restored.fixed.identity if restored is not None else None
+        self._cancel_save_timer()
+        self._retry_delay = 1.0
+        self._save_not_before = (
+            asyncio.get_running_loop().time() + FULL_SAVE_INTERVAL
+            if restored is not None and session.cell_owner is True
+            else 0.0
+        )
+        if session is not None and session.cell_owner is True:
+            self._changed.set()
         for reads in self._reads:
             reads.select(self.generation)
         self._phase = "idle" if session is None else "mapping"
+
+    async def _refresh_display(self) -> None:
+        """Coalesce display samples independently of the durable transaction lock."""
+        while not self._closing:
+            await self._display_changed.wait()
+            self._display_changed.clear()
+            session = self._slam.active
+            generation = self.generation
+            if self._closing or session is None or not session.alive:
+                continue
+            grid = session.stable_grid
+            if grid is None:
+                continue
+            try:
+                convert = cell_raster if isinstance(grid, CellDisplay) else occupancy_raster
+                raster = await asyncio.to_thread(convert, grid, self.raster)
+            except MAP_FAILURES:
+                LOGGER.exception("Could not convert the stable display map")
+                continue
+            if (
+                not self._closing
+                and self._slam.active is session
+                and session.alive
+                and self.generation == generation
+                and session.stable_grid is grid
+            ):
+                self.raster = raster
+                self._preview_owner = (session, generation)
+
+    def _cancel_save_timer(self) -> None:
+        if self._save_timer is not None:
+            self._save_timer.cancel()
+            self._save_timer = None
+
+    def _wake_at_save_deadline(self) -> None:
+        def wake() -> None:
+            self._save_timer = None
+            self._changed.set()
+
+        if self._save_timer is None and not self._closing:
+            self._save_timer = asyncio.get_running_loop().call_at(self._save_not_before, wake)
 
     async def _save_latest(self) -> None:
         session = self._slam.active
         if session is None:
             return
         if not session.alive:
+            self._cancel_save_timer()
             self._phase = "failed"
             return
+        cell_owner = session.cell_owner is True
+        loop = asyncio.get_running_loop()
         try:
             hint = session.fixed_hint
             saved = self._saved_fixed
             sample = self.raster
             if hint is None:
+                if session.cell_owner is not False:
+                    return
                 if saved is not None or session.latest is None:
                     return
                 sample = await asyncio.to_thread(occupancy_raster, session.latest, self.raster)
@@ -203,13 +278,30 @@ class Mapping:
                     return
             elif saved is not None and hint[0] == saved[0] and hint[1:] <= saved[1:]:
                 return
+            if cell_owner:
+                if loop.time() < self._save_not_before:
+                    self._wake_at_save_deadline()
+                    return
+                self._cancel_save_timer()
+                if session.pending_serialization is not None:
+                    return  # Its terminal response or the owner's exit wakes the writer.
             self._phase = "saving"
             map_id = self._catalog.active_id
             if map_id is None:
                 raise SlamError("missing active checkpoint selection")
-            with TemporaryDirectory(prefix="minimal-vehicle-save-") as temp:
-                prefix = Path(temp) / "map"
-                frozen = await session.checkpoint(prefix)
+            with ExitStack() as files:
+                prefix = (
+                    Path(files.enter_context(TemporaryDirectory(prefix="minimal-vehicle-save-")))
+                    / "map"
+                )
+                try:
+                    frozen = await session.checkpoint(prefix)
+                finally:
+                    if cell_owner and session.pending_serialization is not None:
+                        # A service timeout or cancelled caller cannot stop the
+                        # SDK writing. Keep this unique prefix until the RPC settles.
+                        cleanup = files.pop_all()
+                        session.pending_serialization.add_done_callback(lambda _: cleanup.close())
                 if isinstance(frozen, FixedCapture):
                     raster = frozen.raster
                     if self.raster is not None and raster.grid_id == self.raster.grid_id:
@@ -225,6 +317,9 @@ class Mapping:
                         expected_generation=self._catalog.generation,
                     )
                     self._saved_fixed = frozen.fixed.identity
+                    if cell_owner:
+                        self._save_not_before = loop.time() + FULL_SAVE_INTERVAL
+                        self._retry_delay = 1.0
                 else:
                     if hint is not None or saved is not None:
                         raise SlamError("fixed map checkpoint did not produce its native cut")
@@ -236,11 +331,17 @@ class Mapping:
                         prefix,
                         expected_generation=self._catalog.generation,
                     )
-            self.raster = raster
+            # A frozen checkpoint owns its own pixels; it cannot roll back live display.
+            if self._preview_owner != (session, self.generation):
+                self.raster = raster
             self._phase = "mapping"
         except MAP_FAILURES:
             LOGGER.exception("Could not save the active map")
             self._phase = "failed"
+            if cell_owner and session.alive:
+                self._save_not_before = loop.time() + self._retry_delay
+                self._retry_delay = min(2 * self._retry_delay, FULL_SAVE_INTERVAL)
+                self._wake_at_save_deadline()
 
     async def command(self, request: MapCommand) -> ErrorCode | None:
         operation_id = request.payload.operation_id
