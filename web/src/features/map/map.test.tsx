@@ -14,6 +14,7 @@ import {
 import { HomeControls } from "./HomeControls";
 import { runtime, testPort, testRequest } from "../../api/vehicleState.testUtils";
 import { invalidateMap } from "../../api/mapping";
+import { decodeMapManifest, decodeMapTile } from "../../api/workspace";
 import { useWorkspaceMap } from "./useWorkspaceMap";
 import {
   MapCanvas,
@@ -44,6 +45,27 @@ if (typeof window.PointerEvent === "undefined") {
 beforeEach(() => {
   // jsdom has no canvas; the drawing path is skipped, the SVG overlay and the maths are tested.
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+});
+
+describe("versioned workspace raster", () => {
+  const identity = { robot_id: "robot-alpha", map_ref: { map_id: "map-1", reference_revision: 2 }, grid_id: "grid" };
+  const manifest = { ...identity, width: 5, height: 1, resolution: .03,
+    origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32 };
+  const tile = { ...identity, tile_x: 0, tile_y: 0, width: 5, height: 1, cells: [0, 1, 2, 3, 4] };
+  it("accepts v2 fixed-read metadata and validates cells using the source version", () => {
+    expect(decodeMapManifest({ ...manifest, raster_version: 2, raster_page: {
+      read_id: "cut", map_generation: "ref", offset: 0, hashes: btoa("a".repeat(32)), next_offset: null,
+    } }).raster_version).toBe(2);
+    expect(decodeMapTile(tile, 2).cells).toEqual([0, 1, 2, 3, 4]);
+    for (const invalid of [-1, 5, 50, 100, .5, NaN]) {
+      expect(() => decodeMapTile({ ...tile, cells: [invalid, 1, 2, 3, 4] }, 2)).toThrow();
+    }
+    for (const version of [undefined, 1] as const) {
+      expect(decodeMapManifest({ ...manifest, ...(version === undefined ? {} : { raster_version: version }) }).resolution).toBe(.03);
+      expect(decodeMapTile({ ...tile, cells: [-1, 0, 3, 50, 100] }, version).cells).toEqual([-1, 0, 3, 50, 100]);
+    }
+    expect(() => decodeMapManifest({ ...manifest, raster_version: 3 })).toThrow();
+  });
 });
 
 afterEach(cleanup);
@@ -889,4 +911,107 @@ it("reuses the painted raster and writes only the changed edge tile", () => {
   const legacy = { ...updated, grid: { width: grid.width, height: grid.height, values } };
   rerender(<MapCanvas stale={false} view={VIEW} map={legacy} />);
   expect(putImageData).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ width: 33, height: 2 }), 0, 0);
+});
+
+it("rebuilds same-shape raster images across versions and repaints only a changed candidate tile", () => {
+  const createImageData = vi.fn((width: number, height: number) =>
+    ({ data: new Uint8ClampedArray(width * height * 4), width, height }));
+  const putImageData = vi.fn(), drawImage = vi.fn();
+  const context = { createImageData, putImageData, drawImage, setTransform: vi.fn(), clearRect: vi.fn() };
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context as unknown as CanvasRenderingContext2D);
+  const values = new Int8Array(33).fill(1);
+  values.set([0, 1, 2, 3, 4]);
+  values[32] = 3;
+  const grid = { width: 33, height: 1, values, rasterVersion: 2 as const,
+    tiles: { size: 32, scope: {}, hashes: ["stable", "candidate"] } };
+  const map = { ...ROTATED, resolution: .03, grid };
+  const { rerender } = render(<MapCanvas stale={false} view={VIEW} map={map} />);
+  expect([...putImageData.mock.calls[0]![0].data].slice(0, 20)).toEqual([
+    66, 68, 73, 255, 216, 211, 203, 255, 174, 170, 166, 255, 135, 145, 159, 255, 37, 43, 53, 255,
+  ]);
+  const image = drawImage.mock.calls.at(-1)![0];
+  putImageData.mockClear(); createImageData.mockClear();
+  const changed = values.slice(); changed[32] = 1;
+  const next = { ...map, grid: { ...grid, values: changed, tiles: { ...grid.tiles, hashes: ["stable", "free"] } } };
+  rerender(<MapCanvas stale={false} view={VIEW} map={next} />);
+  expect(createImageData.mock.calls).toEqual([[1, 1]]);
+  expect(putImageData.mock.calls).toEqual([[expect.objectContaining({ data: new Uint8ClampedArray([216, 211, 203, 255]) }), 32, 0]]);
+  expect(drawImage.mock.calls.at(-1)![0]).toBe(image);
+  for (const rasterVersion of [1, 2] as const) {
+    createImageData.mockClear();
+    const previousImage = drawImage.mock.calls.at(-1)![0];
+    // Identical shape, cell bytes and tile hashes must not reuse a different version's colors.
+    rerender(<MapCanvas stale={false} view={VIEW} map={{ ...next, grid: { ...next.grid, rasterVersion } }} />);
+    expect(createImageData.mock.calls).toEqual([[33, 1]]);
+    expect(drawImage.mock.calls.at(-1)![0]).not.toBe(previousImage);
+    expect([...putImageData.mock.calls.at(-1)![0].data].slice(0, 4)).toEqual(
+      rasterVersion === 2 ? [66, 68, 73, 255] : [216, 211, 203, 255]);
+  }
+});
+
+it("pins v2 reads, isolates cached versions and fetches only the candidate tile on refresh", async () => {
+  const link = new FakeLink();
+  let version: 1 | 2 = 1, candidate = 3, rightHash = "a", invalid = false;
+  const identity = { robot_id: "robot-alpha", map_ref: MAP_REF, grid_id: "same-grid" };
+  link.requestImpl = async (type, payload) => {
+    const body = payload as { tile_x?: number; raster_read?: { release?: boolean } };
+    if (type === "map.manifest") return { data: { ...identity, width: 33, height: 1, resolution: .03,
+      origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32, raster_version: version,
+      ...(body.raster_read && !body.raster_read.release ? { raster_page: {
+        read_id: "cut", map_generation: "reference", offset: 0,
+        hashes: btoa("a".repeat(32) + rightHash.repeat(32)), next_offset: null,
+      } } : {}),
+    } };
+    const width = body.tile_x === 0 ? 32 : 1;
+    return { data: { ...identity, tile_x: body.tile_x, tile_y: 0, width, height: 1,
+      cells: Array(width).fill(invalid ? 100 : body.tile_x === 0 ? 0 : candidate) } };
+  };
+  const snap = snapshot({ map_generation: "reference", map_grid_id: "same-grid" });
+  const { result, rerender } = renderHook(({ refresh }) => useWorkspaceMap(link, snap,
+    { enabled: true, catalog: false, refresh }), { initialProps: { refresh: 0 } });
+  const tiles = () => link.sent.filter(entry => entry.type === "map.tile");
+  await waitFor(() => expect(result.current.availability).toBe("ready"));
+  expect(result.current.map?.grid?.rasterVersion).toBe(1);
+  expect(tiles()).toHaveLength(2);
+  version = 2;
+  rerender({ refresh: 1 });
+  await waitFor(() => expect(result.current.map?.grid?.rasterVersion).toBe(2));
+  expect(tiles()).toHaveLength(4);
+  expect(result.current.map?.resolution).toBe(.03);
+  const previous = result.current.map;
+  candidate = 1; rightHash = "b";
+  rerender({ refresh: 2 });
+  await waitFor(() => expect(result.current.map?.grid?.values[32]).toBe(1));
+  expect(previous?.grid?.values[32]).toBe(3);
+  expect(tiles()).toHaveLength(5);
+  expect(tiles().at(-1)?.payload).toMatchObject({ read_id: "cut", tile_x: 1 });
+  invalid = true; rightHash = "c";
+  rerender({ refresh: 3 });
+  await waitFor(() => expect(result.current.availability).toBe("raster_unavailable"));
+  expect(result.current.map?.grid?.values[32]).toBe(1);
+  expect(link.sent.filter(entry => entry.type === "map.manifest" &&
+    (entry.payload as { raster_read?: { release?: boolean } }).raster_read?.release)).toHaveLength(4);
+});
+
+it("rejects a raster version change between fixed-read manifest pages before reading any tile", async () => {
+  const link = new FakeLink();
+  link.requestImpl = async (type, payload) => {
+    const body = payload as { raster_read?: { offset?: number; release?: boolean } };
+    const offset = body.raster_read?.offset ?? 0;
+    return { data: { robot_id: "robot-alpha", map_ref: MAP_REF, grid_id: "grid",
+      width: 129 * 32, height: 1, resolution: .03, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32,
+      raster_version: offset === 0 ? 2 : 1,
+      ...(type === "map.manifest" && body.raster_read && !body.raster_read.release ? { raster_page: {
+        read_id: "cut", map_generation: "reference", offset,
+        hashes: btoa("a".repeat(32 * (offset === 0 ? 128 : 1))), next_offset: offset === 0 ? 128 : null,
+      } } : {}),
+    } };
+  };
+  const { result } = renderHook(() => useWorkspaceMap(link,
+    snapshot({ map_grid_id: "grid", map_generation: "reference" }),
+    { enabled: true, catalog: false, refresh: 0 }));
+  await waitFor(() => expect(result.current.availability).toBe("raster_unavailable"));
+  expect(result.current.map).toBeUndefined();
+  expect(link.sent.some(entry => entry.type === "map.tile")).toBe(false);
+  expect(link.sent.at(-1)?.payload).toMatchObject({ raster_read: { read_id: "cut", release: true } });
 });

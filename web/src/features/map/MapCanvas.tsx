@@ -181,6 +181,8 @@ export interface OccupancyGrid {
   width: number;
   height: number;
   values: Int8Array;
+  /** //Compatible: absent/v1 values are occupancy; only v2 carries five-state classes. */
+  rasterVersion?: 1 | 2;
   tiles?: {
     size: number;
     hashes: readonly string[];
@@ -210,6 +212,14 @@ interface GridRectangle {
   height: number;
 }
 
+export const FIVE_STATE_PALETTE = [
+  { kind: "unknown", label: "未知", color: [66, 68, 73] },
+  { kind: "measured", label: "实测空闲", color: [216, 211, 203] },
+  { kind: "inferred", label: "推定空闲", color: [174, 170, 166] },
+  { kind: "candidate", label: "候选障碍", color: [135, 145, 159] },
+  { kind: "stable", label: "稳定障碍", color: [37, 43, 53] },
+] as const;
+
 function paintGridRectangle(context: CanvasRenderingContext2D, grid: OccupancyGrid, rectangle: GridRectangle): void {
   const { x, y, width, height } = rectangle;
   const pixels = context.createImageData(width, height);
@@ -217,8 +227,10 @@ function paintGridRectangle(context: CanvasRenderingContext2D, grid: OccupancyGr
     const start = (y + row) * grid.width + x;
     for (let column = 0; column < width; column += 1) {
       const cell = grid.values[start + column]!;
-      const color =
-        cell === -1
+      const color = grid.rasterVersion === 2
+        ? FIVE_STATE_PALETTE[cell]!.color
+        //Compatible: preserve the original occupancy renderer for older rasters.
+        : cell === -1
           ? [66, 68, 73]
           : cell === 0
             ? [216, 211, 203]
@@ -245,7 +257,8 @@ function paintOccupancyImage(previous: OccupancyImage | null, map: OccupancySnap
     previous.map.origin.x === map.origin.x &&
     previous.map.origin.y === map.origin.y &&
     previous.map.origin.yaw === map.origin.yaw &&
-    previous.grid.width === grid.width && previous.grid.height === grid.height;
+    previous.grid.width === grid.width && previous.grid.height === grid.height &&
+    (previous.grid.rasterVersion ?? 1) === (grid.rasterVersion ?? 1);
   if (compatible && previous.grid === grid) return previous;
 
   const tiles = grid.tiles;

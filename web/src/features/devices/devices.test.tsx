@@ -2391,7 +2391,7 @@ it.each(["same link", "replacement link"])("finishes the retired raster read bef
   expect(robot()?.getAttribute("transform")).toContain("rotate(-90)");
 });
 
-it("reads 99 tiles once and keeps the map visible while reading only the changed tile", async () => {
+it.each([1, 2] as const)("reads 99 v%s tiles once and keeps the map visible while reading only the changed tile", async (version) => {
   const link = new FakeLink();
   const current = snapshot("robot-alpha", {
     map_generation: "reference-1",
@@ -2420,7 +2420,7 @@ it("reads 99 tiles once and keeps the map visible while reading only the changed
       return { data: {
         ...identity, grid_id: grid, width, height, resolution: 0.05,
         origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32, navigation_ready: true,
-        raster_version: 1,
+        raster_version: version,
         ...(body.raster_read && !body.raster_read.release ? {
           raster_page: { read_id: grid, offset: 0, hashes: btoa(hashes), next_offset: null,
             map_generation: current.map_generation },
@@ -2446,6 +2446,11 @@ it("reads 99 tiles once and keeps the map visible while reading only the changed
   const marker = () => container.querySelector('[data-marker="robot"]');
   await waitFor(() => expect(marker()).not.toBeNull());
   expect(counts()).toHaveLength(99);
+  const legend = screen.getByLabelText("地图图例");
+  expect(legend.textContent?.includes("候选障碍")).toBe(version === 2);
+  expect(legend.textContent?.includes("实测空闲")).toBe(version === 2);
+  expect(legend.textContent).toContain("实时点·覆盖");
+  if (version === 1) expect(legend.textContent).toContain("占用概率");
   expect(counts().every(({ payload }) => (payload as { read_id?: string }).read_id === "A")).toBe(true);
 
   activeGrid = "B";

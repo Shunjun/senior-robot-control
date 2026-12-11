@@ -20,7 +20,7 @@ import type { OutputLocalLidar, OutputLocalObservations, OutputLocalOdometry } f
 import { readMappingCatalog, sendMapCommand } from "../../api/mapping";
 import { DriveView } from "../drive/DriveView";
 import { HomeControls } from "../map/HomeControls";
-import { type OccupancySnapshot, type Pose } from "../map/MapCanvas";
+import { FIVE_STATE_PALETTE, type OccupancySnapshot, type Pose } from "../map/MapCanvas";
 import { useWorkspaceMap } from "../map/useWorkspaceMap";
 import { PosePicker, type MapGoal, type PoseHint } from "../map/PosePicker";
 import { StatusOverlay } from "./StatusOverlay";
@@ -120,7 +120,7 @@ const ui = {
   legend: [
     "workspace-legend relative justify-self-end text-xs rounded-input bg-none bg-workspace-legend-background-color border",
     "border-solid border-workspace-legend-border-color text-workspace-legend-color [&_span]:flex [&_span]:gap-[5px] [&_span]:items-center [&_span]:whitespace-nowrap [&_i]:w-[7px]",
-    "[&_i]:h-[7px] [&_i]:bg-none [&_i]:bg-map-structure [&_i]:rounded-2xs [&_i[data-kind=free]]:bg-none [&_i[data-kind=free]]:bg-map-free [&_i[data-kind=unknown]]:bg-none [&_i[data-kind=unknown]]:bg-map-unknown",
+    "[&_i]:h-[7px] [&_i]:bg-none [&_i]:bg-map-structure [&_i]:rounded-2xs [&_i[data-kind=stable]]:outline [&_i[data-kind=stable]]:outline-1 [&_i[data-kind=stable]]:outline-[#747982] [&_i[data-kind=free]]:bg-none [&_i[data-kind=free]]:bg-map-free [&_i[data-kind=unknown]]:bg-none [&_i[data-kind=unknown]]:bg-map-unknown",
     "[&_i[data-kind=scan]]:bg-none [&_i[data-kind=scan]]:bg-amber [&_i[data-kind=scan]]:rounded-full [&_button]:pt-0 [&_button]:pr-0 [&_button]:pb-0 [&_button]:pl-0 [&_button]:bg-none",
     "[&_button]:bg-transparent [&_button]:border-0 [&_button]:border-none [&_button]:border-current [&_button]:text-inherit [&_button]:cursor-pointer [&_.workspace-legend-toggle]:hidden",
     "max-[460.001px]:w-[65px] max-[460.001px]:[&_span]:gap-[3px] max-[460.001px]:[&_i]:w-[5px] max-[460.001px]:[&_i]:h-[5px]"
@@ -874,22 +874,18 @@ export function ControlSurface({
             </nav>
             <div className={ui.legend} aria-label="地图图例">
               <div className={ui.legendItems}>
-                <span>
-                  <i data-kind="stable" />
-                  稳定结构
-                </span>
-                <span>
-                  <i data-kind="free" />
-                  已确认空闲
-                </span>
-                <span>
-                  <i data-kind="unknown" />
-                  未知
-                </span>
-                <span>
-                  <i data-kind="scan" />
-                  实时点
-                </span>
+                {occupancy?.grid?.rasterVersion === 2 ? FIVE_STATE_PALETTE.map(({ kind, label, color }) => (
+                  <span key={kind}><i data-kind={kind} style={{ backgroundColor: `rgb(${color.join(",")})` }} />{label}</span>
+                )) : (
+                  <>
+                    {/* //Compatible: occupancy probabilities do not identify evidence classes. */}
+                    <span><i style={{ backgroundColor: "#424449" }} />未知</span>
+                    <span><i style={{ backgroundColor: "#d8d3cb" }} />空闲</span>
+                    <span><i style={{ backgroundColor: "#aeaaa6" }} />占用概率</span>
+                    <span><i style={{ backgroundColor: "#55575b" }} />占用</span>
+                  </>
+                )}
+                <span className="border-t border-line pt-[3px]"><i data-kind="scan" />实时点·覆盖</span>
                 <button
                   type="button"
                   aria-label="更多图层"
@@ -897,7 +893,7 @@ export function ControlSurface({
                   onClick={() =>
                     setFeedback({
                       refKey,
-                      note: "暂未实现：独立候选层 / 空闲证据层 / 线段拟合",
+                      note: "暂未实现：线段拟合",
                     })
                   }
                 >
