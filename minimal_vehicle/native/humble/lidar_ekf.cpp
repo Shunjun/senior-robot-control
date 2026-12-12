@@ -7,6 +7,7 @@ namespace {
 constexpr double degree = 3.141592653589793 / 180;
 constexpr int64_t fresh = 300000000;
 constexpr int64_t second = 1000000000;
+constexpr size_t max_samples = 4096;  // Also bound the one-second queues under clock stalls.
 constexpr int64_t settling = 500000000;
 constexpr double stationary_speed = .003;
 constexpr double stationary_turn = .05*degree;
@@ -103,6 +104,32 @@ void LidarEkf::wheel(int64_t stamp, double vx, double vy) {
     if (std::hypot(vx, vy) > stationary_speed) missing();
 }
 
+void LidarEkf::record_pose() {
+    ++version_;
+    const double time = static_cast<double>(stamp_/1e9L);
+    // Distinct ns can round to the same ROS double at Unix epoch magnitude.
+    if (!trajectory_.empty() && trajectory_.back().time == time) trajectory_.pop_back();
+    // RMS pose errors, not physical upper bounds.
+    trajectory_.push_back({time, {pose.x, pose.y, pose.yaw},
+                           std::sqrt(std::max(0., covariance[0]+covariance[4])),
+                           std::sqrt(std::max(0., covariance[8]))});
+    while (trajectory_.size() > max_samples ||
+           (trajectory_.size() > 1 && trajectory_[1].time < time-1.))
+        trajectory_.pop_front();
+}
+
+std::optional<deskew::Prediction> LidarEkf::freeze_prediction(double oldest, double latest) const {
+    if (!std::isfinite(oldest) || !std::isfinite(latest) || oldest > latest ||
+        trajectory_.empty() || trajectory_.back().time < latest ||
+        stamp_ < std::llround(latest*1e9L)) return std::nullopt;
+    auto first = std::lower_bound(trajectory_.begin(), trajectory_.end(), oldest,
+        [](const auto& point, double t) { return point.time < t; });
+    if (first != trajectory_.begin()) --first;
+    auto last = std::lower_bound(first, trajectory_.end(), latest,
+        [](const auto& point, double t) { return point.time < t; });
+    return deskew::Prediction{version_, {first, std::next(last)}};
+}
+
 bool LidarEkf::gyro(int64_t stamp, double raw) {
     if (stamp <= stamp_ || !std::isfinite(raw)) return false;
     const auto previous = stamp_;
@@ -122,14 +149,19 @@ bool LidarEkf::gyro(int64_t stamp, double raw) {
     // Initial noise values for offline evaluation. Missing wheels carry no precision.
     const double linear = aligned ? .0025 : (wheel_valid ? .04 : 1.);
     twist_cov = {linear, 0, 0, 0, linear, 0, 0, 0, 1e-5+bias_variance_};
-    if (!previous || stamp-previous > second) return true;
+    // Never interpolate through a gap or the odometry-only fallback of zero wheel speed.
+    if (!wheel_valid || !previous || stamp-previous > second) trajectory_.clear();
+    if (!previous || stamp-previous > second) {
+        record_pose();
+        return true;
+    }
     const double dt = (stamp-previous)*1e-9;
     const auto r = rotation(pose.yaw+.5*rates.wz*dt);
     const double dx = (r[0]*rates.vx+r[1]*rates.vy)*dt;
     const double dy = (r[3]*rates.vx+r[4]*rates.vy)*dt;
     history_.push_back({previous, stamp, rates, raw, stopped, dx, dy, pose.yaw+.5*rates.wz*dt,
                         {linear, linear, twist_cov[8]}});
-    while (history_.front().end < stamp-second) history_.pop_front();
+    while (history_.size() > max_samples || history_.front().end < stamp-second) history_.pop_front();
     pose.x += dx;
     pose.y += dy;
     pose.yaw += rates.wz*dt;
@@ -139,6 +171,7 @@ bool LidarEkf::gyro(int64_t stamp, double raw) {
     g[5] = .5*dx;
     for (auto& value : g) value *= dt;
     accumulate(covariance, transform(g, twist_cov));
+    record_pose();
     return true;
 }
 
@@ -197,6 +230,8 @@ bool LidarEkf::scan(const ScanMotion& scan) {
         missing();
         return false;
     }
+    // Store the posterior at its actual gyro time. Already frozen copies stay unchanged.
+    record_pose();
     weighted_end_ = scan.end;
     if (stopped && scan.end-quiet_since_ >= settling && std::abs(raw-bias_) <= .3*degree) {
         // Scalar random-walk bias block. No cross gain into bias during motion.

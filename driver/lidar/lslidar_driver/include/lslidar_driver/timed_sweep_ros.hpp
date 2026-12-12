@@ -15,6 +15,7 @@ inline lslidar_msgs::msg::TimedSweep timed_message(const deskew::Sweep& sweep, c
         //Compatible: any equal vendor mask pair disables the entire mask list.
         if (normalize(config.disable_min[i]) == normalize(config.disable_max[i])) masks_enabled = false;
     }
+    message.projection_bins = scan_geometry(config.frequency, config.high_precision).bins;
     message.beams.reserve(sweep.beams.size());
     for (const auto& beam : sweep.beams) {
         lslidar_msgs::msg::TimedBeam output;

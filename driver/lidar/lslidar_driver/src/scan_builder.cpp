@@ -30,19 +30,16 @@
 namespace lslidar_driver {
 namespace {
 constexpr float degrees_to_radians = 0.017453f;
-constexpr double pi = 3.14159265358979323846;
 int normalized(std::int64_t angle) { return (angle % 36000 + 36000) % 36000; }
 }
 
-ScanBuilder::ScanBuilder(ScanConfig config) : config_(std::move(config)) {
-    if (config_.frequency < 6 || config_.frequency > 12 ||
-        !std::isfinite(config_.min_range) || !std::isfinite(config_.max_range) ||
+ScanBuilder::ScanBuilder(ScanConfig config)
+    : config_(std::move(config)), geometry_(scan_geometry(config_.frequency, config_.high_precision)) {
+    if (!std::isfinite(config_.min_range) || !std::isfinite(config_.max_range) ||
         config_.min_range < 0 || config_.max_range < config_.min_range ||
         config_.disable_min.size() != config_.disable_max.size()) {
         throw std::invalid_argument("invalid N10Plus range, frequency [6,12], or angle arrays");
     }
-    //Compatible: preserve 5.1.1's float division before ceil, including non-10Hz settings.
-    points_size_ = static_cast<int>(std::ceil(5400.0f / config_.frequency));
     for (std::size_t i = 0; i < config_.disable_min.size(); ++i) {
         const int start = normalized(config_.disable_min[i]);
         const int end = normalized(config_.disable_max[i]);
@@ -118,17 +115,15 @@ sensor_msgs::msg::LaserScan ScanBuilder::project(double stamp) const {
     sensor_msgs::msg::LaserScan scan;
     scan.header.frame_id = config_.frame_id;
     scan.header.stamp = rclcpp::Time(static_cast<std::int64_t>(stamp * 1000000000LL));
-    scan.angle_min = -pi;
-    scan.angle_max = pi;
-    scan.angle_increment = (scan.angle_max - scan.angle_min) / points_size_;
-    if (config_.high_precision) scan.angle_increment *= 0.1;
+    scan.angle_min = -ScanGeometry::pi;
+    scan.angle_max = ScanGeometry::pi;
+    scan.angle_increment = geometry_.increment;
     scan.range_min = config_.min_range;
     scan.range_max = config_.max_range;
     //Compatible: 5.1.1 leaves both timing increments zero and stamps the sweep end.
     scan.time_increment = 0.0;
     scan.scan_time = 0.0;
-    const auto count = static_cast<std::size_t>(std::ceil(
-        (scan.angle_max - scan.angle_min) / std::abs(scan.angle_increment)));
+    const auto count = geometry_.bins;
     scan.ranges.assign(count, std::numeric_limits<float>::infinity());
     scan.intensities.assign(count, std::numeric_limits<float>::quiet_NaN());
     for (const auto& point : sweep_) {

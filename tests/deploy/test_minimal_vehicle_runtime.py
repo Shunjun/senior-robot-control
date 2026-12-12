@@ -244,6 +244,10 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertEqual((self.live / "maps/sentinel").read_text(), "production-data")
 
     def test_single_localization_is_required_and_reclaimed_without_mapping(self):
+        config_path = self.control / "config.json"
+        config = json.loads(config_path.read_text())
+        config["scan_topic"] = "/scan"
+        config_path.write_text(json.dumps(config))
         self.start()
         rows = wait_until(lambda: self.events() if len(self.events()) >= 4 else None)
         telemetry = next(row for row in rows if row["role"] == "telemetry")
@@ -251,7 +255,14 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertEqual(telemetry["overlay"], "selected")
         self.assertEqual(sum(row["role"] == "telemetry" for row in rows), 1)
         self.assertIn("wheel_topic:=/odom", telemetry["argv"])
-        self.assertIn("scan_topic:=/scan", telemetry["argv"])
+        timed_input = "timed_sweep_topic:=/lidar/timed_sweep"
+        self.assertIn(timed_input, telemetry["argv"])
+        self.assertEqual(sum(row["argv"].count(timed_input) for row in rows), 1)
+        self.assertFalse(any(arg.startswith("scan_topic:=") for arg in telemetry["argv"]))
+        # Drive still receives the original LaserScan topic through the agent's config.
+        agent = next(row for row in rows if row["role"] == "agent")
+        agent_config = Path(agent["argv"][agent["argv"].index("--config") + 1])
+        self.assertEqual(json.loads(agent_config.read_text())["scan_topic"], "/scan")
         self.assertIn("raw_imu_topic:=/imu/data_raw", telemetry["argv"])
         self.assert_sdk_paths(rows, self.live)
         self.assertEqual(len(self.state("current.json")["groups"]), 4)

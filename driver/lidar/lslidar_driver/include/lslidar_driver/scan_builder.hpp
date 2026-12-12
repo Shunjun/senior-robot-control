@@ -19,6 +19,7 @@
 // Modified 2026: N10Plus scan-only assembly without PCL or asynchronous publication.
 #pragma once
 
+#include "lslidar_driver/scan_builder_geometry.hpp"
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -59,7 +60,7 @@ private:
     std::array<float, 36000> cos_{};
     std::vector<std::pair<int, int>> disabled_;
     std::vector<Point> sweep_;
-    int points_size_;
+    ScanGeometry geometry_;
     std::optional<int> last_azimuth_;
     bool synchronized_ = false;
     double last_packet_time_ = 0;

@@ -228,7 +228,7 @@ def supervise(
                     str(localization),
                     "--ros-args",
                     "-p",
-                    "scan_topic:=" + config.get("scan_topic", "/scan"),
+                    "timed_sweep_topic:=/lidar/timed_sweep",
                     "-p",
                     "wheel_topic:=" + wheel,
                     "-p",

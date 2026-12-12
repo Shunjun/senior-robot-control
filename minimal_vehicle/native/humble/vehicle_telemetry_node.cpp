@@ -1,6 +1,8 @@
-#include "lidar_ekf.hpp"
+#include "sweep_fusion.hpp"
+#include <lslidar_msgs/msg/compensated_sweep.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <tf2_ros/transform_broadcaster.h>
+#include <chrono>
 #include <cmath>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/imu.hpp>
@@ -13,16 +15,74 @@
 #include <boost/uuid/uuid_io.hpp>
 
 namespace minimal_vehicle::telemetry {
-namespace sm = senior_motion_estimation::scan_matching;
 namespace {
 std::int64_t nanos(const builtin_interfaces::msg::Time& stamp) {
     return static_cast<std::int64_t>(stamp.sec)*1000000000LL+stamp.nanosec;
 }
-Pose planar(const geometry_msgs::msg::Transform& t) {
+using TimedSweep = lslidar_msgs::msg::TimedSweep;
+using CompensatedSweep = lslidar_msgs::msg::CompensatedSweep;
+using LaserScan = sensor_msgs::msg::LaserScan;
+using Transform = geometry_msgs::msg::TransformStamped;
+using Clock = std::chrono::steady_clock;
+constexpr size_t queue_depth = 16;  // More than one second at the driver's 12 Hz maximum.
+
+std::optional<deskew::Pose> planar(const geometry_msgs::msg::Transform& t) {
+    const auto& q = t.rotation;
+    const tf2::Quaternion rotation(q.x, q.y, q.z, q.w);
+    if (!(std::abs(rotation.length2()-1) < 1e-5)) return std::nullopt;
     double roll, pitch, yaw;
-    tf2::Matrix3x3(tf2::Quaternion(t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w))
-        .getRPY(roll, pitch, yaw);
-    return {t.translation.x, t.translation.y, yaw};
+    tf2::Matrix3x3(rotation).getRPY(roll, pitch, yaw);
+    deskew::Pose mount{t.translation.x, t.translation.y, yaw};
+    if (!deskew::finite(mount) || !std::isfinite(t.translation.z) ||
+        std::abs(roll) > 1e-6 || std::abs(pitch) > 1e-6) return std::nullopt;
+    return mount;
+}
+
+deskew::Sweep decode(const TimedSweep& raw) {
+    deskew::Sweep sweep{raw.source, raw.circle, raw.end_time, {}};
+    sweep.beams.reserve(raw.beams.size());
+    for (const auto& b : raw.beams) {
+        auto state = deskew::State::unknown;
+        if (b.state == b.HIT && b.raw_mm) state = deskew::State::hit;
+        if (b.state == b.CLEAR) state = deskew::State::clear;
+        sweep.beams.push_back({b.packet, b.group, b.echo, b.start_angle, b.end_angle,
+            b.raw_mm, b.intensity, b.angle, b.received_at, b.time, b.time_uncertainty, state});
+    }
+    return sweep;
+}
+
+CompensatedSweep encode_sweep(const TimedSweep& raw, const Transform& installation,
+                              const FusedSweep& fused, const std::string& prediction_source) {
+    CompensatedSweep out;
+    out.raw = raw;
+    out.header = installation.header;
+    out.body_from_sensor = installation.transform;
+    out.prediction_source = prediction_source;
+    out.prediction_version = fused.result->prediction_version;
+    out.algorithm_version = 1;
+    out.beams.reserve(fused.result->beams.size());
+    for (const auto& b : fused.result->beams) {
+        auto& item = out.beams.emplace_back();
+        item.state = static_cast<uint8_t>(b.state);
+        item.geometry_valid = b.geometry_valid;
+        item.origin_x = b.origin.x;
+        item.origin_y = b.origin.y;
+        item.origin_yaw = b.origin.yaw;
+        item.endpoint_x = b.endpoint.x;
+        item.endpoint_y = b.endpoint.y;
+        item.position_uncertainty = b.position_uncertainty;
+        item.yaw_uncertainty = b.yaw_uncertainty;
+    }
+    auto& scan = out.projection;
+    const auto& p = fused.projection;
+    scan.header = out.header;
+    scan.angle_min = p.angle_min;
+    scan.angle_increment = p.angle_increment;
+    scan.angle_max = p.angle_min + (p.ranges.size()-1)*p.angle_increment;
+    scan.range_min = p.range_min;
+    scan.range_max = p.range_max;
+    scan.ranges.assign(p.ranges.begin(), p.ranges.end());
+    return out;
 }
 }
 class VehicleTelemetry final : public rclcpp::Node {
@@ -33,9 +93,9 @@ public:
         odom_ = create_publisher<Odometry>("/odom_combined", 10);
         broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
         const auto wheel = declare_parameter<std::string>("wheel_topic", "/odom");
-        wheel_ = create_subscription<Odometry>(wheel, rclcpp::SensorDataQoS(),
+        wheel_ = create_subscription<Odometry>(wheel, rclcpp::SensorDataQoS().keep_last(128),
             [this](Odometry::ConstSharedPtr msg) {
-                if (msg->child_frame_id != sample_.body_frame || !fresh(msg->header.stamp)) return;
+                if (msg->child_frame_id != sample_.body_frame || !fresh(nanos(msg->header.stamp))) return;
                 const auto& v = msg->twist.twist.linear;
                 filter_.wheel(nanos(msg->header.stamp), v.x, v.y);
             });
@@ -46,21 +106,35 @@ public:
         } catch (const rclcpp::exceptions::RCLError& e) {
             RCLCPP_WARN(get_logger(), "Display telemetry unavailable: %s", e.what());
         }
-        auto qos = rclcpp::SensorDataQoS().keep_last(1);
-        scan_ = create_subscription<sensor_msgs::msg::LaserScan>(
-            declare_parameter<std::string>("scan_topic", "/scan"), qos,
-            [this](sensor_msgs::msg::LaserScan::ConstSharedPtr message) { observe_scan(*message); });
+        compensated_ = create_publisher<CompensatedSweep>("/lidar/compensated_sweep", queue_depth);
+        projection_ = create_publisher<LaserScan>("/lidar/body_scan", rclcpp::SensorDataQoS());
+        scan_ = create_subscription<TimedSweep>(
+            declare_parameter<std::string>("timed_sweep_topic", "/lidar/timed_sweep"),
+            rclcpp::SensorDataQoS().keep_last(queue_depth),
+            [this](TimedSweep::ConstSharedPtr message) { observe_sweep(std::move(message)); });
         imu_ = create_subscription<sensor_msgs::msg::Imu>(
-            declare_parameter<std::string>("raw_imu_topic", "/imu/data_raw"), rclcpp::SensorDataQoS(),
+            declare_parameter<std::string>("raw_imu_topic", "/imu/data_raw"),
+            rclcpp::SensorDataQoS().keep_last(128),
             [this](sensor_msgs::msg::Imu::ConstSharedPtr message) { observe_imu(*message); });
         if (std::string(imu_->get_topic_name()) == "/minimal_vehicle/imu_corrected")
             throw std::invalid_argument("localization requires raw IMU");
     }
 private:
     using Odometry = nav_msgs::msg::Odometry;
-    bool fresh(const builtin_interfaces::msg::Time& stamp) {
-        const auto age = now().nanoseconds() - nanos(stamp);
-        return age >= 0 && age < 1000000000;
+    bool fresh(int64_t stamp) {
+        const auto clock = now().nanoseconds();
+        if (clock < last_clock_) {
+            pending_.clear();
+            order_.rewind_clock();
+            fusion_ = {};
+            filter_ = {};
+            matcher_.reset();
+            sample_ = {};
+            sample_.source_id = boost::uuids::to_string(boost::uuids::random_generator()());
+        }
+        last_clock_ = clock;
+        const auto age = clock - stamp;
+        return stamp > 0 && age >= 0 && age < 1000000000;
     }
 
     void publish_pose(const builtin_interfaces::msg::Time& stamp) {
@@ -97,71 +171,112 @@ private:
 
     void observe_imu(const sensor_msgs::msg::Imu& message) {
         sample_.attitude.reset();
+        if (message.header.frame_id.empty() || !fresh(nanos(message.header.stamp))) return;
         // ROS Imu's explicit unavailable sentinel is an absent formula input, not a quality gate.
         try {
             const auto t = buffer_.lookupTransform(sample_.body_frame, message.header.frame_id,
                                                   rclcpp::Time(message.header.stamp));
             const auto& q = message.orientation;
             const auto& b = t.transform.rotation;
-            if (message.angular_velocity_covariance[0] != -1 && fresh(message.header.stamp)) {
+            if (message.orientation_covariance[0] != -1)
+                sample_.attitude = body_attitude(nanos(message.header.stamp), message.header.frame_id,
+                                                 {q.x,q.y,q.z,q.w}, {b.x,b.y,b.z,b.w});
+            if (message.angular_velocity_covariance[0] != -1) {
                 const auto& w = message.angular_velocity;
                 const auto z = tf2::Matrix3x3(tf2::Quaternion(b.x,b.y,b.z,b.w))[2]
                                    .dot(tf2::Vector3(w.x,w.y,w.z));
                 const auto stamp = nanos(message.header.stamp);
                 if (filter_.gyro(stamp,z)) {
-                    last_gyro_ = stamp;
-                    if (pending_ && pending_->end <= stamp) {
-                        filter_.scan(*pending_);
-                        pending_.reset();
-                    }
+                    drain();
                     publish_pose(message.header.stamp);
                 }
             }
-            if (message.orientation_covariance[0] == -1) return;
-            sample_.attitude = body_attitude(nanos(message.header.stamp), message.header.frame_id,
-                                             {q.x,q.y,q.z,q.w}, {b.x,b.y,b.z,b.w});
         } catch (const tf2::TransformException&) {
             // Installation input not received: retain no invented orientation or identity TF.
         }
     }
-    void observe_scan(const sensor_msgs::msg::LaserScan& message) {
-        const auto current = nanos(message.header.stamp);
-        if (!origin_) origin_ = current;
-        sm::LaserScan scan;
-        scan.stamp = static_cast<double>(current-*origin_)/1e9;
-        scan.angle_min = message.angle_min;
-        scan.angle_increment = message.angle_increment;
-        scan.range_min = message.range_min;
-        scan.range_max = message.range_max;
-        scan.ranges.assign(message.ranges.begin(), message.ranges.end());
-        // One persistent original matcher; no new rejection rules, resets or decimation.
-        const auto result = matcher_.update(scan);
-        sample_.sequence++;
-        sample_.end_ns = current;
-        sample_.start_ns = result.valid ? previous_ : std::nullopt;
-        sample_.valid = result.valid;
-        sample_.reason = result.reason;
-        sample_.rates.reset();
-        pending_.reset();
-        if (result.valid && previous_ && current > *previous_ && frame_ == message.header.frame_id) {
-            try {
-                const auto start = buffer_.lookupTransform(sample_.body_frame, message.header.frame_id,
-                                                           rclcpp::Time(*previous_, RCL_ROS_TIME));
-                const auto end = buffer_.lookupTransform(sample_.body_frame, message.header.frame_id,
-                                                         rclcpp::Time(message.header.stamp));
-                const auto motion = observation(*previous_, current, result.sensor_delta,
-                    planar(start.transform), planar(end.transform), result.covariance);
-                sample_.rates = motion.rates;
-                if (fresh(message.header.stamp)) {
-                    if (current > last_gyro_) pending_ = motion;
-                    else filter_.scan(motion);
-                } else filter_.missing();
-            } catch (const tf2::TransformException&) {
-                // Missing installation input does not alter the original matcher result/cache.
-            }
+    struct Pending {
+        TimedSweep::ConstSharedPtr raw;
+        deskew::Sweep sweep;
+        SweepWindow times;
+        Clock::time_point received;
+    };
+
+    void observe_sweep(TimedSweep::ConstSharedPtr raw) {
+        // BeamTiming bounds unfinished circles at 32768 + one final packet.
+        if (raw->frame_id.empty() || raw->frame_id == sample_.body_frame ||
+            raw->source.size() > 256 || raw->frame_id.size() > 256 || raw->beams.size() > 32800)
+            return;
+        auto sweep = decode(*raw);
+        const auto times = window(sweep, raw->projection_bins);
+        if (!times || !fresh(times->end_ns)) return;
+        drain();
+        if (pending_.size() >= queue_depth) {
+            RCLCPP_ERROR(get_logger(), "Timed sweep queue full, rejected %s/%llu",
+                         raw->source.c_str(), static_cast<unsigned long long>(raw->circle));
+            filter_.missing();
+            return;
         }
-        frame_ = message.header.frame_id;
-        if (!sample_.rates) filter_.missing();
+        if (!order_.accept(sweep, times->end_ns)) return;
+        pending_.push_back({std::move(raw), std::move(sweep), *times, Clock::now()});
+        drain();
+    }
+
+    // Vendor installation is a fixed planar TF. Check both ends of the
+    // acquisition interval at explicit ROS times, never fall back to latest.
+    std::optional<Transform> installation(const Pending& p) {
+        const auto& frame = p.raw->frame_id;
+        const auto stamp = rclcpp::Time(p.times.end_ns, RCL_ROS_TIME);
+        try {
+            auto tf = buffer_.lookupTransform(sample_.body_frame, frame, stamp);
+            if (p.times.oldest >= 1e-9) {
+                const auto start = rclcpp::Time(std::llround(p.times.oldest*1e9L), RCL_ROS_TIME);
+                if (buffer_.lookupTransform(sample_.body_frame, frame, start).transform != tf.transform)
+                    return std::nullopt;
+            }
+            tf.header.stamp = stamp;
+            return tf;
+        } catch (const tf2::TransformException&) {
+            return std::nullopt;
+        }
+    }
+
+    void drain() {
+        while (!pending_.empty()) {
+            const auto& p = pending_.front();
+            if (Clock::now()-p.received >= std::chrono::seconds(1) ||
+                now().nanoseconds()-p.times.end_ns >= 1000000000) {
+                RCLCPP_WARN(get_logger(), "Expired sweep %s/%llu waiting for installation or prediction",
+                            p.sweep.source.c_str(), static_cast<unsigned long long>(p.sweep.circle));
+                filter_.missing();
+                pending_.pop_front();
+                continue;
+            }
+            const auto tf = installation(p);
+            if (!tf) return;
+            const auto mount = planar(tf->transform);
+            if (!mount) return;
+            const auto fused = fusion_.process(filter_, matcher_, p.sweep, p.times, *mount);
+            if (!fused) return;
+            const auto message = encode_sweep(*p.raw, *tf, *fused, sample_.source_id);
+            compensated_->publish(message);
+            projection_->publish(message.projection);
+            display(*fused, p.times.end_ns);
+            pending_.pop_front();
+        }
+    }
+
+    void display(const FusedSweep& fused, int64_t current) {
+        ++sample_.sequence;
+        sample_.end_ns = current;
+        sample_.start_ns.reset();
+        sample_.rates.reset();
+        sample_.valid = fused.match.valid;
+        sample_.reason = fused.match.reason;
+        if (fused.motion) {
+            sample_.start_ns = fused.motion->start;
+            sample_.rates = fused.motion->rates;
+        }
         if (publisher_) {
             try {
                 std_msgs::msg::String output;
@@ -172,23 +287,23 @@ private:
                                      "Display publication failed: %s", e.what());
             }
         }
-        if (result.valid || result.reason == "initializing") previous_ = current;
-        else { origin_.reset(); previous_.reset(); }
     }
     LidarEkf filter_;
-    std::string frame_;
-    int64_t last_gyro_ = 0;
-    std::optional<ScanMotion> pending_;
+    int64_t last_clock_ = 0;
+    SweepOrder order_;
+    SweepFusion fusion_;
+    std::deque<Pending> pending_;
+    rclcpp::Publisher<CompensatedSweep>::SharedPtr compensated_;
+    rclcpp::Publisher<LaserScan>::SharedPtr projection_;
     rclcpp::Publisher<Odometry>::SharedPtr odom_;
     rclcpp::Subscription<Odometry>::SharedPtr wheel_;
     std::unique_ptr<tf2_ros::TransformBroadcaster> broadcaster_;
     sm::LocalMatcher matcher_;
     Sample sample_;
-    std::optional<std::int64_t> origin_, previous_;
     tf2_ros::Buffer buffer_;
     tf2_ros::TransformListener listener_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr publisher_;
-    rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_;
+    rclcpp::Subscription<TimedSweep>::SharedPtr scan_;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_;
 };
 }
