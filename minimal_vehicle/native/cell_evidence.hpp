@@ -24,6 +24,23 @@ struct CellEvidenceBits {
     }
 };
 
+// A separate, bounded runtime member; never part of the persistent cell raster.
+struct CellRuntimeBinding {
+    std::string map_id;
+    std::uint64_t content_generation = 0, watermark = 0;
+    std::string fixed_sha256, evidence_epoch;
+    template<class A> void runtime_fields(A& a) { a(map_id,content_generation,watermark,fixed_sha256,evidence_epoch); }
+};
+class CellRuntimeCut {
+public:
+    std::vector<std::uint8_t> encode(const CellRuntimeBinding&, std::size_t max_bytes) const;
+private:
+    struct Data;
+    std::shared_ptr<const Data> data_;
+    explicit CellRuntimeCut(std::shared_ptr<const Data> data) : data_(std::move(data)) {}
+    friend class CellEvidence;
+};
+
 // New-map owner; historical 5cm checkpoints remain owned by StableEvidence.
 class CellEvidence {
 public:
@@ -44,6 +61,9 @@ public:
     const std::shared_ptr<const FixedGrid>& display_grid() const;
     std::vector<std::uint8_t> persistent_pixels() const;
     StableCheckpoint capture_checkpoint() const;
+    CellRuntimeCut capture_runtime() const;
+    static std::unique_ptr<CellEvidence> restore_checkpoint(const StableCheckpoint&, const StableGraphCut&,
+        const std::vector<std::uint8_t>& runtime, const CellRuntimeBinding&, std::size_t max_bytes);
     static std::unique_ptr<CellEvidence> restore_checkpoint(const StableCheckpoint&, const StableGraphCut& loaded);
 
 private:
@@ -66,6 +86,9 @@ public:
     const std::shared_ptr<const FixedGrid>& preview_grid() const;
     std::vector<std::uint8_t> persistent_pixels() const;
     StableCheckpoint capture_checkpoint() const;
+    CellRuntimeCut capture_runtime() const;
+    static std::unique_ptr<MappingEvidence> restore_checkpoint(const StableCheckpoint&, const StableGraphCut&,
+        const std::vector<std::uint8_t>&, const CellRuntimeBinding&, std::size_t max_bytes);
     bool apply_graph(std::uint64_t, const StableGraphCut&);
     StableFrameResult consume(std::uint64_t, const StableBasis&, const GeometryScan&, const GeometryProfile*,
                               std::uint64_t now, bool historical_deadline = false);

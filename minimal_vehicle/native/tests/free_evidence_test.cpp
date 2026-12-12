@@ -61,6 +61,45 @@ void check_rejected_frames() {
           "failed frames changed confidence");
 }
 
+void check_runtime_snapshot() {
+    FreeEvidence original(.03, FreeEvidence::Mode::cells);
+    const auto prior=[](const AnchorScope&,Cell){ return 0.0; };
+    FreeFrame frame{100,1'000'000'000,{{"source","bridge",1,1},"r","digest","0"},
+        {{{.015,.015},{.315,.015}}}};
+    check(original.update(frame,prior).status==FrameStatus::applied,"runtime first free");
+    frame.ros_stamp_ns=200;frame.sample_steady_ns=1'400'000'000;
+    check(original.update(frame,prior).status==FrameStatus::applied,"runtime partial free");
+    const auto frozen=original;
+    const auto bytes=frozen.encode_runtime(65536);
+    auto restored=FreeEvidence::restore_runtime(bytes,65536);
+    frame.ros_stamp_ns=300;frame.sample_steady_ns=2'000'000'000;
+    const auto a=original.update(frame,prior),b=restored.update(frame,prior);
+    auto left=a.measured,right=b.measured;
+    const auto less=[](Cell x,Cell y){ return x.x<y.x || (x.x==y.x && x.y<y.y); };
+    std::sort(left.begin(),left.end(),less);std::sort(right.begin(),right.end(),less);
+    check(!left.empty() && left==right,"partial free snapshot lost first stamp/count/belief");
+    check(frozen.encode_runtime(65536)==bytes,"frozen free copy was mutated by live updates");
+    bool rejected=false;
+    try { (void)frozen.encode_runtime(32); } catch(const std::length_error&) { rejected=true; }
+    check(rejected,"runtime budget silently truncated");
+    auto damaged=bytes;damaged.back()^=1;rejected=false;
+    try { (void)FreeEvidence::restore_runtime(damaged,65536); } catch(const std::exception&) {rejected=true;}
+    check(rejected,"bad runtime checksum accepted");
+    damaged=bytes;damaged.push_back(0);rejected=false;
+    try { (void)FreeEvidence::restore_runtime(damaged,65536); } catch(const std::exception&) {rejected=true;}
+    check(rejected,"runtime trailing bytes accepted");
+    FreeEvidence clear(.03,FreeEvidence::Mode::cells);
+    FreeFrame no_return{1,100'000'000,frame.scope,{},{{{.015,.015},{5.015,.015}}},"geometry"};
+    clear.update(no_return,prior);++no_return.ros_stamp_ns;no_return.sample_steady_ns+=100'000'000;
+    clear.update(no_return,prior);
+    auto clear_restored=FreeEvidence::restore_runtime(clear.encode_runtime(65536),65536);
+    ++no_return.ros_stamp_ns;no_return.sample_steady_ns+=100'000'000;
+    const auto live_clear=clear.update(no_return,prior),restored_clear=clear_restored.update(no_return,prior);
+    check(!live_clear.inferred_cells.empty() && live_clear.inferred_cells.size()==restored_clear.inferred_cells.size()
+        && clear.encode_runtime(65536)==clear_restored.encode_runtime(65536),"partial no-return run lost on restore");
+
+}
+
 void check_exact_corner_hit() {
     FreeEvidence evidence;
     FreeFrame frame{0, 0, {{"backend", "bridge", 1, 1}, "r", "digest", "a"},
@@ -227,6 +266,7 @@ int main(int argc, char** argv) {
         check(static_cast<bool>(input), "could not open trace");
         std::ios::sync_with_stdio(false);
         if (!profile) {
+            check_runtime_snapshot();
             check_rejected_frames();
             check_exact_corner_hit();
             check_no_return_needs_consecutive_frames();

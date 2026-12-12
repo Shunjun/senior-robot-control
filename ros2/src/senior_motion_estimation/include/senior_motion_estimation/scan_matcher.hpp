@@ -66,6 +66,20 @@ struct MatcherLimits {
 bool relative_covariance_qualified(const std::array<double, 9> &, double);
 std::vector<std::string> qualification_failures(const MatchMetrics &, const MatcherLimits &);
 std::vector<std::pair<std::string, std::string>> diagnostic_values(const MatchDiagnostics &);
+struct HandoffPair {
+  bool stationary = false;
+  std::string reason;
+  Pose sensor_delta, body_delta;
+  // Mean clipped range agreements in [0,1]. Competitors differ by
+  // at least 3 cm or 0.02 rad; separation subtracts sector disagreement.
+  double peak_score = 0, competitor_score = 0, separation = 0;
+  double translation_error = 0, yaw_error = 0;
+  unsigned sectors = 0;
+};
+// Local SE(2) pair verification for a planar, upright sensor installation.
+// The caller owns frame/clock identity and the bound on the raw odom change.
+HandoffPair match_handoff_pair(const LaserScan & anchor, const LaserScan & query,
+  Pose body_from_sensor = {});
 class LocalMatcher {
 public:
   explicit LocalMatcher(MatcherLimits limits = {});
@@ -75,6 +89,8 @@ public:
   MatchResult update(const LaserScan & scan);
   void reset();
 private:
+  friend HandoffPair match_handoff_pair(const LaserScan &, const LaserScan &, Pose);
+  MatchResult update_impl(const LaserScan &, bool continuous);
   class Impl;
   std::unique_ptr<Impl> impl_;
 };

@@ -401,6 +401,10 @@ class ObservationJournal:
             if record.sequence > watermark
         )
 
+    def replay_batches(self) -> tuple[tuple[JournalRecord, ...], ...]:
+        """Validate retained batches and preserve the whole batch crossing the baseline."""
+        return tuple(batch.records for batch in self._refresh() if batch.last > self._baseline)
+
     def collect(self, committed_baseline: int) -> int:
         """Remove only whole batches covered by an upper owner's durable baseline.
 

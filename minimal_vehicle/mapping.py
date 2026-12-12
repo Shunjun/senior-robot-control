@@ -6,6 +6,7 @@ import asyncio
 import logging
 import sqlite3
 from contextlib import ExitStack
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,15 +27,21 @@ from senior_contracts.mapping import (
 
 from minimal_vehicle.database import Database
 from minimal_vehicle.map_storage import Catalog, MapStorage, Receipt, graph_files
+from minimal_vehicle.observation_journal import ObservationCut, ObservationJournal
 from minimal_vehicle.raster import CellDisplay, Raster, RasterReads, cell_raster
 from minimal_vehicle.slam_io import (
     MappedObservation,
+    SealedObservations,
     SlamError,
     SlamIO,
     SlamSession,
     occupancy_raster,
 )
-from minimal_vehicle.stable_checkpoint import FixedCapture
+from minimal_vehicle.stable_checkpoint import (
+    FixedCapture,
+    observation_metadata,
+    verify_observation_context,
+)
 
 LOGGER = logging.getLogger(__name__)
 MapCommand = MapCreateRequest | MapActivateRequest | MapDeleteRequest | MapClearRequest
@@ -42,6 +49,20 @@ MapOperationStatus = Literal["running", "succeeded", "failed"]
 MAP_COMMANDS = (MapCreateRequest, MapActivateRequest, MapDeleteRequest, MapClearRequest)
 MAP_FAILURES = (OSError, sqlite3.Error, ValueError, RuntimeError)
 FULL_SAVE_INTERVAL = 30.0
+
+
+@dataclass
+class JournalWriter:
+    map_id: str
+    session: SlamSession
+    log: ObservationJournal | None = None
+    last_batch: SealedObservations | None = None
+    committed_w: int = 0
+    context: bytes = b""
+    awaiting_verification: str | None = None
+    awaiting_collection: str | None = None
+    sync_failed: bool = False
+    next_source: int | None = None
 
 
 class Mapping:
@@ -59,6 +80,10 @@ class Mapping:
         self._reads: set[RasterReads] = set()
         self._pending: dict[str, tuple[str, asyncio.Task[ErrorCode | None]]] = {}
         self._failures: dict[str, tuple[str, ErrorCode]] = {}
+        self._journal: JournalWriter | None = None
+        self._journal_lock = asyncio.Lock()
+        self._journal_stop = asyncio.Event()
+        self._journal_task: asyncio.Task | None = None
         self._closing = False
         self._retired: SlamSession | None = None
         self._runtime_blocked = False
@@ -111,7 +136,7 @@ class Mapping:
                 map_ref=ref, generation=self._catalog.generation, state=state
             ),
             runtime_available=True,
-            phase=self._phase,
+            phase="failed" if self._journal and self._journal.sync_failed else self._phase,
         )
 
     def open_reads(self, epoch: int) -> RasterReads:
@@ -127,14 +152,16 @@ class Mapping:
     async def run(self) -> None:
         """Restore the selected graph, then process only the latest SDK sample."""
         self._display_task = asyncio.create_task(self._refresh_display())
+        if self._slam.native:
+            self._journal_task = asyncio.create_task(self._flush_journal())
         async with self._lock:
             active = self._catalog.entries.get(self._catalog.active_id)
             if active is not None:
                 try:
-                    session, raster = await self._start(
+                    session, raster, writer = await self._start(
                         active.map_ref.map_id, active.checkpoint_id is not None
                     )
-                    self._select(self._catalog, session, raster)
+                    self._select(self._catalog, session, raster, writer)
                 except MAP_FAILURES:
                     LOGGER.exception("Could not restore the selected map")
                     self._phase = "failed"
@@ -148,11 +175,14 @@ class Mapping:
     async def close(self) -> None:
         """Finish admitted transactions before releasing the SLAM process."""
         self._closing = True
+        self._journal_stop.set()
         self._cancel_save_timer()
         self._changed.set()
         self._display_changed.set()
         if self._display_task is not None:
             await self._display_task
+        if self._journal_task is not None:
+            await self._journal_task
         await asyncio.gather(*(task for _, task in self._pending.values()), return_exceptions=True)
         async with self._lock:
             if self._retired is not None:
@@ -160,40 +190,158 @@ class Mapping:
                 self._retired = None
             await self._slam.close()
 
-    async def _start(self, map_id: str, restoring: bool) -> tuple[SlamSession, Raster | None]:
-        if not restoring:
-            return await self._slam.start(None, self._changed.set), None
+    async def _start(
+        self, map_id: str, restoring: bool
+    ) -> tuple[SlamSession, Raster | None, JournalWriter | None]:
         with TemporaryDirectory(prefix="minimal-vehicle-restore-") as temp:
             prefix = Path(temp) / "map"
-            stage = self._stage_native_restore if self._slam.native else self._storage.extract_graph
-            await asyncio.to_thread(stage, map_id, prefix)
-            session = await self._slam.start(prefix, self._changed.set)
-            try:
-                if session.restored_fixed is not None:
-                    return session, session.restored_fixed.raster
-                if session.latest is None:
-                    raise SlamError("SLAM did not render the restored graph")
-                raster = await asyncio.to_thread(occupancy_raster, session.latest)
-            except BaseException:
-                await session.close()
-                raise
-        return session, raster
+            if self._slam.native:
+                return await self._start_native(map_id, restoring, prefix)
+            if restoring:
+                await asyncio.to_thread(self._storage.extract_graph, map_id, prefix)
+            return await self._start_backend(prefix if restoring else None)
 
-    def _stage_native_restore(self, map_id: str, prefix: Path) -> None:
-        saved = self._storage.read_checkpoint(map_id)
+    async def _start_backend(self, graph: Path | None) -> tuple[SlamSession, Raster | None, None]:
+        session = await self._slam.start(graph, self._changed.set)
+        try:
+            if session.restored_fixed is not None:
+                return session, session.restored_fixed.raster, None
+            if graph is None:
+                return session, None, None
+            if session.latest is None:
+                raise SlamError("SLAM did not render the restored graph")
+            raster = await asyncio.to_thread(occupancy_raster, session.latest)
+            return session, raster, None
+        except BaseException:
+            await session.close()
+            raise
+
+    async def _start_native(self, map_id: str, restoring: bool, prefix: Path):
+        saved = (
+            await asyncio.to_thread(self._storage.read_checkpoint, map_id) if restoring else None
+        )
+        cut, context, last_record = None, b"", None
+        if saved is not None:
+            await asyncio.to_thread(self._stage_native_restore, saved, prefix)
+            if saved.observation_cut is not None:
+                context = saved.observation_context
+                if not context:
+                    raise SlamError(
+                        "saved observation stream requires native restore with a v2 continuation"
+                    )
+                cut = verify_observation_context(
+                    context, saved.fixed, saved.observation_cut.watermark
+                )
+                if cut.runtime is None or saved.runtime is None:
+                    # //Compatible: render an authenticated historical group through its
+                    # private Deserialize prefix, without selecting it for live input.
+                    if self._slam.active is None and self._catalog.active_id == map_id:
+                        old, _, _ = await self._start_backend(prefix)
+                        try:
+                            restored = old.restored_fixed
+                            if (
+                                restored
+                                and restored.fixed == saved.fixed
+                                and restored.raster.grid_id == saved.grid_id
+                            ):
+                                self.raster = restored.raster
+                        finally:
+                            await old.close()
+                    raise SlamError(
+                        "historical observation cut requires native restore evidence with runtime"
+                    )
+                last_record = context[4 + int.from_bytes(context[:4], "little") :]
+            elif saved.fixed is not None and saved.fixed.format_version == 3:
+                raise SlamError("five-state checkpoint lacks authenticated v2 live continuation")
+
+        # Creation precedes its INSERT; maps.generation starts at zero. For all
+        # existing maps read the content generation from SQLite, never from the selection counter.
+        generation, log, batches = 0, None, ()
+        baseline = cut.watermark if cut else 0
+        if map_id in self._catalog.entries:
+            async with self._journal_lock:
+                log = await asyncio.to_thread(self._storage.open_journal, map_id, baseline)
+                generation = log.synced_cut().generation
+                batches = await asyncio.to_thread(log.replay_batches)
+                if (batches[-1][-1].sequence if batches else baseline) != log.committed_through:
+                    raise SlamError("replay batches do not reach the synchronized journal frontier")
+                if cut is not None:
+                    cut.check_map(map_id, generation)
+        if saved is not None and cut is None:
+            if batches:
+                raise SlamError("historical graph cannot adopt an existing observation stream")
+            # //Compatible: stock and earlier fixed owners retain ordinary Deserialize.
+            return await self._start_backend(prefix)
+        if batches:
+            first = batches[0][0]
+            meta = observation_metadata(first.payload, first.sequence)
+            if (
+                meta.get("map_id") != map_id
+                or type(meta.get("content_generation")) is not int
+                or meta["content_generation"] != generation
+            ):
+                raise SlamError(
+                    "existing journal tail requires native replay with matching content identity"
+                )
+        session = await self._slam.start(None, self._changed.set)
+        try:
+            await session.resume_journal(
+                map_id, generation, prefix if cut else None, cut, last_record, batches
+            )
+            writer = JournalWriter(
+                map_id,
+                session,
+                log=log,
+                committed_w=baseline,
+                context=context,
+                awaiting_collection=saved.checkpoint_id if cut else None,
+                next_source=(log.committed_through if log else 0) + 1,
+            )
+            raster = session.restored_fixed.raster if session.restored_fixed else None
+            return session, raster, writer
+        except BaseException as exc:
+            # At boot the verified published raster can remain readable without a live mapper.
+            restored = session.restored_fixed
+            if (
+                cut
+                and restored
+                and saved
+                and self._slam.active is None
+                and self._catalog.active_id == map_id
+                and self._catalog.entries[map_id].checkpoint_id == saved.checkpoint_id
+                and restored.raster.grid_id == saved.grid_id
+                and restored.fixed == saved.fixed
+            ):
+                self.raster = restored.raster
+            await session.close()
+            if isinstance(exc, (TypeError, KeyError, OverflowError)):
+                raise SlamError("malformed native recovery evidence") from exc
+            raise
+
+    @staticmethod
+    def _stage_native_restore(saved, prefix: Path) -> None:
         posegraph, data = graph_files(prefix)
         posegraph.write_bytes(saved.posegraph)
         data.write_bytes(saved.scan_data)
         if saved.fixed is not None:
             saved.fixed.stage_restore(prefix)
+        if saved.runtime is not None:
+            prefix.with_suffix(".runtime").write_bytes(saved.runtime)
 
-    def _select(self, catalog: Catalog, session: SlamSession | None, raster: Raster | None) -> None:
+    def _select(
+        self,
+        catalog: Catalog,
+        session: SlamSession | None,
+        raster: Raster | None,
+        writer: JournalWriter | None = None,
+    ) -> None:
         previous = self._slam.active
         if previous is not None:
             previous.display_changed = None
         self._preview_owner = None
         self._catalog = catalog
         self._slam.active = session
+        self._journal = writer
         if session is not None:
             session.display_changed = self._display_changed.set
         self._display_changed.set()
@@ -241,6 +389,126 @@ class Mapping:
                 self.raster = raster
                 self._preview_owner = (session, generation)
 
+    async def _flush_journal(self) -> None:
+        while not self._closing:
+            try:
+                await asyncio.wait_for(self._journal_stop.wait(), 1.0)
+                return
+            except asyncio.TimeoutError:
+                pass
+            writer = self._journal
+            if writer is None or writer.session.cell_owner is False or not writer.session.alive:
+                continue
+            try:
+                try:
+                    async with self._journal_lock:
+                        await self._drain_batch(writer)
+                finally:
+                    # A full disk can prevent append until collection succeeds. Do
+                    # not wait behind a busy save or selection in the one-second drain.
+                    if (
+                        (writer.awaiting_verification or writer.awaiting_collection)
+                        and not self._lock.locked()
+                        and not writer.session.journal_poisoned
+                    ):
+                        async with self._lock, self._journal_lock:
+                            await self._verify_commit(writer)
+                writer.sync_failed = False
+            except MAP_FAILURES:
+                if self._journal is writer and not writer.sync_failed:
+                    LOGGER.exception("Could not synchronize the selected observation journal")
+                writer.sync_failed = True
+
+    async def _drain_batch(self, writer: JournalWriter) -> None:
+        # Both timed and forced drains use the same append lock.
+        if self._journal is not writer:
+            return
+        if writer.log is None:
+            log = await asyncio.to_thread(self._storage.open_journal, writer.map_id)
+            if log.committed_through:
+                raise SlamError("new native owner cannot append to an existing observation stream")
+            writer.log = log
+        if self._journal is not writer:
+            return
+        batch = await writer.session.drain_observations()
+        if self._journal is not writer or not batch.records:
+            return
+        if writer.next_source is not None and batch.first != writer.next_source:
+            writer.session.journal_poisoned = True
+            self._changed.set()
+            raise SlamError("first live source does not follow the verified replay frontier")
+        if writer.last_batch is None or writer.last_batch.digest != batch.digest:
+            await asyncio.to_thread(writer.log.append, batch.first, batch.records)
+            writer.last_batch = batch
+            writer.next_source = None
+            if self._journal is writer:
+                self._changed.set()
+        if self._journal is writer and writer.session.alive:
+            # A lost ACK may replay the same immutable sealed batch.
+            writer.session.acknowledge_observations(batch.last)
+
+    async def _cover_cut(
+        self, writer: JournalWriter, frozen: FixedCapture
+    ) -> tuple[ObservationCut, bytes]:
+        native = frozen.journal_cut
+        if native is None or native.runtime is None:
+            raise SlamError("missing native runtime observation cut")
+        session = writer.session
+        deadline = asyncio.get_running_loop().time() + session.service_timeout
+        async with self._journal_lock:
+            while writer.log is None or writer.log.committed_through < native.watermark:
+                session.require_clean_journal()
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise SlamError("journal did not reach the frozen native watermark")
+                await self._drain_batch(writer)
+                if writer.log.committed_through < native.watermark:
+                    await asyncio.sleep(0.02)
+            session.require_clean_journal()
+            if native.owner_id != session.journal_owner:
+                raise SlamError("native cut and journal belong to different owners")
+            cut = writer.log.synced_cut(native.watermark)
+            last = writer.last_batch
+            if last is not None and last.first <= cut.watermark <= last.last:
+                record = last.records[cut.watermark - last.first]
+            elif native.watermark == writer.committed_w and writer.context:
+                size = int.from_bytes(writer.context[:4], "little")
+                record = writer.context[4 + size :]
+            else:
+                records = await asyncio.to_thread(writer.log.read_after, native.watermark - 1)
+                if not records or records[0].sequence != native.watermark:
+                    raise SlamError("missing terminal observation for frozen native cut")
+                record = records[0].payload
+            return cut, native.bind_record(record)
+
+    async def _verify_commit(self, writer: JournalWriter) -> None:
+        # Selection/publication and journal locks fence the pointer through unlink.
+        key = writer.awaiting_verification or writer.awaiting_collection
+        if key is None or self._journal is not writer:
+            return
+        stored = await asyncio.to_thread(self._storage.read_checkpoint, writer.map_id)
+        writer.session.require_clean_journal()
+        if (
+            stored.checkpoint_id != key
+            or stored.observation_cut != writer.log.synced_cut(writer.committed_w)
+            or stored.runtime is None
+            or stored.observation_context != writer.context
+        ):
+            raise SlamError("committed checkpoint differs from frozen observation cut")
+        native = verify_observation_context(writer.context, stored.fixed, writer.committed_w)
+        if native.runtime is None or native.owner_id != writer.session.journal_owner:
+            raise SlamError("committed runtime cut belongs to a different observation owner")
+        writer.awaiting_verification = None
+        writer.awaiting_collection = key
+        self._changed.set()  # A failed unlink must not hold up the next eligible checkpoint.
+        # collect() can fsync an uncertain append and advance D before drain
+        # caches its seal. Keep those bytes for an exact retry and ACK.
+        replayed = (writer.next_source or 1) - 1
+        retryable_through = writer.last_batch.last if writer.last_batch else replayed
+        if writer.committed_w <= retryable_through:
+            await asyncio.to_thread(writer.log.collect, writer.committed_w)
+            writer.awaiting_collection = None
+        self._phase = "mapping"
+
     def _cancel_save_timer(self) -> None:
         if self._save_timer is not None:
             self._save_timer.cancel()
@@ -263,6 +531,12 @@ class Mapping:
             self._phase = "failed"
             return
         cell_owner = session.cell_owner is True
+        writer = self._journal if cell_owner else None
+        if self._journal is not None and session.journal_poisoned:
+            self._phase = "failed"
+            return
+        if writer and writer.awaiting_verification:
+            return
         loop = asyncio.get_running_loop()
         try:
             hint = session.fixed_hint
@@ -276,7 +550,14 @@ class Mapping:
                 sample = await asyncio.to_thread(occupancy_raster, session.latest, self.raster)
                 if sample is self.raster:
                     return
-            elif saved is not None and hint[0] == saved[0] and hint[1:] <= saved[1:]:
+            elif (
+                saved is not None
+                and hint[0] == saved[0]
+                and hint[1:] <= saved[1:]
+                and not (
+                    writer and writer.log and writer.log.committed_through > writer.committed_w
+                )
+            ):
                 return
             if cell_owner:
                 if loop.time() < self._save_not_before:
@@ -307,12 +588,21 @@ class Mapping:
                     if self.raster is not None and raster.grid_id == self.raster.grid_id:
                         raster = self.raster
                     entry = self._catalog.entries[map_id]
+                    journal_args = {}
+                    if writer:
+                        cut, context = await self._cover_cut(writer, frozen)
+                        journal_args = dict(
+                            observation_cut=cut,
+                            observation_context=context,
+                            before_commit=session.require_clean_journal,
+                        )
                     self._catalog = await asyncio.to_thread(
                         self._storage.save_fixed,
                         map_id,
                         raster,
                         prefix,
                         frozen.fixed,
+                        **journal_args,
                         expected_checkpoint_id=entry.checkpoint_id,
                         expected_generation=self._catalog.generation,
                     )
@@ -320,6 +610,20 @@ class Mapping:
                     if cell_owner:
                         self._save_not_before = loop.time() + FULL_SAVE_INTERVAL
                         self._retry_delay = 1.0
+                    if writer:
+                        writer.committed_w, writer.context = cut.watermark, context
+                        writer.awaiting_verification = self._catalog.entries[map_id].checkpoint_id
+                        try:
+                            async with self._journal_lock:
+                                await self._verify_commit(writer)
+                        except MAP_FAILURES:
+                            LOGGER.exception(
+                                "Committed observation cut awaits readback or journal collection"
+                            )
+                            self._phase = "failed"
+                            return
+                        if writer.log.committed_through > cut.watermark:
+                            self._changed.set()
                 else:
                     if hint is not None or saved is not None:
                         raise SlamError("fixed map checkpoint did not produce its native cut")
@@ -446,13 +750,13 @@ class Mapping:
 
         generation = current.generation + int(selecting)
         receipt = Receipt(payload.operation_id, fingerprint, generation)
-        candidate, raster = None, None
+        candidate, raster, writer = None, None, None
         if selecting:
             self._phase = "loading"
         try:
             if selecting and active_id is not None:
                 entry = current.entries.get(active_id)
-                candidate, raster = await self._start(
+                candidate, raster, writer = await self._start(
                     active_id, entry is not None and entry.checkpoint_id is not None
                 )
             catalog = await asyncio.to_thread(
@@ -465,7 +769,7 @@ class Mapping:
                 self._phase = "failed"
             raise
         if selecting:
-            self._select(catalog, candidate, raster)
+            self._select(catalog, candidate, raster, writer)
             if previous is not None:
                 try:
                     await previous.close()
@@ -509,9 +813,9 @@ class Mapping:
             # start() owns cleanup of its candidate. If cleanup itself fails,
             # no candidate handle is returned; fence all later starts as well.
             self._runtime_blocked = True
-            candidate, raster = await self._start(body.map_id, False)
+            candidate, raster, writer = await self._start(body.map_id, False)
             self._runtime_blocked = False
-            self._select(catalog, candidate, raster)
+            self._select(catalog, candidate, raster, writer)
             await asyncio.to_thread(self._storage.complete_clear, receipt)
         except BaseException:
             # A failed close is quarantined: no further operation may start a

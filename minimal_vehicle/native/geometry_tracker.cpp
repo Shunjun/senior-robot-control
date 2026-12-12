@@ -1,4 +1,5 @@
 #include "geometry_tracker.hpp"
+#include "runtime_codec.hpp"
 
 #include <algorithm>
 #include <array>
@@ -77,6 +78,7 @@ struct Surface {
     Point center;
     double diameter;
     double error;
+    template<class A> void runtime_fields(A& a) { a(samples,count,center,diameter,error); }
 };
 
 struct Cluster {
@@ -112,6 +114,7 @@ struct Cluster {
         }
         return surface;
     }
+    template<class A> void runtime_fields(A& a) { a(indices,points,lower,upper,radius); }
 };
 
 std::optional<std::vector<Cluster>> collect_clusters(const GeometryScan& scan,
@@ -213,6 +216,7 @@ struct Observation {
     std::shared_ptr<const Cluster> contour{};
     std::shared_ptr<const std::vector<GeometryBeam>> beams{};
     std::shared_ptr<const Cluster> untrimmed{};
+    template<class A> void runtime_fields(A& a) { a(key,surface,contour,beams,untrimmed); }
 };
 
 using Window = std::deque<Observation>;
@@ -228,6 +232,7 @@ struct Track {
     Window visible{};
     std::shared_ptr<const Observation> partial_confirmation{};
     std::shared_ptr<const Observation> partial_baseline{};
+    template<class A> void runtime_fields(A& a) { a(identity,last,stable,motion,supports,confirmed,baseline,visible,partial_confirmation,partial_baseline); }
 };
 
 using Tracks = std::map<TrackId, Track>;
@@ -557,6 +562,7 @@ struct Previous {
     std::string geometry_id;
     std::uint64_t sample_steady_ns;
     std::uint64_t received_steady_ns;
+    template<class A> void runtime_fields(A& a) { a(key,host_boot_id,geometry_id,sample_steady_ns,received_steady_ns); }
 };
 
 }  // namespace
@@ -836,6 +842,68 @@ GeometryEvidence GeometryTracker::update(const GeometryScan& scan, const Geometr
         }
     }
     return publish(std::move(result), std::move(next));
+}
+
+std::vector<std::uint8_t> GeometryTracker::encode_runtime(std::size_t max_bytes) const {
+    const auto& s=*state_;
+    return runtime::encode("MVGEORT1",max_bytes,[&](auto& a) {
+        a(s.limits,s.tracks,s.previous,s.profile,s.next_id,s.revision);
+    });
+}
+GeometryTracker GeometryTracker::restore_runtime(const std::vector<std::uint8_t>& bytes,std::size_t max_bytes) {
+    GeometryTracker result;
+    auto& s=*result.state_;
+    runtime::decode(bytes,"MVGEORT1",max_bytes,[&](auto& a) {
+        a(s.limits);
+        const State validate_limits(s.limits);
+        (void)validate_limits;
+        a(s.tracks,s.previous,s.profile,s.next_id,s.revision);
+    });
+    if(s.tracks.size()>s.limits.max_tracks || (!s.tracks.empty() && (!s.previous || !s.profile)))
+        throw std::invalid_argument("invalid geometry runtime roots");
+    if(s.profile) {
+        (void)validate_profile(*s.profile);
+        if(s.profile->min_independent_frames>s.limits.max_frames) throw std::invalid_argument("runtime profile capacity");
+    }
+    std::set<const Surface*> surfaces;
+    std::set<const Cluster*> contours;
+    std::set<const std::vector<GeometryBeam>*> frames;
+    const auto surface=[&](const std::shared_ptr<const Surface>& p) {
+        if(!p) throw std::invalid_argument("missing runtime surface");
+        if(surfaces.insert(p.get()).second && (p->samples.empty() || p->samples.size()>s.limits.samples_per_contour
+            || p->count<p->samples.size() || p->diameter<0 || p->error<0))
+            throw std::invalid_argument("invalid runtime surface");
+    };
+    const auto contour=[&](const std::shared_ptr<const Cluster>& p) {
+        if(p && contours.insert(p.get()).second && (p->indices.empty() || p->indices.size()!=p->points.size() || p->radius<0))
+            throw std::invalid_argument("invalid runtime contour");
+    };
+    const auto observation=[&](const Observation& value) {
+        if(!value.key || !s.previous || !s.previous->key || value.key->ros_stamp_ns>s.previous->key->ros_stamp_ns)
+            throw std::invalid_argument("invalid runtime observation key");
+        surface(value.surface);contour(value.contour);contour(value.untrimmed);
+        if(value.beams && frames.insert(value.beams.get()).second) {
+            if(value.beams->size()>65536) throw std::invalid_argument("runtime geometry beam bounds");
+            for(const auto& beam:*value.beams) if(beam.kind!=BeamKind::hit && beam.kind!=BeamKind::self
+                && beam.kind!=BeamKind::invalid && beam.kind!=BeamKind::clear)
+                throw std::invalid_argument("runtime beam kind");
+        }
+    };
+    for(const auto& [id,track]:s.tracks) {
+        if(!id || id!=track.identity || id>s.next_id || track.stable.size()>s.limits.max_frames
+            || track.motion.size()>s.limits.max_frames || track.visible.size()>s.limits.max_frames || track.supports.size()>2048)
+            throw std::invalid_argument("invalid runtime track");
+        std::set<std::string> bindings;
+        for(const auto& support:track.supports) if(support.size()>128 || !nonblank(support) || !bindings.insert(support).second)
+            throw std::invalid_argument("invalid runtime support binding");
+        observation(track.last);
+        for(const auto* window:{&track.stable,&track.motion,&track.visible}) for(const auto& item:*window) observation(item);
+        if(track.baseline) surface(track.baseline);
+        if(track.partial_confirmation) observation(*track.partial_confirmation);
+        if(track.partial_baseline) observation(*track.partial_baseline);
+    }
+    if(s.previous && !s.previous->key) throw std::invalid_argument("missing runtime previous key");
+    return result;
 }
 
 }  // namespace minimal_vehicle::native

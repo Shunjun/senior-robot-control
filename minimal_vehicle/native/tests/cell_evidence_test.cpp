@@ -41,6 +41,57 @@ struct Episode {
     }
 };
 
+std::vector<std::uint8_t> semantic_checkpoint(const CellEvidence& core) {
+    auto cp = core.capture_checkpoint();
+    cp.cut_revision = 0;
+    return encode_checkpoint(cp);
+}
+
+void check_runtime_cut_preserves_partial_view() {
+    for (unsigned cut : {15u, 18u, 45u}) {
+        Episode e;
+        for (unsigned i=0;i<15;++i) e.wall({0,0});
+        for (unsigned i=15;i<cut;++i) e.wall({0,2});
+        const auto cp=e.core.capture_checkpoint();
+        const CellRuntimeBinding binding{"map",7,cut,std::string(64,'b'),"boot"};
+        const auto frozen=e.core.capture_runtime();
+        const auto bytes=frozen.encode(binding,8*1024*1024);
+        auto restored=CellEvidence::restore_checkpoint(cp,cp.graph,bytes,binding,8*1024*1024);
+        auto empty=CellEvidence::restore_checkpoint(cp,cp.graph);
+        for(unsigned i=cut;i<std::max(22u,cut+3);++i) {
+            e.wall({0,2});
+            const auto feed=[&](CellEvidence& target) {
+                return target.consume(target.revision(),{1,"a",e.pose},e.scan,&n10plus_geometry_profile,e.scan.sample_steady_ns).status;
+            };
+            require(feed(*restored)==StableFrameStatus::applied,"runtime resumed frame rejected");
+            require(feed(*empty)==StableFrameStatus::applied,"empty-runtime control rejected");
+            require(semantic_checkpoint(e.core)==semantic_checkpoint(*restored),"runtime changed anchored durable structure");
+            require(e.core.display_grid()->pixels==restored->display_grid()->pixels,"runtime changed candidate preview");
+            if(i==20 && cut==15) require(!empty->cell({133,45}).stable && restored->cell({133,45}).stable,
+                                        "missing-view control failed to expose source21 hole");
+        }
+        require(bytes==frozen.encode(binding,8*1024*1024),"freeze changed with live updates");
+        bool refused=false;try{frozen.encode(binding,32);}catch(const std::length_error&){refused=true;}
+        require(refused,"budget truncated runtime");
+        for(unsigned mismatch=0;mismatch<5;++mismatch) {
+            auto wrong=binding;
+            if(mismatch==0) ++wrong.watermark;
+            if(mismatch==1) ++wrong.content_generation;
+            if(mismatch==2) wrong.map_id="other-map";
+            if(mismatch==3) wrong.fixed_sha256=std::string(64,'c');
+            if(mismatch==4) wrong.evidence_epoch="other-boot";
+            refused=false;try{CellEvidence::restore_checkpoint(cp,cp.graph,bytes,wrong,8*1024*1024);}catch(const std::invalid_argument&){refused=true;}
+            require(refused,"runtime accepted mismatched binding");
+        }
+        auto wrong_cp=cp;++wrong_cp.support_high_water;
+        refused=false;try{CellEvidence::restore_checkpoint(wrong_cp,cp.graph,bytes,binding,8*1024*1024);}catch(const std::invalid_argument&){refused=true;}
+        require(refused,"runtime accepted different anchored structure");
+        auto corrupt=bytes;corrupt.back()^=1;
+        refused=false;try{CellEvidence::restore_checkpoint(cp,cp.graph,corrupt,binding,8*1024*1024);}catch(const std::invalid_argument&){refused=true;}
+        require(refused,"runtime accepted corrupt bytes");
+    }
+}
+
 void check_single_origin_rotation_noise_and_second_view() {
     // Break caught: temporal stability or a changed yaw/index must not create S.
     Episode e;
@@ -537,6 +588,7 @@ void check_late_capacity_failure_keeps_staged_confirmation_out_of_archive() {
 
 int main() {
     try {
+        check_runtime_cut_preserves_partial_view();
         check_candidate_visibility_and_finite_ray();
         check_stationary_room_range_jitter();
         check_local_segment_second_view();

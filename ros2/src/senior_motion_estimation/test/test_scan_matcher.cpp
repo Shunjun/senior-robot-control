@@ -293,3 +293,39 @@ TEST(LocalMatcher, RejectsQuantizedParallelWalls)
   scan.stamp = 1.1;
   EXPECT_EQ(matcher.update(scan).reason, "unobservable_geometry");
 }
+
+TEST(HandoffPair, SeparatesStationaryFromBodyMotionAcrossOriginalClockGap)
+{
+  using senior_motion_estimation::scan_matching::match_handoff_pair;
+  const auto old = room({}, 1.0);
+  const auto still = match_handoff_pair(old, room({}, 17.0));
+  ASSERT_TRUE(still.stationary) << still.reason;
+  const auto turn = match_handoff_pair(old, room({0, 0, 0.0358123}, 17.0));
+  EXPECT_FALSE(turn.stationary);
+  EXPECT_NEAR(turn.sensor_delta.yaw, 0.0358123, 0.01);
+  const auto moved = match_handoff_pair(old, room({0.055, 0, 0}, 17.0));
+  EXPECT_FALSE(moved.stationary);
+  EXPECT_NEAR(moved.sensor_delta.x, 0.055, 0.015);
+  EXPECT_FALSE(match_handoff_pair(old, old).stationary);
+  auto circle = old;
+  std::fill(circle.ranges.begin(), circle.ranges.end(), 2.0);
+  auto later = circle;
+  later.stamp += 16;
+  EXPECT_FALSE(match_handoff_pair(circle, later).stationary);
+}
+
+TEST(HandoffPair, RejectsPeriodicallyRepeatedRangePattern)
+{
+  LaserScan a = room({}, 1);
+  a.angle_increment = 2*pi/1440;
+  a.ranges.resize(1440);
+  // Identical silhouettes every four degrees, within the local search.
+  for (size_t i=0; i<a.ranges.size(); ++i) {
+    const double phase = static_cast<double>(i % 16)/16;
+    a.ranges[i] = 2.0 + 0.12*std::abs(2*phase-1);
+  }
+  auto b=a;
+  b.stamp=17;
+  const auto r=senior_motion_estimation::scan_matching::match_handoff_pair(a,b);
+  EXPECT_FALSE(r.stationary);
+}

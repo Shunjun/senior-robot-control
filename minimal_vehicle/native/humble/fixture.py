@@ -67,7 +67,12 @@ def main(binary):
         second_view=False,
     ):
         namespace = f"/mv_slam_{uuid4().hex}"
-        tf_args = ["-r", f"/tf:={namespace}/tf", "-r", f"/tf_static:={namespace}/tf_static"]
+        tf_args = [
+            "-r",
+            f"/tf:={namespace}/tf",
+            "-r",
+            f"/tf_static:={namespace}/tf_static",
+        ]
         args = [binary, "--ros-args", "-r", f"__ns:={namespace}", *tf_args]
         parameters = {
             "scan_topic": f"{namespace}/scan",
@@ -311,7 +316,10 @@ def main(binary):
                 # -9..9 degrees; probes at 10..28 degrees remain visible.
                 for index in range(14):
                     x = 2.0 + 0.12 * index
-                    assert all(pixel(x, y) not in (3, 4) for y in (-0.2, 0.0, 0.2)), (x, row)
+                    assert all(pixel(x, y) not in (3, 4) for y in (-0.2, 0.0, 0.2)), (
+                        x,
+                        row,
+                    )
                 assert any(
                     pixel(-3.0 + dx, -3.15 * math.tan(math.radians(10)) + dy) == 3
                     for dx in (-0.025, 0.0, 0.025)
@@ -334,13 +342,19 @@ def main(binary):
             if moving:
                 for index in range(14):
                     x = 2.0 + 0.12 * index
-                    assert all(pixel(x, y) not in (3, 4) for y in (-0.2, 0.0, 0.2)), (x, row)
+                    assert all(pixel(x, y) not in (3, 4) for y in (-0.2, 0.0, 0.2)), (
+                        x,
+                        row,
+                    )
             live_pixels = check_raster(row)
             assert 4 not in live_pixels, "single origin created stable evidence"
             request = SerializePoseGraph.Request(filename=prefix)
             assert service(SerializePoseGraph, "serialize_map", request).result == 0
             digest, evidence, saved_pixels = fixed_cut(prefix)
-            assert (digest, evidence) == (row["anchor_digest"], row["evidence_revision"])
+            assert (digest, evidence) == (
+                row["anchor_digest"],
+                row["evidence_revision"],
+            )
             assert 3 in live_pixels and 3 not in saved_pixels
             assert len(live_pixels) == len(saved_pixels)
             assert all(a == b for a, b in zip(live_pixels, saved_pixels, strict=True) if a != 3)
@@ -386,7 +400,10 @@ def main(binary):
                 request = SerializePoseGraph.Request(filename=stable_prefix)
                 assert service(SerializePoseGraph, "serialize_map", request).result == 0
                 digest, evidence, stable_pixels = fixed_cut(stable_prefix)
-                assert (digest, evidence) == (row["anchor_digest"], row["evidence_revision"])
+                assert (digest, evidence) == (
+                    row["anchor_digest"],
+                    row["evidence_revision"],
+                )
                 assert 4 in stable_pixels and 3 not in stable_pixels
                 raster_start, observation_start = len(rasters), len(observations)
                 request = DeserializePoseGraph.Request(filename=stable_prefix)
@@ -510,7 +527,11 @@ def main(binary):
                 assert pixel(recount, 4.0) == 0, "revoked cell borrowed old Inf count"
             assert pixel(pulse(math.inf), 4.0) == 2
             assert pixel(pulse(2.0), 1.0) == 1
-            print("INFERRED_TAIL_VERIFIED", {"restored": saved is not None, "cut": hit}, flush=True)
+            print(
+                "INFERRED_TAIL_VERIFIED",
+                {"restored": saved is not None, "cut": hit},
+                flush=True,
+            )
             return hit
 
         try:
@@ -532,7 +553,13 @@ def main(binary):
                 return
             if saved is None:
                 rows = [send_scan(x) for x in (0.0, 0.01, 0.19, 0.20, 0.8)]
-                assert [r["registered"] for r in rows] == [True, False, False, False, True], rows
+                assert [r["registered"] for r in rows] == [
+                    True,
+                    False,
+                    False,
+                    False,
+                    True,
+                ], rows
                 assert [r["anchor_count"] for r in rows] == [1, 1, 1, 1, 2], rows
                 assert [r["anchor_id"] for r in rows] == [0, 0, 0, 0, 1], rows
                 assert [r["graph_sequence"] for r in rows] == [1, 1, 1, 1, 2], rows
@@ -572,7 +599,10 @@ def main(binary):
                 print("LEGACY_VERIFIED", flush=True)
                 return
             assert Path(prefix + ".restored").read_text() == "fixed"
-            wait_for(lambda: any(r["kind"] == "restore" for r in observations), "restored graph")
+            wait_for(
+                lambda: any(r["kind"] == "restore" for r in observations),
+                "restored graph",
+            )
             restored = next(r for r in observations if r["kind"] == "restore")
             assert restored["anchor_count"] == 2, restored
             assert restored["anchor_digest"] == saved["anchor_digest"], restored
@@ -592,7 +622,10 @@ def main(binary):
             request = SerializePoseGraph.Request(filename=prefix + "-resumed")
             assert service(SerializePoseGraph, "serialize_map", request).result == 0
             digest, evidence, saved_pixels = fixed_cut(prefix + "-resumed")
-            assert (digest, evidence) == (rows[-1]["anchor_digest"], rows[-1]["evidence_revision"])
+            assert (digest, evidence) == (
+                rows[-1]["anchor_digest"],
+                rows[-1]["evidence_revision"],
+            )
             assert len(pixels) == len(saved_pixels)
             assert all(a == b for a, b in zip(pixels, saved_pixels, strict=True) if a != 3)
             print("RESTORE_VERIFIED", restored, rows, flush=True)
@@ -626,8 +659,1562 @@ def main(binary):
             moving=True,
             full_room=True,
         )
-        run(str(Path(scratch) / "second-origin"), None, wall_episode=True, second_view=True)
+        run(
+            str(Path(scratch) / "second-origin"),
+            None,
+            wall_episode=True,
+            second_view=True,
+        )
+
+
+def journal_scenarios(
+    binary,
+    faults=True,
+    restore=False,
+    car_replay=False,
+    handoff=False,
+    tf_isolation=False,
+):
+    """Short real-SDK contracts; no restart/replay/localization assertion."""
+    import os
+    import signal
+    from struct import pack, unpack_from
+
+    import rclpy
+    from geometry_msgs.msg import TransformStamped
+    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.serialization import deserialize_message, serialize_message
+    from sensor_msgs.msg import LaserScan
+    from slam_toolbox.srv import DeserializePoseGraph, SerializePoseGraph
+    from std_msgs.msg import String, UInt8MultiArray, UInt64
+    from std_srvs.srv import Trigger
+    from tf2_msgs.msg import TFMessage
+    from tf2_ros import (
+        Buffer,
+        StaticTransformBroadcaster,
+        TransformBroadcaster,
+        TransformListener,
+    )
+
+    sys.path.insert(0, os.environ["JOURNAL_PYTHON_ROOT"])
+    from minimal_vehicle.observation_journal import ObservationJournal
+
+    output = Path(os.environ["NATIVE_JOURNAL_OUT"])
+    output.mkdir()
+    report = []
+    rclpy.init()
+
+    def decode(record):
+        raw = bytes.fromhex(record["payload_hex"])
+        magic, version, sequence, *sizes = unpack_from("<8sIQ4I", raw)
+        assert magic == b"MVOBSRC\0" and version in (1, 2) and sequence == record["sequence"]
+        assert len(raw) == 36 + sum(sizes)
+        offset = 36
+        parts = []
+        for size in sizes:
+            parts.append(raw[offset : offset + size])
+            offset += size
+        metadata = json.loads(parts[0])
+        return (
+            raw,
+            metadata,
+            deserialize_message(parts[1], LaserScan),
+            [deserialize_message(part, TransformStamped) for part in parts[2:]],
+        )
+
+    class Session:
+        def __init__(self, label):
+            self.label = label
+            self.namespace = "/journal_" + uuid4().hex
+            self.rows = []
+            self.inputs = {}
+            self.results = {}
+            self.cells = []
+            self.historical = False
+            tf_args = [
+                "-r",
+                f"/tf:={self.namespace}/tf",
+                "-r",
+                f"/tf_static:={self.namespace}/tf_static",
+            ]
+            args = [
+                binary,
+                "--ros-args",
+                "--log-level",
+                "debug",
+                "-r",
+                f"__ns:={self.namespace}",
+                *tf_args,
+            ]
+            params = {
+                "scan_topic": self.namespace + "/scan",
+                "map_name": self.namespace + "/map",
+                "base_frame": "base_link",
+                "odom_frame": "odom",
+                "map_frame": "map",
+                "minimum_time_interval": 0.0,
+                "minimum_travel_distance": 0.2,
+                "minimum_travel_heading": 0.2,
+                "transform_publish_period": 0.05,
+                "transform_timeout": 0.5,
+                "do_loop_closing": "false",
+                "use_map_saver": "false",
+            }
+            if car_replay or handoff or tf_isolation:
+                params.update(
+                    base_frame="base_footprint",
+                    odom_frame="odom_combined",
+                    minimum_time_interval=0.5,
+                    minimum_travel_distance=0.5,
+                )
+            for key, value in params.items():
+                args += ["-p", f"{key}:={value}"]
+            self.log = (output / (label + ".process.log")).open("w")
+            self.process = subprocess.Popen(
+                args, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True
+            )
+            self.node = rclpy.create_node(
+                "journal_fixture_" + label.replace("-", "_"),
+                cli_args=["--ros-args", *tf_args],
+            )
+            self.node.create_subscription(
+                String,
+                self.namespace + "/stable_observation",
+                lambda msg: self.rows.append(json.loads(msg.data)),
+                100,
+            )
+            self.node.create_subscription(
+                UInt8MultiArray,
+                self.namespace + "/stable_cells_v1",
+                lambda msg: self.cells.append(bytes(msg.data)),
+                10,
+            )
+            if handoff:
+                from geometry_msgs.msg import PoseWithCovarianceStamped
+
+                self.sdk_poses = []
+                self.node.create_subscription(
+                    PoseWithCovarianceStamped,
+                    self.namespace + "/pose",
+                    self.sdk_poses.append,
+                    10,
+                )
+            self.commands = self.node.create_publisher(
+                String, self.namespace + "/journal/command", 10
+            )
+            self.node.create_subscription(
+                String,
+                self.namespace + "/journal/result",
+                lambda msg: self.results.__setitem__(
+                    json.loads(msg.data)["request_id"], json.loads(msg.data)
+                ),
+                10,
+            )
+            self.scanner = self.node.create_publisher(
+                LaserScan, self.namespace + "/scan", qos_profile_sensor_data
+            )
+            self.ack = self.node.create_publisher(UInt64, self.namespace + "/journal/ack", 10)
+            self.static = StaticTransformBroadcaster(self.node)
+            self.dynamic = TransformBroadcaster(self.node)
+            self.tf_monitor = Buffer()
+            self.tf_listener = TransformListener(self.tf_monitor, self.node)
+            self.tf_messages = []
+            self.node.create_subscription(
+                TFMessage, self.namespace + "/tf", self.tf_messages.append, 10
+            )
+            self.static.sendTransform(
+                self.tf(
+                    "base_link",
+                    "probe_laser",
+                    self.node.get_clock().now().to_msg(),
+                    0.15,
+                )
+            )
+            self.wait(
+                lambda: self.scanner.get_subscription_count() and self.ack.get_subscription_count(),
+                "native readers",
+            )
+            (output / (label + ".maps")).write_text(
+                Path(f"/proc/{self.process.pid}/maps").read_text()
+            )
+            assert self.call(Trigger, "journal/drain", Trigger.Request()).success
+            self.spin(0.1)
+            if not faults:
+                assert self.namespace + "/journal/test_fail_after_sdk" not in dict(
+                    self.node.get_service_names_and_types()
+                )
+
+        def wait(self, condition, label, timeout=8):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end and not condition():
+                assert self.process.poll() is None, (label, self.process.returncode)
+                rclpy.spin_once(self.node, timeout_sec=0.02)
+            assert condition(), (label, self.rows[-3:])
+
+        def spin(self, duration):
+            end = time.monotonic() + duration
+            while time.monotonic() < end:
+                rclpy.spin_once(self.node, timeout_sec=0.01)
+
+        @staticmethod
+        def tf(parent, child, stamp, x):
+            value = TransformStamped()
+            value.header.frame_id, value.child_frame_id, value.header.stamp = (
+                parent,
+                child,
+                stamp,
+            )
+            value.transform.translation.x = x
+            value.transform.rotation.w = 1.0
+            return value
+
+        def call(self, kind, name, request):
+            client = self.node.create_client(kind, self.namespace + "/" + name)
+            try:
+                assert client.wait_for_service(timeout_sec=6), name
+                pending = client.call_async(request)
+                self.wait(pending.done, name)
+                return pending.result()
+            finally:
+                self.node.destroy_client(client)
+
+        def state(self):
+            return json.loads(self.call(Trigger, "journal/state", Trigger.Request()).message)
+
+        def command(self, op, success=True, request_id=None, **fields):
+            request = {
+                "version": 1,
+                "request_id": request_id or uuid4().hex,
+                "op": op,
+                **fields,
+            }
+            text = json.dumps(request, separators=(",", ":"))
+            self.wait(lambda: self.commands.get_subscription_count(), "command reader")
+            self.commands.publish(String(data=text))
+            self.wait(
+                lambda: (
+                    request["request_id"] in self.results
+                    or self.state()["last_result"]
+                    and self.state()["last_result"]["request_id"] == request["request_id"]
+                ),
+                "journal command " + op,
+            )
+            result = self.results.get(request["request_id"]) or self.state()["last_result"]
+            assert result["success"] is success, result
+            return result
+
+        def replay(self, records, **fields):
+            proof = b"".join(
+                pack("<QI", item["sequence"], len(bytes.fromhex(item["payload_hex"])))
+                + bytes.fromhex(item["payload_hex"])
+                for item in records
+            )
+            return self.command(
+                "replay",
+                records=records,
+                batch_sha256=sha256(proof).hexdigest(),
+                **fields,
+            )
+
+        def drain(self):
+            response = self.call(Trigger, "journal/drain", Trigger.Request())
+            assert response.success
+            batch = json.loads(response.message)
+            digest = b"".join(
+                pack("<QI", item["sequence"], len(bytes.fromhex(item["payload_hex"])))
+                + bytes.fromhex(item["payload_hex"])
+                for item in batch["records"]
+            )
+            assert sha256(digest).hexdigest() == batch["batch_sha256"]
+            for item in batch["records"]:
+                _raw, metadata, scan, transforms = decode(item)
+                stamp = scan.header.stamp.sec * 10**9 + scan.header.stamp.nanosec
+                assert serialize_message(scan) == self.inputs[stamp]
+                assert metadata["source_stamp_ns"] == stamp
+                assert all(tf.header.stamp == scan.header.stamp for tf in transforms)
+                assert metadata["owner_id"] == batch["owner_id"]
+            return response.message, batch
+
+        def scan(self, x, pending=False, fast=False):
+            started = time.monotonic()
+            msg = LaserScan()
+            msg.header.frame_id = "probe_laser"
+            msg.header.stamp = self.node.get_clock().now().to_msg()
+            msg.angle_min = -math.pi
+            msg.angle_increment = 2 * math.pi / 360
+            msg.angle_max = msg.angle_min + 359 * msg.angle_increment
+            msg.range_min, msg.range_max = 0.05, 15.0
+            msg.time_increment, msg.scan_time = 0.001, 0.5
+            for i in range(360):
+                angle = msg.angle_min + i * msg.angle_increment
+                dx, dy = math.cos(angle), math.sin(angle)
+                horizontal = ((5.0 if dx > 0 else -3.0) - x - 0.15) / dx if dx else math.inf
+                vertical = (4.0 if dy > 0 else -2.0) / dy if dy else math.inf
+                msg.ranges.append(min(horizontal, vertical))
+            stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+            self.inputs[stamp] = serialize_message(msg)
+            if fast:
+                self.dynamic.sendTransform(self.tf("odom", "base_link", msg.header.stamp, x))
+                self.spin(0.015)
+                self.scanner.publish(msg)
+                self.processed(msg)
+                self.spin(max(0, 0.1 - (time.monotonic() - started)))
+                return msg
+            self.scanner.publish(msg)
+            if not pending:
+                # Reuse the original fixture's tested TF-filter ordering.
+                self.spin(0.20)
+                self.dynamic.sendTransform(self.tf("odom", "base_link", msg.header.stamp, x))
+                self.wait(
+                    lambda: self.tf_monitor.can_transform(
+                        "odom",
+                        "probe_laser",
+                        rclpy.time.Time.from_msg(msg.header.stamp),
+                    ),
+                    "fixture exact TF",
+                )
+                self.processed(msg)
+            return msg
+
+        def processed(self, msg, failure=False):
+            stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+            kind = (
+                "historical_scan"
+                if self.historical
+                else ("journal_failed" if failure else "journal_processed")
+            )
+            self.wait(
+                lambda: any(row["kind"] == kind and row["stamp_ns"] == stamp for row in self.rows),
+                kind,
+            )
+            return next(
+                row for row in self.rows if row["kind"] == kind and row["stamp_ns"] == stamp
+            )
+
+        def capture(self, name, success=True):
+            prefix = output / name
+            response = self.call(
+                SerializePoseGraph,
+                "slam_toolbox/serialize_map",
+                SerializePoseGraph.Request(filename=str(prefix)),
+            )
+            if not success:
+                assert response.result == response.RESULT_FAILED_TO_WRITE_FILE
+                assert not prefix.with_suffix(".journal-cut").exists()
+                return
+            assert response.result == response.RESULT_SUCCESS
+            receipt = json.loads(prefix.with_suffix(".journal-cut").read_text())
+            assert not receipt["poisoned"] and receipt["watermark"] == receipt["assigned_through"]
+            for field, suffix in (
+                ("posegraph", ".posegraph"),
+                ("data", ".data"),
+                ("fixed", ".fixed"),
+                ("fixed_grid", ".fixed-grid"),
+            ):
+                assert (
+                    receipt["proof_sha256"][field]
+                    == sha256(prefix.with_suffix(suffix).read_bytes()).hexdigest()
+                )
+            assert unpack_from("<I", prefix.with_suffix(".fixed").read_bytes(), 8)[0] == 3
+            return receipt
+
+        def close(self):
+            if self.process.poll() is None:
+                os.killpg(self.process.pid, signal.SIGTERM)
+                try:
+                    self.process.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                    self.process.wait(timeout=4)
+            self.node.destroy_node()
+            self.log.close()
+            (output / (self.label + ".observations.json")).write_text(
+                json.dumps(self.rows, indent=2) + "\n"
+            )
+            report.append(
+                {
+                    "owner": self.label,
+                    "pid": self.process.pid,
+                    "returncode": self.process.returncode,
+                    "reaped": True,
+                }
+            )
+
+    def witness(item, *, stamp=None, steady=None):
+        _, meta, scan, (base, _) = decode(item)
+        mount = deserialize_message(bytes.fromhex(meta["base_laser_cdr_hex"]), TransformStamped)
+        if stamp is not None:
+            scan.header.stamp = stamp
+        base.header.stamp = mount.header.stamp = scan.header.stamp
+        return {
+            "scan": serialize_message(scan).hex(),
+            "odom": serialize_message(base).hex(),
+            "mount": serialize_message(mount).hex(),
+            "steady_ns": steady or meta["sampled_steady_ns"],
+        }
+
+    def qualify(session, terminal, witnesses, *, success=True):
+        raw, meta, _, _ = decode(terminal)
+        return session.command(
+            "qualify_handoff",
+            version=2,
+            map_id=meta["map_id"],
+            content_generation=meta["content_generation"],
+            owner_id=meta["owner_id"],
+            reference_generation=meta["reference_generation"],
+            through=terminal["sequence"],
+            terminal_hex=raw.hex(),
+            witnesses=witnesses,
+            success=success,
+        )
+
+    def start_witnessed(session, terminal, packet):
+        return session.command(
+            "start_live",
+            version=2,
+            through=terminal["sequence"],
+            handoff_id=packet["request_id"],
+            basis="continuous_odom_same_position",
+        )
+
+    if tf_isolation and os.environ.get("TF_PHASE") == "bootstrap":
+        active = None
+        try:
+            items = json.loads(Path(os.environ["CAR_REPLAY_RECORDS"]).read_text())[:2]
+            assert [item["sequence"] for item in items] == [1, 2]
+            meta = decode(items[0])[1]
+            assert meta["sdk_registered"]
+            active = Session("history-bootstrap-registered")
+            active.command(
+                "restore",
+                map_id=meta["map_id"],
+                content_generation=meta["content_generation"],
+                prefix="",
+                cut=None,
+            )
+            active.replay(
+                [
+                    {"sequence": item["sequence"], "payload_hex": item["payload_hex"]}
+                    for item in items
+                ]
+            )
+            assert active.state()["completed"] == 2 and not active.state()["poisoned"]
+            assert any(
+                row["kind"] == "journal_replayed" and row["registered"] for row in active.rows
+            )
+            active.capture("bootstrap-2")
+            report.append(
+                {
+                    "case": "empty-owner-actual-source1-SDK-registration",
+                    "through": 2,
+                    "structural_proofs_exact": True,
+                }
+            )
+        finally:
+            if active is not None:
+                active.close()
+            rclpy.shutdown()
+            (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        print("HISTORICAL_TF_BOOTSTRAP_FINISHED", json.dumps(report), flush=True)
+        return
+
+    if tf_isolation:
+        active = None
+        try:
+            evidence = Path(os.environ["CAR_REPLAY_EVIDENCE"])
+            cut = json.loads(Path(os.environ["CAR_REPLAY_CUT"]).read_text())
+            source = json.loads(Path(os.environ["CAR_REPLAY_RECORDS"]).read_text())
+            records = [
+                {"sequence": item["sequence"], "payload_hex": item["payload_hex"]}
+                for item in source
+            ]
+            tail = [item for item in records if item["sequence"] > cut["watermark"]]
+            assert cut["watermark"] == 251 and len(tail) == 216 and tail[-1]["sequence"] == 467
+            active = Session("history-tf-" + os.environ.get("TF_PHASE", "control"))
+            active.command(
+                "restore",
+                map_id=cut["map_id"],
+                content_generation=cut["content_generation"],
+                prefix=str(evidence),
+                cut=cut,
+            )
+            active.replay(tail[:2])
+            assert active.state()["completed"] == 253
+            active.replay(tail[2:5])
+            assert active.state()["completed"] == 256
+            phase = os.environ.get("TF_PHASE", "control")
+            if phase != "control":
+                saved = json.loads(Path(os.environ["LIVE_TF_RECORD"]).read_text())
+                live = TransformStamped()
+                live.header.frame_id = saved["parent"]
+                live.child_frame_id = saved["child"]
+                live.header.stamp.sec, live.header.stamp.nanosec = divmod(
+                    saved["source_stamp_ns"], 10**9
+                )
+                (
+                    live.transform.translation.x,
+                    live.transform.translation.y,
+                    live.transform.translation.z,
+                ) = saved["translation"]
+                (
+                    live.transform.rotation.x,
+                    live.transform.rotation.y,
+                    live.transform.rotation.z,
+                    live.transform.rotation.w,
+                ) = saved["rotation"]
+                active.dynamic.sendTransform(live)
+                active.wait(
+                    lambda: active.tf_monitor.can_transform(
+                        live.header.frame_id,
+                        live.child_frame_id,
+                        rclpy.time.Time.from_msg(live.header.stamp),
+                    ),
+                    "real captured live TF received",
+                )
+                active.spin(0.25)
+                # Wait for live-listener delivery without altering native state.
+                active.state()
+            if phase == "red":
+                failure = active.replay(tail[5:6], success=False)
+                assert "record TF insertion failed" in failure["error"], failure
+                assert active.state()["completed"] == 256 and active.state()["poisoned"]
+                (output / "failure.json").write_text(json.dumps(failure, indent=2) + "\n")
+                report.append(
+                    {
+                        "case": "real-live-TF-evicts-source257",
+                        "last_completed": 256,
+                        "failure_stamp_ns": source[
+                            next(i for i, x in enumerate(source) if x["sequence"] == 257)
+                        ]["metadata"]["source_stamp_ns"],
+                        "live_stamp_ns": saved["source_stamp_ns"],
+                        "error": failure["error"],
+                    }
+                )
+            elif phase == "invalid":
+                raw, meta, scan, transforms = decode(tail[5])
+                sizes = unpack_from("<4I", raw, 20)
+                offset = 36
+                parts = []
+                for size in sizes:
+                    parts.append(raw[offset : offset + size])
+                    offset += size
+                transforms[1].transform.translation.x += 0.001
+                parts[3] = serialize_message(transforms[1])
+                version = unpack_from("<I", raw, 8)[0]
+                changed = pack("<8sIQ4I", b"MVOBSRC\0", version, 257, *map(len, parts)) + b"".join(
+                    parts
+                )
+                failure = active.replay(
+                    [{"sequence": 257, "payload_hex": changed.hex()}], success=False
+                )
+                assert "record TF physical translation differs" in failure["error"], failure
+                assert active.state()["completed"] == 256 and active.state()["poisoned"]
+                report.append(
+                    {
+                        "case": "future-live-TF-does-not-bypass-physical-proof",
+                        "completed": 256,
+                        "error": failure["error"],
+                    }
+                )
+            else:
+                for index in range(5, len(tail), 16):
+                    active.replay(tail[index : index + 16])
+                assert active.state()["completed"] == 467 and not active.state()["poisoned"]
+                count = len([row for row in active.rows if row["kind"] == "journal_replayed"])
+                assert count == 216
+                for index in range(0, len(tail), 16):
+                    active.replay(tail[index : index + 16])
+                assert len([row for row in active.rows if row["kind"] == "journal_replayed"]) == 216
+                final = active.capture("D467")
+                assert (
+                    final["watermark"] == 467
+                    and json.loads(bytes.fromhex(final["context_hex"])) == decode(tail[-1])[1]
+                )
+                report.append(
+                    {
+                        "case": phase,
+                        "through": 467,
+                        "applied_once": 216,
+                        "all_structural_proofs_exact": True,
+                        "last_context_exact": True,
+                        "start_live_called": False,
+                    }
+                )
+        finally:
+            if active is not None:
+                active.close()
+            rclpy.shutdown()
+            (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        print("HISTORICAL_TF_PROBE_FINISHED", json.dumps(report), flush=True)
+        return
+
+    if handoff:
+        from copy import deepcopy
+
+        assets = Path(os.environ["CAR_REPLAY_EVIDENCE"])
+        sources = {r["sequence"]: r for r in json.loads((assets / "records.json").read_text())}
+        cut = json.loads((assets / "cut.json").read_text())
+        active = None
+
+        def restore_w(session, prefix, cut, terminal):
+            session.command(
+                "restore",
+                map_id=cut["map_id"],
+                content_generation=cut["content_generation"],
+                prefix=str(prefix),
+                cut=cut,
+                terminal_sha256=sha256(bytes.fromhex(terminal["payload_hex"])).hexdigest(),
+            )
+
+        def witness_now(session, template, source):
+            _, meta, scan, frames = decode(source)
+            _, _, appearance, _ = decode(template)
+            scan.ranges = appearance.ranges
+            now = session.node.get_clock().now().to_msg()
+            scan.header.stamp = frames[0].header.stamp = now
+            mount = deserialize_message(bytes.fromhex(meta["base_laser_cdr_hex"]), TransformStamped)
+            mount.header.stamp = now
+            return {
+                "scan": serialize_message(scan).hex(),
+                "odom": serialize_message(frames[0]).hex(),
+                "mount": serialize_message(mount).hex(),
+                "steady_ns": time.monotonic_ns(),
+            }
+
+        def send(session, template, physical, rotation_bins=0):
+            _, meta, msg, (base, _) = decode(template)
+            msg.header.stamp = session.node.get_clock().now().to_msg()
+            base.header.stamp = msg.header.stamp
+            base.transform.translation.x, base.transform.translation.y, yaw = physical
+            base.transform.rotation.z, base.transform.rotation.w = (
+                math.sin(yaw / 2),
+                math.cos(yaw / 2),
+            )
+            if rotation_bins:
+                msg.ranges = msg.ranges[rotation_bins:] + msg.ranges[:rotation_bins]
+            mount = deserialize_message(bytes.fromhex(meta["base_laser_cdr_hex"]), TransformStamped)
+            mount.header.stamp = msg.header.stamp
+            session.static.sendTransform(mount)
+            session.dynamic.sendTransform(base)
+            ns = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+            session.inputs[ns] = serialize_message(msg)
+            session.spin(0.05)
+            session.scanner.publish(msg)
+            session.processed(msg)
+            return ns
+
+        def persist(session, journal):
+            _, batch = session.drain()
+            items = batch["records"]
+            assert items
+            journal.append(items[0]["sequence"], [bytes.fromhex(r["payload_hex"]) for r in items])
+            session.ack.publish(UInt64(data=items[-1]["sequence"]))
+            session.wait(
+                lambda: session.state()["acked"] == items[-1]["sequence"],
+                "real durable ACK",
+            )
+            return items
+
+        def kill(session):
+            os.killpg(session.process.pid, signal.SIGKILL)
+            session.process.wait(timeout=5)
+            session.close()
+
+        try:
+            active = Session("archive-pair")
+            restore_w(active, assets / "map", cut, sources[275])
+            for begin in (276, 292):
+                active.replay([sources[k] for k in range(begin, begin + 16)])
+            pair = [witness(sources[i]) for i in (435, 436)]
+            bad = deepcopy(pair)
+            bad[1] = bad[0]
+            assert not qualify(active, sources[307], bad, success=False)["success"]
+            packet = qualify(active, sources[307], pair)
+            assert packet["state"]["handoff_stamp_ns"] == decode(sources[436])[1]["source_stamp_ns"]
+            assert packet["state"]["completed"] == 307
+            start_witnessed(active, sources[307], packet)
+            active.capture("archive-pending", success=False)
+            report.append(
+                {
+                    "case": "archive-275-307-with-435-436",
+                    "map_from_odom": packet["state"]["map_from_odom"],
+                    "terminal_digest": sha256(
+                        bytes.fromhex(sources[307]["payload_hex"])
+                    ).hexdigest(),
+                }
+            )
+            active.close()
+            active = Session("live-original")
+            active.command(
+                "restore",
+                map_id="bridge-map",
+                content_generation=0,
+                prefix="",
+                cut=None,
+            )
+            active.command("start_live", through=0, basis="continuous_odom_same_position")
+            journal = ObservationJournal(
+                Path(os.environ["NATIVE_JOURNAL_RUNTIME"]),
+                "bridge-map",
+                0,
+                max_bytes=8 << 20,
+            )
+            old = (0.62, -0.34, 0.08913877363201526)
+            new = (old[0], old[1], 0.12525534634605756)
+            for _ in range(3):
+                send(active, sources[307], old)
+            originals = persist(active, journal)
+            active.wait(lambda: bool(active.sdk_poses), "baseline registered SDK pose")
+            pose = active.sdk_poses[-1].pose.pose
+            original_map_body = (
+                pose.position.x,
+                pose.position.y,
+                2 * math.atan2(pose.orientation.z, pose.orientation.w),
+            )
+            before_cut = active.capture("bridge-original")
+            assert before_cut["watermark"] == originals[-1]["sequence"]
+            kill(active)
+            active = Session("first-resume")
+            restore_w(active, output / "bridge-original", before_cut, originals[-1])
+            witnesses = []
+            for seq in (435, 436):
+                w = witness_now(active, sources[seq], originals[-1])
+                base = deserialize_message(bytes.fromhex(w["odom"]), TransformStamped)
+                yaw = decode(sources[seq])[1]["raw_odom"][2]
+                base.transform.rotation.z, base.transform.rotation.w = (
+                    math.sin(yaw / 2),
+                    math.cos(yaw / 2),
+                )
+                w["odom"] = serialize_message(base).hex()
+                witnesses.append(w)
+                active.spin(0.04)
+            packet = qualify(active, originals[-1], witnesses)
+            ox, oy, oa = packet["state"]["map_from_odom"]
+            displayed = (
+                ox + math.cos(oa) * new[0] - math.sin(oa) * new[1],
+                oy + math.sin(oa) * new[0] + math.cos(oa) * new[1],
+                oa + new[2],
+            )
+            assert all(abs(a - b) < 1e-8 for a, b in zip(displayed, original_map_body, strict=True))
+            report.append(
+                {
+                    "case": "display-continuity",
+                    "old_sdk": original_map_body,
+                    "displayed_from_physical": displayed,
+                }
+            )
+            active.command(
+                "start_live",
+                version=2,
+                through=originals[-1]["sequence"],
+                basis="continuous_odom_same_position",
+                handoff_id="stale",
+                success=False,
+            )
+            start_witnessed(active, originals[-1], packet)
+            active.capture("no-premature-cut", success=False)
+            send(active, sources[436], new)
+            first = persist(active, journal)
+            first_meta = decode(first[0])[1]
+            assert len(first) == 1 and not first_meta["sdk_registered"]
+            bridge = first_meta["continuation"]["bridge"]
+            angle = old[2] - new[2]
+            hx = old[0] - (math.cos(angle) * new[0] - math.sin(angle) * new[1])
+            hy = old[1] - (math.sin(angle) * new[0] + math.cos(angle) * new[1])
+            assert (
+                max(abs(a - b) for a, b in zip(bridge["pose"], (hx, hy, angle), strict=True)) < 1e-9
+            )
+            assert max(abs(a - b) for a, b in zip(first_meta["raw_odom"], new, strict=True)) < 1e-8
+            assert (
+                packet["request_id"] == bridge["id"]
+                and bridge["parent"]
+                == sha256(bytes.fromhex(originals[-1]["payload_hex"])).hexdigest()
+            )
+            modern = active.capture("bridge-modern")
+            assert (
+                modern["version"] == 4
+                and modern["record_sha256"]
+                == sha256(bytes.fromhex(first[0]["payload_hex"])).hexdigest()
+            )
+            active.spin(0.55)
+            moved = (new[0] + 0.65, new[1], new[2] + 0.1978)
+            # Rotate the measured polar contour independently of odom; then a
+            # translated test pose also exercises actual SDK graph admission.
+            send(active, sources[436], (new[0], new[1], moved[2]), 17)
+            later = persist(active, journal)
+            for _ in range(6):
+                active.spin(0.55)
+                send(active, sources[436], moved, 17)
+                later.extend(persist(active, journal))
+                if decode(later[-1])[1]["sdk_registered"]:
+                    break
+            terminal = later[-1]
+            terminal_meta = decode(terminal)[1]
+            assert terminal_meta["sdk_registered"], terminal_meta
+            gate = terminal_meta["continuation"]["gate_pose"]
+            expected = (
+                hx + math.cos(angle) * moved[0] - math.sin(angle) * moved[1],
+                hy + math.sin(angle) * moved[0] + math.cos(angle) * moved[1],
+                moved[2] + angle,
+            )
+            assert all(abs(a - b) < 1e-8 for a, b in zip(gate, expected, strict=True))
+            (output / "bridge-records.json").write_text(json.dumps(originals + first + later))
+            live = active.capture("bridge-live-end")
+            assert live["watermark"] == journal.committed_through
+            kill(active)
+            active = None
+            for label, original, w, base_item in (
+                ("before-new-W", "bridge-original", before_cut, originals[-1]),
+                ("after-new-W", "bridge-modern", modern, first[0]),
+            ):
+                active = Session(label)
+                restore_w(active, output / original, w, base_item)
+                records = [
+                    {"sequence": r.sequence, "payload_hex": r.payload.hex()}
+                    for batch in journal.replay_batches()
+                    for r in batch
+                    if r.sequence > w["watermark"]
+                ]
+                active.replay(records)
+                result = active.capture("readback-" + label)
+                for key in (
+                    "context_sha256",
+                    "continuation",
+                    "record_sha256",
+                    "watermark",
+                ):
+                    assert result[key] == live[key], (label, key)
+                assert result["proof_sha256"]["fixed_grid"] == live["proof_sha256"]["fixed_grid"]
+                report.append(
+                    {
+                        "case": label,
+                        "W": w["watermark"],
+                        "D": result["watermark"],
+                        "registered_gate": gate,
+                        "raw": terminal_meta["raw_odom"],
+                        "H": bridge["pose"],
+                        "fixed_grid": result["proof_sha256"]["fixed_grid"],
+                    }
+                )
+                if label == "after-new-W":
+                    next_physical = (moved[0], moved[1], moved[2] + 0.012)
+                    pair = []
+                    for _ in range(2):
+                        w = witness_now(active, terminal, terminal)
+                        base = deserialize_message(bytes.fromhex(w["odom"]), TransformStamped)
+                        base.transform.rotation.z = math.sin(next_physical[2] / 2)
+                        base.transform.rotation.w = math.cos(next_physical[2] / 2)
+                        w["odom"] = serialize_message(base).hex()
+                        pair.append(w)
+                        active.spin(0.04)
+                    proof = qualify(active, terminal, pair)
+                    start_witnessed(active, terminal, proof)
+                    send(active, terminal, next_physical)
+                    next_records = persist(active, journal)
+                    nmeta = decode(next_records[-1])[1]
+                    child = nmeta["continuation"]["bridge"]
+                    assert (child["previous"], child["through"], child["parent"]) == (
+                        bridge["id"],
+                        live["watermark"],
+                        live["record_sha256"],
+                    )
+                    assert abs(child["pose"][2] - angle + 0.012) < 1e-8
+                    assert (
+                        next_records[-1]["sequence"]
+                        == live["watermark"] + 1
+                        == journal.committed_through
+                    )
+                    report.append(
+                        {
+                            "case": "second-live-durable",
+                            "D": journal.committed_through,
+                            "previous_H": bridge["pose"],
+                            "H": child["pose"],
+                        }
+                    )
+                active.close()
+                active = None
+            for label, physical in (
+                ("canonical-control", old),
+                ("uncorrected-control", new),
+            ):
+                active = Session(label)
+                restore_w(active, output / "bridge-original", before_cut, originals[-1])
+                pair = []
+                for seq in (435, 436):
+                    pair.append(witness_now(active, sources[seq], originals[-1]))
+                    active.spin(0.04)
+                proof = qualify(active, originals[-1], pair)
+                start_witnessed(active, originals[-1], proof)
+                send(active, sources[436], physical)
+                control = active.capture(label + "-cut")
+                cmeta = json.loads(bytes.fromhex(control["context_hex"]))
+                assert all(abs(x) < 1e-9 for x in cmeta["continuation"]["bridge"]["pose"])
+                equal = cmeta["persistent_state_sha256"] == first_meta["persistent_state_sha256"]
+                assert equal == (label == "canonical-control"), (label, equal)
+                report.append(
+                    {
+                        "case": label,
+                        "persistent_equal": equal,
+                        "digest": cmeta["persistent_state_sha256"],
+                    }
+                )
+                active.close()
+                active = None
+        finally:
+            if active is not None:
+                active.close()
+            rclpy.shutdown()
+            (output / "summary.json").write_text(json.dumps(report, indent=2))
+        print("BRIDGE_SDK_VERIFIED", json.dumps(report), flush=True)
+        return
+
+    if car_replay:
+        active = None
+        try:
+            evidence = Path(os.environ["CAR_REPLAY_EVIDENCE"])
+            cut = json.loads(Path(os.environ["CAR_REPLAY_CUT"]).read_text())
+            records = json.loads(Path(os.environ["CAR_REPLAY_RECORDS"]).read_text())
+            records = [
+                {"sequence": item["sequence"], "payload_hex": item["payload_hex"]}
+                for item in records
+            ]
+            tail = [item for item in records if item["sequence"] > cut["watermark"]]
+            assert cut["watermark"] == 247 and len(tail) == 215 and tail[-1]["sequence"] == 462
+            # Exact same tf2 composition as native prepare_observation; field-level red evidence.
+            raw, metadata, scan, transforms = decode(tail[0])
+            extrinsic = deserialize_message(
+                bytes.fromhex(metadata["base_laser_cdr_hex"]), TransformStamped
+            )
+            diagnostic = Buffer()
+            diagnostic.set_transform(transforms[0], "durable-source")
+            diagnostic.set_transform_static(extrinsic, "durable-source")
+            differences = {}
+            for name, original in (("odom", transforms[0]), ("laser", transforms[1])):
+                rebuilt = diagnostic.lookup_transform(
+                    original.header.frame_id,
+                    original.child_frame_id,
+                    rclpy.time.Time.from_msg(scan.header.stamp),
+                )
+                for group in ("translation", "rotation"):
+                    actual, expected = (
+                        getattr(rebuilt.transform, group),
+                        getattr(original.transform, group),
+                    )
+                    for axis in ("x", "y", "z", "w") if group == "rotation" else ("x", "y", "z"):
+                        x, y = getattr(actual, axis), getattr(expected, axis)
+                        if x != y:
+                            differences[name + "." + group + "." + axis] = {
+                                "reconstructed": x,
+                                "source": y,
+                                "delta": x - y,
+                                "reconstructed_hex": x.hex(),
+                                "source_hex": y.hex(),
+                            }
+            (output / "tf-differences.json").write_text(json.dumps(differences, indent=2) + "\n")
+            assert differences, "fixture no longer reproduces the field-level TF mismatch"
+            active = Session("car-replay")
+            active.command(
+                "restore",
+                map_id=cut["map_id"],
+                content_generation=cut["content_generation"],
+                prefix=str(evidence),
+                cut=cut,
+            )
+            if os.environ.get("CAR_REPLAY_EXPECT_RED") == "1":
+                failure = active.replay(tail[:1], success=False)
+                assert "reconstructed exact TF differs from source" in failure["error"], failure
+                assert active.state()["completed"] == 247
+                (output / "first-failure.json").write_text(json.dumps(failure, indent=2) + "\n")
+                report.append(
+                    {
+                        "case": "car-source248-red",
+                        "through": 247,
+                        "error": failure["error"],
+                        "fields": differences,
+                    }
+                )
+            else:
+                # A valid outer batch cannot make physically inconsistent/nonfinite TF safe.
+                for defect, expected in (
+                    ("translation", "record TF physical translation differs"),
+                    ("nonfinite", "nonfinite durable TF"),
+                    ("stamp", "record exact TF identity"),
+                ):
+                    negative = Session("car-invalid-" + defect)
+                    try:
+                        negative.command(
+                            "restore",
+                            map_id=cut["map_id"],
+                            content_generation=cut["content_generation"],
+                            prefix=str(evidence),
+                            cut=cut,
+                        )
+                        raw, _meta, _source_scan, source_tf = decode(tail[0])
+                        sizes = unpack_from("<4I", raw, 20)
+                        offset = 36
+                        parts = []
+                        for size in sizes:
+                            parts.append(raw[offset : offset + size])
+                            offset += size
+                        changed = source_tf[1]
+                        if defect == "translation":
+                            changed.transform.translation.x += 0.001
+                        if defect == "nonfinite":
+                            changed.transform.translation.x = math.nan
+                        if defect == "stamp":
+                            changed.header.stamp.nanosec += 1
+                        parts[3] = serialize_message(changed)
+                        payload = pack(
+                            "<8sIQ4I", b"MVOBSRC\0", 1, 248, *map(len, parts)
+                        ) + b"".join(parts)
+                        failure = negative.replay(
+                            [{"sequence": 248, "payload_hex": payload.hex()}],
+                            success=False,
+                        )
+                        assert expected in failure["error"], failure
+                        assert negative.state()["completed"] == 247 and negative.state()["poisoned"]
+                        report.append(
+                            {
+                                "case": "car-invalid-" + defect,
+                                "rejected_at": 247,
+                                "error": failure["error"],
+                            }
+                        )
+                    finally:
+                        negative.close()
+                for index in range(0, len(tail), 16):
+                    active.replay(tail[index : index + 16])
+                assert active.state()["completed"] == 462 and not active.state()["poisoned"]
+                count = len([row for row in active.rows if row["kind"] == "journal_replayed"])
+                assert count == 215
+                for index in range(0, len(tail), 16):
+                    active.replay(tail[index : index + 16])
+                assert (
+                    len([row for row in active.rows if row["kind"] == "journal_replayed"]) == count
+                )
+                final = active.capture("car-D462")
+                assert final["watermark"] == 462
+                last = json.loads(bytes.fromhex(final["context_hex"]))
+                assert last == decode(tail[-1])[1]
+                report.append(
+                    {
+                        "case": "car-all-durable-tail",
+                        "baseline_w": 247,
+                        "through": 462,
+                        "exact_terminal_metadata": True,
+                        "per_record_structural_proof": True,
+                        "tail_once": 215,
+                        "live_started": False,
+                    }
+                )
+        finally:
+            if active is not None:
+                active.close()
+            rclpy.shutdown()
+            (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        print("CAR_REPLAY_CONTRACT_FINISHED", json.dumps(report), flush=True)
+        return
+
+    if restore:
+        active = None
+        try:
+            active = Session("live-A")
+            active.command(
+                "restore",
+                map_id="restore-map",
+                content_generation=7,
+                prefix="",
+                cut=None,
+            )
+            active.command("start_live", through=0, basis="continuous_odom_same_position")
+            active.scan(0.0)
+            for _ in range(14):
+                active.scan(0.0, fast=True)
+            active.wait(
+                lambda: active.cells and 3 in active.cells[-1][68:],
+                "real baseline candidate",
+            )
+            (output / "A-baseline-preview.cells").write_bytes(active.cells[-1])
+            base = active.capture("A-baseline")
+            w = base["watermark"]
+            assert 1 in (output / "A-baseline.fixed-grid").read_bytes()
+            for _ in range(30):
+                active.scan(0.8, fast=True)
+            stable = active.capture("A-stable")
+            stable_w = stable["watermark"]
+            assert 4 in (output / "A-stable.fixed-grid").read_bytes()
+            for _ in range(14):
+                active.scan(0.8, fast=True)
+            final = active.capture("A-tail")
+            (output / "A-final-preview.cells").write_bytes(active.cells[-1])
+            journal = ObservationJournal(
+                Path(os.environ["NATIVE_JOURNAL_RUNTIME"]),
+                "restore-map",
+                7,
+                max_bytes=2000000,
+            )
+            batches = []
+            records = []
+            while True:
+                _, batch = active.drain()
+                if not batch["records"]:
+                    break
+                journal.append(
+                    batch["first_sequence"],
+                    [bytes.fromhex(item["payload_hex"]) for item in batch["records"]],
+                )
+                batches.append(batch)
+                records.extend(batch["records"])
+                active.ack.publish(UInt64(data=batch["last_sequence"]))
+                active.spin(0.05)
+            assert journal.synced_cut(final["watermark"]).watermark == final["watermark"]
+            durable = [
+                {"sequence": item.sequence, "payload_hex": item.payload.hex()}
+                for item in journal.read_after(0)
+            ]
+            assert durable == records
+            records = durable
+            terminal = decode(records[-1])[1]
+            assert any(decode(item)[1]["sdk_registered"] for item in records[w:])
+            assert any(not decode(item)[1]["sdk_registered"] for item in records[w:])
+            (output / "durable-batches.json").write_text(json.dumps(batches, indent=2) + "\n")
+            source = active
+            active = None
+            source.close()
+            for label, version in (("stock-compat", None), ("v2-compat", 2)):
+                old = output / label
+                for ext in (".posegraph", ".data"):
+                    shutil.copyfile(str(output / "A-baseline") + ext, str(old) + ext)
+                if version == 2:
+                    raw = (output / "A-baseline.fixed").read_bytes()
+                    offset = 28
+
+                    def read_text(raw=raw):
+                        nonlocal offset
+                        length = unpack_from("<I", raw, offset)[0]
+                        offset += 4
+                        value = raw[offset : offset + length]
+                        offset += length
+                        return pack("<I", length) + value
+
+                    reference = read_text()
+                    digest = read_text()
+                    offset += 24 + 32 + 32
+                    anchor_start = offset
+                    count = unpack_from("<I", raw, offset)[0]
+                    offset += 4
+                    for _ in range(count):
+                        read_text()
+                        offset += 24
+                    anchor_table = raw[anchor_start:offset]
+                    checksum = ((14695981039346656037 ^ 255) * 1099511628211) & ((1 << 64) - 1)
+                    payload = (
+                        b"MVFIXED\0"
+                        + pack("<IQQ", 2, 0, unpack_from("<Q", raw, 20)[0])
+                        + reference
+                        + digest
+                    )
+                    payload += (
+                        pack("<3d4q4Q", 0.05, 0, 0, 0, 0, 1, 1, 1, 0, 0, checksum)
+                        + anchor_table
+                        + pack("<3I", 0, 0, 0)
+                    )
+                    payload = payload[:12] + pack("<Q", len(payload)) + payload[20:]
+                    Path(str(old) + ".fixed").write_bytes(payload)
+                    Path(str(old) + ".fixed-proof").write_bytes(
+                        b"".join(
+                            sha256(part).digest()
+                            for part in (
+                                payload,
+                                Path(str(old) + ".posegraph").read_bytes(),
+                                Path(str(old) + ".data").read_bytes(),
+                            )
+                        )
+                    )
+                active = Session(label)
+                active.historical = True
+                request = DeserializePoseGraph.Request(filename=str(old))
+                request.match_type = request.START_AT_FIRST_NODE
+                active.call(DeserializePoseGraph, "slam_toolbox/deserialize_map", request)
+                assert Path(str(old) + ".restored").read_text() == (
+                    "stock" if version is None else "fixed"
+                )
+                for x in (0.0, 0.01, 0.02, 0.03):
+                    active.scan(x)
+                state = active.state()
+                assert (
+                    not state["cell_owner"]
+                    and state["assigned"] == state["completed"] == state["acked"] == 0
+                )
+                assert active.drain()[1]["records"] == []
+                assert any(
+                    row["kind"] == "historical_scan" and row["registered"] for row in active.rows
+                )
+                old_save = output / (label + "-saved")
+                response = active.call(
+                    SerializePoseGraph,
+                    "slam_toolbox/serialize_map",
+                    SerializePoseGraph.Request(filename=str(old_save)),
+                )
+                assert response.result == 0 and not Path(str(old_save) + ".journal-cut").exists()
+                report.append(
+                    {
+                        "case": label,
+                        "actual_callbacks": len(
+                            [row for row in active.rows if row["kind"] == "historical_scan"]
+                        ),
+                        "journal_assigned": state["assigned"],
+                        "journal_empty": True,
+                        "save_without_cut": True,
+                    }
+                )
+                active.close()
+                active = None
+
+            active = Session("transient-baseline-B")
+            active.command(
+                "restore",
+                success=False,
+                map_id="wrong-map",
+                content_generation=7,
+                prefix=str(output / "A-baseline"),
+                cut=base,
+            )
+            active.command(
+                "restore",
+                map_id="restore-map",
+                content_generation=7,
+                prefix=str(output / "A-baseline"),
+                cut=base,
+            )
+            probe = active.scan(0.8, pending=True)
+            active.spin(0.20)
+            active.dynamic.sendTransform(active.tf("odom", "base_link", probe.header.stamp, 0.8))
+            active.spin(0.15)
+            assert active.state()["completed"] == w
+            failure = None
+            for batch in batches:
+                result = active.replay(batch["records"], success=False)
+                failure = result
+                break
+            assert "persistent replay state differs" in failure["error"], failure
+            state = active.state()
+            assert state["poisoned"] and state["completed"] < final["watermark"]
+            active.capture("B-rejected", success=False)
+            report.append(
+                {
+                    "case": "delta22-transient-window-boundary",
+                    "success": False,
+                    "baseline_w": w,
+                    "durable_through": journal.committed_through,
+                    "last_verified": state["completed"],
+                    "error": failure["error"],
+                    "cut_rejected": True,
+                    "journal_preserved": True,
+                }
+            )
+            (output / "B-failure.json").write_text(json.dumps(failure, indent=2) + "\n")
+            active.close()
+            active = None
+            active = Session("empty-C")
+            active.command(
+                "restore",
+                map_id="restore-map",
+                content_generation=7,
+                prefix="",
+                cut=None,
+            )
+            for batch in batches:
+                active.replay(batch["records"])
+            empty = active.capture("C-bootstrap")
+            assert (
+                empty["watermark"] == final["watermark"]
+                and empty["reference_generation"] == final["reference_generation"]
+            )
+            assert (
+                empty["owner_id"] == final["owner_id"]
+                and empty["continuation"] == terminal["continuation"]
+            )
+            assert (output / "C-bootstrap.fixed-grid").read_bytes() == (
+                output / "A-tail.fixed-grid"
+            ).read_bytes()
+            assert (
+                next(row for row in reversed(active.rows) if row["kind"] == "journal_replayed")[
+                    "anchor_digest"
+                ]
+                == terminal["anchor_digest"]
+            )
+            (output / "C-final-preview.cells").write_bytes(active.cells[-1])
+            report.append(
+                {
+                    "case": "delta21",
+                    "empty_owner_replayed": empty["watermark"],
+                    "persistent_equal": True,
+                    "anchor_digest_equal": True,
+                    "stable_cells_present": True,
+                }
+            )
+            active.close()
+            active = None
+            active = Session("stable-baseline-D")
+            active.command(
+                "restore",
+                map_id="restore-map",
+                content_generation=7,
+                prefix=str(output / "A-stable"),
+                cut=stable,
+            )
+            for batch in batches:
+                active.replay(batch["records"])
+            resumed = active.capture("D-replayed")
+            assert (output / "D-replayed.fixed-grid").read_bytes() == (
+                output / "A-tail.fixed-grid"
+            ).read_bytes()
+            assert resumed["continuation"] == terminal["continuation"]
+            assert json.loads(bytes.fromhex(resumed["context_hex"])) == terminal
+            count = len([row for row in active.rows if row["kind"] == "journal_replayed"])
+            for batch in batches:
+                active.replay(batch["records"])
+            assert (
+                len([row for row in active.rows if row["kind"] == "journal_replayed"])
+                == count
+                == final["watermark"] - stable_w
+            )
+            active.command(
+                "start_live",
+                success=False,
+                through=final["watermark"] - 1,
+                basis="continuous_odom_same_position",
+            )
+            terminal_item = batches[-1]["records"][-1]
+            raw_stamp = decode(terminal_item)[1]["source_stamp_ns"]
+            recorded_steady = decode(terminal_item)[1]["sampled_steady_ns"]
+            witnesses = [
+                witness(
+                    terminal_item,
+                    stamp=rclpy.time.Time(nanoseconds=raw_stamp + n).to_msg(),
+                    steady=recorded_steady + n,
+                )
+                for n in (10_000_000, 20_000_000)
+            ]
+            start_witnessed(active, terminal_item, qualify(active, terminal_item, witnesses))
+            active.scan(0.81)
+            live = active.capture("D-live")
+            _, new = active.drain()
+            assert [item["sequence"] for item in new["records"]] == [final["watermark"] + 1]
+            journal.append(
+                final["watermark"] + 1,
+                [bytes.fromhex(item["payload_hex"]) for item in new["records"]],
+            )
+            assert journal.committed_through == live["watermark"] == final["watermark"] + 1
+            assert 4 in (output / "D-live.fixed-grid").read_bytes()
+            report.append(
+                {
+                    "case": "delta25-and-W-continuation",
+                    "baseline_w": stable_w,
+                    "replayed_through": final["watermark"],
+                    "replayed_count": count,
+                    "live_watermark": live["watermark"],
+                    "actual_new_sdk_registered": decode(new["records"][0])[1]["sdk_registered"],
+                    "durable_through": journal.committed_through,
+                    "persistent_equal": True,
+                    "stable_cells_retained": True,
+                }
+            )
+            active.close()
+            active = None
+            # The ordinary pre-journal Deserialize/first-live entry still works on a fresh owner.
+            active = Session("ordinary-compat")
+            request = DeserializePoseGraph.Request(filename=str(output / "A-baseline"))
+            request.match_type = request.START_AT_FIRST_NODE
+            active.call(DeserializePoseGraph, "slam_toolbox/deserialize_map", request)
+            assert (output / "A-baseline.restored").read_text() == "fixed"
+            active.scan(0.0)
+            assert active.state()["completed"] == 1
+            report.append({"case": "ordinary-deserialize-first-frame", "passed": True})
+            active.close()
+            active = None
+
+        finally:
+            if active is not None:
+                active.close()
+            rclpy.shutdown()
+            (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(
+            "NATIVE_RESTORE_SHORT_CONTRACTS_PASSED_WITH_TRANSIENT_BOUNDARY",
+            json.dumps(report),
+            flush=True,
+        )
+        return
+
+    active = None
+    try:
+        active = Session("normal")
+        active.scan(0.0)
+        active.scan(0.01)
+        sealed_text, first = active.drain()
+        assert [record["sequence"] for record in first["records"]] == [1, 2]
+        a, b = [decode(record)[1] for record in first["records"]]
+        assert a["sdk_registered"] and not b["sdk_registered"]
+        assert a["fixed_status"] == b["fixed_status"] == 0
+        active.scan(0.02, pending=True)
+        pending = active.scan(0.03, pending=True)
+        active.spin(0.1)
+        cut_pending = active.capture("normal-pending")
+        assert cut_pending["watermark"] == 2
+        active.dynamic.sendTransform(active.tf("odom", "base_link", pending.header.stamp, 0.03))
+        row = active.processed(pending)
+        assert row["journal_assigned"] == row["journal_completed"] == 3
+        active.scan(0.8)
+        assert active.drain()[0] == sealed_text  # More real processing cannot change frozen export.
+        active.ack.publish(UInt64(data=3))  # Invalid mid/future ACK cannot release first batch.
+        active.spin(0.05)
+        assert active.drain()[0] == sealed_text
+        cut = active.capture("normal-final")
+        assert cut["watermark"] == 4 and cut["acked_through"] == 0
+        j = ObservationJournal(
+            Path(os.environ["NATIVE_JOURNAL_RUNTIME"]), "normal", 0, max_bytes=1000000
+        )
+        payloads = [bytes.fromhex(item["payload_hex"]) for item in first["records"]]
+        assert j.append(1, payloads).created
+        assert not j.append(1, payloads).created
+        active.ack.publish(UInt64(data=2))
+        active.spin(0.05)
+        second_text, second = active.drain()
+        assert [item["sequence"] for item in second["records"]] == [3, 4]
+        j.append(3, [bytes.fromhex(item["payload_hex"]) for item in second["records"]])
+        assert j.synced_cut(cut["watermark"]).watermark == 4
+        active.ack.publish(UInt64(data=2))
+        active.spin(0.05)
+        assert active.drain()[0] == second_text
+        active.ack.publish(UInt64(data=4))
+        active.spin(0.05)
+        assert active.drain()[1]["records"] == []
+        stale = output / "normal-final.restored"
+        stale.write_text("fixed")
+        request = DeserializePoseGraph.Request(filename=str(output / "normal-final"))
+        request.match_type = request.START_AT_FIRST_NODE
+        active.call(DeserializePoseGraph, "slam_toolbox/deserialize_map", request)
+        assert not stale.exists(), "rejected late load left a false success marker"
+        assert active.drain()[1]["records"] == []
+        (output / "normal-batches.json").write_text(json.dumps([first, second], indent=2) + "\n")
+        report.append(
+            {
+                "case": "delta15_16_18_19",
+                "pending_unassigned_cut": 2,
+                "final_w": 4,
+                "first_actual_sdk_registered": a["sdk_registered"],
+                "fixed_only": b["fixed_status"],
+                "frozen_retry_identical": True,
+                "durable_confirmed": j.committed_through,
+            }
+        )
+        active.close()
+        active = None
+        if faults:
+            active = Session("poison")
+            active.scan(0.0)
+            active.scan(0.01)
+            old = active.capture("poison-cut")
+            response = active.call(Trigger, "journal/test_fail_after_sdk", Trigger.Request())
+            assert response.success
+            failed = None
+            for x in (0.8, 1.6, 2.4):
+                # Use real elapsed time and real SDK acceptance; never force a graph result.
+                active.spin(1.1)
+                msg = active.scan(x, pending=True)
+                active.spin(0.20)
+                active.dynamic.sendTransform(active.tf("odom", "base_link", msg.header.stamp, x))
+                stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+                active.wait(
+                    lambda stamp=stamp: any(
+                        row["kind"] in ("journal_processed", "journal_failed")
+                        and row["stamp_ns"] == stamp
+                        for row in active.rows
+                    ),
+                    "actual SDK fault candidate",
+                )
+                row = next(
+                    row
+                    for row in active.rows
+                    if row["kind"] in ("journal_processed", "journal_failed")
+                    and row["stamp_ns"] == stamp
+                )
+                if row["kind"] == "journal_failed":
+                    failed = row
+                    break
+            assert failed is not None, "no genuine SDK registration reached the fault point"
+            assert (
+                failed["journal_poisoned"]
+                and failed["journal_completed"] == failed["journal_assigned"] - 1
+            )
+            _, batch = active.drain()
+            error = decode(batch["records"][-1])[1]
+            assert (
+                error["sdk_registered"]
+                and error["sdk_anchor_count"] == 2
+                and error["fixed_status"] == 4
+            )
+            active.capture("poison-cut", success=False)
+            tainted = ObservationJournal(
+                Path(os.environ["NATIVE_JOURNAL_RUNTIME"]),
+                "poison",
+                0,
+                max_bytes=1000000,
+            )
+            tainted.append(1, [bytes.fromhex(item["payload_hex"]) for item in batch["records"]])
+            assert tainted.committed_through == failed["journal_assigned"]
+            active.ack.publish(UInt64(data=batch["last_sequence"]))
+            active.spin(0.05)
+            assert active.drain()[1]["records"] == []
+            active.capture("poison-cut", success=False)  # Durability ACK never clears poison.
+            for field, suffix in (
+                ("posegraph", ".posegraph"),
+                ("data", ".data"),
+                ("fixed", ".fixed"),
+            ):
+                assert (
+                    sha256((output / ("poison-cut" + suffix)).read_bytes()).hexdigest()
+                    == old["proof_sha256"][field]
+                )
+            report.append(
+                {
+                    "case": "delta17",
+                    "sdk_mutation_confirmed": True,
+                    "durable_tainted_through": tainted.committed_through,
+                    "eligible_completed": failed["journal_completed"],
+                    "exported_failure": error,
+                    "cut_rejected": True,
+                }
+            )
+            (output / "poison-batch.json").write_text(json.dumps(batch, indent=2) + "\n")
+            active.close()
+            active = None
+    finally:
+        if active is not None:
+            active.close()
+        rclpy.shutdown()
+        (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+    print("NATIVE_JOURNAL_SHORT_CONTRACTS_PASSED", json.dumps(report), flush=True)
 
 
 if __name__ == "__main__":
-    main(str(Path(sys.argv[1]).resolve()))
+    if len(sys.argv) > 2 and sys.argv[2] in (
+        "--journal",
+        "--journal-smoke",
+        "--journal-restore",
+        "--journal-car-replay",
+        "--journal-handoff",
+        "--journal-tf-isolation",
+    ):
+        journal_scenarios(
+            str(Path(sys.argv[1]).resolve()),
+            faults=sys.argv[2] == "--journal",
+            restore=sys.argv[2] == "--journal-restore",
+            car_replay=sys.argv[2] == "--journal-car-replay",
+            handoff=sys.argv[2] == "--journal-handoff",
+            tf_isolation=sys.argv[2] == "--journal-tf-isolation",
+        )
+    else:
+        main(str(Path(sys.argv[1]).resolve()))

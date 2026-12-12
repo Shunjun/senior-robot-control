@@ -2,22 +2,24 @@
 
 import asyncio
 import json
+import math
 import os
 import sqlite3
 import tempfile
 import unittest
 from hashlib import sha256
 from pathlib import Path
-from struct import pack
+from struct import pack, unpack_from
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 from senior_contracts.mapping import MapRefPayload
 
 from minimal_vehicle.map_storage import MapStorage, Receipt, graph_files
 from minimal_vehicle.mapping import Mapping
 from minimal_vehicle.raster import Raster, cell_raster, decode_cell_display
-from minimal_vehicle.slam_io import SlamError, SlamSession
-from minimal_vehicle.stable_checkpoint import FixedCapture
+from minimal_vehicle.slam_io import SealedObservations, SlamError, SlamIO, SlamSession
+from minimal_vehicle.stable_checkpoint import RECORD_HEADER, FixedCapture, observation_metadata
 
 
 def display_packet(cells, *, revision=1, resolution=0.03):
@@ -63,7 +65,10 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         session.fixed_hint = None
         session.restored_fixed = None
         session._forwarding = True
+        session._live_after_ns = None
         session.pending_serialization = None
+        session.journal_owner = None
+        session.journal_poisoned = False
         session._io = NS(
             native=True,
             loop=asyncio.get_running_loop(),
@@ -76,6 +81,190 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         session.wakes = []
         session._changed = lambda: session.wakes.append(True)
         return session
+
+    @unittest.skipUnless(
+        os.getenv("MV_NATIVE_RESTORE_FIXTURE"), "requires a recorded ROS scan and extrinsic"
+    )
+    async def test_passive_stationary_clock_odom_and_lidar_qualification(self):
+        packet = json.loads(
+            (Path(os.environ["MV_NATIVE_RESTORE_FIXTURE"]) / "durable-batch.json").read_bytes()
+        )
+        last = packet["records"][-1]
+        record = bytes.fromhex(last["payload_hex"])
+        meta = observation_metadata(record, last["sequence"])
+        old_stamp, old_steady = meta["source_stamp_ns"], meta["sampled_steady_ns"]
+        _, _, _, m, n, _, _ = RECORD_HEADER.unpack_from(record)
+        scan_cdr = record[RECORD_HEADER.size + m : RECORD_HEADER.size + m + n]
+
+        def stamp(ns):
+            return NS(sec=ns // 10**9, nanosec=ns % 10**9)
+
+        def ros_text(raw, offset):
+            (size,) = unpack_from("<I", raw, offset)
+            return raw[offset + 4 : offset + 3 + size].decode(), (offset + 4 + size + 3) // 4 * 4
+
+        frame, rest = ros_text(scan_cdr, 12)
+        low, high, step, _, _, rmin, rmax, count = unpack_from("<7fI", scan_cdr, rest)
+        ranges = unpack_from(f"<{count}f", scan_cdr, rest + 32)
+
+        def scan(ns, values):
+            return NS(
+                header=NS(stamp=stamp(ns), frame_id=frame),
+                ranges=values,
+                angle_min=low,
+                angle_max=high,
+                angle_increment=step,
+                range_min=rmin,
+                range_max=rmax,
+            )
+
+        saved = scan(old_stamp, ranges)
+        mount_cdr = bytes.fromhex(meta["base_laser_cdr_hex"])
+        parent, offset = ros_text(mount_cdr, 12)
+        child, _ = ros_text(mount_cdr, offset)
+        x, y, z, qx, qy, qz, qw = unpack_from("<7d", mount_cdr, len(mount_cdr) - 56)
+        mount = NS(translation=NS(x=x, y=y, z=z), rotation=NS(x=qx, y=qy, z=qz, w=qw))
+        archived_mount = NS(header=NS(frame_id=parent), child_frame_id=child, transform=mount)
+
+        def deserialize(raw, kind):
+            self.assertEqual(raw, scan_cdr if kind == "scan" else mount_cdr)
+            return saved if kind == "scan" else archived_mount
+
+        for case in (
+            "same",
+            "local_yaw",
+            "large_yaw",
+            "moved",
+            "reset",
+            "reboot",
+            "clock_jump",
+            "no_exact_tf",
+        ):
+            with self.subTest(case=case):
+                io = SlamIO.__new__(SlamIO)
+                io.config = NS(odom_frame="odom", base_frame=parent, service_timeout=0.12)
+                io.scan_type, io._transform_type = "scan", lambda: NS(header=NS())
+                io._serialize_message = lambda message: repr(message).encode()
+                witnesses = []
+
+                async def qualify(frames, stamp_ns, base, witnesses=witnesses):
+                    self.assertEqual(len(frames), 2)
+                    self.assertLess(frames[0]["steady_ns"], frames[1]["steady_ns"])
+                    self.assertTrue(all(f["scan"] and f["odom"] and f["mount"] for f in frames))
+                    witnesses.extend(frames)
+
+                io._qualify_recovery = qualify
+                io._deserialize_message = deserialize
+                io._time_type = NS(from_msg=lambda msg: msg)
+                io._transform = lambda *_: mount
+                raw_x, raw_y, _ = meta["raw_odom"]
+                yaw = meta["raw_odom"][2] + {"local_yaw": 0.0358123, "large_yaw": 0.08}.get(case, 0)
+                base = NS(
+                    translation=NS(x=0.0 if case == "reset" else raw_x, y=raw_y, z=0),
+                    rotation=NS(x=0, y=0, z=math.sin(yaw / 2), w=math.cos(yaw / 2)),
+                )
+                transform = None if case == "no_exact_tf" else base
+                io.odom_transform = lambda *_, transform=transform: transform
+                io._passive_scans = []
+                clock = NS(elapsed=2_000_000_000)
+                clocks = NS(
+                    CLOCK_BOOTTIME=7,
+                    monotonic_ns=lambda clock=clock: old_steady + clock.elapsed,
+                    time_ns=lambda clock=clock: old_stamp + clock.elapsed,
+                    clock_gettime_ns=lambda _, clock=clock, reboot=case == "reboot": (
+                        10 if reboot else old_steady + clock.elapsed
+                    ),
+                )
+                with patch("minimal_vehicle.slam_io.time", clocks):
+                    task = asyncio.create_task(io.confirm_continuation(record, last["sequence"]))
+                    await asyncio.sleep(0)
+                    for increment in (50_000_000, 100_000_000):
+                        now = clock.elapsed + increment
+                        values = [r + 1 for r in ranges] if case == "moved" else ranges
+                        source = old_stamp + now + (1_000_000_000 if case == "clock_jump" else 0)
+                        io._passive_scans.append((old_steady + now, scan(source, values)))
+                    clock.elapsed += 100_000_000
+                    if case in ("same", "local_yaw"):
+                        self.assertEqual(await task, old_stamp + clock.elapsed)
+                        self.assertEqual(len(witnesses), 2)
+                    else:
+                        with self.assertRaises(SlamError):
+                            await task
+
+    async def test_terminal_poison_before_scan_hint_is_latched(self):
+        session = self.session(None)
+        for kind in ("journal_failed", "journal_processed"):
+            session._receive_fixed(
+                NS(
+                    data=json.dumps(
+                        dict(
+                            kind=kind,
+                            journal_owner_id="owner",
+                            cell_owner=True,
+                            journal_poisoned=kind == "journal_failed",
+                            journal_completed=1,
+                        )
+                    )
+                )
+            )
+        await asyncio.sleep(0)
+        self.assertTrue(session.cell_owner)
+        self.assertTrue(session.journal_poisoned)
+        self.assertIsNone(session.fixed_hint)
+        self.assertEqual(len(session.wakes), 1)
+        with self.assertRaises(SlamError):
+            session.require_clean_journal()
+
+    def test_bridge_source_has_an_explicit_format_and_bounded_predecessor(self):
+        bridge = dict(
+            id="a" * 32,
+            previous="",
+            parent="b" * 64,
+            witness_sha256="c" * 64,
+            through=8,
+            stamp_ns=99,
+            pose=[0.12, -0.18, -0.036],
+        )
+
+        def source(version, transform):
+            meta = json.dumps(dict(source_stamp_ns=100, continuation=transform)).encode()
+            return RECORD_HEADER.pack(b"MVOBSRC\0", version, 9, len(meta), 1, 1, 1) + meta + b"abc"
+
+        self.assertEqual(
+            observation_metadata(source(2, dict(bridge=bridge)), 9)["continuation"]["bridge"],
+            bridge,
+        )
+        for version, transform in [
+            (1, dict(bridge=bridge)),
+            (2, {}),
+            (2, dict(bridge=dict(bridge, through=9))),
+            (2, dict(bridge=dict(bridge, witness_sha256="wrong"))),
+        ]:
+            with self.assertRaises(ValueError):
+                observation_metadata(source(version, transform), 9)
+
+    def test_sealed_batch_validates_source_length_and_hash(self):
+        owner = "00000000-0000-4000-8000-000000000001"
+        metadata = json.dumps({"owner_id": owner, "fixed_status": 0, "legacy": False}).encode()
+        payload = pack("<8sIQ4I", b"MVOBSRC\0", 1, 1, len(metadata), 1, 1, 1) + metadata + b"abc"
+        digest = sha256(pack("<QI", 1, len(payload)) + payload).hexdigest()
+        data = dict(
+            version=1,
+            owner_id=owner,
+            first_sequence=1,
+            last_sequence=1,
+            batch_sha256=digest,
+            records=[dict(sequence=1, payload_hex=payload.hex())],
+        )
+        self.assertEqual(SealedObservations.decode(json.dumps(data)).records, (payload,))
+        for change in (
+            {"batch_sha256": "0" * 64},
+            {"last_sequence": 2},
+            {"records": [dict(sequence=2, payload_hex=payload.hex())]},
+            {"records": [dict(sequence=1, payload_hex=(payload + b"a").hex())]},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                SealedObservations.decode(json.dumps(data | change))
 
     async def test_unidentified_fresh_owner_ignores_stock_save_signal(self):
         session = self.session(None)
@@ -164,7 +353,7 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
             storage = MapStorage(Path(root))
             storage.open()
             catalog = storage.change("a", Receipt("a", "a", 1), create=("a", "First"))
-            mapping = Mapping(storage, NS(active=None), catalog)
+            mapping = Mapping(storage, NS(active=None, native=False), catalog)
             mapping._select(catalog, session, None)
             with self.assertLogs("minimal_vehicle.mapping", level="ERROR") as logged:
                 await mapping._save_latest()

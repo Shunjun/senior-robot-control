@@ -14,6 +14,7 @@ struct GeometryBeam {
     BeamKind kind;
     Point origin_odom;
     std::optional<Point> endpoint_odom;
+    template<class A> void runtime_fields(A& a) { a(index,kind,origin_odom,endpoint_odom); }
 };
 
 struct GeometryScanKey {
@@ -23,6 +24,7 @@ struct GeometryScanKey {
     std::string source_epoch;
     std::string raw_gid;
     std::string bridge_gid;
+    template<class A> void runtime_fields(A& a) { a(source,sequence,ros_stamp_ns,source_epoch,raw_gid,bridge_gid); }
 };
 
 struct GeometryScan {
@@ -51,6 +53,7 @@ struct GeometryProfile {
     double min_common_fraction;
     std::size_t min_independent_frames;
     double min_span_s;
+    template<class A> void runtime_fields(A& a) { a(profile_id,evidence_digest,range_sigma_m,odom_translation_error_m,odom_yaw_error_rad,max_scan_distortion_m,cluster_gap_m,cluster_gap_per_m,stable_residual_m,motion_residual_m,min_common_fraction,min_independent_frames,min_span_s); }
 };
 
 struct GeometryLimits {
@@ -59,6 +62,7 @@ struct GeometryLimits {
     std::size_t max_tracks = 256;
     std::size_t max_candidates = 8;
     std::size_t samples_per_contour = 32;
+    template<class A> void runtime_fields(A& a) { a(max_frames,max_clusters,max_tracks,max_candidates,samples_per_contour); }
 };
 
 enum class GeometryStatus {
@@ -113,6 +117,8 @@ public:
     GeometryTracker(const GeometryTracker& other);
     void swap(GeometryTracker& other) noexcept;
     void reset() noexcept;
+    std::vector<std::uint8_t> encode_runtime(std::size_t max_bytes) const;
+    static GeometryTracker restore_runtime(const std::vector<std::uint8_t>& bytes, std::size_t max_bytes);
 
     // Call after the fixed owner commits the supporting members.
     void bind_support(std::uint64_t local_track_id, const std::vector<std::string>& support_ids,

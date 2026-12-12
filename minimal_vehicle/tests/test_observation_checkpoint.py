@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import tempfile
@@ -14,7 +15,12 @@ from minimal_vehicle import map_storage as storage_module
 from minimal_vehicle.map_storage import MapStorage, Receipt, graph_files
 from minimal_vehicle.observation_journal import ObservationJournal
 from minimal_vehicle.raster import Geometry, Raster
-from minimal_vehicle.stable_checkpoint import FixedCheckpoint, FixedCutProof
+from minimal_vehicle.stable_checkpoint import (
+    RECORD_HEADER,
+    FixedCapture,
+    FixedCheckpoint,
+    FixedCutProof,
+)
 
 
 class ObservationCheckpointTests(unittest.TestCase):
@@ -62,6 +68,169 @@ class ObservationCheckpointTests(unittest.TestCase):
             expected_generation=selection,
             observation_cut=self.journal.synced_cut(watermark),
         )
+
+    def runtime_capture(self):
+        # A one-pixel persistent cut and a separately authenticated opaque runtime.
+        fixed = self.fixed().payload
+        grid = pack("<ddd4q4Q3I", 0.03, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0xAF63BD4C8601B7DF, 0, 0, 0)
+        fixed = fixed[:8] + pack("<I", 3) + fixed[12 : -len(grid)] + grid
+        runtime = b"opaque evidence window at W=1"
+        pixels = bytes([0])
+        for suffix, body in ((".fixed", fixed), (".fixed-grid", pixels), (".runtime", runtime)):
+            self.prefix.with_suffix(suffix).write_bytes(body)
+        digests = [
+            sha256(p).digest()
+            for p in (fixed, self.graph.read_bytes(), self.scans.read_bytes(), pixels)
+        ]
+        self.prefix.with_suffix(".fixed-proof").write_bytes(b"".join(digests))
+        owner = "00000000-0000-4000-8000-000000000001"
+        meta = dict(
+            owner_id=owner,
+            map_id="a",
+            content_generation=0,
+            reference_generation="reference",
+            anchor_digest="a" * 64,
+            graph_after=1,
+            evidence_after=1,
+            continuation={},
+            fixed_status=0,
+            error="",
+            evidence_epoch_id=owner,
+        )
+        encoded = json.dumps(meta).encode()
+        record = RECORD_HEADER.pack(b"MVOBSRC\0", 1, 1, len(encoded), 1, 1, 1) + encoded + b"xyz"
+        receipt = dict(
+            version=3,
+            owner_id=owner,
+            map_id="a",
+            content_generation=0,
+            reference_generation="reference",
+            watermark=1,
+            assigned_through=1,
+            acked_through=0,
+            poisoned=False,
+            continuation={},
+            context_hex=encoded.hex(),
+            context_sha256=sha256(encoded).hexdigest(),
+            runtime_bytes=len(runtime),
+            proof_sha256=dict(
+                fixed=digests[0].hex(),
+                posegraph=digests[1].hex(),
+                data=digests[2].hex(),
+                fixed_grid=digests[3].hex(),
+                runtime=sha256(runtime).hexdigest(),
+            ),
+        )
+        self.prefix.with_suffix(".journal-cut").write_text(json.dumps(receipt))
+        return record, runtime
+
+    def test_runtime_member_is_authenticated_before_and_after_sql_commit(self):
+        record, runtime = self.runtime_capture()
+        try:
+            frozen = FixedCapture.read(self.prefix, journal=True)
+        except ValueError as error:
+            self.fail(f"complete runtime cut must be accepted: {error}")
+        context = frozen.journal_cut.bind_record(record)
+        # Real journal synchronization for the same terminal source in a fresh map.
+        archive = MapStorage(self.root / "runtime-db")
+        archive.open()
+        archive.change("a", Receipt("new", "create", 1), create=("a", "A"))
+        journal = archive.open_journal("a")
+        journal.append(1, [record])
+
+        def commit(key):
+            return archive.save_fixed(
+                "a",
+                frozen.raster,
+                self.prefix,
+                frozen.fixed,
+                expected_checkpoint_id=key,
+                expected_generation=1,
+                observation_cut=journal.synced_cut(1),
+                observation_context=context,
+            )
+
+        path = self.prefix.with_suffix(".runtime")
+        for invalid in (None, runtime[:-1], b"x" * len(runtime)):
+            if invalid is None:
+                path.unlink()
+            else:
+                path.write_bytes(invalid)
+            with self.assertRaises((ValueError, OSError)):
+                commit(None)
+            self.assertIsNone(archive.open().entries["a"].checkpoint_id)
+        path.write_bytes(runtime)
+        install = archive._files.install
+
+        def corrupt_installed(key, members):
+            paths = install(key, members)
+            (archive._files.directory / key / "map.runtime").write_bytes(b"z" * len(runtime))
+            return paths
+
+        with patch.object(archive._files, "install", side_effect=corrupt_installed):
+            with self.assertRaises(ValueError):
+                commit(None)
+        self.assertIsNone(archive.open().entries["a"].checkpoint_id)
+        commit(None)
+        previous = archive.read_checkpoint("a")
+        group = archive._files.directory / previous.checkpoint_id
+        self.assertEqual((group / "map.runtime").read_bytes(), runtime)
+        self.assertEqual(previous.runtime, runtime)
+        with archive.database.connect(write=True) as db:
+            db.execute("""CREATE TRIGGER reject_runtime BEFORE UPDATE OF checkpoint_key ON maps
+                       BEGIN SELECT RAISE(ABORT, 'runtime pointer'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            commit(previous.checkpoint_id)
+        archive.open()
+        self.assertEqual(archive.read_checkpoint("a"), previous)
+        self.assertEqual(list(archive._files.directory.iterdir()), [group])
+        for invalid in (None, b"x" * len(runtime)):
+            member = group / "map.runtime"
+            member.unlink(missing_ok=True)
+            if invalid:
+                member.write_bytes(invalid)
+            with self.assertRaises((ValueError, OSError)):
+                archive.read_checkpoint("a")
+            with self.assertRaises((ValueError, OSError)):
+                commit(previous.checkpoint_id)
+        self.assertEqual(journal.read_after()[0].payload, record)
+
+    def test_runtime_requires_bounded_regular_file_and_source_epoch(self):
+        _, runtime = self.runtime_capture()
+        path = self.prefix.with_suffix(".journal-cut")
+        original = json.loads(path.read_bytes())
+        for length in (0, True, 32 * 1024**2 + 1):
+            path.write_text(json.dumps(dict(original, runtime_bytes=length)))
+            with self.assertRaisesRegex(ValueError, "runtime"):
+                FixedCapture.read(self.prefix, journal=True)
+        meta = json.loads(bytes.fromhex(original["context_hex"]))
+        del meta["evidence_epoch_id"]
+        missing = json.dumps(meta).encode()
+        path.write_text(
+            json.dumps(
+                dict(
+                    original, context_hex=missing.hex(), context_sha256=sha256(missing).hexdigest()
+                )
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "terminal context"):
+            FixedCapture.read(self.prefix, journal=True)
+        path.write_text(json.dumps(original))
+        member = self.prefix.with_suffix(".runtime")
+        member.unlink()
+        foreign = self.root / "foreign-window"
+        foreign.write_bytes(runtime)
+        member.symlink_to(foreign)
+        with self.assertRaises((OSError, ValueError)):
+            FixedCapture.read(self.prefix, journal=True)
+
+    def test_legacy_group_cleanup_preserves_unclaimed_runtime(self):
+        self.save(1)
+        group = self.root / "map-files" / self.storage.read_checkpoint("a").checkpoint_id
+        extra = group / "map.runtime"
+        extra.write_bytes(b"not claimed by historical owner")
+        self.save(2, expected=group.name)
+        self.assertTrue(extra.is_file())
 
     def test_committed_cut_reopens_and_skips_only_verified_prefix_before_collection(self):
         self.save(2)

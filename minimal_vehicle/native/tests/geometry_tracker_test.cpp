@@ -207,6 +207,30 @@ GeometryScan complete_room(unsigned frame, double target) {
     return scan;
 }
 
+void check_runtime_snapshot() {
+    GeometryTracker original;
+    for(unsigned i=1;i<=4;++i) {
+        const auto scan=complete_room(i,std::numeric_limits<double>::infinity());
+        CellTrackFrame tracks;
+        original.update(scan,&n10plus_geometry_profile,scan.sample_steady_ns,false,&tracks);
+    }
+    const GeometryTracker frozen(original);
+    const auto bytes=frozen.encode_runtime(2*1024*1024);
+    auto restored=GeometryTracker::restore_runtime(bytes,2*1024*1024);
+    for(unsigned i=5;i<=12;++i) {
+        const auto scan=complete_room(i,std::numeric_limits<double>::infinity());
+        CellTrackFrame left,right;
+        const auto a=original.update(scan,&n10plus_geometry_profile,scan.sample_steady_ns,false,&left);
+        const auto b=restored.update(scan,&n10plus_geometry_profile,scan.sample_steady_ns,false,&right);
+        if(a.status!=b.status || a.stable.size()!=b.stable.size() || left.beams!=right.beams
+            || original.encode_runtime(2*1024*1024)!=restored.encode_runtime(2*1024*1024))
+            throw std::runtime_error("geometry runtime snapshot changed continuation");
+    }
+    if(frozen.encode_runtime(2*1024*1024)!=bytes) throw std::runtime_error("geometry frozen shared frame changed");
+    bool rejected=false;try{(void)frozen.encode_runtime(32);}catch(const std::length_error&){rejected=true;}
+    if(!rejected)throw std::runtime_error("geometry runtime budget truncated");
+}
+
 void check_visible_room_core_and_endpoint_age() {
     GeometryTracker tracker;
     std::map<std::pair<double, double>, std::uint64_t> births;
@@ -415,6 +439,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error("could not open geometry trace");
         }
         std::ios::sync_with_stdio(false);
+        check_runtime_snapshot();
         check_n10plus_geometry_profile();
         check_sparse_observations_do_not_exceed_profile_capacity();
         check_impossible_candidates_do_not_consume_capacity();

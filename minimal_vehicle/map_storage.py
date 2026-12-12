@@ -2,6 +2,7 @@
 
 import logging
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -13,19 +14,35 @@ from senior_contracts.mapping import MapCatalogEntryPayload, MapRefPayload
 
 from minimal_vehicle.checkpoint_files import CheckpointFiles
 from minimal_vehicle.database import Database, now_us
-from minimal_vehicle.observation_journal import ObservationCut
+from minimal_vehicle.observation_journal import ObservationCut, ObservationJournal
 from minimal_vehicle.raster import Raster
-from minimal_vehicle.stable_checkpoint import FixedCheckpoint
+from minimal_vehicle.stable_checkpoint import (
+    MAX_RECEIPT,
+    MAX_RECORD,
+    FixedCheckpoint,
+    RuntimeProof,
+    verify_observation_context,
+)
 
 _CUT_HEADER = Struct("<8sIQQ32s32s32s32s")
 _CUT_MAGIC = b"MVOCUT\0\0"
+_RUNTIME_PROOF = Struct("<Q32s")
 _CUT_SIZE = _CUT_HEADER.size + 32
+_MAX_CUT_SIZE = _CUT_SIZE + _RUNTIME_PROOF.size + 4 + MAX_RECEIPT + MAX_RECORD
 
 
-def _observation_cut_bytes(cut: ObservationCut, graph: bytes, scans: bytes, fixed: bytes) -> bytes:
+def _observation_cut_bytes(
+    cut: ObservationCut,
+    graph: bytes,
+    scans: bytes,
+    fixed: bytes,
+    context: bytes = b"",
+    runtime: RuntimeProof | None = None,
+) -> bytes:
+    # //Compatible: cuts without native continuation retain the exact v1 format.
     header = _CUT_HEADER.pack(
         _CUT_MAGIC,
-        1,
+        3 if runtime else (2 if context else 1),
         cut.generation,
         cut.watermark,
         sha256(cut.map_id.encode()).digest(),
@@ -33,7 +50,10 @@ def _observation_cut_bytes(cut: ObservationCut, graph: bytes, scans: bytes, fixe
         sha256(scans).digest(),
         sha256(fixed).digest(),
     )
-    return header + sha256(header).digest()
+    body = (
+        header + (_RUNTIME_PROOF.pack(runtime.size, runtime.digest) if runtime else b"") + context
+    )
+    return body + sha256(body).digest()
 
 
 def _read_observation_cut(
@@ -43,18 +63,33 @@ def _read_observation_cut(
     graph_hash: bytes,
     scan_hash: bytes,
     fixed_hash: bytes,
-) -> ObservationCut:
-    if len(payload) != _CUT_SIZE or sha256(payload[:-32]).digest() != payload[-32:]:
+) -> tuple[ObservationCut, bytes, RuntimeProof | None]:
+    if (
+        not _CUT_SIZE <= len(payload) <= _MAX_CUT_SIZE
+        or sha256(payload[:-32]).digest() != payload[-32:]
+    ):
         raise ValueError("invalid observation cut length or checksum")
-    magic, version, content_generation, watermark, *proof = _CUT_HEADER.unpack(payload[:-32])
+    magic, version, content_generation, watermark, *proof = _CUT_HEADER.unpack_from(payload)
+    context = payload[_CUT_HEADER.size : -32]
+    runtime = None
+    if version == 3:
+        if len(context) <= _RUNTIME_PROOF.size:
+            raise ValueError("truncated runtime cut")
+        runtime = RuntimeProof(*_RUNTIME_PROOF.unpack_from(context))
+        context = context[_RUNTIME_PROOF.size :]
     if (
         magic != _CUT_MAGIC
-        or version != 1
+        or version not in (1, 2, 3)
+        or bool(context) != (version >= 2)
         or content_generation != generation
         or proof != [sha256(map_id.encode()).digest(), graph_hash, scan_hash, fixed_hash]
     ):
         raise ValueError("observation cut identity or file proof differs")
-    return ObservationCut(map_id, generation, watermark)
+    if context:
+        length = int.from_bytes(context[:4], "little")
+        if not 0 < length <= MAX_RECEIPT or not 0 < len(context) - 4 - length <= MAX_RECORD:
+            raise ValueError("invalid observation recovery context length")
+    return ObservationCut(map_id, generation, watermark), context, runtime
 
 
 @dataclass(frozen=True)
@@ -81,6 +116,8 @@ class StoredCheckpoint:
     grid_id: str | None
     fixed: FixedCheckpoint | None
     observation_cut: ObservationCut | None = None
+    observation_context: bytes = b""
+    runtime: bytes | None = None
 
 
 def graph_files(prefix: Path) -> tuple[Path, Path]:
@@ -225,10 +262,17 @@ class MapStorage:
                 fixed = FixedCheckpoint.from_storage(
                     fixed_file.read_bytes(), payload_hash, graph_hash, scan_hash, graph, scans
                 )
-            observation_cut = self._stored_observation_cut(
+            observation_cut, context, proof, runtime = self._stored_observation_cut(
                 map_id, generation, key, graph_path, scan_path, graph_hash, scan_hash, payload_hash
             )
-            return StoredCheckpoint(key, graph, scans, grid, fixed, observation_cut)
+            if context:
+                native = verify_observation_context(context, fixed, observation_cut.watermark)
+                native.check_map(map_id, generation)
+                if native.runtime != proof:
+                    raise ValueError("stored runtime proof differs from native receipt")
+            return StoredCheckpoint(
+                key, graph, scans, grid, fixed, observation_cut, context, runtime
+            )
 
     def _stored_observation_cut(
         self,
@@ -240,24 +284,34 @@ class MapStorage:
         graph_hash: bytes,
         scan_hash: bytes,
         fixed_hash: bytes | None,
-    ) -> ObservationCut | None:
+    ) -> tuple[ObservationCut | None, bytes, RuntimeProof | None, bytes | None]:
         """Check the small authenticated cut against the SQLite pointer's proofs.
 
-        Save uses this under its writer transaction without reading old graph
-        bodies. Full read_checkpoint additionally validates those actual bodies.
+        Save verifies any required runtime under its writer transaction. Full
+        read_checkpoint additionally validates the actual graph and fixed bodies.
         """
         graph = self._files.member(graph_path, ".posegraph")
         scans = self._files.member(scan_path, ".data")
         if graph.parent != scans.parent or graph.parent.name != key:
             raise ValueError("checkpoint group differs")
-        payload = self._files.observation_cut(
-            str(Path(graph_path).with_suffix(".observation-cut")), _CUT_SIZE
+        payload, has_runtime = self._files.observation_cut(
+            str(Path(graph_path).with_suffix(".observation-cut")), _MAX_CUT_SIZE
         )
         if payload is None:
-            return None
+            return None, b"", None, None
         if fixed_hash is None:
             raise ValueError("observation cut requires a complete fixed checkpoint")
-        return _read_observation_cut(payload, map_id, generation, graph_hash, scan_hash, fixed_hash)
+        cut, context, proof = _read_observation_cut(
+            payload, map_id, generation, graph_hash, scan_hash, fixed_hash
+        )
+        if has_runtime != (proof is not None):
+            raise ValueError("checkpoint owner and observation cut disagree about runtime")
+        runtime = None
+        if proof is not None:
+            runtime = proof.read(
+                self._files.member(str(Path(graph_path).with_suffix(".runtime")), ".runtime")
+            )
+        return cut, context, proof, runtime
 
     def _recover(self, db: sqlite3.Connection) -> None:
         # Called under the same writer lock as publication, including on reopen.
@@ -273,9 +327,20 @@ class MapStorage:
         try:
             with self._connect(write=True) as db:
                 self._recover(db)
-        except OSError:
+        except (OSError, sqlite3.Error):
             # The new pointer is already durable. Retry owned cleanup on reopen/save.
             logging.getLogger(__name__).warning("checkpoint cleanup deferred", exc_info=True)
+
+    def open_journal(self, map_id: str, baseline: int = 0) -> ObservationJournal:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT generation FROM maps WHERE id=? AND deleted_at_us IS NULL", (map_id,)
+            ).fetchone()
+        if row is None:
+            raise ValueError("missing journal map")
+        return ObservationJournal(
+            self._root, map_id, row[0], max_bytes=64 << 20, committed_baseline=baseline
+        )
 
     def extract_graph(self, map_id: str, prefix: Path) -> None:
         saved = self.read_checkpoint(map_id)
@@ -299,6 +364,8 @@ class MapStorage:
         expected_checkpoint_id: str | None,
         expected_generation: int,
         observation_cut: ObservationCut | None = None,
+        observation_context: bytes = b"",
+        before_commit: Callable[[], None] | None = None,
     ) -> Catalog:
         """Publish one complete cut; optional input coverage belongs to this group.
 
@@ -315,6 +382,8 @@ class MapStorage:
             expected_checkpoint_id=expected_checkpoint_id,
             expected_generation=expected_generation,
             observation_cut=observation_cut,
+            observation_context=observation_context,
+            before_commit=before_commit,
         )
 
     def _save(
@@ -327,6 +396,8 @@ class MapStorage:
         fixed: FixedCheckpoint | None = None,
         expected_checkpoint_id: str | None = None,
         observation_cut: ObservationCut | None = None,
+        observation_context: bytes = b"",
+        before_commit: Callable[[], None] | None = None,
     ) -> Catalog:
         graph, scans = (path.read_bytes() for path in graph_files(prefix))
         if not graph or not scans:
@@ -334,6 +405,25 @@ class MapStorage:
         if fixed is not None:
             fixed.validate(graph, scans)
             fixed.validate_raster(raster)
+        if not observation_context and (
+            prefix.with_suffix(".runtime").exists() or prefix.with_suffix(".journal-cut").exists()
+        ):
+            raise ValueError("runtime capture requires its authenticated journal receipt")
+        runtime, runtime_proof = None, None
+        if observation_context:
+            if fixed is None or observation_cut is None:
+                raise ValueError("recovery context requires a fixed observation cut")
+            native = verify_observation_context(
+                observation_context, fixed, observation_cut.watermark
+            )
+            native.check_map(map_id, observation_cut.generation)
+            runtime_proof = native.runtime
+            if runtime_proof is None:
+                raise ValueError("historical native journal receipts are read-only")
+            runtime = runtime_proof.read(prefix.with_suffix(".runtime"))
+            with prefix.with_suffix(".journal-cut").open("rb") as receipt:
+                if receipt.read(MAX_RECEIPT + 1) != native.receipt:
+                    raise ValueError("native recovery receipt differs from frozen files")
         key = uuid4().hex
         with self._connect(write=True) as db:
             current = db.execute(
@@ -357,7 +447,7 @@ class MapStorage:
             ):
                 raise ValueError("observation cut map content generation differs")
             if current[1] is not None:
-                previous_cut = self._stored_observation_cut(
+                previous_cut, previous_context, previous_runtime = self._stored_observation_cut(
                     map_id,
                     current[0],
                     current[1],
@@ -366,9 +456,12 @@ class MapStorage:
                     current[5],
                     current[6],
                     current[2],
-                )
+                )[:3]
                 if previous_cut is not None and (
-                    observation_cut is None or observation_cut.watermark < previous_cut.watermark
+                    observation_cut is None
+                    or observation_cut.watermark < previous_cut.watermark
+                    or (previous_runtime and not runtime_proof)
+                    or (previous_context and not observation_context)
                 ):
                     raise ValueError("checkpoint observation coverage cannot regress or disappear")
             self._recover(db)
@@ -377,9 +470,29 @@ class MapStorage:
                 members["map.fixed"] = fixed.payload
                 if observation_cut is not None:
                     members["map.observation-cut"] = _observation_cut_bytes(
-                        observation_cut, graph, scans, fixed.payload
+                        observation_cut,
+                        graph,
+                        scans,
+                        fixed.payload,
+                        observation_context,
+                        runtime_proof,
                     )
+            if runtime is not None:
+                members["map.runtime"] = runtime
             graph_path, scan_path = self._files.install(key, members)
+            if runtime_proof is not None:
+                installed = self._stored_observation_cut(
+                    map_id,
+                    current[0],
+                    key,
+                    graph_path,
+                    scan_path,
+                    fixed.proof.posegraph_sha256,
+                    fixed.proof.scan_data_sha256,
+                    fixed.proof.payload_sha256,
+                )[:3]
+                if installed != (observation_cut, observation_context, runtime_proof):
+                    raise ValueError("installed runtime group differs from frozen cut")
             db.execute(
                 """UPDATE maps SET version=version+1,checkpoint_key=?,saved_at_us=?,
                    posegraph_path=?,scan_data_path=?,grid_id=?,payload_sha256=?,
@@ -397,6 +510,8 @@ class MapStorage:
                 ),
             )
             catalog = self._catalog(db)
+            if before_commit is not None:
+                before_commit()
         # A committed pointer always precedes removal of the prior complete group.
         # Failed/interrupted installations are collected under the next writer lock.
         self._collect_after_commit()

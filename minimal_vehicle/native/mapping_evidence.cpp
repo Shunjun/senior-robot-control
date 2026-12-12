@@ -1,6 +1,7 @@
 #include "cell_evidence.hpp"
 
 #include <type_traits>
+#include <stdexcept>
 
 namespace minimal_vehicle::native {
 MappingEvidence::MappingEvidence()
@@ -15,6 +16,15 @@ std::unique_ptr<MappingEvidence> MappingEvidence::restore_checkpoint(const Stabl
     if (cp.format_version == 3)
         return std::unique_ptr<MappingEvidence>(new MappingEvidence(CellEvidence::restore_checkpoint(cp, loaded)));
     return std::unique_ptr<MappingEvidence>(new MappingEvidence(StableEvidence::restore_checkpoint(cp, loaded)));
+}
+CellRuntimeCut MappingEvidence::capture_runtime() const {
+    if(!cell_mode()) throw std::logic_error("runtime cut requires five-state owner");
+    return std::get<std::unique_ptr<CellEvidence>>(owner_)->capture_runtime();
+}
+std::unique_ptr<MappingEvidence> MappingEvidence::restore_checkpoint(const StableCheckpoint& cp,const StableGraphCut& graph,
+    const std::vector<std::uint8_t>& bytes,const CellRuntimeBinding& binding,std::size_t budget) {
+    if(cp.format_version!=3) throw std::invalid_argument("runtime restore requires v3");
+    return std::unique_ptr<MappingEvidence>(new MappingEvidence(CellEvidence::restore_checkpoint(cp,graph,bytes,binding,budget)));
 }
 bool MappingEvidence::cell_mode() const noexcept { return std::holds_alternative<std::unique_ptr<CellEvidence>>(owner_); }
 double MappingEvidence::resolution() const noexcept { return cell_mode() ? .03 : free_cell_size_m; }

@@ -1,4 +1,5 @@
 #include "cell_evidence.hpp"
+#include "runtime_codec.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -19,6 +20,8 @@ using Cells = std::set<Cell, CellOrder>;
 using Masks = std::map<Cell, FreeMask, CellOrder>;
 
 struct Transform {
+    Transform() : p{{0,0},0}, c(1), s(0) {}
+    template<class A> void runtime_fields(A& a) { a(p.translation,p.yaw,c,s); }
     explicit Transform(AnchorPose2D p) : p(p), c(std::cos(p.yaw)), s(std::sin(p.yaw)) {}
     Point apply(Point a) const { return {p.translation.x + c * a.x - s * a.y, p.translation.y + s * a.x + c * a.y}; }
     Point inverse(Point a) const {
@@ -48,6 +51,7 @@ struct View {
     Point origin;
     Point point;
     double error;
+    template<class A> void runtime_fields(A& a) { a(origin,point,error); }
 };
 
 double error_at(const GeometryProfile& p, double range) {
@@ -70,6 +74,8 @@ struct ViewRun {
     std::optional<View> sample;
     std::uint64_t first_stamp = 0;
     std::size_t count = 0;
+
+    template<class A> void runtime_fields(A& a) { a(sample,first_stamp,count); }
 
     bool observe(const View& view, const GeometryScan& scan, const GeometryProfile& profile) {
         const auto stamp = scan.key.ros_stamp_ns;
@@ -95,11 +101,13 @@ struct CandidateCell {
     ViewRun run;
     bool confirmed = false;
     std::uint64_t last_hit = 0;
+    template<class A> void runtime_fields(A& a) { a(anchor,local_cell,local_point,odom_point,display_cell,odom_anchor,first_view,run,confirmed,last_hit); }
 };
 struct Candidate {
     std::vector<CandidateCell> cells;
     std::map<std::string, std::string> support_ids;
     std::size_t missing_frames = 0;
+    template<class A> void runtime_fields(A& a) { a(cells,support_ids,missing_frames); }
 };
 using Candidates = std::map<std::uint64_t, Candidate>;
 
@@ -187,6 +195,22 @@ bool digest_valid(const std::string& value) {
     return value.size() == 64 && value.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
 }  // namespace
+
+template<class A> void runtime_fields(A& a, FixedGrid& grid) {
+    a(grid.extent.lower,grid.extent.upper,grid.origin,grid.version,grid.pixels);
+}
+
+struct CellRuntimeCut::Data {
+    FreeEvidence free{.03,FreeEvidence::Mode::cells};
+    GeometryTracker tracker;
+    Candidates candidates;
+    Cells candidate_world;
+    std::optional<std::uint64_t> last_stamp;
+    std::uint64_t persistent_revision=0, evidence_revision=0, identity=0, structural_checksum=0;
+    bool display_dirty=true;
+    std::shared_ptr<const FixedGrid> display;
+    std::optional<RasterExtent> minimum_extent;
+};
 
 struct CellEvidence::State {
     State(Point origin, RasterExtent extent, double size)
@@ -622,6 +646,82 @@ std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheck
     s.graph = loaded;
     s.evidence_revision = s.persistent_revision = cp.evidence_revision;
     s.identity = cp.support_high_water;
+    return result;
+}
+
+CellRuntimeCut CellEvidence::capture_runtime() const {
+    const auto& s=*state_;
+    auto cp=capture_checkpoint();cp.cut_revision=0;
+    auto data=std::make_shared<CellRuntimeCut::Data>();
+    data->free=s.free;GeometryTracker tracker(s.tracker);data->tracker.swap(tracker);data->candidates=s.candidates;
+    data->candidate_world=s.candidate_world;data->last_stamp=s.last_stamp;
+    data->persistent_revision=s.persistent_revision;data->evidence_revision=s.evidence_revision;
+    data->identity=s.identity;data->structural_checksum=checksum(encode_checkpoint(cp));
+    data->display_dirty=s.display_dirty;data->display=s.display;data->minimum_extent=s.graph->minimum_extent;
+    return CellRuntimeCut(std::move(data));
+}
+
+std::vector<std::uint8_t> CellRuntimeCut::encode(const CellRuntimeBinding& binding,std::size_t budget) const {
+    if(!data_ || binding.map_id.empty() || binding.evidence_epoch.empty() || !digest_valid(binding.fixed_sha256))
+        throw std::invalid_argument("invalid runtime binding");
+    const auto& d=*data_;
+    const auto free=d.free.encode_runtime(budget), tracker=d.tracker.encode_runtime(budget);
+    return runtime::encode("MVCELLRT",budget,[&](auto& a) {
+        a(binding,d.structural_checksum,free,tracker,d.candidates,d.candidate_world,d.last_stamp,
+          d.persistent_revision,d.evidence_revision,d.identity,d.display_dirty,d.display,
+          d.minimum_extent.has_value());
+        if(d.minimum_extent) a(d.minimum_extent->lower,d.minimum_extent->upper);
+    });
+}
+
+std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheckpoint& cp,const StableGraphCut& loaded,
+    const std::vector<std::uint8_t>& bytes,const CellRuntimeBinding& expected,std::size_t budget) {
+    CellRuntimeBinding binding;CellRuntimeCut::Data d;runtime::Bytes free,tracker;bool extent=false;
+    runtime::decode(bytes,"MVCELLRT",budget,[&](auto& a) {
+        a(binding,d.structural_checksum,free,tracker,d.candidates,d.candidate_world,d.last_stamp,
+          d.persistent_revision,d.evidence_revision,d.identity,d.display_dirty,d.display,extent);
+        if(extent) { d.minimum_extent.emplace();a(d.minimum_extent->lower,d.minimum_extent->upper); }
+    });
+    if(binding.map_id!=expected.map_id || binding.content_generation!=expected.content_generation
+       || binding.watermark!=expected.watermark || binding.fixed_sha256!=expected.fixed_sha256
+       || binding.evidence_epoch!=expected.evidence_epoch || binding.map_id.empty()
+       || binding.evidence_epoch.empty() || !digest_valid(binding.fixed_sha256))
+        throw std::invalid_argument("runtime binding mismatch");
+    auto normalized=cp;normalized.cut_revision=0;
+    if(d.structural_checksum!=checksum(encode_checkpoint(normalized)) || d.evidence_revision!=cp.evidence_revision
+       || d.identity!=cp.support_high_water || d.persistent_revision>d.evidence_revision
+       || loaded.reference_generation!=cp.graph.reference_generation || loaded.sequence!=cp.graph.sequence
+       || d.candidates.size()>256 || d.candidate_world.size()>100'000)
+        throw std::invalid_argument("runtime fixed-cut mismatch");
+    std::size_t cells=0;
+    for(const auto& [id,candidate]:d.candidates) {
+        if(!id || candidate.missing_frames>GeometryLimits{}.max_frames || candidate.support_ids.size()>100'000)
+            throw std::invalid_argument("runtime candidate bounds");
+        for(const auto& cell:candidate.cells) {
+            if(++cells>100'000 || !cp.graph.anchors.count(cell.anchor) || !cell.odom_anchor || !d.last_stamp
+               || cell.last_hit>*d.last_stamp || cell.run.first_stamp>*d.last_stamp
+               || (cell.run.count && !cell.run.sample)
+               || (cell.first_view && cell.first_view->error<0) || (cell.run.sample && cell.run.sample->error<0))
+                throw std::invalid_argument("runtime candidate invalid");
+        }
+        for(const auto& [anchor,support]:candidate.support_ids)
+            if(!cp.graph.anchors.count(anchor) || !cp.supports.count(support))
+                throw std::invalid_argument("runtime candidate support mismatch");
+    }
+    if(d.display) {
+        const auto& g=*d.display;
+        const auto width=g.extent.upper.x-g.extent.lower.x,height=g.extent.upper.y-g.extent.lower.y;
+        if(width<=0 || height<=0 || width>10'000'000/height || g.pixels.size()!=static_cast<std::size_t>(width*height)
+           || std::any_of(g.pixels.begin(),g.pixels.end(),[](auto p){return p>4;}))
+            throw std::invalid_argument("runtime cached display invalid");
+    }
+    d.free=FreeEvidence::restore_runtime(free,budget);
+    auto restored_tracker=GeometryTracker::restore_runtime(tracker,budget);d.tracker.swap(restored_tracker);
+    auto result=restore_checkpoint(cp,loaded);auto& s=*result->state_;
+    s.free=std::move(d.free);s.tracker.swap(d.tracker);s.candidates=std::move(d.candidates);
+    s.candidate_world=std::move(d.candidate_world);s.last_stamp=d.last_stamp;
+    s.persistent_revision=d.persistent_revision;s.evidence_revision=d.evidence_revision;s.identity=d.identity;
+    s.display_dirty=d.display_dirty;s.display=std::move(d.display);s.graph->minimum_extent=d.minimum_extent;
     return result;
 }
 }  // namespace minimal_vehicle::native

@@ -8,17 +8,24 @@ from pathlib import Path
 from struct import Struct
 
 _GROUP = re.compile(r"(?:stage-)?[0-9a-f]{32}\Z")
-_MEMBERS = {"map.posegraph", "map.data", "map.fixed", "map.observation-cut", ".owner"}
+_MEMBERS = {
+    "map.posegraph",
+    "map.data",
+    "map.fixed",
+    "map.observation-cut",
+    "map.runtime",
+    ".owner",
+}
 _OWNER = b"minimal-vehicle-checkpoint-v1\n"
 _OWNER_HEADER = Struct("<8sIB16s32s")
 _OWNER_MAGIC = b"MVCPGRP\0"
 _OWNER_SIZE = _OWNER_HEADER.size + 32
 
 
-def _owner_bytes(key: str, cut: bytes | None) -> bytes:
+def _owner_bytes(key: str, cut: bytes | None, *, runtime: bool = False) -> bytes:
     header = _OWNER_HEADER.pack(
         _OWNER_MAGIC,
-        2,
+        3 if runtime else 2,
         int(cut is not None),
         bytes.fromhex(key),
         sha256(cut).digest() if cut is not None else bytes(32),
@@ -26,36 +33,40 @@ def _owner_bytes(key: str, cut: bytes | None) -> bytes:
     return header + sha256(header).digest()
 
 
-def _read_regular(path: Path, limit: int) -> bytes:
+def read_regular(path: Path, limit: int) -> bytes:
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError("checkpoint member is not a regular file")
+        if info.st_size > limit:
+            raise ValueError("checkpoint member exceeds its byte limit")
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
             return stream.read(limit + 1)
     finally:
         os.close(descriptor)
 
 
-def _owner_cut_digest(group: Path) -> bytes | None:
+def _owner_proof(group: Path) -> tuple[bytes | None, bool]:
     if (group / ".owner").is_symlink():
         raise ValueError("checkpoint owner is a symlink")
-    content = _read_regular(group / ".owner", _OWNER_SIZE)
+    content = read_regular(group / ".owner", _OWNER_SIZE)
     if content == _OWNER:
         # //Compatible: exact historical owner bytes make no cut coverage claim.
-        return None
+        return None, False
     if len(content) != _OWNER_SIZE or sha256(content[:-32]).digest() != content[-32:]:
         raise ValueError("invalid checkpoint owner length or checksum")
     magic, version, required, key, cut_digest = _OWNER_HEADER.unpack(content[:-32])
     if (
         magic != _OWNER_MAGIC
-        or version != 2
+        or version not in (2, 3)
+        or (version == 3 and required != 1)
         or required not in (0, 1)
         or key.hex() != group.name.removeprefix("stage-")
         or (not required and cut_digest != bytes(32))
     ):
         raise ValueError("checkpoint owner group or format differs")
-    return cut_digest if required else None
+    return cut_digest if required else None, version == 3
 
 
 def sync_directory(path: Path) -> None:
@@ -89,7 +100,9 @@ class CheckpointFiles:
         result = self.root / path
         if result.parent.is_symlink() or result.is_symlink():
             raise ValueError("checkpoint reference is a symlink")
-        _owner_cut_digest(result.parent)
+        _, has_runtime = _owner_proof(result.parent)
+        if suffix == ".runtime" and not has_runtime:
+            raise ValueError("checkpoint owner does not authenticate a runtime member")
         try:
             mode = result.lstat().st_mode
         except FileNotFoundError:
@@ -99,28 +112,30 @@ class CheckpointFiles:
                 raise ValueError("checkpoint member is not a regular file")
         return result
 
-    def observation_cut(self, relative: str, size: int) -> bytes | None:
+    def observation_cut(self, relative: str, size: int) -> tuple[bytes | None, bool]:
         path = self.member(relative, ".observation-cut")
-        digest = _owner_cut_digest(path.parent)
+        digest, has_runtime = _owner_proof(path.parent)
         if digest is None:
             if path.exists():
                 raise ValueError("checkpoint owner does not authenticate an observation cut")
-            return None
+            return None, False
         # A required missing/unreadable cut is an error, never a legacy fallback.
-        content = _read_regular(path, size)
+        content = read_regular(path, size)
         if sha256(content).digest() != digest:
             raise ValueError("observation cut differs from checkpoint owner")
-        return content
+        return content, has_runtime
 
     def install(self, key: str, members: dict[str, bytes]) -> tuple[str, str]:
         if not re.fullmatch(r"[0-9a-f]{32}", key) or not set(members) <= _MEMBERS - {".owner"}:
             raise ValueError("invalid checkpoint group or members")
+        if "map.runtime" in members and "map.observation-cut" not in members:
+            raise ValueError("runtime requires an authenticated observation cut")
         stage = self.directory / ("stage-" + key)
         target = self.directory / key
         stage.mkdir(mode=0o700)
         # //Compatible: no-cut groups retain the exact rollback-readable v1 marker.
         owner = (
-            _owner_bytes(key, members["map.observation-cut"])
+            _owner_bytes(key, members["map.observation-cut"], runtime="map.runtime" in members)
             if "map.observation-cut" in members
             else _OWNER
         )
@@ -146,7 +161,9 @@ class CheckpointFiles:
             return
         owner = group / ".owner"
         try:
-            _owner_cut_digest(group)
+            _, has_runtime = _owner_proof(group)
+            if not has_runtime and any(p.name == "map.runtime" for p in members):
+                return
         except (OSError, ValueError):
             return
         for member in members:

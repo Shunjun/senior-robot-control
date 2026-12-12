@@ -4,21 +4,32 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from hashlib import sha256
 from math import atan2, cos, hypot, isfinite, nextafter, remainder, sin, tau
 from pathlib import Path
 from secrets import token_hex
+from struct import pack
 from threading import Thread
 from time import monotonic
 from typing import TYPE_CHECKING
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload
 
+from minimal_vehicle.observation_journal import JournalRecord
 from minimal_vehicle.raster import CellDisplay, Geometry, Raster, decode_cell_display
-from minimal_vehicle.stable_checkpoint import FixedCapture
+from minimal_vehicle.stable_checkpoint import (
+    MAX_RECORD,
+    RECORD_HEADER,
+    FixedCapture,
+    NativeJournalCut,
+    observation_metadata,
+)
 from minimal_vehicle.telemetry import LIDAR_DISPLAY_SECONDS, scan_preview
 
 if TYPE_CHECKING:
@@ -28,6 +39,81 @@ if TYPE_CHECKING:
     from rclpy.time import Time
     from sensor_msgs.msg import LaserScan
     from std_msgs.msg import String
+
+
+@dataclass(frozen=True)
+class SealedObservations:
+    owner: str
+    first: int
+    last: int
+    digest: str
+    records: tuple[bytes, ...]
+    poisoned: bool
+    content_identity: tuple[str, int] | None = None
+
+    @classmethod
+    def decode(cls, message: str) -> SealedObservations:
+        if len(message) > 2 * MAX_RECORD + 32768:
+            raise ValueError("oversized journal drain")
+        data = json.loads(message)
+        if not isinstance(data, dict):
+            raise ValueError("invalid journal drain")
+        entries, owner = data.get("records"), data.get("owner_id")
+        first, last = data.get("first_sequence"), data.get("last_sequence")
+        if (
+            type(data.get("version")) is not int
+            or data["version"] != 1
+            or not isinstance(entries, list)
+            or len(entries) > 128
+            or not isinstance(owner, str)
+            or str(UUID(owner)) != owner
+            or type(first) is not int
+            or type(last) is not int
+            or (not entries and (first, last) != (0, 0))
+            or (entries and (not 1 <= first <= last < 1 << 64 or last - first + 1 != len(entries)))
+        ):
+            raise ValueError("invalid sealed journal batch")
+        proof, records, poisoned = sha256(), [], False
+        content_identity = None
+        for source, entry in enumerate(entries, first):
+            if (
+                not isinstance(entry, dict)
+                or type(entry.get("sequence")) is not int
+                or entry["sequence"] != source
+                or not isinstance(entry.get("payload_hex"), str)
+            ):
+                raise ValueError("sealed batch source differs")
+            payload = bytes.fromhex(entry["payload_hex"])
+            metadata = observation_metadata(payload, source)
+            identity = None
+            if "map_id" in metadata or "content_generation" in metadata:
+                identity = metadata.get("map_id"), metadata.get("content_generation")
+                if (
+                    not isinstance(identity[0], str)
+                    or not identity[0]
+                    or type(identity[1]) is not int
+                    or identity[1] < 0
+                ):
+                    raise ValueError("invalid journal record content identity")
+            if records and identity != content_identity:
+                raise ValueError("sealed batch spans map content generations")
+            content_identity = identity
+            if metadata.get("owner_id") != owner:
+                raise ValueError("observation owner differs from sealed batch")
+            if metadata.get("error") or (
+                metadata.get("legacy") is False and metadata.get("fixed_status") != 0
+            ):
+                poisoned = True
+            proof.update(pack("<QI", source, len(payload)))
+            proof.update(payload)
+            records.append(payload)
+        if (
+            len(records) > 1 and sum(map(len, records)) > 256 << 10
+        ) or proof.hexdigest() != data.get("batch_sha256"):
+            raise ValueError("sealed batch size or checksum differs")
+        return cls(
+            owner, first, last, proof.hexdigest(), tuple(records), poisoned, content_identity
+        )
 
 
 @dataclass(frozen=True)
@@ -153,20 +239,59 @@ def _project_scan_points(
     ]
 
 
+def _stamp_ns(stamp) -> int:
+    return stamp.sec * 1_000_000_000 + stamp.nanosec
+
+
+def _same_lidar_view(saved, sample) -> bool:
+    if (
+        sample.header.frame_id != saved.header.frame_id
+        or len(sample.ranges) != len(saved.ranges)
+        or not sample.ranges
+        or any(
+            getattr(saved, k) != getattr(sample, k)
+            for k in ("angle_min", "angle_increment", "range_min", "range_max")
+        )
+        or abs(sample.angle_increment) * len(sample.ranges) < 3.14
+    ):
+        return False
+    sectors = [0] * 8
+    observed = matched = 0
+    near, far = float("inf"), 0.0
+    for index, (old, new) in enumerate(zip(saved.ranges, sample.ranges, strict=True)):
+        old_hit = isfinite(old) and saved.range_min <= old < saved.range_max
+        new_hit = isfinite(new) and sample.range_min <= new < sample.range_max
+        if not (old_hit or new_hit):
+            continue
+        observed += 1
+        if old_hit and new_hit and abs(old - new) <= 0.06:
+            matched += 1
+            sectors[index * 8 // len(sample.ranges)] += 1
+            near, far = min(near, old), max(far, old)
+    return (
+        matched >= 24
+        and matched >= 0.9 * observed
+        and sum(n >= 3 for n in sectors) >= 6
+        and far - near >= 0.30
+    )
+
+
 class SlamIO:
     """Own the SDK child processes and spin the grid/services on a separate ROS executor."""
 
     def __init__(self, config: SlamConfig) -> None:
         import rclpy
         from ament_index_python.packages import get_package_prefix
-        from geometry_msgs.msg import PoseWithCovarianceStamped
+        from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
         from nav_msgs.msg import OccupancyGrid
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+        from rclpy.serialization import deserialize_message, serialize_message
         from rclpy.time import Time
         from sensor_msgs.msg import LaserScan
         from slam_toolbox.srv import DeserializePoseGraph, Pause, SerializePoseGraph
-        from std_msgs.msg import String, UInt8MultiArray
+        from std_msgs.msg import String, UInt8MultiArray, UInt64
+        from std_srvs.srv import Trigger
         from tf2_ros import Buffer, TransformException, TransformListener
 
         self.config = config
@@ -181,6 +306,13 @@ class SlamIO:
             raise OSError(f"SLAM executable is missing: {self._executable}")
         self.grid_type = OccupancyGrid
         self.grid_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self._serialize_message = serialize_message
+        self._deserialize_message = deserialize_message
+        self._transform_type = TransformStamped
+        self._qualify_recovery: Callable[[list[dict], int, Transform], Awaitable[None]] | None = (
+            None
+        )
+        self._passive_scans: deque = deque(maxlen=4)
         self.scan_type = LaserScan
         self.scan_qos = qos_profile_sensor_data
         self.pose_type = PoseWithCovarianceStamped
@@ -189,6 +321,7 @@ class SlamIO:
         self.pause_type = Pause
         self.string_type = String
         self.byte_type = UInt8MultiArray
+        self.trigger_type, self.ack_type = Trigger, UInt64
         self.loop = asyncio.get_running_loop()
         self.node = rclpy.create_node(
             "minimal_vehicle_slam",
@@ -219,6 +352,121 @@ class SlamIO:
 
     def latest_transform(self, target: str, frame: str) -> Transform | None:
         return self._transform(target, frame, self._time_type())
+
+    async def confirm_continuation(self, payload: bytes, sequence: int) -> int:
+        """Qualify a stationary, same-host-clock handoff using passive scans and exact TF."""
+        meta = observation_metadata(payload, sequence)
+        _, _, _, metadata_len, scan_len, _, _ = RECORD_HEADER.unpack_from(payload)
+        offset = RECORD_HEADER.size + metadata_len
+        saved = self._deserialize_message(payload[offset : offset + scan_len], self.scan_type)
+        recorded_mount = self._deserialize_message(
+            bytes.fromhex(meta["base_laser_cdr_hex"]), self._transform_type
+        )
+        old_stamp, old_steady = meta["source_stamp_ns"], meta["sampled_steady_ns"]
+        if (
+            type(old_stamp) is not int
+            or type(old_steady) is not int
+            or old_steady <= 0
+            or _stamp_ns(saved.header.stamp) != old_stamp
+            or not hasattr(time, "CLOCK_BOOTTIME")
+            or recorded_mount.header.frame_id != self.config.base_frame
+            or recorded_mount.child_frame_id != saved.header.frame_id
+        ):
+            raise SlamError("missing matching source clock or installation geometry")
+        raw = meta["raw_odom"]
+        if (
+            not isinstance(raw, list)
+            or len(raw) != 3
+            or not all(type(x) in (float, int) and isfinite(x) for x in raw)
+        ):
+            raise SlamError("invalid recorded odometry")
+        # A pre-reboot ROS wall timestamp cannot bridge to this kernel's monotonic clock.
+        boot_wall = time.time_ns() - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        if old_stamp <= boot_wall:
+            raise SlamError("recorded source predates this kernel boot")
+        earliest = time.monotonic_ns()
+        deadline = monotonic() + self.config.service_timeout
+        last_stamp = old_stamp
+        witnesses = []
+        while monotonic() < deadline:
+            for received, scan in tuple(self._passive_scans):
+                stamp = _stamp_ns(scan.header.stamp)
+                if received <= earliest or stamp <= last_stamp:
+                    continue
+                # TF can arrive just behind the lidar. Retry the exact stamp until available.
+                base = self.odom_transform(self.config.base_frame, scan.header.stamp)
+                mount = self._transform(
+                    self.config.base_frame,
+                    scan.header.frame_id,
+                    self._time_type.from_msg(scan.header.stamp),
+                )
+                if base is None or mount is None:
+                    continue
+                earliest, last_stamp = received, stamp
+                pose = _pose(base.translation, base.rotation)
+                original = recorded_mount.transform
+                mount_error = sum(
+                    (getattr(mount.translation, k) - getattr(original.translation, k)) ** 2
+                    for k in "xyz"
+                )
+                alignment = abs(
+                    sum(
+                        a * b
+                        for a, b in zip(
+                            _rotation(mount.rotation), _rotation(original.rotation), strict=True
+                        )
+                    )
+                )
+                if (
+                    received <= old_steady
+                    or abs((stamp - old_stamp) - (received - old_steady)) > 500_000_000
+                    or abs(time.time_ns() - stamp) > 1_000_000_000
+                    or time.monotonic_ns() - received > 1_000_000_000
+                    or hypot(pose.x - raw[0], pose.y - raw[1]) > 0.03
+                    or abs(remainder(pose.yaw - raw[2], tau)) > tau / 120
+                    or not all(isfinite(x) for x in (pose.x, pose.y, pose.yaw, mount_error))
+                    or mount_error > 0.002**2
+                    or alignment < 0.99999
+                    or not _same_lidar_view(saved, scan)
+                ):
+                    raise SlamError(
+                        "clock, odometry, mounting or lidar scene cannot confirm stationary handoff"
+                    )
+
+                def stamped_tf(parent, child, transform, stamp=scan.header.stamp):
+                    message = self._transform_type()
+                    message.header.frame_id, message.child_frame_id = parent, child
+                    message.header.stamp = stamp
+                    message.transform = transform
+                    return self._serialize_message(message).hex()
+
+                witnesses.append(
+                    dict(
+                        scan=self._serialize_message(scan).hex(),
+                        odom=stamped_tf(self.config.odom_frame, self.config.base_frame, base),
+                        mount=stamped_tf(self.config.base_frame, scan.header.frame_id, mount),
+                        steady_ns=received,
+                    )
+                )
+                if len(witnesses) == 2:
+                    if self._qualify_recovery is None:
+                        raise SlamError("no private owner for handoff witnesses")
+                    await asyncio.wait_for(
+                        self._qualify_recovery(witnesses, stamp, base),
+                        max(0, deadline - monotonic()),
+                    )
+                    if (
+                        time.monotonic_ns() - received > 1_000_000_000
+                        or abs(time.time_ns() - stamp) > 1_000_000_000
+                    ):
+                        # A query reply can be late even when its measurement was valid.
+                        # Collect a new pair within the original monotonic deadline.
+                        witnesses.clear()
+                        earliest = time.monotonic_ns()
+                        break
+                    return stamp
+            await asyncio.sleep(0.02)
+        raise SlamError("no two fresh stamped scans with exact TF to confirm stationary handoff")
 
     def project_local_scan(
         self, frame: str, points: list[ScanPointPayload]
@@ -251,6 +499,7 @@ class SlamIO:
         return session
 
     def forward_scan(self, message: LaserScan) -> None:
+        self._passive_scans.append((time.monotonic_ns(), message))
         if self.active is not None:
             self.active.forward_scan(message)
 
@@ -273,6 +522,11 @@ class SlamSession:
         self._watch: asyncio.Task | None = None
         self._closed = False
         self._forwarding = True
+        self._recovering_pose = False
+        self._live_after_ns: int | None = None
+        self.journal_owner: str | None = None
+        self.journal_poisoned = False
+        self._journal_identity: tuple[str, int] | None = None
         self.pending_serialization: asyncio.Future | None = None
         self._map_seen = asyncio.Event()
         self.latest: OccupancyGrid | None = None
@@ -306,11 +560,24 @@ class SlamSession:
         self._pause = node.create_client(
             io.pause_type, self._namespace + "/slam_toolbox/pause_new_measurements"
         )
+        self._command = self._state = self._result_subscription = None
+        self._request_id: str | None = None
+        self._result_event = asyncio.Event()
+        self._drain = self._ack = None
         self._deserialize = None
         self._fixed_subscription = None
         self._stable_subscription = None
         self._cell_subscription = None
         if io.native:
+            self._command = node.create_publisher(
+                io.string_type, self._namespace + "/journal/command", 10
+            )
+            self._state = node.create_client(io.trigger_type, self._namespace + "/journal/state")
+            self._result_subscription = node.create_subscription(
+                io.string_type, self._namespace + "/journal/result", self._receive_result, 10
+            )
+            self._drain = node.create_client(io.trigger_type, self._namespace + "/journal/drain")
+            self._ack = node.create_publisher(io.ack_type, self._namespace + "/journal/ack", 10)
             self._stable_subscription = node.create_subscription(
                 io.grid_type, self._namespace + "/stable_map", self._receive_stable, io.grid_qos
             )
@@ -407,6 +674,17 @@ class SlamSession:
     def _receive_fixed(self, message: String) -> None:
         try:
             event = json.loads(message.data)
+            if event.get("kind") in ("journal_processed", "journal_failed"):
+                owner = event.get("journal_owner_id")
+                if isinstance(owner, str) and type(event.get("journal_poisoned")) is bool:
+                    self._io.loop.call_soon_threadsafe(
+                        self._journal_status,
+                        owner,
+                        event["journal_poisoned"] or event["kind"] == "journal_failed",
+                    )
+                    if type(event.get("cell_owner")) is bool:
+                        self._io.loop.call_soon_threadsafe(self._store_owner, event["cell_owner"])
+                return
             if event.get("kind") != "scan":
                 return
             # //Compatible: pre-cell native owners omit this field and retain stock behaviour.
@@ -434,6 +712,283 @@ class SlamSession:
         except (ValueError, KeyError, AttributeError, TypeError):
             return
         self._io.loop.call_soon_threadsafe(self._store_fixed, identity)
+
+    def _receive_result(self, message: String) -> None:
+        try:
+            result = json.loads(message.data)
+            request_id = result.get("request_id")
+        except (ValueError, AttributeError):
+            return
+
+        def wake() -> None:
+            if request_id == self._request_id:
+                self._result_event.set()
+
+        self._io.loop.call_soon_threadsafe(wake)
+
+    async def _journal_command(self, op: str, fields: dict) -> dict:
+        request_id = uuid4().hex
+        command = self._io.string_type(
+            data=json.dumps(
+                dict(
+                    version=2
+                    if op == "qualify_handoff" or (op == "start_live" and fields.get("through"))
+                    else 1,
+                    request_id=request_id,
+                    op=op,
+                    **fields,
+                ),
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+        )
+        self._request_id = request_id
+        self._result_event.clear()
+
+        async def exchange():
+            poll_timeout = min(1.0, self.service_timeout / 4)
+            while self.alive:
+                if self._state.service_is_ready() and self._command.get_subscription_count():
+                    self._command.publish(command)
+                    break
+                await asyncio.sleep(0.05)
+            while self.alive:
+                try:
+                    await asyncio.wait_for(self._result_event.wait(), min(0.25, poll_timeout))
+                except asyncio.TimeoutError:
+                    pass
+                self._result_event.clear()
+                try:
+                    reply = await self._service_reply(
+                        self._state, self._io.trigger_type.Request(), poll_timeout
+                    )
+                except asyncio.TimeoutError:
+                    # A lost read-only reply requires another state query.
+                    continue
+                if not reply.success:
+                    raise SlamError("native recovery state query failed")
+                state = json.loads(reply.message)
+                if not isinstance(state, dict):
+                    raise SlamError("invalid native recovery state")
+                result = state.get("last_result")
+                if not isinstance(result, dict) or result.get("request_id") != request_id:
+                    self._command.publish(command)  # Native deduplicates the identical ID and body.
+                    continue
+                if result.get("success") is not True:
+                    raise SlamError(f"native {op} rejected: {result.get('error')}")
+                current = dict(state, last_result=None)
+                if current != result.get("state"):
+                    raise SlamError("native state changed after the recovery acknowledgement")
+                if op == "qualify_handoff" and current.get("handoff_id") != request_id:
+                    raise SlamError("native handoff receipt does not identify its witness request")
+                return current
+            raise SlamError("native owner exited during recovery")
+
+        try:
+            return await asyncio.wait_for(exchange(), self.service_timeout)
+        except asyncio.TimeoutError as exc:
+            raise SlamError(f"could not authenticate native {op} completion") from exc
+        finally:
+            self._request_id = None
+
+    async def resume_journal(
+        self,
+        map_id: str,
+        generation: int,
+        prefix: Path | None,
+        cut: NativeJournalCut | None,
+        last_record: bytes | None,
+        batches: tuple[tuple[JournalRecord, ...], ...],
+    ) -> None:
+        self._forwarding = False
+        self._recovering_pose = True
+        if (cut is None) != (prefix is None) or (cut is not None and cut.runtime is None):
+            raise SlamError("complete native restore requires its runtime member")
+        through = cut.watermark if cut else 0
+        owner = cut.owner_id if cut else None
+        reference = json.loads(cut.receipt)["reference_generation"] if cut else None
+        if batches and batches[-1][-1].sequence - through > 4096:
+            raise SlamError("native replay tail exceeds its bounded capacity")
+
+        def verify(state, mode, frontier, stream, ref):
+            counters = [state.get(k) for k in ("assigned", "completed", "acked")]
+            actual_owner = state.get("owner_id")
+            if (
+                state.get("mode") != mode
+                or type(state.get("version")) is not int
+                or state.get("version") != 1
+                or state.get("cell_owner") is not True
+                or state.get("poisoned") is not False
+                or state.get("map_id") != map_id
+                or type(state.get("content_generation")) is not int
+                or state["content_generation"] != generation
+                or any(type(n) is not int or n != frontier for n in counters)
+                or not isinstance(actual_owner, str)
+                or str(UUID(actual_owner)) != actual_owner
+                or (stream is not None and actual_owner != stream)
+                or (ref is not None and state.get("reference_generation") != ref)
+            ):
+                raise SlamError("native recovery map, stream, phase or source frontier differs")
+
+        state = await self._journal_command(
+            "restore",
+            dict(
+                map_id=map_id,
+                content_generation=generation,
+                prefix=str(prefix) if prefix else "",
+                terminal_sha256=sha256(last_record).hexdigest() if cut and last_record else "",
+                cut=json.loads(cut.receipt) if cut else None,
+            ),
+        )
+        verify(state, "replay", through, owner, reference)
+        if prefix is not None:
+            restored = await asyncio.to_thread(FixedCapture.read, prefix)
+            if prefix.with_suffix(".restored").read_bytes() != b"fixed":
+                raise SlamError("missing native fixed restore completion marker")
+            hashes = prefix.with_suffix(".fixed-proof").read_bytes()
+            verified = NativeJournalCut.decode(cut.receipt, restored.fixed, hashes[-32:])
+            await asyncio.to_thread(verified.runtime.read, prefix.with_suffix(".runtime"))
+            if restored.fixed.format_version != 3:
+                raise SlamError("private journal restore requires a five-state cut")
+            self.restored_fixed = restored
+        for records in batches:
+            proof = sha256()
+            encoded = []
+            for record in records:
+                meta = observation_metadata(record.payload, record.sequence)
+                if owner is None:
+                    owner, reference = meta.get("owner_id"), meta.get("reference_generation")
+                    if (
+                        not isinstance(owner, str)
+                        or str(UUID(owner)) != owner
+                        or not isinstance(reference, str)
+                        or not reference
+                    ):
+                        raise SlamError(
+                            "missing persistent stream or reference in first replay record"
+                        )
+                if (
+                    not isinstance(meta.get("evidence_epoch_id"), str)
+                    or not meta["evidence_epoch_id"]
+                    or meta.get("map_id") != map_id
+                    or type(meta.get("content_generation")) is not int
+                    or meta["content_generation"] != generation
+                    or meta.get("owner_id") != owner
+                    or meta.get("reference_generation") != reference
+                    or type(meta.get("fixed_status")) is not int
+                    or meta["fixed_status"] != 0
+                    or meta.get("legacy") is not False
+                    or meta.get("error") != ""
+                ):
+                    raise SlamError(
+                        "existing journal tail requires native replay of a verified v2 stream"
+                    )
+                proof.update(pack("<QI", record.sequence, len(record.payload)))
+                proof.update(record.payload)
+                encoded.append(dict(sequence=record.sequence, payload_hex=record.payload.hex()))
+            state = await self._journal_command(
+                "replay", dict(records=encoded, batch_sha256=proof.hexdigest())
+            )
+            through = records[-1].sequence
+            verify(state, "replay", through, owner, reference)
+            last_record = records[-1].payload
+        owner = owner or state["owner_id"]
+        handoff_id = None
+        witnessed_display = None
+        if through:
+            if last_record is None:
+                raise SlamError("missing terminal source for live continuation")
+
+            async def qualify(witnesses, stamp, physical_base):
+                nonlocal handoff_id, witnessed_display
+                state = await self._journal_command(
+                    "qualify_handoff",
+                    dict(
+                        through=through,
+                        map_id=map_id,
+                        content_generation=generation,
+                        owner_id=owner,
+                        reference_generation=reference,
+                        terminal_hex=last_record.hex(),
+                        witnesses=witnesses,
+                    ),
+                )
+                verify(state, "replay", through, owner, reference)
+                pose = state.get("map_from_odom")
+                if (
+                    state.get("handoff_stamp_ns") != stamp
+                    or not isinstance(pose, list)
+                    or len(pose) != 3
+                    or not all(type(x) in (int, float) and isfinite(x) for x in pose)
+                ):
+                    raise SlamError("native witness pose or time differs")
+                anchor = RobotPosePayload(x=pose[0], y=pose[1], yaw=pose[2])
+                witnessed_display = anchor, _map_pose(anchor, physical_base)
+                handoff_id = state["handoff_id"]
+
+            # Only this private owner can receive the passive scan witnesses before activation.
+            if getattr(self._io, "_qualify_recovery", None) is not None:
+                raise SlamError("another owner is already qualifying this lidar stream")
+            self._io._qualify_recovery = qualify
+            try:
+                self._live_after_ns = await self._io.confirm_continuation(last_record, through)
+            finally:
+                self._io._qualify_recovery = None
+        self.require_clean_journal()
+        # With an empty new generation there is no historical position to resume.
+        state = await self._journal_command(
+            "start_live",
+            dict(through=through, basis="continuous_odom_same_position", handoff_id=handoff_id),
+        )
+        verify(state, "live", through, owner, reference)
+        if handoff_id is not None and state.get("active_handoff") != handoff_id:
+            raise SlamError("activated bridge differs from the witnessed request")
+        self.cell_owner = True
+        self.journal_owner = owner
+        self._journal_identity = (map_id, generation)
+        if witnessed_display is not None:
+            self._map_from_odom, pose = witnessed_display
+            self._sdk_pose = None
+            self.observation = MappedObservation(self._source_id, pose)
+        if through:
+            meta = observation_metadata(last_record, through)
+            if meta.get("persistent_after", 0) > 0:
+                self.fixed_hint = (reference, meta["graph_after"], meta["persistent_after"])
+        self._recovering_pose = False
+        self._forwarding = True
+
+    def _journal_status(self, owner: str, poisoned: bool) -> None:
+        if not self.alive:
+            return
+        if self.journal_owner is None:
+            self.journal_owner = owner
+        if (poisoned or owner != self.journal_owner) and not self.journal_poisoned:
+            self.journal_poisoned = True
+            self._changed()
+
+    @property
+    def service_timeout(self) -> float:
+        return self._io.config.service_timeout
+
+    def require_clean_journal(self) -> None:
+        if self.journal_poisoned or not self.alive:
+            raise SlamError("native observation stream is poisoned or closed")
+
+    async def drain_observations(self) -> SealedObservations:
+        reply = await self._call(self._drain, self._io.trigger_type.Request())
+        if not reply.success:
+            raise SlamError("native observation drain failed")
+        batch = await asyncio.to_thread(SealedObservations.decode, reply.message)
+        self._journal_status(batch.owner, batch.poisoned)
+        if batch.records and self._journal_identity != batch.content_identity:
+            self._journal_status(batch.owner, True)
+            raise SlamError("drained records belong to another map generation")
+        if batch.owner != self.journal_owner:
+            raise SlamError("sealed batch belongs to a different owner")
+        return batch
+
+    def acknowledge_observations(self, last: int) -> None:
+        self._ack.publish(self._io.ack_type(data=last))
 
     def _store_fixed(self, identity: tuple[str, int, int]) -> None:
         if self.alive:
@@ -511,13 +1066,23 @@ class SlamSession:
 
     def forward_scan(self, message: LaserScan) -> None:
         if self.alive:
+            if self._forwarding and self._live_after_ns is not None:
+                if _stamp_ns(message.header.stamp) <= self._live_after_ns:
+                    return
             sequence = self._scan.sequence + 1 if self._scan is not None else 1
             self._scan = ReceivedScan(sequence, monotonic(), message)
             if self._forwarding:
                 self._publisher.publish(message)
 
     def _receive_pose(self, message: PoseWithCovarianceStamped) -> None:
-        if self.alive and message.header.frame_id == self._io.config.map_frame:
+        if (
+            self.alive
+            and not self._recovering_pose
+            and message.header.frame_id == self._io.config.map_frame
+            and (
+                self._live_after_ns is None or _stamp_ns(message.header.stamp) > self._live_after_ns
+            )
+        ):
             self._sdk_pose = message
 
     def update_observation(self) -> None:
@@ -597,14 +1162,18 @@ class SlamSession:
         pending.add_done_callback(completed)
         return result, pending
 
-    async def _call(self, client, request):
+    async def _service_reply(self, client, request, timeout):
         result, pending = self._service_result(client, request)
         try:
-            return await asyncio.wait_for(result, self._io.config.service_timeout)
-        except asyncio.TimeoutError as exc:
-            raise SlamError("slam_toolbox service timed out") from exc
+            return await asyncio.wait_for(result, timeout)
         finally:
             client.remove_pending_request(pending)
+
+    async def _call(self, client, request):
+        try:
+            return await self._service_reply(client, request, self.service_timeout)
+        except asyncio.TimeoutError as exc:
+            raise SlamError("slam_toolbox service timed out") from exc
 
     async def checkpoint(self, prefix: Path) -> OccupancyGrid | FixedCapture:
         """Capture the selected SDK graph and its paired raster."""
@@ -686,7 +1255,8 @@ class SlamSession:
             raise SlamError("slam_toolbox could not serialize the pose graph")
         if not prefix.with_suffix(".fixed-proof").is_file():
             raise SlamError("SLAM did not emit a fixed cut receipt")
-        captured = await asyncio.to_thread(FixedCapture.read, prefix)
+        captured = await asyncio.to_thread(FixedCapture.read, prefix, journal=True)
+        self.require_clean_journal()
         if captured.fixed.format_version != 3:
             raise SlamError("cell owner emitted a non-v3 cut")
         return captured
@@ -709,6 +1279,12 @@ class SlamSession:
         node = self._io.node
         node.destroy_client(self._serialize)
         node.destroy_client(self._pause)
+        if self._drain is not None:
+            node.destroy_publisher(self._command)
+            node.destroy_client(self._state)
+            node.destroy_subscription(self._result_subscription)
+            node.destroy_client(self._drain)
+            node.destroy_publisher(self._ack)
         if self._deserialize is not None:
             node.destroy_client(self._deserialize)
         if self._fixed_subscription is not None:

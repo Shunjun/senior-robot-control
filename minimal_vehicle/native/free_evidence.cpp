@@ -1,4 +1,5 @@
 #include "free_evidence.hpp"
+#include "runtime_codec.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -427,6 +428,34 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     }
     last_ros_stamp_ns_ = frame.ros_stamp_ns;
     rays_.swap(next_rays);
+    return result;
+}
+
+std::vector<std::uint8_t> FreeEvidence::encode_runtime(std::size_t max_bytes) const {
+    return runtime::encode("MVFREERT",max_bytes,[&](auto& archive) {
+        archive(mode_,resolution_,scope_,last_ros_stamp_ns_,cells_,rays_);
+    });
+}
+FreeEvidence FreeEvidence::restore_runtime(const std::vector<std::uint8_t>& bytes,std::size_t max_bytes) {
+    FreeEvidence result;
+    runtime::decode(bytes,"MVFREERT",max_bytes,[&](auto& archive) {
+        archive(result.mode_,result.resolution_,result.scope_,result.last_ros_stamp_ns_,result.cells_,result.rays_);
+    });
+    if((result.mode_!=Mode::legacy_rays && result.mode_!=Mode::cells) || result.resolution_<=0
+        || result.cells_.size()>max_confidence_cells || result.rays_.size()>max_confidence_cells
+        || (!result.scope_ && (!result.cells_.empty() || !result.rays_.empty())))
+        throw std::invalid_argument("invalid free runtime state");
+    for(const auto& [cell,value]:result.cells_) {
+        (void)cell;
+        if(value.belief<belief_min || value.belief>belief_max || value.count>clear_count
+            || value.no_return.count>clear_count || value.no_return.last_stamp>result.last_ros_stamp_ns_ || value.radius<0)
+            throw std::invalid_argument("invalid free confidence runtime");
+    }
+    for(const auto& [id,value]:result.rays_) {
+        if(value.run.count>clear_count || value.run.last_stamp>result.last_ros_stamp_ns_
+            || id!=value.geometry_id+":"+detail::ray_identity(value.ray))
+            throw std::invalid_argument("invalid free ray runtime");
+    }
     return result;
 }
 

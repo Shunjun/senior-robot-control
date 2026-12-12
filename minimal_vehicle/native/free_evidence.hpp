@@ -12,6 +12,7 @@ namespace minimal_vehicle::native {
 struct Cell {
     std::int64_t x;
     std::int64_t y;
+    template<class A> void runtime_fields(A& a) { a(x,y); }
 
     friend bool operator==(Cell left, Cell right) noexcept {
         return left.x == right.x && left.y == right.y;
@@ -21,12 +22,14 @@ struct Cell {
 struct Point {
     double x;
     double y;
+    template<class A> void runtime_fields(A& a) { a(x,y); }
 };
 
 // Both points are projected into the trigger anchor.
 struct RaySegment {
     Point origin;
     Point endpoint;
+    template<class A> void runtime_fields(A& a) { a(origin,endpoint); }
 };
 
 struct ScanSource {
@@ -34,6 +37,7 @@ struct ScanSource {
     std::string bridge_boot_id;
     std::uint64_t capture_generation;
     std::uint64_t clock_generation;
+    template<class A> void runtime_fields(A& a) { a(backend_boot,bridge_boot_id,capture_generation,clock_generation); }
 };
 
 // ScanKey.source and the three fields of VerifiedBasis used by the old window.
@@ -42,6 +46,7 @@ struct AnchorScope {
     std::string reference_generation;
     std::string anchor_digest;
     std::string anchor_id;
+    template<class A> void runtime_fields(A& a) { a(source,reference_generation,anchor_digest,anchor_id); }
 
     friend bool operator==(const AnchorScope& left, const AnchorScope& right) noexcept;
 };
@@ -94,6 +99,9 @@ public:
     // confidence untouched. Qualified cells are frame-local and unordered.
     FreeUpdate update(const FreeFrame& frame, const InitialBelief& initial_belief);
     void revoke_inferred(const std::vector<Cell>& cells) noexcept;
+    // Capture from the single owner or an owned immutable value copy.
+    std::vector<std::uint8_t> encode_runtime(std::size_t max_bytes) const;
+    static FreeEvidence restore_runtime(const std::vector<std::uint8_t>& bytes, std::size_t max_bytes);
 
 private:
     struct CellHash {
@@ -103,6 +111,7 @@ private:
     struct NoReturnRun {
         std::uint64_t last_stamp = 0;
         unsigned count = 0;
+        template<class A> void runtime_fields(A& a) { a(last_stamp,count); }
     };
 
     struct Confidence {
@@ -112,11 +121,13 @@ private:
         NoReturnRun no_return{};
         Point direction{};
         double radius = 0;
+        template<class A> void runtime_fields(A& a) { a(belief,count,first_free_ns,no_return,direction,radius); }
     };
     struct RayConfidence {
         RaySegment ray;
         NoReturnRun run;
         std::string geometry_id;
+        template<class A> void runtime_fields(A& a) { a(ray,run,geometry_id); }
     };
 
     std::optional<AnchorScope> scope_;
