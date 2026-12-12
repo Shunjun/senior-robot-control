@@ -22,6 +22,7 @@ from uuid import UUID, uuid4
 
 from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload
 
+from minimal_vehicle.nav2_map import NavigationMap
 from minimal_vehicle.observation_journal import JournalRecord
 from minimal_vehicle.raster import CellDisplay, Geometry, Raster, decode_cell_display
 from minimal_vehicle.stable_checkpoint import (
@@ -144,6 +145,20 @@ class ReceivedScan:
     sequence: int
     sampled_at: float
     message: LaserScan
+    compensated: bool = False
+
+
+@dataclass(frozen=True)
+class GraphAnchor:
+    stamp_ns: int
+    graph: int
+    evidence: int
+    display: int
+    pose: RobotPosePayload
+
+    @property
+    def revision(self) -> tuple[int, int]:
+        return self.graph, self.evidence
 
 
 class SlamError(RuntimeError):
@@ -294,6 +309,7 @@ class SlamIO:
         from slam_toolbox.srv import DeserializePoseGraph, Pause, SerializePoseGraph
         from std_msgs.msg import String, UInt8MultiArray, UInt64
         from std_srvs.srv import Trigger
+        from tf2_msgs.msg import TFMessage
         from tf2_ros import Buffer, TransformException, TransformListener
 
         self.config = config
@@ -306,6 +322,7 @@ class SlamIO:
         )
         if not self._executable.is_file():
             raise OSError(f"SLAM executable is missing: {self._executable}")
+        self.tf_message_type = TFMessage
         self.grid_type = OccupancyGrid
         self.grid_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._serialize_message = serialize_message
@@ -342,7 +359,7 @@ class SlamIO:
         self._transform_error = TransformException
         self._tf = Buffer()
         self._tf_listener = TransformListener(self._tf, self.node)
-        self.active: SlamSession | None = None
+        self._active: SlamSession | None = None
         # Keep full-circle decoding off the raw Drive subscription. Humble can
         # forward the original serialized sample directly to the private owner.
         self.node.create_subscription(
@@ -357,6 +374,20 @@ class SlamIO:
         self._executor.add_node(self.node)
         self._thread = Thread(target=self._executor.spin, name="minimal_vehicle_slam")
         self._thread.start()
+
+    @property
+    def active(self) -> SlamSession | None:
+        return self._active
+
+    @active.setter
+    def active(self, session: SlamSession | None) -> None:
+        if self._active is session:
+            return
+        if self._active is not None:
+            self._active.stop_navigation_map()
+        self._active = session
+        if session is not None and isinstance(session.stable_grid, CellDisplay):
+            session._publish_cells(session.stable_grid)
 
     def odom_transform(self, frame: str, stamp: TimeMessage) -> Transform | None:
         # A ROS zero time requests the latest TF, which cannot qualify a stamped scan.
@@ -525,7 +556,11 @@ class SlamIO:
     def _update_observation(self) -> None:
         session = self.active
         if session is not None and session.alive:
-            session.update_observation()
+            if self.native and session.cell_owner is True:
+                # Serialize graph/display pairing with activation and teardown.
+                self.loop.call_soon_threadsafe(session.update_active_observation)
+            else:
+                session.update_observation()
 
     async def start(self, graph: Path | None, changed: Callable[[], None]) -> SlamSession:
         session = SlamSession(self, changed)
@@ -580,6 +615,10 @@ class SlamIO:
 class SlamSession:
     """One child, its own scan input and its own transient-local map publisher."""
 
+    _navigation: NavigationMap | None = None
+    _pending_anchor: GraphAnchor | None = None
+    _accepted_anchor: GraphAnchor | None = None
+
     def __init__(self, io: SlamIO, changed: Callable[[], None]) -> None:
         self._io = io
         self._changed = changed
@@ -605,6 +644,7 @@ class SlamSession:
         self._map_from_odom: RobotPosePayload | None = None
         self._scan: ReceivedScan | None = None
         self.observation: MappedObservation | None = None
+        self.first_pose: RobotPosePayload | None = None
         self._namespace = f"/mv_slam_{uuid4().hex}"
         self._scan_topic = self._namespace + "/scan"
         self._map_topic = self._namespace + "/map"
@@ -726,7 +766,7 @@ class SlamSession:
         expected = "fixed" if prefix.with_suffix(".fixed").is_file() else "stock"
         request = self._io.deserialize_type.Request(filename=str(prefix))
         request.match_type = request.START_AT_FIRST_NODE
-        # Compatible: Humble's DeserializePoseGraph response is empty. The
+        # //Compatible: Humble's DeserializePoseGraph response is empty. The
         # native callback writes this receipt only after loading the graph.
         await self._call(self._deserialize, request)
         mode = await asyncio.to_thread(prefix.with_suffix(".restored").read_text)
@@ -756,13 +796,28 @@ class SlamSession:
                     if type(event.get("cell_owner")) is bool:
                         self._io.loop.call_soon_threadsafe(self._store_owner, event["cell_owner"])
                 return
-            if event.get("kind") != "scan":
+            if event.get("kind") not in ("scan", "graph_correction"):
                 return
             # //Compatible: pre-cell native owners omit this field and retain stock behaviour.
             owner = event.get("cell_owner", False)
             if type(owner) is not bool:
                 return
             self._io.loop.call_soon_threadsafe(self._store_owner, owner)
+            if owner and "map_from_odom" in event:
+                key = (
+                    event["stamp_ns"],
+                    event["graph_sequence"],
+                    event["evidence_revision"],
+                    event["display_revision"],
+                )
+                x, y, yaw = event["map_from_odom"]
+                if (
+                    all(type(i) is int and i >= 0 for i in key)
+                    and key[0] > 0
+                    and all(type(v) in (int, float) and isfinite(v) for v in (x, y, yaw))
+                ):
+                    anchor = GraphAnchor(*key, RobotPosePayload(x=x, y=y, yaw=yaw))
+                    self._io.loop.call_soon_threadsafe(self._queue_anchor, anchor)
             if event.get("fixed") is not True:
                 return
             identity = (
@@ -1075,11 +1130,14 @@ class SlamSession:
         if self.alive:
             previous = self.cell_owner
             self.cell_owner = cell_owner
+            if not cell_owner:
+                self.stop_navigation_map()
             if previous is None and cell_owner is False and self.latest is not None:
                 self._changed()
 
     async def _watch_exit(self) -> None:
         await self._process.wait()
+        self.stop_navigation_map()
         if self.pending_serialization is not None and not self.pending_serialization.done():
             self.pending_serialization.set_exception(SlamError("SLAM exited during capture"))
         self._map_seen.set()
@@ -1102,7 +1160,7 @@ class SlamSession:
             self._io.loop.call_soon_threadsafe(self._store_stable, message)
 
     def _store_stable(self, message: OccupancyGrid) -> None:
-        if self.alive:
+        if self.alive and not isinstance(self.stable_grid, CellDisplay):
             self.stable_grid = message
             if self.display_changed is not None:
                 self.display_changed()
@@ -1125,8 +1183,23 @@ class SlamSession:
             return
         self.cell_owner = True
         self.stable_grid = display
+        self._publish_cells(display)
         if self.display_changed is not None:
             self.display_changed()
+
+    def _publish_cells(self, display: CellDisplay) -> None:
+        if not self.alive or self._io.active is not self or not self.cell_owner:
+            return
+        if self._navigation is None:
+            self._navigation = NavigationMap(self._io)
+        self._navigation.publish_cells(display)
+        if self._pending_anchor is not None:
+            self.update_active_observation()
+
+    def stop_navigation_map(self) -> None:
+        if self._navigation is not None:
+            self._navigation.close()
+            self._navigation = None
 
     def _store_grid(self, message: OccupancyGrid) -> None:
         if self.alive:
@@ -1141,11 +1214,14 @@ class SlamSession:
                 if _stamp_ns(message.header.stamp) <= self._live_after_ns:
                     return
             sequence = self._scan.sequence + 1 if self._scan is not None else 1
-            self._scan = ReceivedScan(sequence, monotonic(), message)
+            self._scan = ReceivedScan(sequence, monotonic(), message, compensated=True)
             if self._forwarding:
                 self._publisher.publish(sweep if sweep is not None else message)
 
     def _receive_pose(self, message: PoseWithCovarianceStamped) -> None:
+        # //Compatible Only stock SDK maps use unversioned pose callbacks.
+        if self._io.native and self.cell_owner is not False:
+            return
         if (
             self.alive
             and not self._recovering_pose
@@ -1155,9 +1231,34 @@ class SlamSession:
             )
         ):
             self._sdk_pose = message
+            if self.first_pose is None:
+                # Capture before the next SDK message can replace this first valid pose.
+                self.update_observation()
+
+    def _queue_anchor(self, anchor: GraphAnchor) -> None:
+        if (
+            not self.alive
+            or self._io.active is not self
+            or self._recovering_pose
+            or (self._live_after_ns is not None and anchor.stamp_ns <= self._live_after_ns)
+        ):
+            return
+        previous = self._pending_anchor or self._accepted_anchor
+        if previous and (
+            anchor.stamp_ns < previous.stamp_ns
+            or anchor.revision < previous.revision
+            or (anchor.stamp_ns == previous.stamp_ns and anchor.revision == previous.revision)
+        ):
+            return
+        self._pending_anchor = anchor
+        self.update_active_observation()
+
+    def update_active_observation(self) -> None:
+        if self.alive and self._io.active is self and not self._recovering_pose:
+            self.update_observation()
 
     def update_observation(self) -> None:
-        """Draw the latest scan from the same pose used for the map marker."""
+        """Track the live marker independently of the exact circle-end scan pose."""
         try:
             self._update_anchor()
             anchor = self._map_from_odom
@@ -1181,6 +1282,19 @@ class SlamSession:
         sample = self._scan
         if sample is None or monotonic() - sample.sampled_at >= LIDAR_DISPLAY_SECONDS:
             return None
+        if sample.compensated:
+            header = sample.message.header
+            body = self._io.odom_transform(header.frame_id, header.stamp)
+            if body is None or self._map_from_odom is None:
+                return None
+            hits, points = scan_preview(sample.message)
+            return MappedScan(
+                sample.sequence,
+                sample.sampled_at,
+                hits,
+                _project_scan_points(points, self._map_from_odom, body),
+            )
+        # //Compatible Historical sensor-frame previews predate body projection.
         scan = previous.scan
         if scan is not None and scan.sequence == sample.sequence and pose == previous.pose:
             return scan
@@ -1195,6 +1309,29 @@ class SlamSession:
         )
 
     def _update_anchor(self) -> None:
+        pending = self._pending_anchor
+        if pending is not None:
+            display = self.stable_grid
+            if not isinstance(display, CellDisplay) or (
+                display.graph_sequence,
+                display.revision,
+            ) != (pending.graph, pending.display):
+                return
+            stamp = self._io._time_type(nanoseconds=pending.stamp_ns).to_msg()
+            base = self._io.odom_transform(self._io.config.base_frame, stamp)
+            if base is None:
+                return
+            self._pending_anchor = None
+            self._accepted_anchor = pending
+            self._map_from_odom = pending.pose
+            pose = _map_pose(pending.pose, base)
+            self.observation = MappedObservation(self._source_id, pose)
+            if self.first_pose is None:
+                self.first_pose = pose
+                self._changed()
+            if self._navigation is not None:
+                self._navigation.publish_anchor(stamp, pending.pose, pending.revision)
+            return
         message = self._sdk_pose
         if message is None:
             return
@@ -1205,6 +1342,15 @@ class SlamSession:
         slam_pose = _pose(message.pose.pose.position, message.pose.pose.orientation)
         odom_pose = _pose(base.translation, base.rotation)
         self._map_from_odom = _map_from_odom(slam_pose, odom_pose)
+        navigation = self._navigation
+        if navigation is not None and self.alive and not self._recovering_pose:
+            self._io.loop.call_soon_threadsafe(
+                navigation.publish_anchor, message.header.stamp, self._map_from_odom
+            )
+        if self.first_pose is None:
+            self.first_pose = slam_pose
+            self._io.loop.call_soon_threadsafe(self._changed)
+
         # Keep an existing scan's sampling identity and deadline during correction updates.
         if self.observation is None:
             self.observation = MappedObservation(self._source_id, slam_pose)
@@ -1336,6 +1482,7 @@ class SlamSession:
         if self._closed:
             return
         self._closed = True
+        self.stop_navigation_map()
         if self._process is not None and self._process.returncode is None:
             with suppress(ProcessLookupError):
                 self._process.terminate()

@@ -1203,6 +1203,15 @@ private:
             if (!refresh_graph()) {
                 throw std::runtime_error("fixed save requires its SDK graph");
             }
+            // A corrected graph need not have a new scan. Keep the actual
+            // observation time and publish the corrected cut under OwnerGate.
+            if (evidence_->cell_mode() && mode_ == "live" && basis_ &&
+                published_graph_ != graph_->sequence && last_context_ != "{}") {
+                const auto stamp = static_cast<std::int64_t>(
+                    json_u64(parse_json(last_context_), "source_stamp_ns"));
+                publish_raster(rclcpp::Time(stamp, get_clock()->get_clock_type()));
+                publish_observation("graph_correction", stamp, false, 0, 0, nullptr);
+            }
             const auto watermark = journal_.completed();
             const auto running = evidence_->evidence_revision();
             const auto captured = evidence_->capture_checkpoint();
@@ -1541,7 +1550,18 @@ private:
                              std::size_t beams, std::size_t hits, const StableFrameResult* result) {
         std::ostringstream json;
         json.imbue(std::locale::classic());
-        json << "{\"kind\":\"" << kind << "\",\"stamp_ns\":" << stamp
+        json.precision(17);
+        json << '{';
+        // Bind the physical map->odom transform to this exact graph cut.
+        // A separate SDK pose topic cannot identify equal-time corrections.
+        if (evidence_->cell_mode() && mode_ == "live" && basis_ &&
+            (result || std::string(kind) == "graph_correction")) {
+            const auto corrected = pose3(graph_->anchors.at(std::to_string(basis_->anchor_id)));
+            auto anchor = compose(corrected, inverse(pose3(basis_->raw_odom)));
+            if (bridge_) anchor = compose(anchor, bridge_->pose);
+            json << "\"map_from_odom\":[" << anchor.x << ',' << anchor.y << ',' << anchor.yaw << "],";
+        }
+        json << "\"kind\":\"" << kind << "\",\"stamp_ns\":" << stamp
              << ",\"reference_generation\":\"" << reference_ << "\",\"anchor_digest\":\"" << graph_->anchor_digest
              << "\",\"graph_sequence\":" << graph_->sequence << ",\"anchor_count\":" << graph_->anchors.size()
              << ",\"anchor_id\":" << (basis_ ? basis_->anchor_id : -1)

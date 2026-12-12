@@ -142,6 +142,10 @@ def prepare_navigation_parameters(
                     ),
                 ),
             )
+    return _write_parameters(data, output)
+
+
+def _write_parameters(data: dict, output: Path) -> Path:
     temporary = output.with_suffix(".tmp")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as stream:
@@ -202,3 +206,61 @@ async def request_live_handoff(contract: dict):
     finally:
         writer.close()
         await writer.wait_closed()
+
+
+def vehicle_velocity_topic(run: str) -> str:
+    if len(run) != 32 or any(c not in "0123456789abcdef" for c in run):
+        raise ValueError("invalid vehicle run id")
+    return f"/minimal_vehicle/nav2/run_{run}/cmd_vel"
+
+
+def prepare_vehicle_parameters(
+    output: Path,
+    *,
+    map_topic: str,
+    scan_topic: str,
+    odom_topic: str,
+    map_frame: str,
+    odom_frame: str,
+    base_frame: str,
+    footprint: str,
+) -> Path:
+    """Full maps and native LaserScan layers, without legacy process contracts."""
+    share = _package_share()
+    base = share / "config/nav2.yaml"
+    data = yaml.safe_load(base.read_text())
+    _resolve_resources(data, base, share)
+    data.pop("navigation_adapter")
+    for name, frame in (("global_costmap", map_frame), ("local_costmap", odom_frame)):
+        params = data[name][name]["ros__parameters"]
+        params.update(
+            global_frame=frame,
+            robot_base_frame=base_frame,
+            footprint=footprint,
+            footprint_padding=0.0,
+            plugins=["static_layer", "obstacle_layer", "inflation_layer"],
+            map_topic=map_topic,
+        )
+        params.pop("current_scan_layer")
+        params["static_layer"].update(
+            map_topic=map_topic,
+            map_subscribe_transient_local=True,
+            subscribe_to_updates=False,
+        )
+        obstacle = params["obstacle_layer"]
+        obstacle["plugin"] = "senior_navigation::BodyScanLayer"
+        # A virtual body origin cannot supply physical clearing rays.
+        obstacle["scan"].update(
+            topic=scan_topic,
+            marking=True,
+            clearing=False,
+            inf_is_valid=False,
+            observation_persistence=0.0,
+        )
+    data["bt_navigator"]["ros__parameters"].update(
+        global_frame=map_frame,
+        robot_base_frame=base_frame,
+        odom_topic=odom_topic,
+    )
+    data["controller_server"]["ros__parameters"]["odom_topic"] = odom_topic
+    return _write_parameters(data, output)

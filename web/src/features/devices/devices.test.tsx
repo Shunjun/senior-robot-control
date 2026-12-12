@@ -1786,7 +1786,7 @@ it("updates navigation readiness from snapshots without reloading the map or pro
   const current = {
     ...base,
     map_generation: "live-grid",
-    home: { waypoint_id: "home", status: "confirmed", map_ref: base.map_ref! },
+    home: { waypoint_id: "home", status: "confirmed", map_ref: base.map_ref!, pose: { x: 0.3, y: 0.4, yaw: 1.2 } },
   };
   const identity = {
     robot_id: current.robot_id,
@@ -1833,6 +1833,11 @@ it("updates navigation readiness from snapshots without reloading the map or pro
   const returnHome = () =>
     screen.getByRole("button", { name: "返回 Home", hidden:true }) as HTMLButtonElement;
   await waitFor(() => expect(returnHome().disabled).toBe(false));
+  expect(document.querySelector('[data-marker="home"]')).toBeTruthy();
+  link.emit({ ...current, home: { ...current.home, map_ref: { map_id: "other-map", reference_revision: 1 } } });
+  expect(document.querySelector('[data-marker="home"]')).toBeNull();
+  link.emit({ ...current, home: { ...current.home, pose: null } });
+  expect(document.querySelector('[data-marker="home"]')).toBeNull();
   link.emit({ ...current, navigation_ready: false });
   expect(returnHome().disabled).toBe(true);
   link.emit({ ...current, navigation_ready: true });

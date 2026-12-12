@@ -2,11 +2,13 @@
 
 import asyncio
 import math
+import re
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from minimal_vehicle.drive import Drive, Velocity
+from minimal_vehicle.drive import Drive, NavigationRun, Velocity
 
 if TYPE_CHECKING:
     from sensor_msgs.msg import LaserScan
@@ -157,6 +159,31 @@ class RosIO:
             rclpy.shutdown()
             raise
 
+    @contextmanager
+    def navigation_output(self, drive: Drive, topic: str) -> Iterator[NavigationRun]:
+        """Bind one fresh navigation_session topic on the ROS event loop.
+
+        Exit before terminating the session. A resumed goal needs a new topic
+        because Twist carries no goal identity.
+        """
+        if not re.fullmatch(r"/minimal_vehicle/nav2/run_[0-9a-f]{32}/cmd_vel", topic):
+            raise ValueError("expected a private Nav2 run topic")
+        run = drive.start_navigation()
+
+        def receive(message: TwistMessage) -> None:
+            run.receive(message.linear.x, message.angular.z)
+
+        subscription = None
+        try:
+            subscription = self._node.create_subscription(self._twist_type, topic, receive, 1)
+            yield run
+        finally:
+            try:
+                run.revoke()
+            finally:
+                if subscription is not None:
+                    self._node.destroy_subscription(subscription)
+
     def publish(self, velocity: Velocity) -> None:
         """Send a command to the configured Twist topic."""
         publish_twist(self._publisher, self._twist_type, velocity)
@@ -197,11 +224,22 @@ class RosIO:
                     telemetry.observe_odometry,
                     self._scan_qos,
                 )
+            loop = asyncio.get_running_loop()
+            next_publish = loop.time()
             while self._rclpy.ok():
                 self._rclpy.spin_once(self._node, timeout_sec=0)
-                self.publish(drive.velocity)
-                await asyncio.sleep(PUBLISH_INTERVAL_SECONDS)
+                now = loop.time()
+                if now >= next_publish:
+                    drive.refresh()
+                    next_publish += PUBLISH_INTERVAL_SECONDS
+                    if next_publish <= now:
+                        next_publish = now + PUBLISH_INTERVAL_SECONDS
+                elif drive.velocity != Velocity() and drive.command_expired:
+                    drive.refresh()
+                # spin_once dispatches only one callback across all subscriptions.
+                await asyncio.sleep(0.005)
         finally:
+            drive.revoke_navigation()
             self._node.destroy_subscription(subscription)
             if odometry is not None:
                 self._node.destroy_subscription(odometry)

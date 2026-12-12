@@ -421,6 +421,18 @@ class RuntimeIntegrationTest(unittest.TestCase):
         # Migration validates the proposed mapping deps before replacing the old config.
         self.env["SENIOR_VEHICLE_MAPPING"] = "1"
         self.configure_versioned_imports(project)
+        contracts = project / "contracts/src/senior_contracts"
+        contracts.mkdir()
+        (contracts / "__init__.py").touch()
+        (contracts / "snapshot.py").write_text("class VehicleDimensions: pass\n")
+        (project / "minimal_vehicle/nav2.py").write_text(
+            "import os\nfrom pathlib import Path\n"
+            "def navigation_preflight(config, dimensions, overlay):\n"
+            "    assert dimensions is None and config.odom_frame is None\n"
+            "    assert str(overlay) == os.environ['EXPECTED_OVERLAY']\n"
+            "    Path(os.environ['TEST_ROOT'], 'navigation-checked').touch()\n"
+            "    return 'vehicle_dimensions_missing'\n"
+        )
         for module in ("project_probe", "contract_probe", "manager_probe"):
             (self.overlay_python / (module + ".py")).write_text('SOURCE = "wrong-overlay"\n')
         (project / "ament_index_python/packages.py").write_text(
@@ -478,6 +490,8 @@ class RuntimeIntegrationTest(unittest.TestCase):
             timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / "navigation-checked").is_file())
+        self.assertIn("navigation unavailable: vehicle_dimensions_missing", result.stderr)
         self.assertTrue((self.root / "mapping-checked").is_file())
         self.assertFalse((self.live / ".runtime").exists())
         self.assertFalse(self.events())

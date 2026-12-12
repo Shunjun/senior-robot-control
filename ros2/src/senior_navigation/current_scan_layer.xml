@@ -4,4 +4,7 @@
          base_class_type="nav2_costmap_2d::Layer">
     <description>Current qualified map-frame hits, with bounded lifetime and reversible contributions.</description>
   </class>
+  <class type="senior_navigation::BodyScanLayer" base_class_type="nav2_costmap_2d::Layer">
+    <description>Latest body-frame hit projection without clearing rays.</description>
+  </class>
 </library>

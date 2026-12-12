@@ -1,11 +1,13 @@
-"""Manual drive state, local speed configuration and final velocity output."""
+"""Manual and navigation drive state, local speed configuration and final velocity output."""
 
 import math
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
 from minimal_vehicle.distance_limit import limit_linear
+from vehicle_core.sensor_policy import default_policy
 
 Gear = Literal["low", "high"]
 
@@ -42,6 +44,35 @@ class Velocity:
     turn: float = 0.0
 
 
+COMMAND_TIMEOUT_SECONDS = 0.25
+
+
+class NavigationRun:
+    """One revocable output grant. Never reuse it for a resumed goal."""
+
+    def __init__(self, drive: "Drive") -> None:
+        self._drive = drive
+        self.velocity = Velocity()
+
+    @property
+    def active(self) -> bool:
+        return self._drive.navigation is self
+
+    def receive(self, linear_mps: float, angular_rps: float) -> None:
+        if not self.active:
+            return
+        if math.isfinite(linear_mps) and math.isfinite(angular_rps):
+            self.velocity = Velocity(linear_mps, angular_rps)
+            self._drive._new_command()
+        else:
+            self.velocity = Velocity()
+            self._drive.refresh()
+
+    def revoke(self) -> None:
+        if self.active:
+            self._drive.revoke_navigation()
+
+
 class Drive:
     """Own the held command, last scan distances and process-local software estop."""
 
@@ -54,13 +85,43 @@ class Drive:
         self.velocity = Velocity()
         self.estop_latched = False
         self.estop_revision = 0
+        self.navigation: NavigationRun | None = None
+        self._scan_deadline = 0.0
+        self._command_deadline = 0.0
+
+    def _new_command(self) -> None:
+        """Only a new sample from the selected source extends its lifetime."""
+        self._command_deadline = time.monotonic() + COMMAND_TIMEOUT_SECONDS
+        self.refresh()
+
+    @property
+    def command_expired(self) -> bool:
+        """Wake the output loop at expiry even between periodic publications."""
+        return time.monotonic() >= self._command_deadline
+
+    def start_navigation(self) -> NavigationRun:
+        """Grant output after the task owner has checked manual authority."""
+        if self.estop_latched or self._held_input is not None or self.navigation is not None:
+            raise RuntimeError("drive unavailable for navigation")
+        self.navigation = NavigationRun(self)
+        return self.navigation
+
+    def revoke_navigation(self) -> None:
+        """Revoke before manual acquisition, map replacement or shutdown."""
+        if self.navigation is not None:
+            self.navigation = None
+            self.refresh()
 
     def set_input(self, linear: float, turn: float, gear: Gear) -> None:
         """Convert a normalized input into the requested velocity."""
         if self.estop_latched:
             return
+        self.revoke_navigation()
+        if not math.isfinite(linear) or not math.isfinite(turn):
+            self.stop()
+            return
         self._held_input = (linear, turn, gear)
-        self.refresh()
+        self._new_command()
 
     def update_config(self, config: DriveConfig) -> None:
         """Apply a saved configuration to the currently held normalized input."""
@@ -68,6 +129,21 @@ class Drive:
         self.refresh()
 
     def _requested_velocity(self) -> Velocity:
+        if self.estop_latched or self.command_expired:
+            return Velocity()
+        run = self.navigation
+        if run is not None:
+            if time.monotonic() >= self._scan_deadline:
+                return Velocity()
+            linear = run.velocity.linear
+            distance = self.rear_m if linear < 0 else self.front_m
+            if distance is None or not math.isfinite(distance) or distance < 0:
+                return Velocity()
+            turn_limit = self.config.high_angular_rps
+            return Velocity(
+                max(linear, -self.config.reverse_linear_mps),
+                max(-turn_limit, min(run.velocity.turn, turn_limit)),
+            )
         if self._held_input is None:
             return Velocity()
         linear, turn, gear = self._held_input
@@ -83,20 +159,25 @@ class Drive:
 
     def observe(self, front_m: float | None, rear_m: float | None) -> None:
         """Replace both directional observations from one scan and apply the limit."""
+        # LaserScan reaches this adapter without a mapped monotonic capture
+        # time. Bound silence from receipt using the shared sensor policy.
+        self._scan_deadline = time.monotonic() + default_policy().hard_age_s
         self.front_m = front_m
         self.rear_m = rear_m
         self.refresh()
 
     def stop(self) -> None:
-        """Discard the held input and publish zero immediately."""
+        """Release manual input. Web disconnects must leave autonomous runs alone."""
         self._held_input = None
-        self.refresh()
+        if self.navigation is None:
+            self.refresh()
 
     def estop(self) -> None:
         """Latch an explicit software estop and discard the held command."""
         if not self.estop_latched:
             self.estop_latched = True
             self.estop_revision += 1
+        self.navigation = None
         self.stop()
 
     def reset_estop(self, revision: int) -> bool:
@@ -106,6 +187,7 @@ class Drive:
         if self.estop_latched:
             self.estop_latched = False
             self.estop_revision += 1
+        self.navigation = None
         self.stop()
         return True
 
