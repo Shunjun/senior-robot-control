@@ -16,9 +16,7 @@ from unittest.mock import patch
 from pydantic import ValidationError
 from senior_contracts.imu_calibration import ImuCalibrationStatus
 from senior_contracts.wire import ResponsePayload, validate_frame
-from websockets.asyncio.server import serve
 
-from minimal_vehicle.agent import Agent
 from minimal_vehicle.drive import Drive, DriveConfig
 from minimal_vehicle.imu_calibrate import CaptureConfig
 from minimal_vehicle.imu_calibration import Calibration, latest_calibration, save_calibration
@@ -373,100 +371,27 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await jobs.close()
 
-    async def test_agent_confirms_immediately_keeps_heartbeat_and_recovers_same_job_on_new_socket(
-        self,
-    ):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            config, _ = config_file(root)
-            jobs = ImuJobs(config)
-            ready, release = root / "ready", root / "release"
-            connected = asyncio.Queue()
-
-            def handshake(connection, request, response):
-                response.headers["x-connection-epoch"] = "5"
-                return response
-
-            async def peer(socket):
-                await connected.put(socket)
-                await socket.wait_closed()
-
-            async def receive(socket, kind):
-                while True:
-                    message = json.loads(await asyncio.wait_for(socket.recv(), 2))
-                    if message["type"] == "heartbeat.request":
-                        await socket.send(json.dumps({**message, "type": "heartbeat.reply"}))
-                    if message["type"] == kind:
-                        return message
-
-            def request(kind, seq, payload):
-                return json.dumps(
-                    dict(
-                        v=1,
-                        type=kind,
-                        robot_id="robot",
-                        session_id="operator",
-                        connection_epoch=5,
-                        request_id=f"request-{seq}",
-                        seq=seq,
-                        expires_at=time.time() + 5,
-                        controller_generation=7,
-                        payload=payload,
-                    )
-                )
-
-            drive = Drive(DriveConfig(0.2, 0.5, 0.4, 0.8, 0.2), lambda _: None)
-            self.assertNotIn(
-                "imu.calibration.v1",
-                ControlSession("robot", 5, drive).snapshot().payload.vehicle_ui.capabilities,
+    def test_retired_requests_never_start_or_resume_jobs(self):
+        drive = Drive(DriveConfig(0.2, 0.5, 0.4, 0.8, 0.2), lambda _: None)
+        session = ControlSession("robot", 5, drive)
+        self.assertNotIn("imu.calibration.v1", session.snapshot().payload.vehicle_ui.capabilities)
+        for seq, kind in enumerate(("imu.calibration.start", "imu.calibration.status"), 1):
+            frame = dict(
+                v=1,
+                type=kind,
+                robot_id="robot",
+                session_id="operator",
+                connection_epoch=5,
+                request_id=f"request-{seq}",
+                seq=seq,
+                expires_at=time.time() + 5,
+                controller_generation=7,
+                payload={"job_id": "web-job"},
             )
-            with patch(
-                "minimal_vehicle.imu_jobs.worker_command",
-                command_builder(ready=ready, release=release),
-            ):
-                async with serve(peer, "127.0.0.1", 0, process_response=handshake) as server:
-                    port = server.sockets[0].getsockname()[1]
-                    agent = Agent(
-                        f"ws://127.0.0.1:{port}/ws/agent", "robot", "token", drive, imu_jobs=jobs
-                    )
-                    running = asyncio.create_task(agent.run())
-                    try:
-                        socket = await asyncio.wait_for(connected.get(), 2)
-                        snapshot = await receive(socket, "snapshot")
-                        self.assertIn(
-                            "imu.calibration.v1", snapshot["payload"]["vehicle_ui"]["capabilities"]
-                        )
-                        started = time.monotonic()
-                        await socket.send(
-                            request("imu.calibration.start", 1, {"job_id": "web-job"})
-                        )
-                        reply = await receive(socket, "response")
-                        self.assertEqual(reply["payload"]["data"]["job_id"], "web-job")
-                        self.assertLess(time.monotonic() - started, 1)
-                        await until(ready.exists)
-                        await socket.send(request("imu.calibration.status", 2, {}))
-                        self.assertEqual(
-                            (await receive(socket, "response"))["payload"]["data"]["state"],
-                            "sampling",
-                        )
-                        await receive(socket, "heartbeat.request")
-                        await socket.close()
-                        replacement = await asyncio.wait_for(connected.get(), 3)
-                        await receive(replacement, "snapshot")
-                        await replacement.send(
-                            request("imu.calibration.status", 3, {"job_id": "web-job"})
-                        )
-                        self.assertEqual(
-                            (await receive(replacement, "response"))["payload"]["data"]["state"],
-                            "sampling",
-                        )
-                        release.touch()
-                        self.assertEqual((await terminal(jobs, "web-job")).state, "saved")
-                    finally:
-                        release.touch()
-                        running.cancel()
-                        await asyncio.gather(running, return_exceptions=True)
-                        await jobs.close()
+            (reply,) = session.receive(json.dumps(frame))
+            self.assertFalse(reply.payload.ok)
+            self.assertEqual(reply.payload.error, "unavailable")
+            self.assertIsNone(reply.payload.data)
 
 
 class ContractTests(unittest.TestCase):
