@@ -28,7 +28,9 @@ public:
     bool scan(const ScanMotion&);
     void missing();
     // ROS seconds, same domain as TimedSweep. Missing older samples remain unknown.
-    std::optional<deskew::Prediction> freeze_prediction(double oldest, double latest) const;
+    // The reference defaults to the window end for sweeps with no later receipts.
+    std::optional<deskew::Prediction> freeze_prediction(
+        double oldest, double latest, std::optional<double> reference = std::nullopt) const;
     double bias() const { return bias_; }
     Pose pose{};
     Rates rates{};
@@ -43,9 +45,14 @@ private:
         double dx, dy, heading;
         std::array<double, 3> variance;
     };
-    void record_pose();
+    struct PoseSample {
+        double time;
+        deskew::Pose pose;
+        double translation_variance, turn_variance;
+    };
+    void record_pose(double dt = 0);
     std::deque<Prediction> history_;
-    std::deque<deskew::PredictionPoint> trajectory_;
+    std::deque<PoseSample> trajectory_;
     uint64_t version_ = 0;
     int64_t stamp_ = 0, wheel_stamp_ = 0, last_scan_ = 0, weighted_end_ = -1, quiet_since_ = 0;
     double vx_ = 0, vy_ = 0, bias_ = 0, bias_variance_ = 1e-6;

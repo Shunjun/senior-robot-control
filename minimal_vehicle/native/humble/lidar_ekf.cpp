@@ -1,6 +1,7 @@
 #include "lidar_ekf.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 
 namespace minimal_vehicle::telemetry {
 namespace {
@@ -104,30 +105,86 @@ void LidarEkf::wheel(int64_t stamp, double vx, double vy) {
     if (std::hypot(vx, vy) > stationary_speed) missing();
 }
 
-void LidarEkf::record_pose() {
+void LidarEkf::record_pose(double dt) {
     ++version_;
     const double time = static_cast<double>(stamp_/1e9L);
-    // Distinct ns can round to the same ROS double at Unix epoch magnitude.
-    if (!trajectory_.empty() && trajectory_.back().time == time) trajectory_.pop_back();
-    // RMS pose errors, not physical upper bounds.
-    trajectory_.push_back({time, {pose.x, pose.y, pose.yaw},
-                           std::sqrt(std::max(0., covariance[0]+covariance[4])),
-                           std::sqrt(std::max(0., covariance[8]))});
+    // Keep only this gyro interval's independent input noise. A scan correction
+    // replaces the pose at the same stamp without adding another process step.
+    PoseSample node{time, {pose.x, pose.y, pose.yaw},
+                    (twist_cov[0]+twist_cov[4])*dt*dt, twist_cov[8]*dt*dt};
+    if (!trajectory_.empty() && trajectory_.back().time == time) {
+        // Distinct ns can also round to the same ROS double at Unix epoch magnitude.
+        node.translation_variance += trajectory_.back().translation_variance;
+        node.turn_variance += trajectory_.back().turn_variance;
+        trajectory_.pop_back();
+    }
+    trajectory_.push_back(node);
     while (trajectory_.size() > max_samples ||
            (trajectory_.size() > 1 && trajectory_[1].time < time-1.))
         trajectory_.pop_front();
 }
 
-std::optional<deskew::Prediction> LidarEkf::freeze_prediction(double oldest, double latest) const {
-    if (!std::isfinite(oldest) || !std::isfinite(latest) || oldest > latest ||
+namespace {
+// Walk away from the reference in either direction. Use path length for the
+// yaw-to-translation Jacobian so curves cannot cancel uncertainty. This is
+// an RMS estimate, not a deterministic bound. The sensor arm is added only
+// in deskew, after propagating motion of the body origin.
+struct RelativeNoise {
+    double position = 0, yaw = 0, cross = 0;
+
+    void advance(double distance, double translation_variance, double turn_variance) {
+        // Midpoint integration: lateral error += d*(prior yaw + half the turn noise).
+        position += translation_variance + 2*distance*cross +
+                    distance*distance*(yaw + .25*turn_variance);
+        cross += distance*(yaw + .5*turn_variance);
+        yaw += turn_variance;
+    }
+};
+}
+
+std::optional<deskew::Prediction> LidarEkf::freeze_prediction(
+        double oldest, double latest, std::optional<double> reference) const {
+    const double end = reference.value_or(latest);
+    if (!std::isfinite(oldest) || !std::isfinite(latest) || !(oldest <= end && end <= latest) ||
         trajectory_.empty() || trajectory_.back().time < latest ||
         stamp_ < std::llround(latest*1e9L)) return std::nullopt;
-    auto first = std::lower_bound(trajectory_.begin(), trajectory_.end(), oldest,
-        [](const auto& point, double t) { return point.time < t; });
-    if (first != trajectory_.begin()) --first;
-    auto last = std::lower_bound(first, trajectory_.end(), latest,
-        [](const auto& point, double t) { return point.time < t; });
-    return deskew::Prediction{version_, {first, std::next(last)}};
+    const auto before = [](const auto& point, double t) { return point.time < t; };
+    auto first = std::lower_bound(trajectory_.begin(), trajectory_.end(), oldest, before);
+    if (first != trajectory_.begin() && first->time > oldest) --first;
+    const auto last = std::lower_bound(first, trajectory_.end(), latest, before);
+    deskew::Prediction frozen{version_, {}, end};
+    auto& points = frozen.points;
+    points.reserve(last-first+2);
+    for (auto it = first; it <= last; ++it) points.push_back({it->time, it->pose});
+    const auto anchor = deskew::sample(frozen, end);
+    if (!anchor) return frozen;  // No reference coverage: all beams remain unknown.
+
+    const auto pivot = std::lower_bound(points.begin(), points.end(), end, before);
+    const auto split = pivot - points.begin();
+    // Reference may split a gyro interval. Scale its velocity noise by the
+    // actual fraction of dt on each side; never charge the other side.
+    const auto propagate = [&](std::ptrdiff_t begin, std::ptrdiff_t stop, int step) {
+        RelativeNoise noise;
+        auto previous = *anchor;
+        for (auto i = begin; i != stop; i += step) {
+            auto& point = points[i];
+            if (point.time == end) continue;
+            // Each interval stores its noise on the later gyro node.
+            const auto later = first + i + (step < 0 ? 1 : 0);
+            const double fraction = std::abs(point.time-previous.time) /
+                                    (later->time-std::prev(later)->time);
+            noise.advance(std::hypot(point.pose.x-previous.pose.x, point.pose.y-previous.pose.y),
+                          later->translation_variance*fraction*fraction,
+                          later->turn_variance*fraction*fraction);
+            point.position_uncertainty = std::sqrt(noise.position);
+            point.yaw_uncertainty = std::sqrt(noise.yaw);
+            previous = point;
+        }
+    };
+    propagate(split-1, -1, -1);
+    propagate(split, points.end()-points.begin(), 1);
+    if (pivot->time != end) points.insert(pivot, *anchor);
+    return frozen;
 }
 
 bool LidarEkf::gyro(int64_t stamp, double raw) {
@@ -171,7 +228,7 @@ bool LidarEkf::gyro(int64_t stamp, double raw) {
     g[5] = .5*dx;
     for (auto& value : g) value *= dt;
     accumulate(covariance, transform(g, twist_cov));
-    record_pose();
+    record_pose(dt);
     return true;
 }
 

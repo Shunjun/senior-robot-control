@@ -1,12 +1,93 @@
 #include "cell_evidence_fixture.hpp"
+#include "sweep_geometry.hpp"
 #include <iostream>
 #include <algorithm>
 #include <fstream>
 using namespace minimal_vehicle::native;
 using namespace cell_fixture;
 
+namespace {
+struct Echo {
+    static constexpr int HIT=1, CLEAR=2;
+    int packet, group, echo, state, raw_mm;
+    double angle=0, time=1, received_at=1, time_uncertainty=0;
+};
+struct Result {
+    int state;
+    bool geometry_valid;
+    double origin_x, origin_y, endpoint_x, endpoint_y;
+    double position_uncertainty, yaw_uncertainty=0, origin_yaw=0;
+};
+struct Circle {
+    struct { std::vector<Echo> beams; } raw;
+    std::vector<Result> beams;
+};
+
+void compensated_wall() {
+    Circle s;
+    for (int i=0; i<68; ++i) {
+        const auto y=.015+.045*i;
+        const auto mm=std::lround(std::hypot(4.005,y)*1000);
+        const auto scale=mm*.001/std::hypot(4.005,y);
+        s.raw.beams.push_back({i/16,i%16,0,1,int(mm)});
+        s.beams.push_back({1,true,0,0,4.005*scale,y*scale,.02});
+        s.raw.beams.push_back({i/16,i%16,1,0,0});
+        s.beams.push_back({});
+    }
+    const auto identity=[](double x,double y) {return Point{x,y};};
+    const auto wall=sweep_geometry(s,identity);
+    require(wall.size()==68 && wall[1].index==2,"echo holes split a wall");
+    Episode episode;
+    for (int i=0; i<2; ++i)
+        require(episode.send(wall,&n10plus_geometry_profile)==StableFrameStatus::applied,"sweep failed");
+    const auto cut=episode.core.capture_checkpoint();
+    const CellRuntimeBinding binding{"map",1,2,std::string(64,'a'),"boot"};
+    auto restored=CellEvidence::restore_checkpoint(cut,cut.graph,
+        episode.core.capture_runtime().encode(binding,16*1024*1024),binding,16*1024*1024);
+    require(episode.send(wall,&n10plus_geometry_profile)==StableFrameStatus::applied,"next sweep failed");
+    require(restored->consume(restored->revision(),{1,"a",episode.pose},episode.scan,
+        &n10plus_geometry_profile,episode.scan.sample_steady_ns).status==StableFrameStatus::applied,
+        "restored sweep failed");
+    require(restored->persistent_pixels()==episode.core.persistent_pixels() &&
+            restored->display_grid()->pixels==episode.core.display_grid()->pixels &&
+            restored->evidence_revision()==episode.core.evidence_revision(),"restored sweep diverged");
+    require(episode.core.cell({133,45}).stable,"paired returns lost wall");
+
+    Circle pair;
+    pair.raw.beams={{1,0,0,1,5000},{1,0,1,1,4005}};
+    pair.beams={{1,true,0,1.365,5,1.365,0},{1,true,0,1.365,4.005,1.365,.02}};
+    auto moved=sweep_geometry(pair,[](double x,double y){ return Point{3-y,4+x}; });
+    require(moved.size()==1 && moved[0].index==1 && moved[0].origin_odom.y==4 &&
+            moved[0].endpoint_odom->y==4+4.005,"wrong near echo or duplicate lever arm");
+    pair.beams[1].geometry_valid=false;
+    auto missing=sweep_geometry(pair,identity);
+    require(missing.front().kind==BeamKind::invalid,"far echo passed missing near hit");
+    pair.beams[1].geometry_valid=true;
+    for (double bad : {NAN, INFINITY}) {
+        pair.beams[1].endpoint_x=bad;
+        require(sweep_geometry(pair,identity).front().kind==BeamKind::invalid,
+                "unusable near return produced free space");
+    }
+    pair.beams[1]={1,true,0,1.365,4.15,1.365,.16};
+    pair.raw.beams[1].raw_mm=4150;
+    auto uncertain=sweep_geometry(pair,identity);
+    for (int i=0; i<40; ++i) {
+        require(episode.send(i%2 ? missing : uncertain,&n10plus_geometry_profile)==StableFrameStatus::applied,
+                "uncertain crossing rejected");
+    }
+    require(episode.core.cell({133,45}).stable,"uncertain hit cleared wall");
+    pair.beams[1].position_uncertainty=0;
+    const auto precise=sweep_geometry(pair,identity);
+    for (int i=0; i<40; ++i)
+        require(episode.send(precise,&n10plus_geometry_profile)==StableFrameStatus::applied,
+                "precise crossing rejected");
+    require(!episode.core.cell({133,45}).stable,"reliable crossing never cleared");
+}
+}
+
 int main(int argc,char** argv) {
     try {
+        compensated_wall();
         if(argc==2) {
             const auto read=[&](const char* suffix) {
                 std::ifstream input(std::string(argv[1])+suffix,std::ios::binary);

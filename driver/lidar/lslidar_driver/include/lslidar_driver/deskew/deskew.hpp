@@ -14,6 +14,9 @@ struct Prediction {
     std::uint64_t version = 0;
     // Caller supplies a frozen prediction made BEFORE this sweep's measurement update.
     std::vector<PredictionPoint> points;
+    // When set, point errors already describe motion relative to this time.
+    // They grow monotonically away from the reference on either side.
+    std::optional<double> relative_to = std::nullopt;
 };
 struct CompensatedBeam {
     Beam raw;
@@ -44,18 +47,27 @@ inline std::optional<PredictionPoint> sample(const Prediction& p, double t) {
     const auto& a = *(next - 1);
     const double f = (t - a.time) / (next->time - a.time);
     const double yaw_delta = std::remainder(next->pose.yaw - a.pose.yaw, 2 * 3.14159265358979323846);
+    const auto error = [&](double left, double right) {
+        // Interpolated relative pose error is bounded in RMS by the weighted
+        // sum of endpoint RMS values, including within a split gyro interval.
+        if (p.relative_to) return (1-f)*left + f*right;
+        //Compatible: standalone predictions with marginal pose errors.
+        return std::max(left, right);
+    };
     return PredictionPoint{t, {a.pose.x + f*(next->pose.x-a.pose.x),
         a.pose.y + f*(next->pose.y-a.pose.y), a.pose.yaw + f*yaw_delta},
-        std::max(a.position_uncertainty, next->position_uncertainty),
-        std::max(a.yaw_uncertainty, next->yaw_uncertainty)};
+        error(a.position_uncertainty, next->position_uncertainty),
+        error(a.yaw_uncertainty, next->yaw_uncertainty)};
 }
 // Pure result, shared as const by every consumer; no EKF or mapping ownership here.
 inline std::shared_ptr<const Result> compensate(const Sweep& sweep, const Prediction& prediction,
                                                const Pose& body_from_sensor) {
     if (!finite(body_from_sensor)) throw std::invalid_argument("invalid extrinsic");
+    if (prediction.relative_to && *prediction.relative_to != sweep.end_time)
+        throw std::invalid_argument("prediction error reference differs from sweep end");
     double previous = -INFINITY;
     std::vector<double> distance_prefix{0}, yaw_prefix{0};
-    double position_error = 0, yaw_error = 0;
+    double marginal_position = 0, marginal_yaw = 0;
     for (const auto& p : prediction.points) {
         if (!std::isfinite(p.time) || p.time <= previous || !finite(p.pose) ||
             !std::isfinite(p.position_uncertainty) || p.position_uncertainty < 0 ||
@@ -68,8 +80,11 @@ inline std::shared_ptr<const Result> compensate(const Sweep& sweep, const Predic
             yaw_prefix.push_back(yaw_prefix.back() + std::abs(std::remainder(
                 p.pose.yaw-before.pose.yaw, 2*3.14159265358979323846)));
         }
-        position_error = std::max(position_error, p.position_uncertainty);
-        yaw_error = std::max(yaw_error, p.yaw_uncertainty);
+        if (!prediction.relative_to) {
+            //Compatible: legacy marginal errors include both uncertain poses.
+            marginal_position = std::max(marginal_position, 2*p.position_uncertainty);
+            marginal_yaw = std::max(marginal_yaw, 2*p.yaw_uncertainty);
+        }
         previous = p.time;
     }
     // Arc-length prefix queries bound excursions without rescanning trajectory
@@ -94,8 +109,10 @@ inline std::shared_ptr<const Result> compensate(const Sweep& sweep, const Predic
         const auto at = sample(prediction, beam.time);
         const double oldest = beam.time - beam.time_uncertainty;
         const double latest = beam.received_at;
+        const auto early = sample(prediction, oldest);
+        const auto late = sample(prediction, latest);
         const bool covered = beam.time_uncertainty >= 0 && std::isfinite(beam.time_uncertainty) &&
-            latest >= beam.time && sample(prediction, oldest) && sample(prediction, latest);
+            latest >= beam.time && early && late;
         if (reference && at && covered && beam.state != State::unknown && std::isfinite(beam.angle)) {
             const auto& r = reference->pose;
             const Pose inverse{-std::cos(r.yaw)*r.x-std::sin(r.yaw)*r.y,
@@ -106,8 +123,14 @@ inline std::shared_ptr<const Result> compensate(const Sweep& sweep, const Predic
             out.state = beam.state; out.geometry_valid = true;
             const double motion_position = path_at(distance_prefix, latest) - path_at(distance_prefix, oldest);
             const double motion_yaw = path_at(yaw_prefix, latest) - path_at(yaw_prefix, oldest);
-            out.yaw_uncertainty = 2*yaw_error + motion_yaw;
-            out.position_uncertainty = 2*position_error +
+            // Either end of the acquisition interval may be farther from
+            // the reference. The common world pose has already cancelled.
+            const double position_error = prediction.relative_to
+                ? std::max(early->position_uncertainty, late->position_uncertainty) : marginal_position;
+            const double yaw_error = prediction.relative_to
+                ? std::max(early->yaw_uncertainty, late->yaw_uncertainty) : marginal_yaw;
+            out.yaw_uncertainty = yaw_error + motion_yaw;
+            out.position_uncertainty = position_error +
                 motion_position + (std::hypot(body_from_sensor.x, body_from_sensor.y) +
                 beam.raw_mm * .001) * out.yaw_uncertainty;
         }

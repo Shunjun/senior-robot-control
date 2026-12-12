@@ -131,14 +131,14 @@ void test_single_sweep() {
     check(!fusion.process(filter, matcher, second, w, mount, compensate));
     check(matcher.calls == 1 && compensations == 1);
     tick(21);
-    const auto prior = filter.freeze_prediction(w.oldest, w.latest);
+    const auto prior = filter.freeze_prediction(w.oldest, w.latest, second.end_time);
     check(prior && prior->points.back().position_uncertainty > 0 &&
           prior->points.back().yaw_uncertainty > 0);
     const auto frame = fusion.process(filter, matcher, second, w, mount, compensate);
     check(frame && frame->motion && frame->result->prediction_version == prior->version);
     check(std::abs(frame->motion->rates.vy+.005) < 1e-9);
     check(std::abs(frame->motion->cov[8]-1e-4) < 1e-9);
-    const auto after = filter.freeze_prediction(w.oldest, w.latest);
+    const auto after = filter.freeze_prediction(w.oldest, w.latest, second.end_time);
     check(after && after->version > prior->version);
     check(after->points.back().pose.x < prior->points.back().pose.x-.04);
     check(after->points.back().pose.x == filter.pose.x);
@@ -267,7 +267,168 @@ void test_projection_and_identity() {
     check(order.accept(sweep, 20));
 }
 
+void test_split_reference_noise() {
+    LidarEkf filter;
+    for (int i = 1; i <= 3; ++i) {
+        filter.wheel(i*100000000, 1, 0);
+        check(filter.gyro(i*100000000, .4));
+    }
+    const auto global = filter.covariance;
+    // Circle ends 40 ms into the second interval, before a late receipt.
+    const auto frozen = filter.freeze_prediction(.1, .3, .24);
+    check(frozen && frozen->relative_to == .24 && filter.covariance == global);
+    const auto anchor = deskew::sample(*frozen, .24);
+    check(anchor && anchor->position_uncertainty == 0 && anchor->yaw_uncertainty == 0);
+    const double yaw_rate_sigma = std::sqrt(filter.twist_cov[8]);
+    for (auto [time, dt] : {std::pair{.2, .04}, {.3, .06}}) {
+        const auto point = deskew::sample(*frozen, time);
+        const double turn = dt*yaw_rate_sigma;
+        const double translation = dt*std::sqrt(filter.twist_cov[0]+filter.twist_cov[4]);
+        check(point && std::abs(point->yaw_uncertainty-turn) < 1e-12);
+        check(std::abs(point->position_uncertainty-std::hypot(translation, .5*dt*turn)) < 1e-12);
+    }
+    // Each gyro interval contributes independently across the earlier 140 ms.
+    check(std::abs(frozen->points.front().yaw_uncertainty-
+                   yaw_rate_sigma*std::hypot(.1, .04)) < 1e-12);
+}
+
+void test_stationary_sweep_uncertainty() {
+    LidarEkf filter;
+    double initial_error = 0, initial_global = 0;
+    for (int i = 1; i <= 360000; ++i) {
+        const int64_t t = i*10000000LL;
+        filter.wheel(t, 0, 0);
+        check(filter.gyro(t, 0));
+        if (i > 10 && i%10 == 0) filter.scan({t-100000000, t, {0, 0, 0}, {}});
+        if (i != 100 && i != 6000 && i != 12000 && i != 60000 && i != 360000) continue;
+        const double end = i*.01;
+        const auto prediction = filter.freeze_prediction(end-.13, end);
+        check(prediction.has_value());
+        deskew::Beam b;
+        b.state = deskew::State::hit;
+        b.raw_mm = 3000;
+        b.received_at = end-.05;
+        b.time = end-.052;
+        b.time_uncertainty = .003;
+        const auto result = deskew::compensate({"probe", 1, end, {b}}, *prediction, {});
+        const auto& hit = result->beams.at(0);
+        check(hit.geometry_valid && hit.yaw_uncertainty > 0);
+        if (i == 100) {
+            initial_error = hit.position_uncertainty;
+            initial_global = filter.covariance[0];
+        }
+        // Even at rest, five full wheel intervals carry process noise.
+        check(hit.position_uncertainty >= std::sqrt(5*.005*.01*.01));
+        check(std::abs(hit.position_uncertainty-initial_error) < 1e-4);
+    }
+    check(filter.covariance[0] > 1000*initial_global);
+}
+
+// The Humble fixture rotates the offset laser continuously while it scans
+// the room. Generate physical ranges independently of the body projection.
+deskew::Sweep room_sweep(int index, double yaw, double turn, deskew::Pose mount) {
+    constexpr double pi = 3.141592653589793;
+    deskew::Sweep sweep{"room", uint64_t(index+1), 1.+index*.125, {}};
+    for (int i = 0; i < 720; ++i) {
+        deskew::Beam beam;
+        const double age = (719-i)/720.;
+        beam.angle = -2*pi*i/720.;
+        beam.time = sweep.end_time-age*.125;
+        beam.received_at = sweep.end_time-(44-i/16)*.125/45;
+        const double heading = yaw-turn*age;
+        const double x = mount.x*std::cos(heading)-mount.y*std::sin(heading);
+        const double y = mount.x*std::sin(heading)+mount.y*std::cos(heading);
+        const double dx = std::cos(heading+beam.angle), dy = std::sin(heading+beam.angle);
+        const double wall_x = dx > 0 ? 3.1 : -2.3, wall_y = dy > 0 ? 2.7 : -2.;
+        const double distance = std::min(dx ? (wall_x-x)/dx : INFINITY,
+                                         dy ? (wall_y-y)/dy : INFINITY);
+        beam.raw_mm = std::lround(distance*1000);
+        beam.state = deskew::State::hit;
+        sweep.beams.push_back(beam);
+    }
+    return sweep;
+}
+
+void test_yaw_residual_support() {
+    const deskew::Pose mount{.15699, .00201, 0};
+    const deskew::Prediction still{1, {{.75, {}}, {1., {}}}};
+    auto hits = [&](double yaw, HitBins& selected) {
+        const auto result = deskew::compensate(room_sweep(0, yaw, 0, mount), still, mount);
+        return project_hits(*result, 675, &selected);
+    };
+    HitBins reference, rotated;
+    const auto scan = hits(0, reference);
+    hits(.008, rotated);
+    // Both acquisitions have zero angular velocity. Only the geometry
+    // differentiates a turn between scans from no motion at all.
+    check(yaw_residual(reference, reference, scan, {}) == 0);
+    check(std::abs(yaw_residual(reference, rotated, scan, {})-.008) < .0002);
+    check(std::abs(yaw_residual(reference, reference, scan, {.01, -.01, 0})) < .0002);
+    check(std::abs(yaw_residual(reference, rotated, scan, {.01, -.01, 0})-.008) < .0002);
+    check(yaw_residual(reference, rotated, scan, {0, 0, -.02}) == 0);
+    for (size_t i = 0; i < reference.size(); i += 3) reference[i].valid = false;
+    check(yaw_residual(reference, rotated, scan, {}) == 0);
+}
+
+void test_qualified_yaw_steps() {
+    // Recorded qualified Karto increments from the Humble run. No Karto
+    // dependency in this test; replay its output at the matcher boundary.
+    struct Replay {
+        double turn = 0;
+        int calls = 0;
+        void reset() {}
+        sm::MatchResult update(const sm::LaserScan&) {
+            sm::MatchResult r;
+            if (calls++ == 0) r.reason = "initializing";
+            else {
+                r.valid = true;
+                r.sensor_delta.yaw = turn;
+                r.covariance[0] = r.covariance[4] = r.covariance[8] = 1e-4;
+            }
+            return r;
+        }
+    } replay;
+    const deskew::Pose mount{.15699, .00201, 0};
+    LidarEkf filter;
+    SweepFusion fusion;
+    double yaw = 0;
+    int index = 0;
+    filter.wheel(875000000, 0, 0);
+    check(filter.gyro(875000000, .064));
+    auto step = [&](double turn, double matched) {
+        if (index) yaw += turn;
+        const auto raw = room_sweep(index, yaw, turn, mount);
+        const auto w = *window(raw, 675);
+        filter.wheel(w.end_ns, 0, 0);
+        check(filter.gyro(w.end_ns, turn/.125));
+        replay.turn = matched;
+        const auto frame = fusion.process(filter, replay, raw, w, mount);
+        ++index;
+        check(frame && replay.calls == index);
+        if (index == 1) return;
+        check(frame->motion && frame->match.sensor_delta.yaw == matched);
+        const auto& motion = *frame->motion;
+        std::cerr << "room " << index << " matched " << matched/.125
+                  << " observed " << motion.rates.wz << " expected " << turn/.125 << '\n';
+        check(std::abs(motion.rates.wz-turn/.125) < .05);
+        if (!turn) check(std::abs(motion.rates.wz) < .05*degree);
+        check(motion.cov[8] >= 1e-4/(.125*.125)-1e-10);
+    };
+    for (double rate : {0., .08, .08, .08, 0., .08, .04, .08, .08, .08, .08, 0., .08})
+        step(.008, rate*.125);
+    step(.002, .005);
+    step(0, 0);
+    step(-.008, 0);
+    step(-.013, -.015);
+    step(0, -.005);
+    step(0, 0);
+}
+
 int main() {
+    test_yaw_residual_support();
+    test_qualified_yaw_steps();
+    test_split_reference_noise();
+    test_stationary_sweep_uncertainty();
     test_single_sweep();
     test_recorded_history();
     test_projection_and_identity();

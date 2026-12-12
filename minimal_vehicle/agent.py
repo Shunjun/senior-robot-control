@@ -340,7 +340,11 @@ async def run_vehicle(
             vehicle_dimensions=vehicle_dimensions,
         )
         ros_task = asyncio.create_task(
-            ros.run(drive, telemetry, forward_scan=slam.forward_scan if slam else None)
+            ros.run(
+                drive,
+                telemetry,
+                raw_witness=slam.raw_witness if slam else None,
+            )
         )
         agent_task = asyncio.create_task(agent.run())
         tasks = (ros_task, agent_task, asyncio.create_task(performance.run()))

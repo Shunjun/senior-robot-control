@@ -55,7 +55,10 @@ struct View {
     template<class A> void runtime_fields(A& a) { a(origin,point,error); }
 };
 
-double error_at(const GeometryProfile& p, double range) {
+double error_at(const GeometryProfile& p, double range, const GeometryBeam& beam) {
+    // Position already accounts for yaw, lever arm and motion over the beam.
+    if (beam.position_error_m) return p.range_sigma_m + *beam.position_error_m;
+    //Compatible Historical scans have only the profile motion estimate.
     constexpr double pi = 3.14159265358979323846;
     return p.range_sigma_m + p.odom_translation_error_m
         + 2 * range * std::sin(std::min(pi, p.odom_yaw_error_rad) / 2) + p.max_scan_distortion_m;
@@ -229,7 +232,7 @@ void revoke_crossed(Candidates& candidates, const GeometryScan& scan, const Geom
         if (beam.kind != BeamKind::hit || !beam.endpoint_odom) continue;
         const auto end = *beam.endpoint_odom;
         const auto range = distance(beam.origin_odom, end);
-        const auto margin = error_at(profile, range);
+        const auto margin = error_at(profile, range, beam);
         if (detail::evidence_cells({beam.origin_odom, end}, width, path) != FrameStatus::applied)
             throw std::length_error("candidate ray traversal capacity");
         for (const auto bin : path) {
@@ -307,7 +310,7 @@ void stage_crossings(const CrossingContext& context, const std::vector<Cell>& me
                     for (const auto& beam : scan.beams) {
                         if (beam.kind != BeamKind::hit || !beam.endpoint_odom) continue;
                         const auto endpoint = world(*beam.endpoint_odom);
-                        const auto margin = error_at(*profile, distance(beam.origin_odom, *beam.endpoint_odom));
+                        const auto margin = error_at(*profile, distance(beam.origin_odom, *beam.endpoint_odom), beam);
                         protected_hit |= distance(point, endpoint) <= margin + context.size;
                         crossed |= penetrates({installed.inverse(world(beam.origin_odom)), installed.inverse(endpoint)},
                                                cell, context.size, margin + context.size);
@@ -483,6 +486,8 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         std::vector<Cell> path;
         for (const auto& beam : scan.beams) {
             if (!beam.endpoint_odom || (beam.kind != BeamKind::hit && beam.kind != BeamKind::clear)) continue;
+            if (beam.position_error_m && (!std::isfinite(*beam.position_error_m) || *beam.position_error_m < 0))
+                throw std::invalid_argument("invalid beam uncertainty");
             const auto origin = world(beam.origin_odom), endpoint = world(*beam.endpoint_odom);
             include(origin);
             include(endpoint);
@@ -494,7 +499,9 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                 if (profile) {
                     const auto range = distance(ray.origin, ray.endpoint);
                     const auto direction = unit(difference(ray.endpoint, ray.origin));
-                    const auto [radial, lateral] = ray_errors(*profile, range);
+                    const auto [radial, lateral] = beam.position_error_m
+                        ? RayErrors{profile->range_sigma_m + *beam.position_error_m, *beam.position_error_m}
+                        : ray_errors(*profile, range);
                     const auto radius = std::max(radial, lateral) + s.size;
                     const auto lo = local.cell_at({ray.endpoint.x - radius, ray.endpoint.y - radius});
                     const auto hi = local.cell_at({ray.endpoint.x + radius, ray.endpoint.y + radius});
@@ -700,7 +707,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                             existing.last_hit = scan.key.ros_stamp_ns;
                             observe_surface(existing, point, beam.origin_odom, tangent, *profile, s.independent_frame + 1);
                             const View view{beam.origin_odom, existing.odom_point,
-                                            error_at(*profile, distance(beam.origin_odom, point))};
+                                            error_at(*profile, distance(beam.origin_odom, point), beam)};
                             if (existing.first_view && distinct_views(*existing.first_view, view)) {
                                 existing.run.count = std::min<std::size_t>(3, existing.run.count + 1);
                                 existing.run.sample = view;
@@ -722,7 +729,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                 std::size_t best = candidate.cells.size();
                 double nearest = std::numeric_limits<double>::infinity();
                 bool ambiguous = false;
-                const double error = error_at(*profile, distance(beam.origin_odom, point));
+                const double error = error_at(*profile, distance(beam.origin_odom, point), beam);
                 for (auto x = bin.x - 1; x <= bin.x + 1; ++x) {
                     for (auto y = bin.y - 1; y <= bin.y + 1; ++y) {
                         const auto found = by_odom_cell.find({x, y});

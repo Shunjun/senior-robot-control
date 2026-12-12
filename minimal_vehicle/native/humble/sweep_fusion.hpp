@@ -6,12 +6,27 @@
 namespace minimal_vehicle::telemetry {
 namespace sm = senior_motion_estimation::scan_matching;
 
+// Keep the actual endpoints selected by the regular projection. Reconstructing
+// them at the bin centers can shift their bearings by half a bin.
+struct BodyHit {
+    double x = 0, y = 0;
+    bool valid = false;
+};
+using HitBins = std::vector<BodyHit>;
+
+inline size_t bearing_bin(double x, double y, const sm::LaserScan& scan) {
+    const auto index = std::lround((std::atan2(y, x)-scan.angle_min)/scan.angle_increment);
+    return index % scan.ranges.size();
+}
+
 // Quantize once to the float fields of the downstream body LaserScan.
-inline sm::LaserScan project_hits(const deskew::Result& result, uint16_t bins) {
+inline sm::LaserScan project_hits(const deskew::Result& result, uint16_t bins,
+                                  HitBins* selected = nullptr) {
     if (!lslidar_driver::supported_projection_bins(bins))
         throw std::invalid_argument("invalid N10Plus projection size");
     constexpr double pi = 3.141592653589793;
     sm::LaserScan scan;
+    if (selected) selected->assign(bins, {});
     scan.angle_min = static_cast<float>(-pi);
     scan.angle_increment = static_cast<float>(2*pi/bins);
     scan.range_min = 0;
@@ -22,11 +37,75 @@ inline sm::LaserScan project_hits(const deskew::Result& result, uint16_t bins) {
         const auto& p = b.endpoint;
         const float range = std::hypot(p.x, p.y);
         if (!(range > 0 && range <= scan.range_max)) continue;
-        const auto index = std::lround((std::atan2(p.y, p.x)-scan.angle_min)/scan.angle_increment);
-        auto& bucket = scan.ranges[index % bins];
-        if (!std::isfinite(bucket) || range < bucket) bucket = range;
+        const auto index = bearing_bin(p.x, p.y, scan);
+        auto& bucket = scan.ranges[index];
+        if (!std::isfinite(bucket) || range < bucket) {
+            bucket = range;
+            if (selected)
+                (*selected)[index] = {p.x, p.y, range <= sm::MatcherLimits{}.range_limit};
+        }
     }
     return scan;
+}
+
+// LocalMatcher differences two Karto poses against one fixed anchor. Estimate
+// the sub-grid angular residual of that qualified difference only. One pass,
+// fixed bearing associations, no search, iteration, gyro or temporal average.
+inline double yaw_residual(const HitBins& previous, const HitBins& current,
+                           const sm::LaserScan& scan, const Pose& delta) {
+    const sm::MatcherLimits limits;
+    const size_t n = current.size();
+    if (previous.size() != n || scan.ranges.size() != n || n < 5) return 0;
+    const double c = std::cos(delta.yaw), s = std::sin(delta.yaw);
+    double xx = 0, xy = 0, yy = 0, xr = 0, yr = 0, rr = 0;
+    double xe = 0, ye = 0, re = 0, ee = 0;
+    unsigned rays = 0, used = 0;
+    for (const auto& p : current) {
+        if (!p.valid) continue;
+        ++rays;
+        const double rx = c*p.x-s*p.y, ry = s*p.x+c*p.y;
+        const double x = delta.x+rx, y = delta.y+ry;
+        const auto i = bearing_bin(x, y, scan);
+        const auto& center = previous[i];
+        if (!center.valid || std::hypot(x-center.x, y-center.y) > 2*limits.max_residual) continue;
+        const auto& a = previous[(i+n-2)%n];
+        const auto& b = previous[(i+2)%n];
+        if (!a.valid || !b.valid) continue;
+        const double length = std::hypot(b.x-a.x, b.y-a.y);
+        if (length < .03 || length > .5) continue;
+        const double nx = (a.y-b.y)/length, ny = (b.x-a.x)/length;
+        // Reject missing rays, depth edges and corners before using a normal.
+        const auto on_line = [&](const BodyHit& q) {
+            return q.valid && std::abs(nx*(q.x-a.x)+ny*(q.y-a.y)) <= .02;
+        };
+        if (!on_line(center) || !on_line(previous[(i+n-1)%n]) || !on_line(previous[(i+1)%n]))
+            continue;
+        const double error = nx*(center.x-x)+ny*(center.y-y);
+        if (std::abs(error) > limits.max_residual) continue;
+        const double rotation = ny*rx-nx*ry;
+        xx += nx*nx; xy += nx*ny; yy += ny*ny;
+        xr += nx*rotation; yr += ny*rotation; rr += rotation*rotation;
+        xe += nx*error; ye += ny*error; re += rotation*error; ee += error*error;
+        ++used;
+    }
+    if (used < limits.min_rays || used < rays*limits.min_inlier_fraction) return 0;
+    // Eliminate both translation components, as in LocalMatcher::observable.
+    // A small lateral offset must not be interpreted as angular motion.
+    const double det = xx*yy-xy*xy;
+    if (det <= 0 || .5*(xx+yy-std::hypot(xx-yy, 2*xy)) < used*limits.min_translation_observability)
+        return 0;
+    const double tx = (yy*xe-xy*ye)/det, ty = (xx*ye-xy*xe)/det;
+    const double info = rr-(yy*xr*xr-2*xy*xr*yr+xx*yr*yr)/det;
+    if (info < used*limits.min_yaw_observability) return 0;
+    const double correction = (re-xr*tx-yr*ty)/info;
+    // Only resolve local quantization (at most two fine angular steps).
+    // Demand an improvement over the translation-only residual above the
+    // local scatter; otherwise keep the original observation unchanged.
+    const double gain = correction*correction*info;
+    const double remaining = std::max(0., ee-xe*tx-ye*ty-gain);
+    constexpr double fine_step = .005;  // LocalMatcher::update_impl fine CorrelateScan
+    if (std::abs(correction) > 2*fine_step || gain <= 9*remaining/(used-3)) return 0;
+    return correction;
 }
 
 struct SweepWindow {
@@ -93,10 +172,11 @@ public:
     std::optional<FusedSweep> process(LidarEkf& filter, Matcher& matcher,
             const deskew::Sweep& sweep, SweepWindow w, const deskew::Pose& mount,
             Compensate compensate = deskew::compensate) {
-        const auto prediction = filter.freeze_prediction(w.oldest, w.latest);
+        const auto prediction = filter.freeze_prediction(w.oldest, w.latest, sweep.end_time);
         if (!prediction) return std::nullopt;
         const auto result = compensate(sweep, *prediction, mount);
-        auto projection = project_hits(*result, w.bins);
+        HitBins hits;
+        auto projection = project_hits(*result, w.bins, &hits);
         if (source_ != sweep.source || bins_ != w.bins ||
             mount_.x != mount.x || mount_.y != mount.y || mount_.yaw != mount.yaw) {
             matcher.reset();
@@ -112,13 +192,27 @@ public:
         if (match.valid && previous_) {
             // The virtual sensor IS the body. Only the SE(2) logarithm and
             // interval scaling contribute to the covariance Jacobian.
-            motion = observation(*previous_, w.end_ns, match.sensor_delta, {}, {}, match.covariance);
+            auto delta = match.sensor_delta;
+            auto covariance = match.covariance;
+            const double correction = yaw_residual(previous_hits_, hits, projection, delta);
+            // Same evidence, not a second observation. Retain the full relative
+            // covariance and allow for the angular discrepancy before the log.
+            if (covariance[8]+correction*correction <= sm::MatcherLimits{}.max_variance) {
+                delta.yaw += correction;
+                covariance[8] += correction*correction;
+            }
+            motion = observation(*previous_, w.end_ns, delta, {}, {}, covariance);
             filter.scan(*motion);
         } else {
             filter.missing();
         }
-        if (match.valid || match.reason == "initializing") previous_ = w.end_ns;
-        else previous_.reset();
+        if (match.valid || match.reason == "initializing") {
+            previous_ = w.end_ns;
+            previous_hits_ = std::move(hits);
+        } else {
+            previous_.reset();
+            previous_hits_.clear();
+        }
         return FusedSweep{result, std::move(projection), std::move(match), motion};
     }
 private:
@@ -127,5 +221,6 @@ private:
     deskew::Pose mount_;
     int64_t origin_ = 0;
     std::optional<int64_t> previous_;
+    HitBins previous_hits_;
 };
 }

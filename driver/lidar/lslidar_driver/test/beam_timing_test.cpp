@@ -123,6 +123,17 @@ int main(int argc, char** argv) {
     const auto propagated = compensate(sweep, excursion, {});
     assert(propagated->beams[0].geometry_valid);
     assert(propagated->beams[0].position_uncertainty >= 2);
+    // Relative noise is already referenced to the circle end. Include the
+    // farther receipt, motion during acquisition and the yaw arm exactly once.
+    Prediction relative{13, {{0, {}, .5, .2}, {.5, {}, .01, .002}, {1, {}},
+                             {1.1, {.1, 0, .01}, .02, .003}}, 1.};
+    sweep.beams[0].time_uncertainty = 0;
+    sweep.beams[0].received_at = 1.1;
+    const auto hit = compensate(sweep, relative, {.5, 0, 0})->beams[0];
+    assert(hit.geometry_valid && close(hit.yaw_uncertainty, .003+.01));
+    assert(close(hit.position_uncertainty, .02+.1+2.5*(.003+.01)));
+    sweep.beams[0].time_uncertainty = .6;
+    assert(!compensate(sweep, relative, {})->beams[0].geometry_valid);
     // Frozen input and old shared result are not mutated by a new version.
     assert(stationary->prediction_version == 7 && close(stationary->beams[0].endpoint.x, 2.5));
     std::cout << "beam timing and deskew scenarios passed\n";

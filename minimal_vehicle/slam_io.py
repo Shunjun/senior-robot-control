@@ -8,6 +8,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 from math import atan2, cos, hypot, isfinite, nextafter, remainder, sin, tau
@@ -283,6 +284,7 @@ class SlamIO:
         import rclpy
         from ament_index_python.packages import get_package_prefix
         from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
+        from lslidar_msgs.msg import CompensatedSweep
         from nav_msgs.msg import OccupancyGrid
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -313,6 +315,9 @@ class SlamIO:
             None
         )
         self._passive_scans: deque = deque(maxlen=4)
+        self._passive_sweeps: deque = deque(maxlen=4)
+        self._pending_sweeps: deque = deque(maxlen=16)
+        self.sweep_type = CompensatedSweep
         self.scan_type = LaserScan
         self.scan_qos = qos_profile_sensor_data
         self.pose_type = PoseWithCovarianceStamped
@@ -338,6 +343,15 @@ class SlamIO:
         self._tf = Buffer()
         self._tf_listener = TransformListener(self._tf, self.node)
         self.active: SlamSession | None = None
+        # Keep full-circle decoding off the raw Drive subscription. Humble can
+        # forward the original serialized sample directly to the private owner.
+        self.node.create_subscription(
+            CompensatedSweep,
+            "/lidar/compensated_sweep",
+            self._receive_sweep,
+            self.scan_qos,
+            raw=True,
+        )
         self.node.create_timer(0.05, self._update_observation)
         self._executor = SingleThreadedExecutor()
         self._executor.add_node(self.node)
@@ -356,9 +370,17 @@ class SlamIO:
     async def confirm_continuation(self, payload: bytes, sequence: int) -> int:
         """Qualify a stationary, same-host-clock handoff using passive scans and exact TF."""
         meta = observation_metadata(payload, sequence)
-        _, _, _, metadata_len, scan_len, _, _ = RECORD_HEADER.unpack_from(payload)
+        _, version, _, metadata_len, scan_len, _, _ = RECORD_HEADER.unpack_from(payload)
         offset = RECORD_HEADER.size + metadata_len
-        saved = self._deserialize_message(payload[offset : offset + scan_len], self.scan_type)
+        source = payload[offset : offset + scan_len]
+        if version == 3:
+            terminal = self._deserialize_message(source, self.sweep_type)
+            saved = terminal.projection
+            passive = self._passive_sweeps
+        else:
+            # //Compatible v1/v2 use physical sensor scans for passive witnesses.
+            saved = self._deserialize_message(source, self.scan_type)
+            passive = self._passive_scans
         recorded_mount = self._deserialize_message(
             bytes.fromhex(meta["base_laser_cdr_hex"]), self._transform_type
         )
@@ -370,7 +392,8 @@ class SlamIO:
             or _stamp_ns(saved.header.stamp) != old_stamp
             or not hasattr(time, "CLOCK_BOOTTIME")
             or recorded_mount.header.frame_id != self.config.base_frame
-            or recorded_mount.child_frame_id != saved.header.frame_id
+            or recorded_mount.child_frame_id
+            != (meta["laser_frame"] if version == 3 else saved.header.frame_id)
         ):
             raise SlamError("missing matching source clock or installation geometry")
         raw = meta["raw_odom"]
@@ -389,7 +412,18 @@ class SlamIO:
         last_stamp = old_stamp
         witnesses = []
         while monotonic() < deadline:
-            for received, scan in tuple(self._passive_scans):
+            for received, item in tuple(passive):
+                if version == 3:
+                    if (
+                        item.raw.frame_id != terminal.raw.frame_id
+                        or item.body_from_sensor != terminal.body_from_sensor
+                        or item.header != item.projection.header
+                        or item.header.frame_id != saved.header.frame_id
+                    ):
+                        continue
+                    scan = item.projection
+                else:
+                    scan = item
                 stamp = _stamp_ns(scan.header.stamp)
                 if received <= earliest or stamp <= last_stamp:
                     continue
@@ -440,6 +474,10 @@ class SlamIO:
                     message.transform = transform
                     return self._serialize_message(message).hex()
 
+                if version == 3:
+                    # The SDK has a private child at the physical body origin.
+                    scan = deepcopy(scan)
+                    scan.header.frame_id = recorded_mount.child_frame_id
                 witnesses.append(
                     dict(
                         scan=self._serialize_message(scan).hex(),
@@ -498,10 +536,37 @@ class SlamIO:
             raise
         return session
 
-    def forward_scan(self, message: LaserScan) -> None:
+    def raw_witness(self, message: LaserScan) -> None:
+        # //Compatible Only the pre-v3 passive handoff needs the raw LaserScan.
         self._passive_scans.append((time.monotonic_ns(), message))
-        if self.active is not None:
-            self.active.forward_scan(message)
+
+    def _receive_sweep(self, payload: bytes) -> None:
+        owner = self.active
+        received = time.monotonic_ns()
+        if not 0 < len(payload) <= MAX_RECORD:
+            self.node.get_logger().warning("Compensated sweep outside observation record bounds")
+            return
+        try:
+            message = self._deserialize_message(payload, self.sweep_type)
+        except (ValueError, RuntimeError):
+            self.node.get_logger().warning("Invalid compensated sweep CDR")
+            return
+        self._passive_sweeps.append((received, message))
+        if owner is not None:
+            # Bound retained CDR even if the asyncio loop stalls. Each queued
+            # callback consumes at most one item and never retains a payload.
+            if len(self._pending_sweeps) == self._pending_sweeps.maxlen:
+                self.node.get_logger().warning("Full compensated sweep queue")
+                return
+            self._pending_sweeps.append(
+                (owner, message.projection, payload if self.native else None)
+            )
+            self.loop.call_soon_threadsafe(self._forward_sweep)
+
+    def _forward_sweep(self) -> None:
+        owner, projection, payload = self._pending_sweeps.popleft()
+        if self.active is owner:
+            owner.forward_scan(projection, payload)
 
     async def close(self) -> None:
         if self.active is not None:
@@ -544,7 +609,11 @@ class SlamSession:
         self._scan_topic = self._namespace + "/scan"
         self._map_topic = self._namespace + "/map"
         node = io.node
-        self._publisher = node.create_publisher(io.scan_type, self._scan_topic, io.scan_qos)
+        self._publisher = node.create_publisher(
+            io.sweep_type if io.native else io.scan_type,
+            self._namespace + "/compensated_sweep" if io.native else self._scan_topic,
+            io.scan_qos,
+        )
         self._subscription = node.create_subscription(
             io.grid_type, self._map_topic, self._receive, io.grid_qos
         )
@@ -615,6 +684,8 @@ class SlamSession:
             "transform_publish_period": 0.0,
             "use_map_saver": "false",
         }
+        if self._io.native:
+            parameters["compensated_input"] = "true"
         if graph is not None and self._deserialize is None:
             parameters.update(map_file_name=str(graph), map_start_at_dock="true")
         arguments = [
@@ -881,7 +952,7 @@ class SlamSession:
                     or meta.get("error") != ""
                 ):
                     raise SlamError(
-                        "existing journal tail requires native replay of a verified v2 stream"
+                        "existing journal tail requires native replay of a verified stream"
                     )
                 proof.update(pack("<QI", record.sequence, len(record.payload)))
                 proof.update(record.payload)
@@ -1064,7 +1135,7 @@ class SlamSession:
             if self.cell_owner is False:
                 self._changed()
 
-    def forward_scan(self, message: LaserScan) -> None:
+    def forward_scan(self, message: LaserScan, sweep: bytes | None = None) -> None:
         if self.alive:
             if self._forwarding and self._live_after_ns is not None:
                 if _stamp_ns(message.header.stamp) <= self._live_after_ns:
@@ -1072,7 +1143,7 @@ class SlamSession:
             sequence = self._scan.sequence + 1 if self._scan is not None else 1
             self._scan = ReceivedScan(sequence, monotonic(), message)
             if self._forwarding:
-                self._publisher.publish(message)
+                self._publisher.publish(sweep if sweep is not None else message)
 
     def _receive_pose(self, message: PoseWithCovarianceStamped) -> None:
         if (

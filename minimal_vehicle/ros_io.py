@@ -166,14 +166,14 @@ class RosIO:
         drive: Drive,
         telemetry: "Telemetry",
         *,
-        forward_scan: Callable[["LaserScan"], None] | None = None,
+        raw_witness: Callable[["LaserScan"], None] | None = None,
     ) -> None:
         """Process sensor messages and periodically republish the drive output."""
 
         def receive_scan(scan: "LaserScan") -> None:
             observe_scan(drive, telemetry, self._sectors, scan)
-            if forward_scan is not None:
-                forward_scan(scan)
+            if raw_witness is not None:
+                raw_witness(scan)
 
         subscription = self._node.create_subscription(
             self._scan_type,

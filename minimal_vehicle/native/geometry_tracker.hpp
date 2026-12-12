@@ -14,6 +14,9 @@ struct GeometryBeam {
     BeamKind kind;
     Point origin_odom;
     std::optional<Point> endpoint_odom;
+    // Current-frame free-space and view tests only. View errors are persisted
+    // independently. //Compatible Historical contours retain their old layout.
+    std::optional<double> position_error_m{};
     template<class A> void runtime_fields(A& a) { a(index,kind,origin_odom,endpoint_odom); }
 };
 

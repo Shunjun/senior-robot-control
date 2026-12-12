@@ -8,10 +8,11 @@ import sys
 import tempfile
 import time
 from array import array
+from contextlib import ExitStack, suppress
 from hashlib import sha256
 from itertools import pairwise
 from pathlib import Path
-from struct import unpack_from
+from struct import pack, unpack_from
 from types import SimpleNamespace as NS
 from uuid import uuid4
 
@@ -667,6 +668,47 @@ def main(binary):
         )
 
 
+def _assert_sweep_fields(expected, actual, path="sweep"):
+    """Compare the two decoded wire messages without comparing CDR alignment bytes."""
+    assert type(actual) is type(expected), path
+    if hasattr(expected, "get_fields_and_field_types"):
+        for field in expected.get_fields_and_field_types():
+            _assert_sweep_fields(
+                getattr(expected, field), getattr(actual, field), f"{path}.{field}"
+            )
+    elif isinstance(expected, array):
+        # LaserScan float32 sequences retain the exact NaN payloads and zero signs.
+        assert actual.typecode == expected.typecode, path
+        assert actual.tobytes() == expected.tobytes(), path
+    elif isinstance(expected, (list, tuple)):
+        assert len(actual) == len(expected), path
+        for i, item in enumerate(expected):
+            _assert_sweep_fields(item, actual[i], f"{path}[{i}]")
+    elif isinstance(expected, float):
+        # Both operands are deserialized, so float32 scalars have already been
+        # widened to Python doubles. Compare their bits, including signed zero.
+        assert pack("<d", actual) == pack("<d", expected), path
+    else:
+        assert actual == expected, path
+
+
+def _stop_journal_process(process):
+    import os
+    import signal
+
+    # Popen starts this child in a new session. Never target the caller's group.
+    if process.poll() is not None:
+        return
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=6)
+    except subprocess.TimeoutExpired:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=4)
+
+
 def journal_scenarios(
     binary,
     faults=True,
@@ -674,11 +716,11 @@ def journal_scenarios(
     car_replay=False,
     handoff=False,
     tf_isolation=False,
+    compensated=False,
 ):
     """Short real-SDK contracts; no restart/replay/localization assertion."""
     import os
     import signal
-    from struct import pack, unpack_from
 
     import rclpy
     from geometry_msgs.msg import TransformStamped
@@ -704,11 +746,17 @@ def journal_scenarios(
     report = []
     rclpy.init()
 
+    if compensated:
+        from lslidar_msgs.msg import CompensatedBeam, CompensatedSweep, TimedBeam
+
     def decode(record):
         raw = bytes.fromhex(record["payload_hex"])
         magic, version, sequence, *sizes = unpack_from("<8sIQ4I", raw)
-        assert magic == b"MVOBSRC\0" and version in (1, 2) and sequence == record["sequence"]
-        assert len(raw) == 36 + sum(sizes)
+        assert magic == b"MVOBSRC\0" and sequence == record["sequence"]
+        assert version in ((3,) if compensated else (1, 2))
+        assert len(raw) == 36 + sum(sizes) + (32 if version == 3 else 0)
+        if version == 3:
+            assert sha256(raw[:-32]).digest() == raw[-32:]
         offset = 36
         parts = []
         for size in sizes:
@@ -718,7 +766,7 @@ def journal_scenarios(
         return (
             raw,
             metadata,
-            deserialize_message(parts[1], LaserScan),
+            deserialize_message(parts[1], CompensatedSweep if version == 3 else LaserScan),
             [deserialize_message(part, TransformStamped) for part in parts[2:]],
         )
 
@@ -760,6 +808,8 @@ def journal_scenarios(
                 "do_loop_closing": "false",
                 "use_map_saver": "false",
             }
+            if compensated:
+                params["compensated_input"] = "true"
             if car_replay or handoff or tf_isolation:
                 params.update(
                     base_frame="base_footprint",
@@ -769,14 +819,21 @@ def journal_scenarios(
                 )
             for key, value in params.items():
                 args += ["-p", f"{key}:={value}"]
-            self.log = (output / (label + ".process.log")).open("w")
+            with ExitStack() as resources:
+                self._start(resources, label, args, tf_args)
+                self.resources = resources.pop_all()
+
+        def _start(self, resources, label, args, tf_args):
+            log = resources.enter_context((output / (label + ".process.log")).open("w"))
             self.process = subprocess.Popen(
-                args, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True
+                args, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
             )
+            resources.callback(_stop_journal_process, self.process)
             self.node = rclpy.create_node(
                 "journal_fixture_" + label.replace("-", "_"),
                 cli_args=["--ros-args", *tf_args],
             )
+            resources.callback(self.node.destroy_node)
             self.node.create_subscription(
                 String,
                 self.namespace + "/stable_observation",
@@ -811,7 +868,9 @@ def journal_scenarios(
                 10,
             )
             self.scanner = self.node.create_publisher(
-                LaserScan, self.namespace + "/scan", qos_profile_sensor_data
+                CompensatedSweep if compensated else LaserScan,
+                self.namespace + ("/compensated_sweep" if compensated else "/scan"),
+                qos_profile_sensor_data,
             )
             self.ack = self.node.create_publisher(UInt64, self.namespace + "/journal/ack", 10)
             self.static = StaticTransformBroadcaster(self.node)
@@ -830,6 +889,10 @@ def journal_scenarios(
                     0.15,
                 )
             )
+            if compensated and label == "sweep-live":
+                self.static.sendTransform(
+                    self.tf("base_link", "body", self.node.get_clock().now().to_msg(), 0.05)
+                )
             self.wait(
                 lambda: self.scanner.get_subscription_count() and self.ack.get_subscription_count(),
                 "native readers",
@@ -929,7 +992,11 @@ def journal_scenarios(
             for item in batch["records"]:
                 _raw, metadata, scan, transforms = decode(item)
                 stamp = scan.header.stamp.sec * 10**9 + scan.header.stamp.nanosec
-                assert serialize_message(scan) == self.inputs[stamp]
+                if compensated:
+                    expected = deserialize_message(self.inputs[stamp], CompensatedSweep)
+                    _assert_sweep_fields(expected, scan)
+                else:
+                    assert serialize_message(scan) == self.inputs[stamp]
                 assert metadata["source_stamp_ns"] == stamp
                 assert all(tf.header.stamp == scan.header.stamp for tf in transforms)
                 assert metadata["owner_id"] == batch["owner_id"]
@@ -1019,15 +1086,7 @@ def journal_scenarios(
             return receipt
 
         def close(self):
-            if self.process.poll() is None:
-                os.killpg(self.process.pid, signal.SIGTERM)
-                try:
-                    self.process.wait(timeout=6)
-                except subprocess.TimeoutExpired:
-                    os.killpg(self.process.pid, signal.SIGKILL)
-                    self.process.wait(timeout=4)
-            self.node.destroy_node()
-            self.log.close()
+            self.resources.close()
             (output / (self.label + ".observations.json")).write_text(
                 json.dumps(self.rows, indent=2) + "\n"
             )
@@ -1076,6 +1135,102 @@ def journal_scenarios(
             handoff_id=packet["request_id"],
             basis="continuous_odom_same_position",
         )
+
+    if compensated:
+        # The stored circle includes its own installation. Only the live owner
+        # receives the body TF, so replay cannot silently use a live lookup.
+        def send_circle(session, number):
+            msg = CompensatedSweep()
+            msg.header.frame_id = "body"
+            # An exact binary fraction keeps float seconds and the ns stamp identical.
+            end = round(session.node.get_clock().now().nanoseconds / 1e9 * 256) / 256
+            stamp = round(end * 256) * 3906250
+            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 10**9)
+            msg.raw.source, msg.raw.circle, msg.raw.end_time = "fixture", number, end
+            msg.raw.frame_id, msg.raw.projection_bins = "probe_laser", 900
+            msg.body_from_sensor.translation.x = 0.1
+            msg.body_from_sensor.rotation.w = 1.0
+            msg.prediction_source, msg.prediction_version = "history", number
+            msg.algorithm_version = 1
+            scan = msg.projection
+            scan.header = msg.header
+            scan.angle_min, scan.angle_increment, scan.range_max = -math.pi, math.tau / 900, 100.0
+
+            def f32(x):
+                return unpack_from("<f", pack("<f", x))[0]
+
+            scan.angle_max = f32(scan.angle_min) + 899 * f32(scan.angle_increment)
+            scan.ranges = [math.nan] * 900
+            for i in range(450):
+                angle = -i * math.tau / 450
+                x, y = 0.1 + 4 * math.cos(angle), 4 * math.sin(angle)
+                index = round((math.atan2(y, x) - scan.angle_min) / scan.angle_increment) % 900
+                scan.ranges[index] = math.hypot(x, y)
+                for echo in (0, 1):
+                    raw = TimedBeam(
+                        packet=i // 16 + 1,
+                        group=i % 16,
+                        echo=echo,
+                        time=end,
+                        received_at=end,
+                        angle=angle,
+                    )
+                    beam = CompensatedBeam()
+                    if not echo:
+                        raw.state, raw.raw_mm = TimedBeam.HIT, 4000
+                        beam.geometry_valid, beam.state = True, raw.state
+                        beam.origin_x, beam.endpoint_x, beam.endpoint_y = 0.1, x, y
+                        beam.position_uncertainty = 0.01
+                    msg.raw.beams.append(raw)
+                    msg.beams.append(beam)
+            session.inputs[stamp] = serialize_message(msg)
+            session.dynamic.sendTransform(session.tf("odom", "base_link", msg.header.stamp, 0.0))
+            session.scanner.publish(msg)
+            session.processed(msg)
+            _, batch = session.drain()
+            assert len(batch["records"]) == 1
+            record = batch["records"][0]
+            assert decode(record)[1]["circle"] == number
+            session.ack.publish(UInt64(data=number))
+            session.wait(lambda: session.state()["acked"] == number, "circle ack")
+            return record
+
+        active = None
+        try:
+            active = Session("sweep-live")
+            identity = dict(map_id="sweep-map", content_generation=1)
+            active.command("restore", prefix="", cut=None, **identity)
+            active.command("start_live", through=0, basis="continuous_odom_same_position")
+            send_circle(active, 1)
+            terminal = send_circle(active, 2)
+            base = active.capture("sweep-base")
+            assert base["record_sha256"] == sha256(decode(terminal)[0]).hexdigest()
+            tail = send_circle(active, 3)
+            live = active.capture("sweep-next")
+            active.spin(0.1)
+            pixels = active.cells[-1][68:]
+            active.close()
+            active = None
+            active = Session("sweep-replay")
+            active.command(
+                "restore",
+                prefix=str(output / "sweep-base"),
+                cut=base,
+                terminal_sha256=base["record_sha256"],
+                **identity,
+            )
+            active.replay([tail])
+            resumed = active.capture("sweep-resumed")
+            active.spin(0.1)
+            assert resumed["watermark"] == live["watermark"] == 3
+            assert resumed["context_hex"] == live["context_hex"]
+            assert resumed["proof_sha256"]["fixed_grid"] == live["proof_sha256"]["fixed_grid"]
+            assert active.cells[-1][68:] == pixels
+        finally:
+            if active:
+                active.close()
+            rclpy.shutdown()
+        return
 
     if tf_isolation and os.environ.get("TF_PHASE") == "bootstrap":
         active = None
@@ -2203,6 +2358,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[2] in (
         "--journal",
         "--journal-smoke",
+        "--journal-sweep",
         "--journal-restore",
         "--journal-car-replay",
         "--journal-handoff",
@@ -2211,6 +2367,7 @@ if __name__ == "__main__":
         journal_scenarios(
             str(Path(sys.argv[1]).resolve()),
             faults=sys.argv[2] == "--journal",
+            compensated=sys.argv[2] == "--journal-sweep",
             restore=sys.argv[2] == "--journal-restore",
             car_replay=sys.argv[2] == "--journal-car-replay",
             handoff=sys.argv[2] == "--journal-handoff",

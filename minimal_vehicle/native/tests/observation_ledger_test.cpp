@@ -1,0 +1,38 @@
+#include "humble/observation_ledger.hpp"
+
+#include <iostream>
+#include <stdexcept>
+
+using namespace minimal_vehicle::native;
+
+int main() {
+    const ObservationBytes sweep{0,1,2,3,255}, odom{2}, mount{3};
+    for (unsigned version : {1,2,3}) {
+        ObservationLedger ledger("owner");
+        auto& entry = ledger.begin(4096);
+        encode_observation(entry.payload,entry.sequence,"{}",sweep,odom,mount,version);
+        const auto decoded = decode_observation(entry.payload);
+        if (decoded.version != version || decoded.sequence != 1 || decoded.metadata != "{}" ||
+            decoded.scan != sweep || decoded.odom != odom || decoded.laser != mount)
+            throw std::runtime_error("observation roundtrip");
+        if (version == 3) {
+            for (std::size_t i=0; i<entry.payload.size(); ++i) {
+                auto bad = entry.payload;
+                bad[i] ^= 1;
+                try { decode_observation(bad); }
+                catch (const std::invalid_argument&) { continue; }
+                throw std::runtime_error("corrupt v3 accepted");
+            }
+        }
+        ledger.finish(true);
+        auto sealed = ledger.drain();
+        if (sealed != ledger.drain() || ledger.completed()!=1 || !ledger.acknowledge(1))
+            throw std::runtime_error("unstable ledger");
+        try { ledger.begin(ObservationLedger::max_record_bytes+1); }
+        catch (const std::length_error&) {
+            if (ledger.cut_ready() && ledger.assigned()==1) continue;
+        }
+        throw std::runtime_error("oversize changed watermark");
+    }
+    std::cout << "observation v1/v2/v3, seal, capacity and watermark passed\n";
+}

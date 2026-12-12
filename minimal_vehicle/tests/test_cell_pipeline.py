@@ -7,6 +7,8 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from array import array
+from collections import deque
 from hashlib import sha256
 from pathlib import Path
 from struct import pack, unpack_from
@@ -17,6 +19,7 @@ from senior_contracts.mapping import MapRefPayload
 
 from minimal_vehicle.map_storage import MapStorage, Receipt, graph_files
 from minimal_vehicle.mapping import Mapping
+from minimal_vehicle.native.humble.fixture import _assert_sweep_fields
 from minimal_vehicle.raster import Raster, cell_raster, decode_cell_display
 from minimal_vehicle.slam_io import SealedObservations, SlamError, SlamIO, SlamSession
 from minimal_vehicle.stable_checkpoint import RECORD_HEADER, FixedCapture, observation_metadata
@@ -81,6 +84,69 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         session.wakes = []
         session._changed = lambda: session.wakes.append(True)
         return session
+
+    def test_compensated_wire_fields_preserve_float_bits_and_sequence_order(self):
+        class Message(NS):
+            def get_fields_and_field_types(self):
+                return vars(self)
+
+        def sample(bits=0x7FF8000000000001, bucket=0x7FC00001):
+            ranges = array("f")
+            ranges.frombytes(pack("=II", bucket, 0x80000000))
+            nan = unpack_from("=d", pack("=Q", bits))[0]
+            return Message(
+                raw=Message(circle=7, echoes=[0, 1]),
+                beams=[Message(x=-0.0), Message(x=nan)],
+                projection=Message(ranges=ranges),
+            )
+
+        original = sample()
+        _assert_sweep_fields(original, sample())
+        changed = sample()
+        changed.beams[0].x = 0.0
+        reordered = sample()
+        reordered.raw.echoes.reverse()
+        truncated = sample()
+        truncated.beams.pop()
+        zero = sample()
+        zero.projection.ranges[1] = 0.0
+        for other in (
+            changed,
+            reordered,
+            truncated,
+            zero,
+            sample(bits=0x7FF8000000000002),
+            sample(bucket=0x7FC00002),
+        ):
+            with self.subTest(other=other), self.assertRaises(AssertionError):
+                _assert_sweep_fields(original, other)
+
+    def test_raw_scan_is_only_a_legacy_witness_and_sweep_targets_current_session(self):
+        io = SlamIO.__new__(SlamIO)
+        io.native = True
+        io._passive_scans = deque(maxlen=4)
+        io._passive_sweeps = deque(maxlen=4)
+        io._pending_sweeps = deque(maxlen=16)
+        seen = []
+        io.active = NS(forward_scan=lambda *args: seen.append(args))
+        io.raw_witness("raw")
+        self.assertFalse(seen)
+        sweep = NS(projection="same circle")
+        pending = []
+        io.loop = NS(call_soon_threadsafe=lambda *args: pending.append(args))
+        io.sweep_type = object()
+        io._deserialize_message = lambda *args: sweep
+        io._receive_sweep(b"original cdr")
+        callback, *args = pending.pop()
+        callback(*args)
+        self.assertEqual(seen, [("same circle", b"original cdr")])
+        io._receive_sweep(b"prior session")
+        io.active = NS(forward_scan=lambda *args: seen.append(args))
+        callback, *args = pending.pop()
+        callback(*args)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(io._passive_scans[-1][1], "raw")
+        self.assertIs(io._passive_sweeps[-1][1], sweep)
 
     @unittest.skipUnless(
         os.getenv("MV_NATIVE_RESTORE_FIXTURE"), "requires a recorded ROS scan and extrinsic"
