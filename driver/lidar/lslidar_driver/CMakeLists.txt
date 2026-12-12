@@ -19,10 +19,20 @@ ament_target_dependencies(lslidar_driver_node rclcpp sensor_msgs lslidar_msgs)
 target_link_libraries(lslidar_driver_node Threads::Threads)
 
 install(TARGETS lslidar_driver_node DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY include/ DESTINATION include)
+ament_export_include_directories(include)
 install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 install(FILES ../LICENSE ../README.md DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
+  enable_testing()
+  add_executable(beam_timing_test test/beam_timing_test.cpp)
+  target_include_directories(beam_timing_test PRIVATE include)
+  target_compile_features(beam_timing_test PRIVATE cxx_std_17)
+  add_test(NAME beam_timing COMMAND beam_timing_test)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME beam_timing_fixture COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/run_beam_fixture.py $<TARGET_FILE:beam_timing_test>)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(serial_reconnect test/test_serial_reconnect.py TIMEOUT 60)
   # //Compatible: Humble APPEND_ENV joins path entries with ':', not pytest options.

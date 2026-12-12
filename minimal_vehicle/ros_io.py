@@ -2,17 +2,17 @@
 
 import asyncio
 import math
+import re
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
-from minimal_vehicle.drive import Drive, Velocity
+from minimal_vehicle.drive import Drive, NavigationRun, Velocity
 
 if TYPE_CHECKING:
     from sensor_msgs.msg import LaserScan
 
-    from minimal_vehicle.imu_runtime import CalibrationApplication, CalibrationRequest
     from minimal_vehicle.telemetry import Telemetry
 
 PUBLISH_INTERVAL_SECONDS = 0.05
@@ -159,39 +159,30 @@ class RosIO:
             rclpy.shutdown()
             raise
 
-    def configure_imu(self, config_path: Path) -> "CalibrationApplication":
-        """Reuse this node and context for retained calibration and one matching ack."""
-        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-        from turn_on_wheeltec_robot.msg import ImuCalibration
+    @contextmanager
+    def navigation_output(self, drive: Drive, topic: str) -> Iterator[NavigationRun]:
+        """Bind one fresh navigation_session topic on the ROS event loop.
 
-        from minimal_vehicle.imu_calibrate import CaptureConfig
-        from minimal_vehicle.imu_runtime import (
-            APPLIED_TOPIC,
-            REQUEST_TOPIC,
-            CalibrationApplication,
-        )
+        Exit before terminating the session. A resumed goal needs a new topic
+        because Twist carries no goal identity.
+        """
+        if not re.fullmatch(r"/minimal_vehicle/nav2/run_[0-9a-f]{32}/cmd_vel", topic):
+            raise ValueError("expected a private Nav2 run topic")
+        run = drive.start_navigation()
 
-        config = CaptureConfig.read(config_path)
-        config.prepare_database()
-        qos = QoSProfile(
-            depth=1,
-            reliability=ReliabilityPolicy.RELIABLE,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL,
-        )
-        self._imu_publisher = self._node.create_publisher(ImuCalibration, REQUEST_TOPIC, qos)
+        def receive(message: TwistMessage) -> None:
+            run.receive(message.linear.x, message.angular.z)
 
-        def send(fields: "CalibrationRequest") -> None:
-            self._imu_publisher.publish(ImuCalibration(**fields))
-
-        application = CalibrationApplication(config, send)
-        self._imu_subscription = self._node.create_subscription(
-            ImuCalibration,
-            APPLIED_TOPIC,
-            application.receive,
-            qos,
-        )
-        application.select()
-        return application
+        subscription = None
+        try:
+            subscription = self._node.create_subscription(self._twist_type, topic, receive, 1)
+            yield run
+        finally:
+            try:
+                run.revoke()
+            finally:
+                if subscription is not None:
+                    self._node.destroy_subscription(subscription)
 
     def publish(self, velocity: Velocity) -> None:
         """Send a command to the configured Twist topic."""
@@ -202,14 +193,14 @@ class RosIO:
         drive: Drive,
         telemetry: "Telemetry",
         *,
-        forward_scan: Callable[["LaserScan"], None] | None = None,
+        raw_witness: Callable[["LaserScan"], None] | None = None,
     ) -> None:
         """Process sensor messages and periodically republish the drive output."""
 
         def receive_scan(scan: "LaserScan") -> None:
             observe_scan(drive, telemetry, self._sectors, scan)
-            if forward_scan is not None:
-                forward_scan(scan)
+            if raw_witness is not None:
+                raw_witness(scan)
 
         subscription = self._node.create_subscription(
             self._scan_type,
@@ -233,11 +224,22 @@ class RosIO:
                     telemetry.observe_odometry,
                     self._scan_qos,
                 )
+            loop = asyncio.get_running_loop()
+            next_publish = loop.time()
             while self._rclpy.ok():
                 self._rclpy.spin_once(self._node, timeout_sec=0)
-                self.publish(drive.velocity)
-                await asyncio.sleep(PUBLISH_INTERVAL_SECONDS)
+                now = loop.time()
+                if now >= next_publish:
+                    drive.refresh()
+                    next_publish += PUBLISH_INTERVAL_SECONDS
+                    if next_publish <= now:
+                        next_publish = now + PUBLISH_INTERVAL_SECONDS
+                elif drive.velocity != Velocity() and drive.command_expired:
+                    drive.refresh()
+                # spin_once dispatches only one callback across all subscriptions.
+                await asyncio.sleep(0.005)
         finally:
+            drive.revoke_navigation()
             self._node.destroy_subscription(subscription)
             if odometry is not None:
                 self._node.destroy_subscription(odometry)

@@ -784,6 +784,12 @@ describe("HomeControls", () => {
     const parsed = parseInbound(JSON.stringify(frame));
     expect(parsed?.type).toBe("snapshot");
     if (parsed?.type === "snapshot") expect(parsed.payload.home_revision).toBe(4);
+    const homePose = { x: 1.25, y: -0.5, yaw: 1.2 };
+    const withHome = parseInbound(JSON.stringify({ ...frame, payload: { ...frame.payload,
+      home: { waypoint_id: "home", map_ref: MAP_REF, status: "confirmed", pose: homePose },
+    } }));
+    if (withHome?.type === "snapshot") expect(withHome.payload.home?.pose).toEqual(homePose);
+    expect(withHome?.type).toBe("snapshot");
     const { home_revision, ...withoutRevision } = frame.payload;
     expect(home_revision).toBe(4);
     const omitted = parseInbound(JSON.stringify({ ...frame, payload: withoutRevision }));

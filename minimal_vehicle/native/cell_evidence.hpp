@@ -41,6 +41,33 @@ private:
     friend class CellEvidence;
 };
 
+// Optional offline profiling; durations include all work in each named stage.
+struct CellFrameTiming {
+    double copy_ms = 0;
+    double tracking_ms = 0;
+    double rays_ms = 0;
+    double free_ms = 0;
+    double candidates_ms = 0;
+    double commit_ms = 0;
+    double total_ms = 0;
+    double crossing_ms = 0;
+    std::size_t protected_cells = 0;
+    std::size_t protected_unique = 0;
+    std::size_t transient_cells = 0;
+    std::size_t transient_unique = 0;
+    double free_trace_ms = 0;
+    double free_aggregate_ms = 0;
+    double free_prior_ms = 0;
+    double free_stage_ms = 0;
+    double free_write_ms = 0;
+    double raster_ms = 0;
+    double state_ms = 0;
+};
+struct CellSurfaceQuality {
+    std::size_t recent_hits = 0;
+    std::size_t second_view_hits = 0;
+};
+
 // New-map owner; historical 5cm checkpoints remain owned by StableEvidence.
 class CellEvidence {
 public:
@@ -50,9 +77,11 @@ public:
     bool apply_graph(std::uint64_t expected_revision, const StableGraphCut& graph);
     StableFrameResult consume(std::uint64_t expected_revision, const StableBasis& basis,
                               const GeometryScan& scan, const GeometryProfile* profile,
-                              std::uint64_t now_steady_ns, bool check_historical_deadline = false);
+                              std::uint64_t now_steady_ns, bool check_historical_deadline = false,
+                              CellFrameTiming* timing = nullptr);
 
     CellEvidenceBits cell(Cell world_lattice_cell) const noexcept;
+    CellSurfaceQuality surface_quality(Cell world_lattice_cell) const noexcept;
     const RasterCommit& raster() const noexcept;
     std::vector<RasterFreeTile> free_tiles() const;
     std::uint64_t revision() const noexcept;

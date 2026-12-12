@@ -17,6 +17,7 @@
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>nav2_common</exec_depend>
   <depend>nav2_costmap_2d</depend>
+  <depend>smclib</depend>
   <depend>rclcpp</depend>
   <depend>rcl_interfaces</depend>
   <depend>pluginlib</depend>

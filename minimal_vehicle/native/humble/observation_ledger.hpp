@@ -2,6 +2,7 @@
 
 #include <openssl/sha.h>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <sstream>
@@ -43,11 +44,16 @@ inline std::string observation_text(const std::string& text) {
 inline void observation_integer(ObservationBytes& out, std::uint64_t value, unsigned bytes) {
     for (unsigned i = 0; i < bytes; ++i) out.push_back(static_cast<std::uint8_t>(value >> (i * 8)));
 }
+inline constexpr std::size_t observation_limit = 1024 * 1024;
 inline void encode_observation(ObservationBytes& out, std::uint64_t sequence,
                                const std::string& metadata, const ObservationBytes& scan,
                                const ObservationBytes& odom, const ObservationBytes& laser, unsigned version=1) {
-    const std::size_t size = 8 + 4 + 8 + 4 * 4 + metadata.size() + scan.size() + odom.size() + laser.size();
-    if (size > out.capacity()) throw std::length_error("observation reservation exceeded");
+    //Compatible v1/v2 store LaserScan. In v3 the same slot holds the entire
+    // CompensatedSweep CDR, including projection. Seal all fields together.
+    if (version < 1 || version > 3 || !sequence || metadata.empty() || metadata.size() > 8192 ||
+        scan.empty() || odom.empty() || laser.empty()) throw std::invalid_argument("record fields");
+    const std::size_t size = (version == 3 ? SHA256_DIGEST_LENGTH : 0) + 8 + 4 + 8 + 4 * 4 + metadata.size() + scan.size() + odom.size() + laser.size();
+    if (size > out.capacity() || size > observation_limit) throw std::length_error("observation reservation exceeded");
     out.clear();
     for (const auto ch : std::string("MVOBSRC\0", 8)) out.push_back(ch);
     observation_integer(out, version, 4);
@@ -55,6 +61,11 @@ inline void encode_observation(ObservationBytes& out, std::uint64_t sequence,
     for (auto count : {metadata.size(), scan.size(), odom.size(), laser.size()}) observation_integer(out, count, 4);
     out.insert(out.end(), metadata.begin(), metadata.end());
     for (const auto* input : {&scan, &odom, &laser}) out.insert(out.end(), input->begin(), input->end());
+    if (version == 3) {
+        unsigned char digest[SHA256_DIGEST_LENGTH];
+        SHA256(out.data(), out.size(), digest);
+        out.insert(out.end(), digest, digest + sizeof digest);
+    }
 }
 
 // One native gate owns this bounded volatile outbox. Only the upper journal
@@ -62,7 +73,7 @@ inline void encode_observation(ObservationBytes& out, std::uint64_t sequence,
 class ObservationLedger {
 public:
     static constexpr std::size_t max_records = 4096, max_bytes = 16 * 1024 * 1024;
-    static constexpr std::size_t max_record_bytes = 1024 * 1024, batch_bytes = 256 * 1024;
+    static constexpr std::size_t max_record_bytes = observation_limit, batch_bytes = 256 * 1024;
     explicit ObservationLedger(std::string owner) : owner_(std::move(owner)) {}
     struct Entry { std::uint64_t sequence; ObservationBytes payload; bool ready = false; };
 
@@ -177,10 +188,18 @@ inline DecodedObservation decode_observation(const ObservationBytes& payload) {
     //Compatible: original v1 observations use the identity odometry frame.
     DecodedObservation result;
     result.version = integer(4);
-    if(result.version!=1 && result.version!=2) throw std::invalid_argument("record version");
+    if(result.version!=1 && result.version!=2 && result.version!=3) throw std::invalid_argument("record version");
     result.sequence=integer(8);
     const auto m=integer(4), s=integer(4), o=integer(4), l=integer(4);
-    if(m>8192 || m+s+o+l != payload.size()-offset) throw std::invalid_argument("record lengths");
+    const auto trailer = result.version == 3 ? SHA256_DIGEST_LENGTH : 0;
+    if(!result.sequence || !m || m>8192 || !s || !o || !l || m+s+o+l+trailer != payload.size()-offset)
+        throw std::invalid_argument("record lengths");
+    if (trailer) {
+        unsigned char digest[SHA256_DIGEST_LENGTH];
+        const auto size = payload.size() - trailer;
+        SHA256(payload.data(), size, digest);
+        if (std::memcmp(digest, payload.data()+size, trailer)) throw std::invalid_argument("record digest");
+    }
     result.metadata.assign(payload.begin()+offset,payload.begin()+offset+m);offset+=m;
     for(auto pair : {std::make_pair(&result.scan,s),std::make_pair(&result.odom,o),std::make_pair(&result.laser,l)}) {
         pair.first->assign(payload.begin()+offset,payload.begin()+offset+pair.second);offset+=pair.second;

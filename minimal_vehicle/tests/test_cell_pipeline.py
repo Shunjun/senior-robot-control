@@ -7,6 +7,8 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from array import array
+from collections import deque
 from hashlib import sha256
 from pathlib import Path
 from struct import pack, unpack_from
@@ -14,10 +16,13 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 from senior_contracts.mapping import MapRefPayload
+from senior_contracts.snapshot import RobotPosePayload
 
 from minimal_vehicle.map_storage import MapStorage, Receipt, graph_files
 from minimal_vehicle.mapping import Mapping
-from minimal_vehicle.raster import Raster, cell_raster, decode_cell_display
+from minimal_vehicle.native.humble.fixture import _assert_sweep_fields
+from minimal_vehicle.nav2_map import MAP_TOPIC
+from minimal_vehicle.raster import CellDisplay, Geometry, Raster, cell_raster, decode_cell_display
 from minimal_vehicle.slam_io import SealedObservations, SlamError, SlamIO, SlamSession
 from minimal_vehicle.stable_checkpoint import RECORD_HEADER, FixedCapture, observation_metadata
 
@@ -65,12 +70,15 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         session.fixed_hint = None
         session.restored_fixed = None
         session._forwarding = True
+        session._map_from_odom = None
+        session.first_pose = None
         session._live_after_ns = None
         session.pending_serialization = None
         session.journal_owner = None
         session.journal_poisoned = False
         session._io = NS(
             native=True,
+            active=None,
             loop=asyncio.get_running_loop(),
             config=NS(service_timeout=0.1),
             pause_type=NS(Request=lambda: NS()),
@@ -81,6 +89,224 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         session.wakes = []
         session._changed = lambda: session.wakes.append(True)
         return session
+
+    def test_compensated_wire_fields_preserve_float_bits_and_sequence_order(self):
+        class Message(NS):
+            def get_fields_and_field_types(self):
+                return vars(self)
+
+        def sample(bits=0x7FF8000000000001, bucket=0x7FC00001):
+            ranges = array("f")
+            ranges.frombytes(pack("=II", bucket, 0x80000000))
+            nan = unpack_from("=d", pack("=Q", bits))[0]
+            return Message(
+                raw=Message(circle=7, echoes=[0, 1]),
+                beams=[Message(x=-0.0), Message(x=nan)],
+                projection=Message(ranges=ranges),
+            )
+
+        original = sample()
+        _assert_sweep_fields(original, sample())
+        changed = sample()
+        changed.beams[0].x = 0.0
+        reordered = sample()
+        reordered.raw.echoes.reverse()
+        truncated = sample()
+        truncated.beams.pop()
+        zero = sample()
+        zero.projection.ranges[1] = 0.0
+        for other in (
+            changed,
+            reordered,
+            truncated,
+            zero,
+            sample(bits=0x7FF8000000000002),
+            sample(bucket=0x7FC00002),
+        ):
+            with self.subTest(other=other), self.assertRaises(AssertionError):
+                _assert_sweep_fields(original, other)
+
+    def test_raw_scan_is_only_a_legacy_witness_and_sweep_targets_current_session(self):
+        io = SlamIO.__new__(SlamIO)
+        io.native = True
+        io._passive_scans = deque(maxlen=4)
+        io._passive_sweeps = deque(maxlen=4)
+        io._pending_sweeps = deque(maxlen=16)
+        seen = []
+        io._active = NS(forward_scan=lambda *args: seen.append(args))
+        from minimal_vehicle.drive import Drive, DriveConfig
+        from minimal_vehicle.ros_io import ScanSectors, observe_scan
+        from minimal_vehicle.telemetry import Telemetry
+
+        drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda _: None)
+        drive.set_input(1, 0, "high")
+        raw = NS(
+            header=NS(frame_id="laser", stamp=NS(sec=7, nanosec=0)),
+            angle_min=0,
+            angle_increment=0.1,
+            range_min=0.08,
+            range_max=5,
+            ranges=[0.1],
+        )
+        observe_scan(drive, Telemetry(), ScanSectors(0, 0.4, 0.4), raw)
+        io.raw_witness(raw)
+        self.assertEqual(drive.velocity.linear, 0)
+        self.assertFalse(seen)
+        sweep = NS(projection="same circle")
+        pending = []
+        io.loop = NS(call_soon_threadsafe=lambda *args: pending.append(args))
+        io.sweep_type = object()
+        io._deserialize_message = lambda *args: sweep
+        io._receive_sweep(b"original cdr")
+        callback, *args = pending.pop()
+        callback(*args)
+        self.assertEqual(seen, [("same circle", b"original cdr")])
+        io._receive_sweep(b"prior session")
+        io._active = NS(forward_scan=lambda *args: seen.append(args))
+        callback, *args = pending.pop()
+        callback(*args)
+        self.assertEqual(len(seen), 1)
+        self.assertIs(io._passive_scans[-1][1], raw)
+        self.assertEqual(drive.front_m, 0.1)
+        self.assertEqual(drive.velocity.linear, 0)
+        self.assertIs(io._passive_sweeps[-1][1], sweep)
+
+    def navigation_io(self):
+        io = SlamIO.__new__(SlamIO)
+        io._active = None
+        io.native = False
+        io.loop = asyncio.get_running_loop()
+        io.config = NS(map_frame="world", odom_frame="odom", base_frame="base")
+        io.grid_qos = object()
+        io.grid_type = lambda: NS(header=NS(), info=NS(origin=NS(position=NS(), orientation=NS())))
+        io._transform_type = lambda: NS(header=NS(), transform=NS(translation=NS(), rotation=NS()))
+        io.tf_message_type = NS
+        publishers = {}
+
+        def create_publisher(kind, topic, qos):
+            messages = []
+            publisher = NS(topic=topic, qos=qos, publish=messages.append, messages=messages)
+            publishers[topic] = publisher
+            return publisher
+
+        io.node = NS(
+            create_publisher=create_publisher,
+            destroy_publisher=lambda publisher: publishers.pop(publisher.topic),
+            get_clock=lambda: NS(now=lambda: NS(to_msg=lambda: io.now)),
+        )
+        io.now = 1
+        return io, publishers
+
+    async def test_live_cells_retain_new_wall_without_refresh(self):
+        io, publishers = self.navigation_io()
+        session = self.session(True)
+        session._io = io
+        geometry = Geometry(3, 2, 0.03, -4.0, 8.0, math.pi / 2)
+        first = CellDisplay(7, 1, geometry, bytes([0, 1, 2, 3, 4, 1]))
+        session._store_cells(first)
+        self.assertFalse(publishers)
+        io.active = session
+        writer = publishers[MAP_TOPIC]
+        self.assertIs(writer.qos, io.grid_qos)
+        self.assertEqual(list(writer.messages[0].data), [-1, 0, 0, 100, 100, 0])
+        session._store_cells(CellDisplay(7, 2, geometry, bytes([0, 1, 2, 3, 4, 3])))
+        io.now += 365 * 86400
+        session._store_cells(first)
+        self.assertEqual(len(writer.messages), 2)
+        grid = publishers[MAP_TOPIC].messages[-1]
+        self.assertEqual(list(grid.data), [-1, 0, 0, 100, 100, 100])
+        self.assertEqual(grid.header.frame_id, "world")
+        self.assertEqual((grid.info.width, grid.info.height, grid.info.resolution), (3, 2, 0.03))
+        origin = grid.info.origin
+        self.assertEqual((origin.position.x, origin.position.y), (-4, 8))
+        self.assertAlmostEqual(origin.orientation.z, math.sqrt(0.5))
+        self.assertAlmostEqual(origin.orientation.w, math.sqrt(0.5))
+
+    async def test_exact_pose_and_switch_discard_queued_source(self):
+        io, publishers = self.navigation_io()
+        session = self.session(True)
+        session._io = io
+        session._recovering_pose = False
+        session._source_id = "old"
+        session.observation = None
+        io.active = session
+        session._store_cells(decode_cell_display(display_packet([1])))
+        writer = publishers["/tf"]
+        stamp = NS(sec=5, nanosec=9)
+        identity = NS(x=0, y=0, z=0, w=1)
+        pose = NS(position=NS(x=3, y=4), orientation=NS(x=0, y=0, z=1, w=1))
+        message = NS(header=NS(frame_id="world", stamp=stamp), pose=NS(pose=pose))
+        io.odom_transform = lambda *_: None
+        session._receive_pose(message)
+        await asyncio.sleep(0)
+        self.assertFalse(writer.messages)
+
+        def odometry(frame, at):
+            self.assertEqual((frame, at), ("base", stamp))
+            return NS(translation=NS(x=1, y=0), rotation=identity)
+
+        io.odom_transform = odometry
+        session._update_anchor()
+        await asyncio.sleep(0)
+        transform = writer.messages[0].transforms[0]
+        self.assertEqual((transform.header.frame_id, transform.child_frame_id), ("world", "odom"))
+        self.assertIs(transform.header.stamp, stamp)
+        self.assertAlmostEqual(transform.transform.translation.x, 3)
+        self.assertAlmostEqual(transform.transform.translation.y, 3)
+        self.assertAlmostEqual(transform.transform.rotation.z, math.sqrt(0.5))
+        io.native = True
+        io._time_type = lambda nanoseconds: NS(
+            to_msg=lambda: NS(sec=nanoseconds // 10**9, nanosec=nanoseconds % 10**9)
+        )
+        io.latest_transform = lambda *_: None
+        session._scan = None
+
+        def corrected(graph, evidence, revision, x):
+            event = dict(
+                kind="graph_correction",
+                cell_owner=True,
+                graph_sequence=graph,
+                display_revision=revision,
+                evidence_revision=evidence,
+                stamp_ns=5_000_000_009,
+                map_from_odom=[x, 0, 0],
+            )
+            session._receive_fixed(NS(data=json.dumps(event)))
+
+        corrected(8, 3, 2, 9)
+        await asyncio.sleep(0)
+        self.assertEqual(len(writer.messages), 1)
+        grid = session.stable_grid
+        session._store_cells(CellDisplay(8, 2, grid.geometry, bytes([4])))
+        self.assertEqual(session.observation.pose.x, 10)
+        self.assertEqual(session.first_pose.x, 3)
+        self.assertEqual(writer.messages[-1].transforms[0].header.stamp, stamp)
+        self.assertEqual(writer.messages[-1].transforms[0].transform.translation.x, 9)
+        corrected(8, 3, 2, 100)
+        corrected(7, 4, 1, 100)
+        await asyncio.sleep(0)
+        self.assertEqual(len(writer.messages), 2)
+        self.assertEqual(session.observation.pose.x, 10)
+        corrected(8, 4, 2, 11)
+        await asyncio.sleep(0)
+        self.assertEqual(session.observation.pose.x, 12)
+        self.assertEqual(len(writer.messages), 3)
+        corrected(8, 5, 2, 15)
+        io.native = False
+        stamp = NS(sec=6, nanosec=0)
+        message.header.stamp = stamp
+        session._receive_pose(message)
+        session._update_anchor()
+        new = self.session(True)
+        new._io = io
+        io.active = new
+        self.assertFalse(publishers)
+        new._store_cells(decode_cell_display(display_packet([0])))
+        session._store_cells(decode_cell_display(display_packet([4], revision=2)))
+        await asyncio.sleep(0)
+        self.assertEqual(len(writer.messages), 3)
+        self.assertFalse(publishers["/tf"].messages)
+        self.assertEqual(list(publishers[MAP_TOPIC].messages[-1].data), [-1])
 
     @unittest.skipUnless(
         os.getenv("MV_NATIVE_RESTORE_FIXTURE"), "requires a recorded ROS scan and extrinsic"
@@ -329,6 +555,7 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_keeps_one_native_capture_until_actual_reply(self):
         session = self.session(True)
         session.fixed_hint = ("owner", 7, 4)
+        session.first_pose = RobotPosePayload(x=0, y=0, yaw=0)
         loop = asyncio.get_running_loop()
         calls = []
 

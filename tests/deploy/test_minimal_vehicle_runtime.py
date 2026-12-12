@@ -59,7 +59,7 @@ if role == os.environ.get("TEST_FAIL_ROLE"):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         rows = [json.loads(line) for line in (root / "events").read_text().splitlines()]
-        if len({row["role"] for row in rows if row["event"] == "started"}) == 3:
+        if len({row["role"] for row in rows if row["event"] == "started"}) == 4:
             break
         time.sleep(.02)
     time.sleep(.3)
@@ -85,6 +85,10 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         self.live = self.root / "live with spaces"
         self.live.mkdir(mode=0o700)
+        executable = self.live / "native-install/libexec/minimal_vehicle/vehicle_telemetry_node"
+        executable.parent.mkdir(parents=True)
+        executable.write_text(f"#!{Path(sys._base_executable).resolve()}\n" + HELPER)
+        executable.chmod(0o700)
         self.control = self.live
         credentials = self.control / "device.json"
         credentials.write_text(json.dumps({"robot_id": "test", "device_token": "secret-test"}))
@@ -210,9 +214,9 @@ class RuntimeIntegrationTest(unittest.TestCase):
     def test_pipeline_credentials_and_ordered_stop(self):
         # Catches a token passed to hardware, wrong launch params, or hardware stopped first.
         self.start()
-        rows = wait_until(lambda: self.events() if len(self.events()) >= 3 else None)
+        rows = wait_until(lambda: self.events() if len(self.events()) >= 4 else None)
         started = {row["role"]: row for row in rows}
-        self.assertEqual(set(started), {"agent", "chassis", "lidar"})
+        self.assertEqual(set(started), {"agent", "chassis", "lidar", "telemetry"})
         self.assertEqual(started["agent"]["token"], "secret-test")
         self.assertTrue(all(row["retired_token"] is None for row in rows))
         self.assertIsNone(started["lidar"]["token"])
@@ -235,21 +239,30 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertEqual(self.process.wait(timeout=5), 0)
         stopped = [row["role"] for row in self.events() if row["event"] == "stopped"]
         self.assertEqual(stopped[0], "agent")
-        self.assertEqual(set(stopped), {"agent", "lidar", "chassis"})
+        self.assertEqual(set(stopped), {"agent", "lidar", "chassis", "telemetry"})
         self.assertEqual(self.state("stopped.json")["run_id"], current["run_id"])
         self.assertEqual((self.live / "maps/sentinel").read_text(), "production-data")
 
-    def test_display_telemetry_is_independent_and_reclaimed_without_mapping(self):
-        executable = self.live / "native-install/libexec/minimal_vehicle/vehicle_telemetry_node"
-        executable.parent.mkdir(parents=True)
-        executable.write_text(f"#!{Path(sys._base_executable).resolve()}\n" + HELPER)
-        executable.chmod(0o700)
+    def test_single_localization_is_required_and_reclaimed_without_mapping(self):
+        config_path = self.control / "config.json"
+        config = json.loads(config_path.read_text())
+        config["scan_topic"] = "/scan"
+        config_path.write_text(json.dumps(config))
         self.start()
         rows = wait_until(lambda: self.events() if len(self.events()) >= 4 else None)
         telemetry = next(row for row in rows if row["role"] == "telemetry")
         self.assertIsNone(telemetry["token"])
         self.assertEqual(telemetry["overlay"], "selected")
-        self.assertIn("scan_topic:=/scan", telemetry["argv"])
+        self.assertEqual(sum(row["role"] == "telemetry" for row in rows), 1)
+        self.assertIn("wheel_topic:=/odom", telemetry["argv"])
+        timed_input = "timed_sweep_topic:=/lidar/timed_sweep"
+        self.assertIn(timed_input, telemetry["argv"])
+        self.assertEqual(sum(row["argv"].count(timed_input) for row in rows), 1)
+        self.assertFalse(any(arg.startswith("scan_topic:=") for arg in telemetry["argv"]))
+        # Drive still receives the original LaserScan topic through the agent's config.
+        agent = next(row for row in rows if row["role"] == "agent")
+        agent_config = Path(agent["argv"][agent["argv"].index("--config") + 1])
+        self.assertEqual(json.loads(agent_config.read_text())["scan_topic"], "/scan")
         self.assertIn("raw_imu_topic:=/imu/data_raw", telemetry["argv"])
         self.assert_sdk_paths(rows, self.live)
         self.assertEqual(len(self.state("current.json")["groups"]), 4)
@@ -259,22 +272,31 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertEqual(stopped[0], "agent")
         self.assertEqual(set(stopped), {"agent", "telemetry", "lidar", "chassis"})
 
-    def test_display_telemetry_exit_does_not_stop_existing_control(self):
-        executable = self.live / "native-install/libexec/minimal_vehicle/vehicle_telemetry_node"
-        executable.parent.mkdir(parents=True)
-        executable.write_text(f"#!{Path(sys._base_executable).resolve()}\n" + HELPER)
-        executable.chmod(0o700)
+    def test_localization_exit_stops_existing_control(self):
         self.start(TEST_FAIL_ROLE="telemetry")
-        wait_until(lambda: len(self.events()) >= 4)
-        time.sleep(0.7)
-        self.assertIsNone(self.process.poll())
-        self.assertFalse(any(row["event"] == "stopped" for row in self.events()))
-        self.assertEqual(self.stop().returncode, 0)
-        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.assertNotEqual(self.process.wait(timeout=30), 0)
+        stopped = {row["role"] for row in self.events() if row["event"] == "stopped"}
+        self.assertEqual(stopped, {"agent", "lidar", "chassis"})
+
+    def test_fused_topic_cannot_feed_wheel_input(self):
+        path = self.control / "config.json"
+        config = json.loads(path.read_text())
+        config["odom_topic"] = "/odom_combined"
+        path.write_text(json.dumps(config))
+        self.start()
+        self.assertNotEqual(self.process.wait(timeout=10), 0)
+        self.assertEqual(self.events(), [])
+
+    def test_missing_localization_prevents_start(self):
+        (self.live / "native-install").rename(self.live / "missing")
+        self.start()
+        self.assertNotEqual(self.process.wait(timeout=10), 0)
+        self.assertEqual(self.events(), [])
 
     def test_versioned_entry_separates_code_config_credentials_and_domain(self):
         project = self.root / "versioned project"
         project.mkdir()
+        (self.live / "native-install").rename(project / "native-install")
         (self.live / "minimal_vehicle").rename(project / "minimal_vehicle")
         self.configure_versioned_imports(project)
         config = self.control / "config.json"
@@ -310,7 +332,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
             stdout=self.output,
             stderr=subprocess.STDOUT,
         )
-        wait_until(lambda: self.process.poll() is not None or len(self.events()) >= 3)
+        wait_until(lambda: self.process.poll() is not None or len(self.events()) >= 4)
         self.output.seek(0)
         self.assertIsNone(self.process.poll(), self.output.read())
         started = [row for row in self.events() if row["event"] == "started"]
@@ -372,6 +394,11 @@ class RuntimeIntegrationTest(unittest.TestCase):
     def test_versioned_environment_check_loads_overlay_without_starting_runtime(self):
         project = self.root / "check-code"
         project.mkdir()
+        (self.live / "native-install").rename(project / "native-install")
+        ldd = self.root / "ldd"
+        ldd.write_text("#!/bin/sh\nexit 0\n")
+        ldd.chmod(0o700)
+        self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
         for package in (
             "minimal_vehicle",
             "sensor_msgs",
@@ -394,6 +421,18 @@ class RuntimeIntegrationTest(unittest.TestCase):
         # Migration validates the proposed mapping deps before replacing the old config.
         self.env["SENIOR_VEHICLE_MAPPING"] = "1"
         self.configure_versioned_imports(project)
+        contracts = project / "contracts/src/senior_contracts"
+        contracts.mkdir()
+        (contracts / "__init__.py").touch()
+        (contracts / "snapshot.py").write_text("class VehicleDimensions: pass\n")
+        (project / "minimal_vehicle/nav2.py").write_text(
+            "import os\nfrom pathlib import Path\n"
+            "def navigation_preflight(config, dimensions, overlay):\n"
+            "    assert dimensions is None and config.odom_frame is None\n"
+            "    assert str(overlay) == os.environ['EXPECTED_OVERLAY']\n"
+            "    Path(os.environ['TEST_ROOT'], 'navigation-checked').touch()\n"
+            "    return 'vehicle_dimensions_missing'\n"
+        )
         for module in ("project_probe", "contract_probe", "manager_probe"):
             (self.overlay_python / (module + ".py")).write_text('SOURCE = "wrong-overlay"\n')
         (project / "ament_index_python/packages.py").write_text(
@@ -451,6 +490,8 @@ class RuntimeIntegrationTest(unittest.TestCase):
             timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / "navigation-checked").is_file())
+        self.assertIn("navigation unavailable: vehicle_dimensions_missing", result.stderr)
         self.assertTrue((self.root / "mapping-checked").is_file())
         self.assertFalse((self.live / ".runtime").exists())
         self.assertFalse(self.events())
@@ -504,7 +545,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
     def test_missing_owner_proof_blocks_stop_and_replacement(self):
         # Killing only the supervisor must never permit a replacement over live hardware.
         self.start()
-        wait_until(lambda: len(self.events()) >= 3)
+        wait_until(lambda: len(self.events()) >= 4)
         previous = self.state("current.json")
         self.process.kill()
         self.process.wait(timeout=5)
@@ -513,12 +554,12 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertNotEqual(self.stop().returncode, 0)
         self.start()
         self.assertNotEqual(self.process.wait(timeout=5), 0)
-        self.assertEqual(len(self.events()), 3)
+        self.assertEqual(len(self.events()), 4)
         self.assertEqual(self.state("current.json"), previous)
 
     def test_successful_restart_does_not_accept_previous_request_or_receipt(self):
         self.start()
-        wait_until(lambda: len(self.events()) >= 3)
+        wait_until(lambda: len(self.events()) >= 4)
         first = self.state("current.json")["run_id"]
         self.assertEqual(self.stop().returncode, 0)
         self.assertEqual(self.process.wait(timeout=5), 0)

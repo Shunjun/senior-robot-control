@@ -196,16 +196,49 @@ def observation_metadata(payload: bytes, sequence: int) -> dict:
         raise ValueError("invalid native observation size")
     magic, version, source, meta, scan, odom, laser = RECORD_HEADER.unpack_from(payload)
     if (
-        version not in (1, 2)
+        version not in (1, 2, 3)
         or (magic, source) != (b"MVOBSRC\0", sequence)
         or (
             not min(meta, scan, odom, laser)
-            or RECORD_HEADER.size + meta + scan + odom + laser != len(payload)
+            or meta > 8192
+            or RECORD_HEADER.size + meta + scan + odom + laser + (32 if version == 3 else 0)
+            != len(payload)
         )
     ):
         raise ValueError("native observation identity or lengths differ")
     metadata = json.loads(payload[RECORD_HEADER.size : RECORD_HEADER.size + meta])
-    if not isinstance(metadata, dict) or not _bridge_valid(metadata, sequence, version == 2):
+    if not isinstance(metadata, dict):
+        raise ValueError("missing observation metadata")
+    # //Compatible v1/v2 encode bridge presence in the record version.
+    bridged = version == 2
+    if version == 3:
+        continuation = metadata.get("continuation")
+        if (
+            sha256(memoryview(payload)[:-32]).digest() != payload[-32:]
+            or not isinstance(continuation, dict)
+            or type(metadata.get("algorithm_version")) is not int
+            or metadata["algorithm_version"] != 1
+            or metadata.get("laser_frame") != "mv_circle_end_projection"
+            or type(metadata.get("projection_bins")) is not int
+            or not 0 < metadata["projection_bins"] <= 65535
+            or not isinstance(metadata.get("installation_hex"), str)
+            or not 0 < len(metadata["installation_hex"]) <= 512
+            or len(metadata["installation_hex"]) % 2
+            or any(c not in "0123456789abcdef" for c in metadata["installation_hex"])
+            or any(
+                type(metadata.get(key)) is not int or not 0 < metadata[key] < 1 << 64
+                for key in ("circle", "prediction_version", "source_stamp_ns")
+            )
+            or any(
+                not isinstance(metadata.get(key), str) or not 0 < len(metadata[key]) <= 128
+                for key in ("source", "prediction_source", "sensor_frame", "body_frame")
+            )
+        ):
+            raise ValueError("invalid compensated observation identity or digest")
+        bridged = "bridge" in continuation
+    elif "algorithm_version" in metadata:
+        raise ValueError("compensated observation requires v3")
+    if not _bridge_valid(metadata, sequence, bridged):
         raise ValueError("missing observation metadata")
     return metadata
 
@@ -329,8 +362,10 @@ class NativeJournalCut:
         ):
             raise ValueError("journal cut differs from its terminal observation")
         source_version = RECORD_HEADER.unpack_from(record)[1]
-        if (source_version == 2) != (cut["version"] == 4) or (
-            source_version == 2 and sha256(record).hexdigest() != cut.get("record_sha256")
+        bridged = "bridge" in meta["continuation"] if source_version == 3 else source_version == 2
+        if bridged != (cut["version"] == 4) or (
+            (bridged or source_version == 3)
+            and sha256(record).hexdigest() != cut.get("record_sha256")
         ):
             raise ValueError("bridge cut differs from its exact terminal observation")
         if cut["version"] >= 2:

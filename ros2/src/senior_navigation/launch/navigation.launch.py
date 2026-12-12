@@ -8,22 +8,17 @@ import secrets
 from pathlib import Path
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction, Shutdown
 from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 from nav2_common.launch import RewrittenYaml
 
-from vehicle_core.launch_recovery import lifecycle_group_command, lifecycle_owner_prefix
-from vehicle_core.lifecycle_events import resource_handlers
 
-
-def _members(context):
+def _legacy_parameters(use_sim_time):
     share = FindPackageShare("senior_navigation")
-    use_sim_time = LaunchConfiguration("use_sim_time")
-    external_controller = LaunchConfiguration("external_controller")
-    params = RewrittenYaml(
+    return RewrittenYaml(
         source_file=LaunchConfiguration("parameters"),
         root_key="",
         param_rewrites={
@@ -39,7 +34,25 @@ def _members(context):
         },
         convert_types=True,
     )
-    topic = f"/control/navigation/run_{secrets.token_hex(16)}/cmd_vel"
+
+
+def _members(context):
+    use_sim_time = LaunchConfiguration("use_sim_time")
+    external_controller = LaunchConfiguration("external_controller")
+    vehicle_run = LaunchConfiguration("vehicle_run", default="").perform(context)
+    if vehicle_run:
+        from senior_navigation.parameters import vehicle_velocity_topic
+
+        topic = vehicle_velocity_topic(vehicle_run)
+        params = LaunchConfiguration("parameters")
+        # One process group per map. Never respawn a single stale costmap.
+        owner = {"prefix": "", "on_exit": Shutdown(reason="vehicle navigation member exited")}
+    else:
+        from vehicle_core.launch_recovery import lifecycle_owner_prefix
+
+        topic = f"/control/navigation/run_{secrets.token_hex(16)}/cmd_vel"
+        params = _legacy_parameters(use_sim_time)
+        owner = {"prefix": lifecycle_owner_prefix()}
     remappings = [("cmd_vel", topic), ("/cmd_vel", topic)]
     lifecycle = [
         "controller_server",
@@ -51,7 +64,7 @@ def _members(context):
             condition=UnlessCondition(external_controller),
             package="nav2_controller",
             executable="controller_server",
-            prefix=lifecycle_owner_prefix(),
+            **owner,
             sigterm_timeout="2.5",
             sigkill_timeout="0.5",
             name="controller_server",
@@ -62,7 +75,7 @@ def _members(context):
         Node(
             package="nav2_planner",
             executable="planner_server",
-            prefix=lifecycle_owner_prefix(),
+            **owner,
             sigterm_timeout="2.5",
             sigkill_timeout="0.5",
             name="planner_server",
@@ -74,7 +87,7 @@ def _members(context):
             condition=UnlessCondition(external_controller),
             package="nav2_bt_navigator",
             executable="bt_navigator",
-            prefix=lifecycle_owner_prefix(),
+            **owner,
             sigterm_timeout="2.5",
             sigkill_timeout="0.5",
             name="bt_navigator",
@@ -88,7 +101,7 @@ def _members(context):
             condition=IfCondition(external_controller),
             package="nav2_lifecycle_manager",
             executable="lifecycle_manager",
-            prefix=lifecycle_owner_prefix(),
+            **owner,
             sigterm_timeout="2.5",
             sigkill_timeout="0.5",
             name="lifecycle_manager_navigation",
@@ -106,7 +119,7 @@ def _members(context):
             condition=UnlessCondition(external_controller),
             package="nav2_lifecycle_manager",
             executable="lifecycle_manager",
-            prefix=lifecycle_owner_prefix(),
+            **owner,
             sigterm_timeout="2.5",
             sigkill_timeout="0.5",
             name="lifecycle_manager_navigation",
@@ -121,12 +134,14 @@ def _members(context):
             ],
         ),
     ]
+    if vehicle_run:
+        return [*servers, *managers]
     adapters = [
         Node(
             condition=UnlessCondition(external_controller),
             package="senior_navigation",
             executable="navigation_adapter",
-            prefix=lifecycle_owner_prefix(),
+            **owner,
             sigterm_timeout="2.5",
             sigkill_timeout="0.5",
             name="navigation_adapter",
@@ -138,6 +153,8 @@ def _members(context):
 
 
 def _entry_actions(context):
+    from vehicle_core.launch_recovery import lifecycle_group_command
+
     if context.get_locals_as_dict().get("senior_lifecycle_recovery") is not None:
         return _members(context)
     external = IfCondition(LaunchConfiguration("external_controller")).evaluate(context)
@@ -162,6 +179,12 @@ def _entry_actions(context):
 
 
 def _entry(context):
+    if LaunchConfiguration("vehicle_run", default="").perform(context):
+        if IfCondition(LaunchConfiguration("external_controller")).evaluate(context):
+            raise ValueError("vehicle navigation requires the internal controller")
+        return _members(context)
+    from vehicle_core.lifecycle_events import resource_handlers
+
     actions = _entry_actions(context)
     # The outer lifecycle owner is the registered root; its descendants are
     # discovered only beneath that birth-verified PID, never by executable name.
@@ -179,6 +202,7 @@ def generate_launch_description():
                 "parameters", default_value=PathJoinSubstitution([share, "config", "nav2.yaml"])
             ),
             DeclareLaunchArgument("external_controller", default_value="false"),
+            DeclareLaunchArgument("vehicle_run", default_value=""),
             OpaqueFunction(function=_entry),
         ]
     )

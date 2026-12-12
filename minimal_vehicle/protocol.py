@@ -19,6 +19,7 @@ from senior_contracts.settings import (
     SettingsResultEnvelope,
 )
 from senior_contracts.snapshot import (
+    HomePayload,
     RuntimeObservation,
     ScanLayerPayload,
     SnapshotEnvelope,
@@ -27,7 +28,12 @@ from senior_contracts.snapshot import (
     VehicleDimensions,
     VehicleUI,
 )
-from senior_contracts.tasks import OperationQueryRequest
+from senior_contracts.tasks import (
+    NavigationGoalRequest,
+    NavigationReturnHomeRequest,
+    OperationQueryRequest,
+    TaskExecutionEnvelope,
+)
 from senior_contracts.wire import (
     HEARTBEAT_WINDOW_SECONDS,
     Envelope,
@@ -41,7 +47,6 @@ from senior_contracts.workspace import MapManifestRequest, MapTileRequest
 
 from minimal_vehicle.drive import Drive
 from minimal_vehicle.driving_settings import DrivingSettings, SettingsRequest
-from minimal_vehicle.imu_jobs import ImuJobs
 from minimal_vehicle.mapping import MAP_COMMANDS, MapCommand, MapOperationStatus, Mapping
 from minimal_vehicle.performance import Performance
 from minimal_vehicle.telemetry import Telemetry
@@ -80,9 +85,10 @@ class ControlSession:
         settings: DrivingSettings | None = None,
         mapping: Mapping | None = None,
         performance: Performance | None = None,
-        imu_jobs: ImuJobs | None = None,
         vehicle_dimensions: VehicleDimensions | None = None,
+        navigation=None,
     ) -> None:
+        self._navigation = navigation
         self.robot_id = robot_id
         self.epoch = epoch
         self.drive = drive
@@ -90,7 +96,6 @@ class ControlSession:
         self._settings = settings
         self._mapping = mapping
         self._performance = performance
-        self._imu_jobs = imu_jobs
         self._vehicle_dimensions = vehicle_dimensions
         self._map_reads = mapping.open_reads(epoch) if mapping is not None else None
         self.authority: Authority | None = None
@@ -112,7 +117,8 @@ class ControlSession:
 
     def _release(self) -> None:
         self.authority = None
-        self.drive.stop()
+        if self._navigation is None or self.drive.navigation is None:
+            self.drive.stop()
 
     def receive(self, raw: str) -> list[Outbound] | DeferredReply:
         """Process one frame and return its wire replies, if any."""
@@ -147,11 +153,63 @@ class ControlSession:
             (SettingsGetEnvelope, SettingsApplyRequest, SettingsResultEnvelope),
         ):
             return self._settings_reply(self._settings, request)
-        if self._imu_jobs is not None and isinstance(
-            request,
-            (ImuCalibrationStartEnvelope, ImuCalibrationStatusEnvelope),
-        ):
-            return self._imu_reply(request)
+        # //Compatible: retired requests have no capability and the wire schema
+        # only permits an error code (no data or unsupported enum).
+        if isinstance(request, (ImuCalibrationStartEnvelope, ImuCalibrationStatusEnvelope)):
+            return [self._response(request, ErrorCode.UNAVAILABLE)]
+        navigation = self._navigation
+        if navigation is not None:
+            if isinstance(request, (NavigationGoalRequest, NavigationReturnHomeRequest)):
+                error = navigation.submit(request, self.authority is not None)
+                return [
+                    self._response(
+                        request,
+                        operation=ResponsePayload(
+                            request_type=request.type,
+                            ok=error is None,
+                            error=error,
+                            operation_id=request.payload.operation_id,
+                            status="failed"
+                            if error
+                            else navigation.status(request.payload.operation_id),
+                            data=navigation.query(request.payload.operation_id)
+                            if error is None
+                            else None,
+                        ),
+                    )
+                ]
+            if isinstance(request, TaskExecutionEnvelope):
+                receipt = navigation.command(request.payload, self.authority is not None)
+                from dataclasses import asdict
+
+                return [
+                    self._response(
+                        request,
+                        ErrorCode.CONFLICT if receipt is None else None,
+                        data=asdict(receipt) if receipt else None,
+                    )
+                ]
+            if (
+                isinstance(request, OperationQueryRequest)
+                and request.payload.operation_id in navigation.receipts
+            ):
+                error = navigation.receipts[request.payload.operation_id][1]
+                view = navigation.query(request.payload.operation_id)
+                return [
+                    self._response(
+                        request,
+                        operation=ResponsePayload(
+                            request_type=request.type,
+                            ok=error is None,
+                            error=error,
+                            operation_id=request.payload.operation_id,
+                            status="failed"
+                            if error
+                            else navigation.status(request.payload.operation_id),
+                            data=view,
+                        ),
+                    )
+                ]
         mapping = self._mapping
         if mapping is not None:
             if isinstance(request, MAP_COMMANDS + (OperationQueryRequest,)):
@@ -174,20 +232,6 @@ class ControlSession:
                     )
                 ]
         return [self._response(request, ErrorCode.UNAVAILABLE)]
-
-    async def _imu_reply(
-        self,
-        request: ImuCalibrationStartEnvelope | ImuCalibrationStatusEnvelope,
-    ) -> list[Outbound]:
-        assert self._imu_jobs is not None
-        try:
-            if isinstance(request, ImuCalibrationStartEnvelope):
-                result = await self._imu_jobs.start(request.payload.job_id)
-            else:
-                result = await self._imu_jobs.status(request.payload.job_id)
-        except (OSError, ValueError, KeyError, TypeError):
-            return [self._response(request, ErrorCode.UNAVAILABLE)]
-        return [self._response(request, data=result.model_dump(mode="json"))]
 
     async def _map_operation(
         self, mapping: Mapping, request: MapCommand | OperationQueryRequest
@@ -292,6 +336,8 @@ class ControlSession:
             if self.drive.estop_latched:
                 return self._response(request, ErrorCode.SAFETY_REJECTED)
             if owner is None:
+                if self._navigation is not None:
+                    self._navigation.stop()
                 self.drive.stop()
                 self._generation = generation
                 self._session_id = request.session_id
@@ -339,6 +385,8 @@ class ControlSession:
             return [previous]
 
         if isinstance(request, SimpleEnvelope):
+            if self._navigation is not None:
+                self._navigation.stop("estop")
             self.drive.estop()
         elif not self.drive.reset_estop(request.payload.revision):
             response = self._response(request, ErrorCode.CONFLICT)
@@ -393,17 +441,25 @@ class ControlSession:
         elif owner is not None and owner.active:
             mode = "manual"
 
+        if (
+            mode == "idle"
+            and self._navigation is not None
+            and self._navigation.state.phase in {"starting", "running"}
+        ):
+            mode = "task"
+
         # //Compatible: web status uses action and capability enums, separate from request names.
         actions = ["estop_reset"] if latched else ["acquire"]
         capabilities = ["runtime.v1", "motion.intent.v1"]
-        if self._imu_jobs is not None:
-            capabilities.append("imu.calibration.v1")
+        if self._navigation is not None:
+            capabilities.append("task.execution.v1")
         if self._settings is not None:
             capabilities.append("settings.v1")
         mapping = self._mapping
         raster = mapping.raster if mapping is not None else None
         if mapping is not None:
             capabilities.append("map.clear.v1")
+            capabilities.append("map.home.v1")
         ref = mapping.ref if mapping is not None and raster is not None else None
         generation = mapping.generation if mapping is not None and raster is not None else None
         observation = mapping.observation if mapping is not None else None
@@ -440,7 +496,7 @@ class ControlSession:
             wheel_linear_mps=self._telemetry.wheel_linear_mps
             if self._telemetry is not None
             else None,
-            task=None,
+            task=self._navigation.view() if self._navigation else None,
             allowed_actions=actions,
             capabilities=capabilities,
             manual_authority=UIManualAuthority(
@@ -475,12 +531,23 @@ class ControlSession:
                 map_ref=ref,
                 map_generation=generation,
                 map_grid_id=raster.grid_id if raster is not None else None,
-                home=None,
+                home=HomePayload(
+                    waypoint_id=f"{ref.map_id}:home",
+                    map_ref=ref,
+                    status="confirmed",
+                    pose=mapping.home[0],
+                )
+                if mapping is not None and mapping.home[0] is not None and ref is not None
+                else None,
+                home_revision=mapping.home[1] if mapping is not None else 0,
                 task_revision=0,
                 runnable_task_ids=[],
-                execution_status="idle",
+                execution_status=self._navigation.state.phase
+                if self._navigation and self._navigation.state.task_id
+                else "idle",
                 collected_at=now,
-                navigation_ready=False,
+                navigation_ready=self._navigation.ready if self._navigation else False,
+                navigation_block_reason=self._navigation.block_reason if self._navigation else None,
                 robot_pose=observation.pose if observation is not None else None,
                 vehicle_dimensions=self._vehicle_dimensions,
                 scan_layer=scan_layer,

@@ -94,7 +94,8 @@ export type EnvelopeBase = Omit<InputControlAcquireRequest, "type" | "payload" |
 
 export type MapRef = OutputMapRefPayload;
 
-export type HomeSummary = OutputHomePayload;
+//Compatible: earlier snapshots omit Home geometry.
+export type HomeSummary = Omit<OutputHomePayload, "pose"> & { pose?: OutputHomePayload["pose"] };
 
 /**
  * SnapshotPayload: the robot's own view of itself. On the control socket the cloud always adds
@@ -117,7 +118,8 @@ export type ModulePerformance = OutputModulePerformance;
 export type PerformanceReading = OutputPerformancePayload;
 
 //Compatible: normalized browser state fills legacy defaults and keeps explicit null telemetry.
-export type SnapshotPayload = Omit<OutputSnapshotPayload, "vehicle_ui" | "tasks" | "robot_pose" | "vehicle_dimensions" | "navigation_block_reason" | "last_synced_at" | "route_progress"> & {
+export type SnapshotPayload = Omit<OutputSnapshotPayload, "home" | "vehicle_ui" | "tasks" | "robot_pose" | "vehicle_dimensions" | "navigation_block_reason" | "last_synced_at" | "route_progress"> & {
+  home: HomeSummary | null;
   vehicle_ui?: VehicleFrame;
   tasks?: TaskSummary[];
   robot_pose?: RobotPose | null;
@@ -206,7 +208,10 @@ function parseHome(value: unknown): HomeSummary | null | undefined {
   }
   const mapRef = parseMapRef(value["map_ref"]);
   if (mapRef === undefined || mapRef === null) return undefined;
-  return { waypoint_id: value["waypoint_id"], map_ref: mapRef, status: value["status"] };
+  //Compatible: missing coordinates in old snapshots must never create a marker.
+  const pose = value["pose"] == null ? null : parseRobotPose(value["pose"]);
+  if (pose === undefined) return undefined;
+  return { waypoint_id: value["waypoint_id"], map_ref: mapRef, status: value["status"], pose };
 }
 
 function parseRouteProgress(value: unknown): RouteProgress | null {

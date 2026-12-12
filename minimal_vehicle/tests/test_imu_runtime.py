@@ -152,21 +152,12 @@ class ChassisTests(unittest.TestCase):
             )
             self.assertEqual(publisher.kwargs["arguments"], [str(urdf)])
 
-    def test_default_has_one_ekf_and_no_correction_process(self):
+    def test_chassis_leaves_fusion_to_supervisor(self):
         from minimal_vehicle.chassis import build_launch_description
 
         with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, launch_modules()):
             share = Path(directory) / "vendor/share/turn_on_wheeltec_robot"
             (share / "config").mkdir(parents=True)
-            vendor = {
-                "imu0": "/imu/data_raw",
-                "imu0_config": [False] * 5 + [True] + [False] * 5 + [True, False, False, False],
-                "imu0_relative": True,
-                "odom0": "/odom",
-                "publish_tf": True,
-                "base_link_frame": "base_footprint",
-            }
-            (share / "config/ekf.yaml").write_text(json.dumps(vendor))
             config = Path(directory) / "unread.json"
             description, failures = build_launch_description(share, config_path=config)
             actions = description.args[0]
@@ -178,24 +169,7 @@ class ChassisTests(unittest.TestCase):
                 ["base_serial.launch.py", "robot_mode_description.launch.py"],
             )
             nodes = [item for item in actions if type(item).__name__ == "Node"]
-            self.assertEqual(len(nodes), 1)
-            ekf = nodes[0].kwargs
-            self.assertEqual(
-                (ekf["package"], ekf["executable"], ekf["name"]),
-                ("robot_localization", "ekf_node", "ekf_filter_node"),
-            )
-            self.assertEqual(ekf["remappings"], [("/odometry/filtered", "/odom_combined")])
-            parameters = ekf["parameters"]
-            self.assertEqual(parameters[0], str(share / "config/ekf.yaml"))
-            self.assertEqual(
-                parameters[1],
-                {
-                    "imu0": "/minimal_vehicle/imu_corrected",
-                },
-            )
-            effective = json.loads(Path(parameters[0]).read_text())
-            effective.update(parameters[1])
-            self.assertEqual(effective, {**vendor, "imu0": "/minimal_vehicle/imu_corrected"})
+            self.assertEqual(nodes, [])
             processes = [item for item in actions if type(item).__name__ == "ExecuteProcess"]
             self.assertEqual(processes, [])
             self.assertNotIn("launch_arguments", includes[0].kwargs)
@@ -223,6 +197,47 @@ class ChassisTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("--calibrated-imu", result.stdout)
+
+
+class RetiredCalibrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_vehicle_restart_leaves_saved_bias_and_history_alone(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from minimal_vehicle.agent import run_vehicle
+        from minimal_vehicle.imu_calibrate import CaptureConfig
+        from minimal_vehicle.ros_io import RosIO
+
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = profile(directory)
+            database = CaptureConfig.read(config_path).prepare_database()
+            config = json.loads(
+                (Path(__file__).parents[2] / "config/vehicle-real.example.json").read_text()
+            )
+            config.pop("mapping")
+            config["robot_id"] = "robot"
+
+            def history():
+                with database.connect() as db:
+                    return [tuple(row) for row in db.execute("SELECT * FROM imu_calibrations")]
+
+            original = history()
+            self.assertTrue(original)
+            for _ in range(2):
+                ros = MagicMock(spec_set=RosIO)
+                with (
+                    patch("minimal_vehicle.agent.RosIO", return_value=ros),
+                    patch("minimal_vehicle.agent.Agent.run", new_callable=AsyncMock),
+                ):
+                    await run_vehicle(
+                        config,
+                        "ws://unused",
+                        "robot",
+                        "token",
+                        Path(directory) / "settings",
+                        config_path=config_path,
+                    )
+                ros.run.assert_awaited_once()
+                self.assertEqual(history(), original)
 
 
 if __name__ == "__main__":

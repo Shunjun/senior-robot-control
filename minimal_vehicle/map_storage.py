@@ -3,7 +3,7 @@
 import logging
 import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from struct import Struct
@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from senior_contracts.errors import ErrorCode
 from senior_contracts.mapping import MapCatalogEntryPayload, MapRefPayload
+from senior_contracts.snapshot import RobotPosePayload
 
 from minimal_vehicle.checkpoint_files import CheckpointFiles
 from minimal_vehicle.database import Database, now_us
@@ -97,6 +98,7 @@ class Catalog:
     entries: dict[str, MapCatalogEntryPayload]
     active_id: str | None
     generation: int
+    homes: dict[str, tuple[RobotPosePayload | None, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -155,6 +157,12 @@ class MapStorage:
     @staticmethod
     def _catalog(db: sqlite3.Connection) -> Catalog:
         active, generation = db.execute("SELECT map_id,generation FROM map_selection").fetchone()
+        homes = {
+            map_id: (RobotPosePayload(x=x, y=y, yaw=yaw) if x is not None else None, revision)
+            for map_id, x, y, yaw, revision in db.execute(
+                "SELECT id,home_x,home_y,home_yaw,home_revision FROM maps"
+            )
+        }
         entries = {
             map_id: MapCatalogEntryPayload(
                 map_ref=MapRefPayload(map_id=map_id, reference_revision=0),
@@ -162,14 +170,14 @@ class MapStorage:
                 version=version,
                 checkpoint_id=key,
                 saved_at=saved_at / 1_000_000 if saved_at is not None else None,
-                home_id=None,
+                home_id=f"{map_id}:home" if homes[map_id][0] is not None else None,
             )
             for map_id, name, version, key, saved_at in db.execute(
                 """SELECT m.id,m.name,m.version,m.checkpoint_key,m.saved_at_us FROM maps m
                    WHERE m.deleted_at_us IS NULL ORDER BY m.rowid"""
             )
         }
-        return Catalog(entries, active, generation)
+        return Catalog(entries, active, generation, homes)
 
     def change(
         self,
@@ -350,9 +358,21 @@ class MapStorage:
             path.write_bytes(content)
 
     def save(
-        self, map_id: str, raster: Raster, prefix: Path, *, expected_generation: int
+        self,
+        map_id: str,
+        raster: Raster,
+        prefix: Path,
+        *,
+        expected_generation: int,
+        initial_home: RobotPosePayload | None = None,
     ) -> Catalog:
-        return self._save(map_id, raster, prefix, expected_generation=expected_generation)
+        return self._save(
+            map_id,
+            raster,
+            prefix,
+            expected_generation=expected_generation,
+            initial_home=initial_home,
+        )
 
     def save_fixed(
         self,
@@ -365,6 +385,7 @@ class MapStorage:
         expected_generation: int,
         observation_cut: ObservationCut | None = None,
         observation_context: bytes = b"",
+        initial_home: RobotPosePayload | None = None,
         before_commit: Callable[[], None] | None = None,
     ) -> Catalog:
         """Publish one complete cut; optional input coverage belongs to this group.
@@ -384,6 +405,7 @@ class MapStorage:
             observation_cut=observation_cut,
             observation_context=observation_context,
             before_commit=before_commit,
+            initial_home=initial_home,
         )
 
     def _save(
@@ -397,6 +419,7 @@ class MapStorage:
         expected_checkpoint_id: str | None = None,
         observation_cut: ObservationCut | None = None,
         observation_context: bytes = b"",
+        initial_home: RobotPosePayload | None = None,
         before_commit: Callable[[], None] | None = None,
     ) -> Catalog:
         graph, scans = (path.read_bytes() for path in graph_files(prefix))
@@ -509,6 +532,12 @@ class MapStorage:
                     map_id,
                 ),
             )
+            if current[1] is None and initial_home is not None:
+                db.execute(
+                    "UPDATE maps SET home_x=?,home_y=?,home_yaw=?,home_revision=home_revision+1 "
+                    "WHERE id=? AND home_x IS NULL",
+                    (initial_home.x, initial_home.y, initial_home.yaw, map_id),
+                )
             catalog = self._catalog(db)
             if before_commit is not None:
                 before_commit()
@@ -529,7 +558,8 @@ class MapStorage:
             changed = db.execute(
                 """UPDATE maps SET generation=generation+1,version=version+1,
                    checkpoint_key=NULL,saved_at_us=NULL,posegraph_path=NULL,scan_data_path=NULL,
-                   grid_id=NULL,payload_sha256=NULL,posegraph_sha256=NULL,scan_data_sha256=NULL
+                   grid_id=NULL,payload_sha256=NULL,posegraph_sha256=NULL,scan_data_sha256=NULL,
+                   home_x=NULL,home_y=NULL,home_yaw=NULL,home_revision=home_revision+1
                    WHERE id=? AND deleted_at_us IS NULL""",
                 (map_id,),
             )
@@ -540,6 +570,24 @@ class MapStorage:
             catalog = self._catalog(db)
         self._collect_after_commit()
         return catalog
+
+    def set_home(
+        self, map_id: str, pose: RobotPosePayload, receipt: Receipt, *, expected_revision: int
+    ) -> Catalog:
+        """Fence the edit and persist its receipt in the same writer transaction."""
+        with self._connect(write=True) as db:
+            selected = db.execute("SELECT map_id,generation FROM map_selection").fetchone()
+            if selected != (map_id, receipt.generation):
+                raise ValueError("map selection changed")
+            changed = db.execute(
+                "UPDATE maps SET home_x=?,home_y=?,home_yaw=?,home_revision=home_revision+1 "
+                "WHERE id=? AND home_revision=? AND deleted_at_us IS NULL",
+                (pose.x, pose.y, pose.yaw, map_id, expected_revision),
+            )
+            if changed.rowcount != 1:
+                raise ValueError("Home revision changed")
+            self._record(db, receipt, map_id=map_id)
+            return self._catalog(db)
 
     def complete_clear(self, receipt: Receipt) -> None:
         """Complete only this committed clear after its clean runtime starts."""

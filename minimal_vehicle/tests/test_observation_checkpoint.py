@@ -20,6 +20,8 @@ from minimal_vehicle.stable_checkpoint import (
     FixedCapture,
     FixedCheckpoint,
     FixedCutProof,
+    observation_metadata,
+    verify_observation_context,
 )
 
 
@@ -123,6 +125,66 @@ class ObservationCheckpointTests(unittest.TestCase):
         )
         self.prefix.with_suffix(".journal-cut").write_text(json.dumps(receipt))
         return record, runtime
+
+    def test_compensated_record_seal_and_cut_bridge_are_independent(self):
+        self.runtime_capture()
+        path = self.prefix.with_suffix(".journal-cut")
+        cut = json.loads(path.read_bytes())
+        base = json.loads(bytes.fromhex(cut["context_hex"]))
+        bridge = dict(
+            id="a" * 32,
+            previous="",
+            parent="b" * 64,
+            witness_sha256="c" * 64,
+            through=1,
+            stamp_ns=99,
+            pose=[0.0, 0.1, 0.0],
+        )
+        for continuation in ({}, dict(bridge=bridge)):
+            meta = dict(
+                base,
+                continuation=continuation,
+                source_stamp_ns=100,
+                source="driver",
+                circle=42,
+                prediction_source="ekf",
+                prediction_version=13,
+                algorithm_version=1,
+                sensor_frame="laser",
+                body_frame="body",
+                projection_bins=900,
+                installation_hex="00" * 60,
+                laser_frame="mv_circle_end_projection",
+            )
+            encoded = json.dumps(meta).encode()
+            prefix = RECORD_HEADER.pack(b"MVOBSRC\0", 3, 2, len(encoded), 5, 1, 1)
+            data = prefix + encoded + b"sweepol"
+            record = data + sha256(data).digest()
+            cut.update(
+                version=4 if continuation else 3,
+                continuation=continuation,
+                context_hex=encoded.hex(),
+                context_sha256=sha256(encoded).hexdigest(),
+                record_sha256=sha256(record).hexdigest(),
+                watermark=2,
+                assigned_through=2,
+            )
+            path.write_text(json.dumps(cut))
+            frozen = FixedCapture.read(self.prefix, journal=True)
+            context = frozen.journal_cut.bind_record(record)
+            verify_observation_context(context, frozen.fixed, 2)
+            self.assertEqual(observation_metadata(record, 2), meta)
+            for index in (8, 20, record.index(b"driver"), len(data) - 6, len(data) - 1, -1):
+                bad = bytearray(record)
+                bad[index] ^= 1
+                with self.assertRaises(ValueError):
+                    observation_metadata(bytes(bad), 2)
+            invalid = data.replace(b'"algorithm_version": 1', b'"algorithm_version": 2')
+            with self.assertRaises(ValueError):
+                observation_metadata(invalid + sha256(invalid).digest(), 2)
+            other = data.replace(b"sweep", b"other")
+            with self.assertRaises(ValueError):
+                frozen.journal_cut.bind_record(other + sha256(other).digest())
 
     def test_runtime_member_is_authenticated_before_and_after_sql_commit(self):
         record, runtime = self.runtime_capture()

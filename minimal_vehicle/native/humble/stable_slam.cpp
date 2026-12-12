@@ -1,5 +1,8 @@
 #include "n10plus_geometry_profile.hpp"
 #include "observation_ledger.hpp"
+#include "sweep_geometry.hpp"
+#include <lslidar_msgs/msg/compensated_sweep.hpp>
+#include <lslidar_driver/scan_builder_geometry.hpp>
 #include "stable_evidence.hpp"
 #include "cell_evidence.hpp"
 #include "senior_motion_estimation/scan_matcher.hpp"
@@ -45,6 +48,9 @@ namespace {
 constexpr double no_return_clear_distance_m = 5.0;
 
 using Scan = sensor_msgs::msg::LaserScan;
+using Sweep = lslidar_msgs::msg::CompensatedSweep;
+// Private to the SDK buffer. Never change the parent of a physical frame.
+constexpr char virtual_laser[] = "mv_circle_end_projection";
 using Anchors = std::map<std::string, AnchorPose2D>;
 using OwnerGate = std::recursive_mutex;
 using Steady = std::chrono::steady_clock;
@@ -246,6 +252,11 @@ public:
             "stable_cells_v1", rclcpp::QoS(1).transient_local());
         observation_pub_ = create_publisher<std_msgs::msg::String>("stable_observation", 10);
         configure();
+        if (declare_parameter<bool>("compensated_input", false)) {
+            scan_filter_sub_->unsubscribe();
+            sweep_sub_ = create_subscription<Sweep>("compensated_sweep", rclcpp::SensorDataQoS(),
+                [this](Sweep::ConstSharedPtr sweep) { receive_sweep(std::move(sweep)); });
+        }
         journal_drain_ = create_service<std_srvs::srv::Trigger>("journal/drain",
             [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
                    std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
@@ -293,12 +304,16 @@ private:
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr journal_fault_;
     bool fail_after_sdk_ = false;
 #endif
+    rclcpp::Subscription<Sweep>::SharedPtr sweep_sub_;
+    std::deque<std::pair<Scan::ConstSharedPtr, Sweep::ConstSharedPtr>> pending_sweeps_;
     struct PreparedObservation {
         Bytes scan, odom, laser;
         geometry_msgs::msg::TransformStamped laser_tf, base_laser_tf;
         AnchorPose2D raw{};
         std::uint64_t sampled=0, stamp=0;
         std::uint64_t graph_before=0, evidence_before=0, persistent_before=0;
+        Sweep::ConstSharedPtr sweep;
+        std::vector<GeometryBeam> rays;
     };
     std::optional<PreparedObservation> processing_;
     bool sdk_addscan_entered_ = false;
@@ -417,7 +432,7 @@ private:
         if(record.sequence!=d || record.metadata!=last_context_ || observation_digest(bytes)!=terminal_digest_)
             throw std::invalid_argument("handoff terminal record differs");
         const auto meta=parse_json(record.metadata);
-        const auto old=uncdr<Scan>(record.scan);
+        const auto old=record.version==3 ? projection(*stored_sweep(record,meta)) : uncdr<Scan>(record.scan);
         const auto odom=uncdr<Transform>(record.odom);
         const auto mount=uncdr<Transform>(observation_unhex(meta.get<std::string>("base_laser_cdr_hex"),4096));
         planar(odom);planar(mount);
@@ -579,7 +594,7 @@ private:
                 throw std::invalid_argument("cut bridge frontier");
             bridge_=restored_bridge;
             terminal_digest_=command.get<std::string>("terminal_sha256","");
-            if(restored_bridge && (!hex_id(terminal_digest_,64) || cut.get<std::string>("record_sha256")!=terminal_digest_))
+            if((restored_bridge || context.count("algorithm_version")) && (!hex_id(terminal_digest_,64) || cut.get<std::string>("record_sha256")!=terminal_digest_))
                 throw std::invalid_argument("cut terminal digest differs");
             apply_continuation(context);
             last_context_=std::string(bytes.begin(),bytes.end());
@@ -594,7 +609,7 @@ private:
             published_version_.reset();published_graph_.reset();publish_raster(now());
             publish_observation("journal_restore_ready",0,false,0,0,nullptr);
         }
-        scan_filter_->clear();
+        scan_filter_->clear(); pending_sweeps_.clear();
         if(!prefix.empty()) {
             tf_->clear();
             if(bridge_) install_bridge(*bridge_);
@@ -638,7 +653,8 @@ private:
         if(record_epoch.empty() || (sequence!=1 && record_epoch!=evidence_epoch_))
             throw std::invalid_argument("unconfirmed evidence runtime epoch transition");
         evidence_epoch_=record_epoch;
-        const auto scan=std::make_shared<Scan>(uncdr<Scan>(value.scan));
+        const auto sweep=stored_sweep(value,metadata);
+        const auto scan=std::make_shared<Scan>(sweep ? projection(*sweep) : uncdr<Scan>(value.scan));
         const auto odom=uncdr<geometry_msgs::msg::TransformStamped>(value.odom);
         const auto laser=uncdr<geometry_msgs::msg::TransformStamped>(value.laser);
         if(odom.header.frame_id!=odom_frame_ || odom.child_frame_id!=base_frame_
@@ -664,14 +680,14 @@ private:
             throw std::runtime_error("record TF insertion failed");
         const auto sampled=json_u64(metadata,"sampled_steady_ns");
         const auto next_bridge=saved_bridge(metadata);
-        if(bool(next_bridge)!=(value.version==2) || (bridge_&&!next_bridge)) throw std::invalid_argument("journal bridge version");
+        if((value.version!=3 && bool(next_bridge)!=(value.version==2)) || (bridge_&&!next_bridge)) throw std::invalid_argument("journal bridge version");
         if(next_bridge && (!bridge_ || bridge_->id!=next_bridge->id)) {
             if(next_bridge->through!=sequence-1 || next_bridge->previous!=(bridge_?bridge_->id:"")
                 || next_bridge->parent!=terminal_digest_ || next_bridge->stamp>=json_u64(metadata,"source_stamp_ns"))
                 throw std::invalid_argument("journal bridge predecessor differs");
             install_bridge(*next_bridge);
         } else if(next_bridge && next_bridge->json()!=bridge_->json()) throw std::invalid_argument("journal bridge changed");
-        processing_=prepare_observation(*scan,sampled,true);
+        processing_=prepare_observation(*scan,sampled,true,sweep);
         const auto same_physical_transform=[&](const auto& reconstructed,const auto& original) {
             if(reconstructed.header!=original.header || reconstructed.child_frame_id!=original.child_frame_id)
                 throw std::invalid_argument("record reconstructed TF identity/time differs");
@@ -698,6 +714,7 @@ private:
         // lookup's rounded coordinates. SDK acceptance and every fixed proof stay exact.
         processing_->scan=value.scan;processing_->odom=value.odom;processing_->laser=value.laser;
         processing_->laser_tf=laser;processing_->base_laser_tf=extrinsic;
+        if (sweep) processing_->rays=circle_rays(*sweep,laser);
         processing_->raw={{raw[0],raw[1]},raw[2]};
         processing_replay_=true;
         registered_.reset();sdk_addscan_entered_=false;sdk_raw_=processing_->raw;fixed_status_=4;
@@ -787,7 +804,7 @@ private:
                    command.get<std::string>("handoff_id","")!=qualified_->id || qualified_->through!=journal_.completed() || Steady::now()>qualification_deadline_))
                     throw std::invalid_argument("missing witnessed handoff");
                 prime_live_gate();
-                scan_filter_->clear();
+                scan_filter_->clear(); pending_sweeps_.clear();
                 if(continuation_extrinsic_) {
                     tf_->clear();
                     if(!tf_->setTransform(*continuation_extrinsic_,"observation-continuation",true))
@@ -811,14 +828,183 @@ private:
 
     template <class Message>
     static Bytes cdr(const Message& value) {
-        rclcpp::SerializedMessage buffer;
+        // CDR writers may skip alignment bytes. Learn the required capacity
+        // per message type, then serialize into known zeroed storage. Never
+        // persist a sizing pass or edit any bytes of a stored observation.
+        static thread_local std::size_t capacity = 0;
+        rclcpp::SerializedMessage buffer(capacity);
         rclcpp::Serialization<Message> codec;
-        codec.serialize_message(&value, &buffer);
-        const auto& raw = buffer.get_rcl_serialized_message();
-        return Bytes(raw.buffer, raw.buffer + raw.buffer_length);
+        auto& raw = buffer.get_rcl_serialized_message();
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto before = raw.buffer_capacity;
+            const auto address = reinterpret_cast<std::uintptr_t>(raw.buffer);
+            if (before) std::memset(raw.buffer, 0, before);
+            raw.buffer_length = 0;
+            codec.serialize_message(&value, &buffer);
+            if (!raw.buffer_length || raw.buffer_length > ObservationLedger::max_record_bytes)
+                throw std::length_error("observation CDR size");
+            if (raw.buffer_capacity == before && raw.buffer_length <= before &&
+                reinterpret_cast<std::uintptr_t>(raw.buffer) == address) {
+                capacity = before;
+                return Bytes(raw.buffer, raw.buffer + raw.buffer_length);
+            }
+        }
+        throw std::runtime_error("CDR writer replaced preallocated storage");
     }
-    PreparedObservation prepare_observation(const Scan& scan, std::uint64_t sampled, bool historical=false) {
-        if(last_context_!="{}" && parse_json(last_context_).get<std::string>("laser_frame")!=scan.header.frame_id)
+    static Scan projection(const Sweep& sweep) {
+        Scan scan = sweep.projection;
+        scan.header.frame_id = virtual_laser;
+        return scan;
+    }
+
+    static void validate_sweep(const Sweep& s) {
+        const auto& raw = s.raw;
+        const auto& scan = s.projection;
+        const auto name = [](const std::string& value) {
+            return !value.empty() && value.size() <= 128 &&
+                std::all_of(value.begin(), value.end(), [](unsigned char c) { return c >= 32 && c < 127; });
+        };
+        if (!name(raw.source) || !name(s.prediction_source) || !name(raw.frame_id) ||
+            !name(s.header.frame_id) || s.header.frame_id == raw.frame_id ||
+            s.header.frame_id == virtual_laser || raw.frame_id == virtual_laser ||
+            !raw.circle || !s.prediction_version || s.algorithm_version != 1 ||
+            !(raw.end_time >= 1e-9 && raw.end_time < 2147483648.) ||
+            std::llround(raw.end_time*1e9L) != rclcpp::Time(s.header.stamp).nanoseconds() ||
+            scan.header != s.header || s.beams.empty() || s.beams.size() != raw.beams.size() ||
+            s.beams.size() > 32800 || !lslidar_driver::supported_projection_bins(raw.projection_bins) ||
+            scan.ranges.size() != raw.projection_bins || !scan.intensities.empty() ||
+            scan.angle_min != static_cast<float>(-M_PI) ||
+            scan.angle_increment != static_cast<float>(2*M_PI/raw.projection_bins) ||
+            scan.angle_max != static_cast<float>(scan.angle_min +
+                static_cast<double>(scan.ranges.size()-1)*scan.angle_increment) ||
+            scan.range_min != 0 || scan.range_max != 100 || scan.time_increment != 0 || scan.scan_time != 0 ||
+            std::any_of(scan.ranges.begin(), scan.ranges.end(), [](float r) {
+                return !std::isnan(r) && !(r > 0 && r <= 100);
+            })) throw std::invalid_argument("invalid compensated sweep identity or projection");
+        Transform physical;
+        physical.transform = s.body_from_sensor;
+        planar(physical);
+    }
+
+    static std::string sweep_metadata(const Sweep& s) {
+        const auto installation = cdr(s.body_from_sensor);
+        std::ostringstream out;
+        out << ",\"source\":" << observation_text(s.raw.source) << ",\"circle\":" << s.raw.circle
+            << ",\"prediction_source\":" << observation_text(s.prediction_source)
+            << ",\"prediction_version\":" << s.prediction_version
+            << ",\"algorithm_version\":" << s.algorithm_version
+            << ",\"body_frame\":" << observation_text(s.header.frame_id)
+            << ",\"sensor_frame\":" << observation_text(s.raw.frame_id)
+            << ",\"projection_bins\":" << s.raw.projection_bins
+            << ",\"installation_hex\":" << observation_text(observation_hex(installation.data(), installation.size()));
+        return out.str();
+    }
+
+    static Sweep::ConstSharedPtr stored_sweep(const DecodedObservation& value, const Json& metadata) {
+        if (value.version != 3) {
+            //Compatible v1/v2 have no compensation identity.
+            if (metadata.count("algorithm_version")) throw std::invalid_argument("record version mismatch");
+            return {};
+        }
+        auto s = std::make_shared<Sweep>(uncdr<Sweep>(value.scan));
+        validate_sweep(*s);
+        if (metadata.get<std::string>("laser_frame") != virtual_laser ||
+            json_u64(metadata,"source_stamp_ns") != static_cast<std::uint64_t>(rclcpp::Time(s->header.stamp).nanoseconds()) ||
+            cdr(*s).size() != value.scan.size())
+            throw std::invalid_argument("record sweep stamp or size");
+        if (metadata.get<std::string>("source") != s->raw.source ||
+            json_u64(metadata,"circle") != s->raw.circle ||
+            metadata.get<std::string>("prediction_source") != s->prediction_source ||
+            json_u64(metadata,"prediction_version") != s->prediction_version ||
+            json_u64(metadata,"algorithm_version") != s->algorithm_version ||
+            metadata.get<std::string>("sensor_frame") != s->raw.frame_id ||
+            metadata.get<std::string>("body_frame") != s->header.frame_id ||
+            json_u64(metadata,"projection_bins") != s->raw.projection_bins ||
+            uncdr<geometry_msgs::msg::Transform>(observation_unhex(
+                metadata.get<std::string>("installation_hex"),256)) != s->body_from_sensor)
+            throw std::invalid_argument("record compensation identity differs");
+        return s;
+    }
+
+    void check_continuity(const Sweep& s) const {
+        if (last_context_ == "{}") return;
+        const auto previous = parse_json(last_context_);
+        const auto stamp = static_cast<std::uint64_t>(rclcpp::Time(s.header.stamp).nanoseconds());
+        if (stamp <= json_u64(previous,"source_stamp_ns"))
+            throw std::invalid_argument("non-increasing observation time");
+        if (!previous.count("algorithm_version")) {
+            //Compatible The old SDK sensor is physical. Keep its frame and
+            // installation intact when adding the virtual sensor to the graph.
+            if (previous.get<std::string>("laser_frame") != s.raw.frame_id)
+                throw std::invalid_argument("physical sensor changed");
+            return;
+        }
+        if (previous.get<std::string>("body_frame") != s.header.frame_id ||
+            previous.get<std::string>("sensor_frame") != s.raw.frame_id ||
+            json_u64(previous,"projection_bins") != s.raw.projection_bins ||
+            uncdr<geometry_msgs::msg::Transform>(observation_unhex(previous.get<std::string>("installation_hex"),256)) != s.body_from_sensor ||
+            (previous.get<std::string>("source") == s.raw.source && s.raw.circle <= json_u64(previous,"circle")))
+            throw std::invalid_argument("installation changed or stale source circle");
+    }
+
+    void receive_sweep(Sweep::ConstSharedPtr sweep) {
+        std::lock_guard<OwnerGate> lock(gate_);
+        if (mode_ != "live" || journal_.poisoned()) return;
+        try {
+            validate_sweep(*sweep);
+            check_continuity(*sweep);
+            const rclcpp::Time stamp(sweep->header.stamp, get_clock()->get_clock_type());
+            auto mount = tf_->lookupTransform(base_frame_, sweep->header.frame_id, stamp);
+            check_projection_mount(*sweep,mount);
+            mount.child_frame_id = virtual_laser;
+            if (!tf_->setTransform(mount,"private-circle-end",true))
+                throw std::runtime_error("SDK projection mount unavailable");
+            // The original SDK filter waits for exact odometry. Retain the
+            // actual message pointer so a repeated stamp can never splice scans.
+            Scan::ConstSharedPtr scan = std::make_shared<Scan>(projection(*sweep));
+            if (pending_sweeps_.size() >= 16) {
+                RCLCPP_WARN(get_logger(),"Dropping oldest pending circle without exact TF");
+                pending_sweeps_.pop_front();
+            }
+            pending_sweeps_.emplace_back(scan,std::move(sweep));
+            scan_filter_->add(scan);
+        } catch (const std::exception& error) {
+            RCLCPP_WARN(get_logger(),"Rejected compensated sweep: %s",error.what());
+        }
+    }
+
+    std::vector<GeometryBeam> circle_rays(const Sweep& sweep, const Transform& laser) const {
+        tf2::Transform odom_from_body;
+        tf2::fromMsg(laser.transform, odom_from_body);
+        if (bridge_) odom_from_body = rigid(bridge_->pose) * odom_from_body;
+        return sweep_geometry(sweep, [&](double x,double y) {
+            const auto p = odom_from_body * tf2::Vector3(x,y,0);
+            return Point{p.x(),p.y()};
+        });
+    }
+
+    void check_projection_mount(const Sweep& sweep, const Transform& mount) const {
+        planar(mount);
+        if (!continuation_extrinsic_) return;
+        tf2::Transform saved, current;
+        tf2::fromMsg(continuation_extrinsic_->transform, saved);
+        tf2::fromMsg(mount.transform, current);
+        if (continuation_extrinsic_->child_frame_id != virtual_laser) {
+            //Compatible Validate the original physical installation before
+            // switching sensor models. Never publish the body as a laser.
+            tf2::Transform installation;
+            tf2::fromMsg(sweep.body_from_sensor, installation);
+            current = current * installation;
+        }
+        if ((current.getOrigin()-saved.getOrigin()).length() > 1e-8 ||
+            std::abs(saved.getRotation().dot(current.getRotation())) < 1-1e-12)
+            throw std::invalid_argument("SDK projection installation changed");
+    }
+
+    PreparedObservation prepare_observation(const Scan& scan, std::uint64_t sampled, bool historical=false,
+                                            Sweep::ConstSharedPtr sweep={}) {
+        if(sweep) check_continuity(*sweep);
+        else if(last_context_!="{}" && parse_json(last_context_).get<std::string>("laser_frame")!=scan.header.frame_id)
             throw std::invalid_argument("observation sensor frame changed within content stream");
         if (scan.ranges.size() > 65536 || scan.intensities.size() > 65536 || scan.header.frame_id.size() > 4096)
             throw std::length_error("observation input bounds");
@@ -835,9 +1021,19 @@ private:
         const auto odom = buffer->lookupTransform(odom_frame_, base_frame_, stamp);
         auto laser = buffer->lookupTransform(odom_frame_, scan.header.frame_id, stamp);
         auto base_laser = buffer->lookupTransform(base_frame_, scan.header.frame_id, stamp);
-        return {cdr(scan), cdr(odom), cdr(laser), std::move(laser), std::move(base_laser), anchor_pose(raw), sampled,
+        if (sweep && (odom.header.stamp != sweep->header.stamp || laser.header.stamp != sweep->header.stamp ||
+                      base_laser.header.stamp != sweep->header.stamp))
+            throw std::invalid_argument("missing circle-end odom");
+        if (sweep) check_projection_mount(*sweep,base_laser);
+        // Decode and validate the echoes before a live SDK mutation. During
+        // replay use the stored transform after its physical proof is checked.
+        auto rays = sweep && !historical ? circle_rays(*sweep,laser) : std::vector<GeometryBeam>{};
+        Bytes source;
+        if (!historical) source = sweep ? cdr(*sweep) : cdr(scan);
+        return {std::move(source), cdr(odom), cdr(laser), std::move(laser), std::move(base_laser),
+                anchor_pose(raw), sampled,
                 static_cast<std::uint64_t>(stamp.nanoseconds()), graph_ ? graph_->sequence : 0,
-                evidence_->evidence_revision(), evidence_->persistent_revision()};
+                evidence_->evidence_revision(), evidence_->persistent_revision(), std::move(sweep), std::move(rays)};
     }
     std::string continuation() const {
         std::ostringstream out;
@@ -887,6 +1083,7 @@ private:
             << ",\"backend_boot_id\":" << observation_text(boot_)
             << ",\"backend\":\"slam_toolbox-2.6.10\",\"profile_id\":" << observation_text(n10plus_geometry_profile.profile_id)
             << ",\"profile_digest\":" << observation_text(n10plus_geometry_profile.evidence_digest)
+            << (input.sweep ? sweep_metadata(*input.sweep) : "")
             << ",\"source_stamp_ns\":" << input.stamp
             << ",\"sampled_steady_ns\":" << input.sampled
             << ",\"sdk_addscan_entered\":" << (sdk_addscan_entered_ ? "true" : "false")
@@ -910,7 +1107,7 @@ private:
     }
     void write_journal_cut(const std::string& prefix, std::uint64_t watermark) {
         std::ostringstream out;
-        out << '{';if(bridge_) out << "\"record_sha256\":"<<observation_text(terminal_digest_)<<',';
+        out << '{';if(bridge_ || parse_json(last_context_).count("algorithm_version")) out << "\"record_sha256\":"<<observation_text(terminal_digest_)<<',';
         out << "\"version\":" << (map_id_.empty()?2:(bridge_?4:3)) << ",\"owner_id\":" << observation_text(journal_.owner())
             << ",\"map_id\":" << observation_text(map_id_) << ",\"content_generation\":" << content_generation_
             << ",\"context_hex\":" << observation_text(observation_hex(reinterpret_cast<const unsigned char*>(last_context_.data()),last_context_.size()))
@@ -1005,6 +1202,15 @@ private:
             std::filesystem::remove(request->filename + ".fixed-proof");
             if (!refresh_graph()) {
                 throw std::runtime_error("fixed save requires its SDK graph");
+            }
+            // A corrected graph need not have a new scan. Keep the actual
+            // observation time and publish the corrected cut under OwnerGate.
+            if (evidence_->cell_mode() && mode_ == "live" && basis_ &&
+                published_graph_ != graph_->sequence && last_context_ != "{}") {
+                const auto stamp = static_cast<std::int64_t>(
+                    json_u64(parse_json(last_context_), "source_stamp_ns"));
+                publish_raster(rclcpp::Time(stamp, get_clock()->get_clock_type()));
+                publish_observation("graph_correction", stamp, false, 0, 0, nullptr);
             }
             const auto watermark = journal_.completed();
             const auto running = evidence_->evidence_revision();
@@ -1146,6 +1352,17 @@ private:
 
     void laserCallback(Scan::ConstSharedPtr scan) override {
         std::lock_guard<OwnerGate> lock(gate_);
+        //Compatible Only standalone legacy fixtures use the raw SDK subscription.
+        if (!sweep_sub_) return process_scan(scan, {});
+        const auto it = std::find_if(pending_sweeps_.begin(), pending_sweeps_.end(),
+            [&](const auto& pair) { return pair.first == scan; });
+        if (it == pending_sweeps_.end()) return;
+        auto sweep = std::move(it->second);
+        pending_sweeps_.erase(it);
+        process_scan(scan, std::move(sweep));
+    }
+
+    void process_scan(Scan::ConstSharedPtr scan, Sweep::ConstSharedPtr sweep) {
         //Compatible: historical stock/v1/v2 owners have no incremental consumer.
         // They must never reserve unacknowledged journal entries or hit its budget.
         if(!evidence_->cell_mode()) {
@@ -1156,7 +1373,9 @@ private:
                 if(registered_) basis_=registered_;
                 if(!legacy_) {
                     PreparedObservation input;
+                    input.sweep=sweep;
                     input.laser_tf=tf_->lookupTransform(odom_frame_,scan->header.frame_id,rclcpp::Time(scan->header.stamp,get_clock()->get_clock_type()));
+                    if (sweep) input.rays=circle_rays(*sweep,input.laser_tf);
                     processing_=std::move(input);consume_scan(*scan,static_cast<std::uint64_t>(sampled));processing_.reset();
                 }
                 if(refresh_graph()) publish_observation("historical_scan",rclcpp::Time(scan->header.stamp).nanoseconds(),
@@ -1170,7 +1389,7 @@ private:
         const auto sampled = std::chrono::duration_cast<std::chrono::nanoseconds>(Steady::now().time_since_epoch()).count();
         ObservationLedger::Entry* entry = nullptr;
         try {
-            processing_ = prepare_observation(*scan, static_cast<std::uint64_t>(sampled));
+            processing_ = prepare_observation(*scan, static_cast<std::uint64_t>(sampled),false,sweep);
             const auto& input = *processing_;
             if(managed_restore_ && last_context_!="{}") {
                 const auto previous=parse_json(last_context_);
@@ -1180,7 +1399,7 @@ private:
                     throw std::runtime_error("live source clock/steady epoch not confirmed");
                 }
             }
-            entry = &journal_.begin(input.scan.size() + input.odom.size() + input.laser.size() + 8192);
+            entry = &journal_.begin(input.scan.size() + input.odom.size() + input.laser.size() + 8192 + 36 + SHA256_DIGEST_LENGTH);
         } catch (const std::exception& error) {
             processing_.reset();
             RCLCPP_WARN(get_logger(), "Observation rejected before SDK: %s", error.what());
@@ -1208,7 +1427,7 @@ private:
             last_continuation_ = continuation();
             const auto metadata = outcome_metadata(error_text);
             last_context_ = metadata;
-            encode_observation(entry->payload, entry->sequence, metadata, processing_->scan, processing_->odom, processing_->laser,bridge_?2:1);
+            encode_observation(entry->payload, entry->sequence, metadata, processing_->scan, processing_->odom, processing_->laser,sweep?3:(bridge_?2:1));
             terminal_digest_=observation_digest(entry->payload);
             journal_.finish(clean);
             if (graph_) publish_observation(clean ? "journal_processed" : "journal_failed", processing_->stamp,
@@ -1236,34 +1455,45 @@ private:
         if (!helper || !helper->getOdomPose(sample_odom, scan.header.stamp)) {
             return;
         }
-        auto laser = processing_->laser_tf.transform;
-        if(bridge_) {
-            tf2::Transform physical;tf2::fromMsg(laser,physical);
-            laser=tf2::toMsg(rigid(bridge_->pose)*physical);
-        }
-        const tf2::Quaternion rotation(laser.rotation.x, laser.rotation.y, laser.rotation.z, laser.rotation.w);
-        const Point origin{laser.translation.x, laser.translation.y};
         GeometryScan frame{
             {{evidence_epoch_, reference_, 0, 0}, evidence_->evidence_revision() + 1,
              static_cast<std::uint64_t>(stamp.nanoseconds()), reference_, {}, {}},
             sampled, sampled, 0, evidence_epoch_, scan.header.frame_id, {}};
-        frame.beams.reserve(scan.ranges.size());
         std::size_t hits = 0;
-        for (std::size_t i = 0; i < scan.ranges.size(); ++i) {
-            const double range = scan.ranges[i];
-            const bool hit = std::isfinite(range) && range >= scan.range_min && range < scan.range_max;
-            const bool no_return = std::isinf(range) && range > 0.0;
-            if (!hit && !no_return) {
-                frame.beams.push_back({i, BeamKind::invalid, origin, std::nullopt});
-                continue;
+        if (const auto& sweep = processing_->sweep) {
+            frame.key.source.bridge_boot_id = sweep->raw.source;
+            frame.key.raw_gid = sweep->raw.source;
+            frame.key.bridge_gid = sweep->prediction_source;
+            frame.key.sequence = sweep->raw.circle;
+            frame.geometry_id = sweep->raw.frame_id;
+            frame.beams = std::move(processing_->rays);
+            for (const auto& beam : frame.beams) hits += beam.kind == BeamKind::hit;
+        } else {
+            auto laser = processing_->laser_tf.transform;
+            if(bridge_) {
+                tf2::Transform physical;tf2::fromMsg(laser,physical);
+                laser=tf2::toMsg(rigid(bridge_->pose)*physical);
             }
-            const double distance = hit ? range : no_return_clear_distance_m;
-            const double angle = scan.angle_min + static_cast<double>(i) * scan.angle_increment;
-            const auto ray = tf2::quatRotate(rotation, tf2::Vector3(
-                distance * std::cos(angle), distance * std::sin(angle), 0.0));
-            const auto kind = hit ? BeamKind::hit : BeamKind::clear;
-            frame.beams.push_back({i, kind, origin, Point{origin.x + ray.x(), origin.y + ray.y()}});
-            hits += hit;
+            const tf2::Quaternion rotation(laser.rotation.x, laser.rotation.y, laser.rotation.z, laser.rotation.w);
+            const Point origin{laser.translation.x, laser.translation.y};
+            //Compatible Only old LaserScan observations interpret +inf as a clear.
+            frame.beams.reserve(scan.ranges.size());
+            for (std::size_t i = 0; i < scan.ranges.size(); ++i) {
+                const double range = scan.ranges[i];
+                const bool hit = std::isfinite(range) && range >= scan.range_min && range < scan.range_max;
+                const bool no_return = std::isinf(range) && range > 0.0;
+                if (!hit && !no_return) {
+                    frame.beams.push_back({i, BeamKind::invalid, origin, std::nullopt});
+                    continue;
+                }
+                const double distance = hit ? range : no_return_clear_distance_m;
+                const double angle = scan.angle_min + static_cast<double>(i) * scan.angle_increment;
+                const auto ray = tf2::quatRotate(rotation, tf2::Vector3(
+                    distance * std::cos(angle), distance * std::sin(angle), 0.0));
+                const auto kind = hit ? BeamKind::hit : BeamKind::clear;
+                frame.beams.push_back({i, kind, origin, Point{origin.x + ray.x(), origin.y + ray.y()}});
+                hits += hit;
+            }
         }
         const StableBasis basis{graph_->sequence, id, basis_->raw_odom};
         const auto result = evidence_->consume(
@@ -1320,7 +1550,18 @@ private:
                              std::size_t beams, std::size_t hits, const StableFrameResult* result) {
         std::ostringstream json;
         json.imbue(std::locale::classic());
-        json << "{\"kind\":\"" << kind << "\",\"stamp_ns\":" << stamp
+        json.precision(17);
+        json << '{';
+        // Bind the physical map->odom transform to this exact graph cut.
+        // A separate SDK pose topic cannot identify equal-time corrections.
+        if (evidence_->cell_mode() && mode_ == "live" && basis_ &&
+            (result || std::string(kind) == "graph_correction")) {
+            const auto corrected = pose3(graph_->anchors.at(std::to_string(basis_->anchor_id)));
+            auto anchor = compose(corrected, inverse(pose3(basis_->raw_odom)));
+            if (bridge_) anchor = compose(anchor, bridge_->pose);
+            json << "\"map_from_odom\":[" << anchor.x << ',' << anchor.y << ',' << anchor.yaw << "],";
+        }
+        json << "\"kind\":\"" << kind << "\",\"stamp_ns\":" << stamp
              << ",\"reference_generation\":\"" << reference_ << "\",\"anchor_digest\":\"" << graph_->anchor_digest
              << "\",\"graph_sequence\":" << graph_->sequence << ",\"anchor_count\":" << graph_->anchors.size()
              << ",\"anchor_id\":" << (basis_ ? basis_->anchor_id : -1)

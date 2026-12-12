@@ -1,7 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
 #include <functional>
+#include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -58,6 +61,8 @@ struct FreeFrame {
     std::vector<RaySegment> hits;
     std::vector<RaySegment> clears{};
     std::string geometry_id{};
+    // Endpoint uncertainty cells: suppress free votes without displaying hits.
+    std::vector<Cell> protected_cells{};
 };
 
 inline constexpr double free_cell_size_m = 0.05;
@@ -85,6 +90,15 @@ struct FreeUpdate {
     std::vector<Cell> inferred_cells{};
 };
 
+struct FreeFrameTiming {
+    double trace_ms = 0;
+    double aggregate_ms = 0;
+    double prior_ms = 0;
+    double stage_ms = 0;
+    double write_ms = 0;
+    double finish_ms = 0;
+};
+
 class FreeEvidence {
 public:
     enum class Mode { legacy_rays, cells };
@@ -97,8 +111,9 @@ public:
 
     // Single owner, serial calls. Failure leaves the scope, stamp and
     // confidence untouched. Qualified cells are frame-local and unordered.
-    FreeUpdate update(const FreeFrame& frame, const InitialBelief& initial_belief);
-    void revoke_inferred(const std::vector<Cell>& cells) noexcept;
+    FreeUpdate update(const FreeFrame& frame, const InitialBelief& initial_belief,
+                      FreeFrameTiming* timing = nullptr);
+    void revoke_inferred(const std::vector<Cell>& cells);
     // Capture from the single owner or an owned immutable value copy.
     std::vector<std::uint8_t> encode_runtime(std::size_t max_bytes) const;
     static FreeEvidence restore_runtime(const std::vector<std::uint8_t>& bytes, std::size_t max_bytes);
@@ -132,7 +147,24 @@ private:
 
     std::optional<AnchorScope> scope_;
     std::uint64_t last_ros_stamp_ns_ = 0;
-    std::unordered_map<Cell, Confidence, CellHash> cells_;
+    using ConfidenceMap = std::unordered_map<Cell, Confidence, CellHash>;
+    struct ConfidencePage {
+        static constexpr std::uint16_t absent = 0xffff;
+        std::array<std::uint16_t, 1024> index;
+        std::vector<std::pair<Cell, Confidence>> values;
+        ConfidencePage() { index.fill(absent); }
+        static std::size_t offset(Cell cell) noexcept;
+        const Confidence* find(Cell cell) const noexcept;
+        Confidence& at(Cell cell);
+        void emplace(Cell cell, const Confidence& value);
+    };
+    using Pages = std::unordered_map<Cell, std::shared_ptr<ConfidencePage>, CellHash>;
+    Pages pages_;
+    std::size_t cell_count_ = 0;
+    static Cell page_key(Cell cell) noexcept;
+    const Confidence* confidence(Cell cell) const noexcept;
+    Confidence& mutable_confidence(Cell cell);
+    Pages stage_pages(const std::vector<Cell>& touched, const ConfidenceMap& added, bool retain) const;
     std::unordered_map<std::string, RayConfidence> rays_;
     double resolution_;
     Mode mode_;

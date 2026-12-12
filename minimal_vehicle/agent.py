@@ -27,7 +27,6 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidSta
 
 from minimal_vehicle.drive import Drive
 from minimal_vehicle.driving_settings import DrivingSettings, drive_config
-from minimal_vehicle.imu_jobs import ImuJobs
 from minimal_vehicle.mapping import Mapping
 from minimal_vehicle.performance import Performance
 from minimal_vehicle.protocol import ControlSession, DeferredReply, InvalidFrame
@@ -61,8 +60,8 @@ class Agent:
         settings: DrivingSettings | None = None,
         mapping: Mapping | None = None,
         performance: Performance | None = None,
-        imu_jobs: ImuJobs | None = None,
         vehicle_dimensions: VehicleDimensions | None = None,
+        navigation=None,
     ) -> None:
         if not robot_id or len(robot_id) > 128 or not token:
             raise ValueError("a valid robot ID and a device token are required")
@@ -70,11 +69,11 @@ class Agent:
         self.robot_id = robot_id
         self._token = token
         self.drive = drive
+        self._navigation = navigation
         self._telemetry = telemetry
         self._settings = settings
         self._mapping = mapping
         self._performance = performance
-        self._imu_jobs = imu_jobs
         self._vehicle_dimensions = vehicle_dimensions
         self._reply_tasks: set[asyncio.Task[None]] = set()
 
@@ -134,11 +133,11 @@ class Agent:
             self.robot_id,
             epoch,
             self.drive,
+            navigation=self._navigation,
             telemetry=self._telemetry,
             settings=self._settings,
             mapping=self._mapping,
             performance=self._performance,
-            imu_jobs=self._imu_jobs,
             vehicle_dimensions=self._vehicle_dimensions,
         )
         loop = asyncio.get_running_loop()
@@ -319,10 +318,8 @@ async def run_vehicle(
     )
     slam = None
     mapping = None
-    imu_jobs = None
+    navigation = None
     try:
-        if "imu_calibration" in config and config_path is not None:
-            imu_jobs = ImuJobs(config_path, ros.configure_imu(config_path))
         drive = Drive(drive_config(driving), ros.publish)
         settings = DrivingSettings(
             database.path, driving, drive, robot_id=robot_id, maximum=maximum
@@ -333,6 +330,23 @@ async def run_vehicle(
             root.mkdir(mode=0o700, exist_ok=True)
             slam = SlamIO(SlamConfig(**parameters))
             mapping = await Mapping.open(root, slam, database=database, robot_id=robot_id)
+        if mapping is not None:
+            from minimal_vehicle.nav2 import Nav2Action
+            from minimal_vehicle.navigation import Navigation
+
+            navigation = Navigation(
+                mapping,
+                drive,
+                Nav2Action(
+                    ros,
+                    drive,
+                    slam.config,
+                    dimensions=vehicle_dimensions,
+                    overlay=(root_dir / config["lidar_overlay"])
+                    if config.get("lidar_overlay")
+                    else None,
+                ),
+            )
         telemetry = Telemetry(slam.project_local_scan if slam is not None else None)
         performance = Performance()
         agent = Agent(
@@ -340,15 +354,19 @@ async def run_vehicle(
             robot_id,
             token,
             drive,
+            navigation=navigation,
             telemetry=telemetry,
             settings=settings,
             mapping=mapping,
             performance=performance,
-            imu_jobs=imu_jobs,
             vehicle_dimensions=vehicle_dimensions,
         )
         ros_task = asyncio.create_task(
-            ros.run(drive, telemetry, forward_scan=slam.forward_scan if slam else None)
+            ros.run(
+                drive,
+                telemetry,
+                raw_witness=slam.raw_witness if slam else None,
+            )
         )
         agent_task = asyncio.create_task(agent.run())
         tasks = (ros_task, agent_task, asyncio.create_task(performance.run()))
@@ -365,12 +383,12 @@ async def run_vehicle(
             try:
                 await asyncio.gather(*tasks, return_exceptions=True)
             finally:
+                if navigation is not None:
+                    await navigation.close()
                 if mapping is not None:
                     await mapping.close()
                     await asyncio.gather(mapping_task, return_exceptions=True)
     finally:
-        if imu_jobs is not None:
-            await imu_jobs.close()
         if slam is not None and mapping is None:
             await slam.close()
         ros.close()

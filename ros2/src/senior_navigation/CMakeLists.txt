@@ -1,5 +1,22 @@
 cmake_minimum_required(VERSION 3.8)
 project(senior_navigation)
+find_package(smclib REQUIRED)
+# //Compatible: some Humble packages export only include paths, while
+# nav2_costmap_2d references the header target in its link interface.
+if(NOT TARGET smclib::smclib_header)
+  if(NOT smclib_INCLUDE_DIRS)
+    message(FATAL_ERROR "smclib exports neither smclib::smclib_header nor include directories")
+  endif()
+  foreach(include_dir IN LISTS smclib_INCLUDE_DIRS)
+    if(NOT IS_DIRECTORY "${include_dir}")
+      message(FATAL_ERROR "Invalid smclib include directory: ${include_dir}")
+    endif()
+  endforeach()
+  add_library(smclib::smclib_header INTERFACE IMPORTED)
+  set_target_properties(smclib::smclib_header PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${smclib_INCLUDE_DIRS}")
+endif()
+
 find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
 find_package(nav2_costmap_2d REQUIRED)

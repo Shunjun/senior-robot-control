@@ -21,6 +21,7 @@
 #include <string>
 
 #include "nav2_costmap_2d/cost_values.hpp"
+#include "nav2_costmap_2d/obstacle_layer.hpp"
 #include "nav2_costmap_2d/footprint_collision_checker.hpp"
 #include "pluginlib/class_list_macros.hpp"
 #include "tf2/LinearMath/Transform.h"
@@ -939,3 +940,36 @@ void CurrentScanLayer::updateCosts(nav2_costmap_2d::Costmap2D & master,
 }  // namespace senior_navigation
 
 PLUGINLIB_EXPORT_CLASS(senior_navigation::CurrentScanLayer, nav2_costmap_2d::Layer)
+
+// ObstacleLayer normally retains marked cells until a clearing ray arrives.
+// Rebuild only this overlay from its latest buffered scan. Include the old
+// footprint in the master update so StaticLayer and inflation repaint it.
+namespace senior_navigation
+{
+class BodyScanLayer final : public nav2_costmap_2d::ObstacleLayer
+{
+public:
+  void updateBounds(
+    double x, double y, double yaw, double * min_x, double * min_y,
+    double * max_x, double * max_y) override
+  {
+    std::lock_guard<mutex_t> lock(*getMutex());
+    resetMaps();
+    double left = INFINITY, bottom = INFINITY, right = -INFINITY, top = -INFINITY;
+    ObstacleLayer::updateBounds(x, y, yaw, &left, &bottom, &right, &top);
+    *min_x = std::min({*min_x, left, left_});
+    *min_y = std::min({*min_y, bottom, bottom_});
+    *max_x = std::max({*max_x, right, right_});
+    *max_y = std::max({*max_y, top, top_});
+    left_ = left;
+    bottom_ = bottom;
+    right_ = right;
+    top_ = top;
+  }
+
+private:
+  double left_ = INFINITY, bottom_ = INFINITY, right_ = -INFINITY, top_ = -INFINITY;
+};
+}  // namespace senior_navigation
+
+PLUGINLIB_EXPORT_CLASS(senior_navigation::BodyScanLayer, nav2_costmap_2d::Layer)

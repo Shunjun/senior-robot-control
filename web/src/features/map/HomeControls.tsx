@@ -78,9 +78,10 @@ export interface HomeControlsProps {
 
 type Outcome = { kind: "ok" | "error"; text: string; severity?: ControlStatusItem["severity"] };
 
-type ActionName = "resume" | "cancel" | "home";
+type ActionName = "pause" | "resume" | "cancel" | "home";
 
 const ACTION_LABEL: Record<ActionName, string> = {
+  pause: "暂停导航",
   resume: "继续导航",
   cancel: "取消导航",
   home: "设为 Home",
@@ -148,7 +149,7 @@ export function HomeControls({
     vehicle.frame?.capabilities.includes("task.execution.v1") === true &&
     task?.allowed_actions.includes(action) === true;
 
-  async function runTask(action: "resume" | "cancel"): Promise<void> {
+  async function runTask(action: "pause" | "resume" | "cancel"): Promise<void> {
     if (!link.vehicle || !task || !canTask(action) || pending !== null) return;
     const current = link.vehicle.getSnapshot().frame?.task;
     if (current?.task_id !== task.task_id || current.version !== task.version)
@@ -174,7 +175,6 @@ export function HomeControls({
   const canSetHome =
     homeMapAvailable &&
     live &&
-    snapshot.localized &&
     snapshot.map_ref !== null &&
     !homeWaiting;
 
@@ -209,7 +209,7 @@ export function HomeControls({
   }
 
   function setHome(): void {
-    if (!canSetHome || snapshot === null) return;
+    if (!canSetHome || snapshot === null || !snapshot.localized) return;
     if (snapshot.home != null && !confirmReplace) {
       setConfirmReplace(true);
       return;
@@ -264,6 +264,7 @@ export function HomeControls({
         在地图上设置目标
       </Button>
       <div className={ui.actions}>
+        {canTask("pause") && <Button disabled={pending !== null} onClick={() => void runTask("pause")}>暂停导航</Button>}
         <Button
           disabled={
             !canNavigate || !directNavigation || directNavigation.pending
@@ -346,7 +347,7 @@ export function HomeControls({
             </>
           ) : (
             <Button
-              disabled={!canSetHome || pending === "home"}
+              disabled={!canSetHome || !snapshot?.localized || pending === "home"}
               onClick={setHome}
             >
               设为 Home
