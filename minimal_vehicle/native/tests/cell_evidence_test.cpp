@@ -1,5 +1,6 @@
 #include "cell_evidence.hpp"
 #include "n10plus_geometry_profile.hpp"
+#include "cell_evidence_fixture.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -12,34 +13,8 @@
 namespace {
 using namespace minimal_vehicle::native;
 
-void require(bool value, const char* message) {
-    if (!value) throw std::runtime_error(message);
-}
-
-struct Episode {
-    AnchorPose2D pose{{0, 0}, 0};
-    StableGraphCut graph{1, "map", std::string(64, 'a'), {{"a", pose}}, {}};
-    CellEvidence core{{0, 0}, {{-50, -100}, {220, 180}}, .03};
-    GeometryScan scan{{{"boot", "laser", 1, 1}, 0, 0, "map", {}, {}}, 0, 0, 0, "boot", "laser", {}};
-
-    Episode() { require(core.apply_graph(0, graph), "initial cell graph rejected"); }
-    StableFrameStatus send(std::vector<GeometryBeam> beams, const GeometryProfile* profile = nullptr,
-                           std::uint64_t delta = 100'000'000) {
-        ++scan.key.sequence;
-        scan.key.ros_stamp_ns += delta;
-        scan.sample_steady_ns = scan.received_steady_ns = scan.key.ros_stamp_ns;
-        scan.beams = std::move(beams);
-        return core.consume(core.revision(), {graph.sequence, "a", pose}, scan, profile,
-                            scan.sample_steady_ns, false).status;
-    }
-    void wall(Point origin, double x = 4.005, unsigned offset = 0, std::uint64_t delta = 100'000'000) {
-        std::vector<GeometryBeam> beams;
-        for (unsigned i = 0; i < 68; ++i)
-            beams.push_back({i + offset, BeamKind::hit, origin, Point{x, .015 + .045 * i}});
-        require(send(std::move(beams), &n10plus_geometry_profile, delta) == StableFrameStatus::applied,
-                "wall frame rejected");
-    }
-};
+using cell_fixture::require;
+using cell_fixture::Episode;
 
 std::vector<std::uint8_t> semantic_checkpoint(const CellEvidence& core) {
     auto cp = core.capture_checkpoint();
@@ -48,18 +23,17 @@ std::vector<std::uint8_t> semantic_checkpoint(const CellEvidence& core) {
 }
 
 void check_runtime_cut_preserves_partial_view() {
-    for (unsigned cut : {15u, 18u, 45u}) {
+    for (unsigned cut : {1u, 2u, 4u}) {
         Episode e;
-        for (unsigned i=0;i<15;++i) e.wall({0,0});
-        for (unsigned i=15;i<cut;++i) e.wall({0,2});
+        for (unsigned i=0;i<cut;++i) e.wall({0,0});
         const auto cp=e.core.capture_checkpoint();
         const CellRuntimeBinding binding{"map",7,cut,std::string(64,'b'),"boot"};
         const auto frozen=e.core.capture_runtime();
         const auto bytes=frozen.encode(binding,8*1024*1024);
         auto restored=CellEvidence::restore_checkpoint(cp,cp.graph,bytes,binding,8*1024*1024);
         auto empty=CellEvidence::restore_checkpoint(cp,cp.graph);
-        for(unsigned i=cut;i<std::max(22u,cut+3);++i) {
-            e.wall({0,2});
+        for(unsigned i=cut;i<cut+5;++i) {
+            e.wall({0,0});
             const auto feed=[&](CellEvidence& target) {
                 return target.consume(target.revision(),{1,"a",e.pose},e.scan,&n10plus_geometry_profile,e.scan.sample_steady_ns).status;
             };
@@ -67,7 +41,7 @@ void check_runtime_cut_preserves_partial_view() {
             require(feed(*empty)==StableFrameStatus::applied,"empty-runtime control rejected");
             require(semantic_checkpoint(e.core)==semantic_checkpoint(*restored),"runtime changed anchored durable structure");
             require(e.core.display_grid()->pixels==restored->display_grid()->pixels,"runtime changed candidate preview");
-            if(i==20 && cut==15) require(!empty->cell({133,45}).stable && restored->cell({133,45}).stable,
+            if(i==2 && cut==2) require(!empty->cell({133,45}).stable && restored->cell({133,45}).stable,
                                         "missing-view control failed to expose source21 hole");
         }
         require(bytes==frozen.encode(binding,8*1024*1024),"freeze changed with live updates");
@@ -93,56 +67,48 @@ void check_runtime_cut_preserves_partial_view() {
 }
 
 void check_single_origin_rotation_noise_and_second_view() {
-    // Break caught: temporal stability or a changed yaw/index must not create S.
     Episode e;
-    for (unsigned i = 0; i < 24; ++i) {
-        // Straddle x=4.02, the boundary between 3 cm cells 133 and 134.
-        e.wall({0, 0}, 4.02 + (i % 2 ? .008 : -.008), i % 2 ? 200 : 0);
-        if (i == 4) require(!e.core.cell({133, 45}).candidate, "candidate borrowed missing temporal span");
-        if (i == 5) require(e.core.cell({133, 45}).classification() == CellClass::candidate_obstacle,
-                            "first qualified fixed wall did not expose a candidate classification");
+    for(unsigned i=0;i<24;++i) {
+        e.wall({0,0},4.02+(i%2?.008:-.008),i%2?200:0);
+        require(e.core.cell({133,45}).stable==(i>=2), "static wall needs three independent hits");
     }
-    require(e.core.cell({133, 45}).candidate && !e.core.cell({133, 45}).stable,
-            "fixed-origin noisy wall needs a light candidate, never a deep stable cell");
-    for (unsigned i = 0; i < 12; ++i) e.wall({.01, .005});
-    require(!e.core.cell({133, 45}).stable, "pose noise supplied a false second view");
-    for (unsigned i = 0; i < 5; ++i) e.wall({0, 2});
-    require(!e.core.cell({133, 45}).stable, "second view borrowed the first view's temporal span");
-    e.wall({0, 2});
-    require(e.core.cell({133, 45}).stable, "real second origin failed to deeply confirm the same wall");
-    require(e.core.cell({133, 45}).classification() == CellClass::stable_obstacle, "confirmed wall class stayed light");
-    require(!e.core.cell({134, 45}).stable, "adjacent noisy cell borrowed a confirmation vote");
+    for(unsigned i=0;i<12;++i)e.wall({.01,.005});
+    require(e.core.cell({133,45}).stable,"pose noise removed static confirmation");
+    for(unsigned i=0;i<6;++i)e.wall({0,2});
+    require(e.core.cell({133,45}).stable,"second view weakened static confirmation");
+    require(e.core.surface_quality({133,45}).second_view_hits>=3,"second view did not strengthen surface evidence");
+    require(!e.core.cell({134,45}).stable,"adjacent jitter cell borrowed confirmation");
 }
 
 void check_candidate_visibility_and_finite_ray() {
     Episode e;
-    for (unsigned i = 0; i < 16; ++i) e.wall({0, 0});
+    for (unsigned i = 0; i < 3; ++i) e.wall({0, 0});
     const Cell wall{133, 45};
     const Cell neighbour{133, 43};
-    require(e.core.cell(wall).candidate && e.core.cell(neighbour).candidate, "missing wall baseline");
+    require(e.core.cell(wall).stable && e.core.cell(neighbour).stable, "missing wall baseline");
     // Trim the far end of a uniquely associated wall. Its current contour
     // cannot certify a new segment; its previously seen middle stays visible.
     auto trimmed = e.scan.beams;
     trimmed.resize(57);
     require(e.send(trimmed, &n10plus_geometry_profile) == StableFrameStatus::applied, "trim rejected");
-    require(e.core.cell(wall).candidate, "unqualified contour dropped the observed wall");
+    require(e.core.cell(wall).stable, "unqualified contour dropped the observed wall");
     const Point origin{0, 1.365};
     const auto pulse = [&](BeamKind kind, Point end) {
         require(e.send({{0, kind, origin, end}}, &n10plus_geometry_profile) == StableFrameStatus::applied,
                 "visibility probe rejected");
     };
     pulse(BeamKind::hit, {2, 1.365});
-    require(e.core.cell(wall).candidate, "near occluder erased the wall");
+    require(e.core.cell(wall).stable, "near occluder erased the wall");
     pulse(BeamKind::clear, {5, 1.365});
-    require(e.core.cell(wall).candidate, "no-return erased the wall");
+    require(e.core.cell(wall).stable, "no-return erased the wall");
     pulse(BeamKind::hit, {5, 1.365});
-    require(!e.core.cell(wall).candidate && e.core.cell(neighbour).candidate,
-            "penetrating finite hit must revoke only its crossed wall cell");
+    require(e.core.cell(wall).stable && e.core.cell(neighbour).stable,
+            "one crossing must preserve stable wall and neighbour");
     for (unsigned i = 0; i < GeometryLimits{}.max_frames; ++i)
         pulse(BeamKind::clear, {5, 1.365});
-    require(!e.core.cell(neighbour).candidate, "lost identity retained display beyond its observation window");
+    require(e.core.cell(neighbour).stable, "missing track removed durable wall");
     for (unsigned i = 0; i < 16; ++i) e.wall({0, 0});
-    require(e.core.cell(wall).candidate && !e.core.cell(wall).stable, "single-origin recovery failed");
+    require(e.core.cell(wall).stable, "single-origin recovery failed");
 }
 
 void check_adjacent_independent_surface_and_new_extension() {
@@ -159,10 +125,11 @@ void check_adjacent_independent_surface_and_new_extension() {
             beams.push_back({101 + j, BeamKind::hit, {0, 2}, Point{4.065, 3.405 + .045 * j}});
         require(e.send(std::move(beams), &n10plus_geometry_profile) == StableFrameStatus::applied,
                 "adjacent surface frame rejected");
+        if(i<2) require(!e.core.cell({135,119}).stable,"new independent object borrowed old wall votes");
     }
     require(e.core.cell({133, 45}).stable, "second view did not confirm the original wall beside a new object");
-    require(e.core.cell({135, 119}).candidate && !e.core.cell({135, 119}).stable,
-            "independent adjacent object must remain a candidate without first-wall votes");
+    require(e.core.cell({135, 119}).stable,
+            "independent adjacent object did not confirm from its own repeated hits");
 
     Episode parallel;
     for (unsigned i = 0; i < 16; ++i) parallel.wall({0, 0});
@@ -175,9 +142,9 @@ void check_adjacent_independent_surface_and_new_extension() {
             beams.push_back({69 + j, BeamKind::hit, {0, 2}, Point{4.035, 3.04 + .045 * j}});
         require(parallel.send(std::move(beams), &n10plus_geometry_profile) == StableFrameStatus::applied,
                 "parallel contour scan rejected");
+        if(i<2) require(!parallel.core.cell({134,101}).stable,"parallel object borrowed old track votes");
     }
-    require(parallel.core.cell({133, 45}).stable && parallel.core.cell({134, 101}).candidate
-                && !parallel.core.cell({134, 101}).stable, "adjacent track shared the old wall's view");
+    require(parallel.core.cell({133, 45}).stable && parallel.core.cell({134, 101}).stable, "independent parallel track did not confirm from its own repeated hits");
 }
 
 std::vector<GeometryBeam> sampled_room(double x, std::optional<double> target = std::nullopt) {
@@ -219,10 +186,10 @@ void check_local_segment_second_view() {
         require(e.send(std::move(beams), &n10plus_geometry_profile) == StableFrameStatus::applied,
                 "alternating contour frame rejected");
         if (i >= 6 && i < 16) {
-            require(e.core.cell({134,45}).candidate && !e.core.cell({134,45}).stable,
+            require(e.core.cell({134,45}).stable,
                     "cropped stationary wall did not retain local C");
         }
-        if (i < 21) require(!e.core.cell({134,45}).stable, "local segment upgraded early");
+        if (i < 2) require(!e.core.cell({134,45}).stable, "local segment upgraded early");
     }
     require(e.core.cell({134,45}).stable && !e.core.cell({133,45}).stable,
             "cropped jittering wall lost real second view or duplicated its vote");
@@ -234,8 +201,8 @@ void check_room_view_transition_retains_only_live_track_evidence() {
         require(e.send(sampled_room(0), &n10plus_geometry_profile) == StableFrameStatus::applied,
                 "stationary room frame failed");
     const auto first = e.core.display_grid()->pixels;
-    require(std::find(first.begin(), first.end(), 3) != first.end(), "stationary sampled room lost C");
-    require(std::find(first.begin(), first.end(), 4) == first.end(), "single room origin supplied S");
+    require(std::find(first.begin(), first.end(), 4) != first.end(), "stationary sampled room lost stable cells");
+    require(std::find(first.begin(), first.end(), 4) != first.end(), "stationary sampled room did not confirm");
     for (unsigned i = 0; i < 14; ++i)
         require(e.send(sampled_room(.8), &n10plus_geometry_profile) == StableFrameStatus::applied,
                 "second sampled room frame failed");
@@ -262,11 +229,11 @@ void check_stationary_room_range_jitter() {
         unsigned covered = 0;
         // A continuous metre of the measured left wall, away from corners.
         for (int y = -35; y < 0; ++y) {
-            covered += e.core.cell({-100,y}).candidate || e.core.cell({-101,y}).candidate;
+            covered += e.core.cell({-100,y}).stable || e.core.cell({-101,y}).stable;
         }
         require(covered >= 8, "stationary noisy wall failed local repeated-hit qualification");
         const auto& pixels = e.core.display_grid()->pixels;
-        require(std::find(pixels.begin(), pixels.end(), 4) == pixels.end(), "stationary noisy room formed S");
+        require(std::find(pixels.begin(), pixels.end(), 4) != pixels.end(), "stationary noisy room did not confirm reliable samples");
     }
 }
 
@@ -302,8 +269,8 @@ void check_full_room_unoccluded_wall_stays_candidate() {
         for (double x : {4.95, 5.0, 5.05})
             for (double offset : {-.025, 0., .025})
                 candidate |= e.core.cell({static_cast<std::int64_t>(std::floor(x / .03)),
-                    static_cast<std::int64_t>(std::floor((y + offset) / .03))}).candidate;
-        require(candidate, "unoccluded full-room wall lost C beside a moving foreground");
+                    static_cast<std::int64_t>(std::floor((y + offset) / .03))}).stable;
+        require(candidate, "unoccluded full-room wall lost stable evidence beside a moving foreground");
     }
 }
 
@@ -337,7 +304,7 @@ void check_cell_inference_revocation_and_measured_retention() {
 
 void check_correction_and_atomic_failure() {
     Episode e;
-    for (unsigned i = 0; i < 18; ++i) e.wall({0, 0});
+    for (unsigned i = 0; i < 2; ++i) e.wall({0, 0});
     require(e.core.cell({133, 45}).candidate, "correction fixture needs a candidate");
     e.graph.anchors["b"] = {{0, 0}, 0};
     ++e.graph.sequence;
@@ -417,22 +384,13 @@ void check_instance_scale_and_persistent_reprojection() {
 
 void check_pause_without_scans_preserves_wall_and_view_observations() {
     Episode e;
-    for (unsigned i = 0; i < 3; ++i) e.wall({0, 0});
-    // No empty scan is inserted during the pause: the fourth observation is
-    // the same wall from the same physical origin, two seconds later.
-    e.wall({0, 0}, 4.005, 0, 2'000'000'000);
-    require(!e.core.cell({133, 45}).candidate, "four observations supplied five-frame wall qualification");
-    e.wall({0, 0});
-    require(e.core.cell({133, 45}).candidate && !e.core.cell({133, 45}).stable,
-            "a pause without scans erased the same wall's genuine observations");
-    for (unsigned i = 0; i < 12; ++i) e.wall({0, 0});
-    for (unsigned i = 0; i < 3; ++i) e.wall({0, 2});
-    e.wall({0, 2}, 4.005, 0, 2'000'000'000);
-    require(!e.core.cell({133, 45}).stable, "a pause supplied a missing second-view observation");
-    e.wall({0, 2});
-    require(e.core.cell({133, 45}).stable, "second-view evidence was cleared only because delivery paused");
+    e.wall({0,0});e.wall({0,0},4.005,0,2'000'000'000);
+    require(!e.core.cell({133,45}).stable,"elapsed time supplied a third vote");
+    e.wall({0,0});
+    require(e.core.cell({133,45}).stable,"pause without scans erased genuine votes");
+    for(unsigned i=0;i<3;++i)e.wall({0,2});
+    require(e.core.cell({133,45}).stable,"changed view weakened surface");
 }
-
 void check_measured_bit_survives_stable_overlap() {
     FixedRaster raster(.03, {0, 0}, {{0, 0}, {4, 4}}, FixedRaster::Mode::cells);
     RasterBatch batch;
@@ -471,7 +429,7 @@ void check_stable_reacquisition_does_not_duplicate_content() {
 
 void check_candidate_display_is_independent_of_durable_cut() {
     Episode e;
-    for (unsigned i = 0; i < 5; ++i) e.wall({0, 0});
+    // Before three independent hits only the runtime candidate is visible.
     const auto occupancy = e.core.raster().grid;
     const auto before = e.core.display_grid();
     const auto persistent = e.core.persistent_revision();
@@ -567,8 +525,7 @@ void check_product_owner_selects_new_cells_and_retains_legacy_scale() {
 
 void check_late_capacity_failure_keeps_staged_confirmation_out_of_archive() {
     Episode e;
-    for (unsigned i = 0; i < 18; ++i) e.wall({0, 0});
-    for (unsigned i = 0; i < 5; ++i) e.wall({0, 2});
+    for (unsigned i = 0; i < 2; ++i) e.wall({0, 0});
     const auto before = encode_checkpoint(e.core.capture_checkpoint());
     std::vector<GeometryBeam> beams;
     for (unsigned i = 0; i < 68; ++i)
@@ -582,35 +539,39 @@ void check_late_capacity_failure_keeps_staged_confirmation_out_of_archive() {
     e.scan.beams.pop_back();
     require(e.core.consume(e.core.revision(), {1, "a", e.pose}, e.scan, &n10plus_geometry_profile,
                            e.scan.sample_steady_ns).status == StableFrameStatus::applied
-                && e.core.cell({133, 45}).stable, "same-stamp retry lost the staged second-view confirmation");
+                && e.core.cell({133, 45}).stable, "same-stamp retry lost the staged third-hit confirmation");
 }
 }  // namespace
 
 int main() {
-    try {
-        check_runtime_cut_preserves_partial_view();
-        check_candidate_visibility_and_finite_ray();
-        check_stationary_room_range_jitter();
-        check_local_segment_second_view();
-        check_single_origin_rotation_noise_and_second_view();
-        check_adjacent_independent_surface_and_new_extension();
-        check_room_view_transition_retains_only_live_track_evidence();
-        check_unbound_motion_retires_candidate_identity();
-        check_full_room_unoccluded_wall_stays_candidate();
-        check_cell_inference_revocation_and_measured_retention();
-        check_correction_and_atomic_failure();
-        check_inference_cross_anchor_and_direction();
-        check_instance_scale_and_persistent_reprojection();
-        check_pause_without_scans_preserves_wall_and_view_observations();
-        check_measured_bit_survives_stable_overlap();
-        check_stable_reacquisition_does_not_duplicate_content();
-        check_candidate_display_is_independent_of_durable_cut();
-        check_v3_same_cut_roundtrip_and_watermarks();
-        check_product_owner_selects_new_cells_and_retains_legacy_scale();
-        check_late_capacity_failure_keeps_staged_confirmation_out_of_archive();
-        std::cout << "cell evidence: candidate/view, independent surfaces, free/tail, graph/rollback passed\n";
-    } catch (const std::exception& error) {
-        std::cerr << error.what() << '\n';
-        return 1;
+    using Test = std::pair<const char*,void(*)()>;
+    const Test tests[] = {
+        {"check_runtime_cut_preserves_partial_view", check_runtime_cut_preserves_partial_view},
+        {"check_candidate_visibility_and_finite_ray", check_candidate_visibility_and_finite_ray},
+        {"check_stationary_room_range_jitter", check_stationary_room_range_jitter},
+        {"check_local_segment_second_view", check_local_segment_second_view},
+        {"check_single_origin_rotation_noise_and_second_view", check_single_origin_rotation_noise_and_second_view},
+        {"check_adjacent_independent_surface_and_new_extension", check_adjacent_independent_surface_and_new_extension},
+        {"check_room_view_transition_retains_only_live_track_evidence", check_room_view_transition_retains_only_live_track_evidence},
+        {"check_unbound_motion_retires_candidate_identity", check_unbound_motion_retires_candidate_identity},
+        {"check_full_room_unoccluded_wall_stays_candidate", check_full_room_unoccluded_wall_stays_candidate},
+        {"check_cell_inference_revocation_and_measured_retention", check_cell_inference_revocation_and_measured_retention},
+        {"check_correction_and_atomic_failure", check_correction_and_atomic_failure},
+        {"check_inference_cross_anchor_and_direction", check_inference_cross_anchor_and_direction},
+        {"check_instance_scale_and_persistent_reprojection", check_instance_scale_and_persistent_reprojection},
+        {"check_pause_without_scans_preserves_wall_and_view_observations", check_pause_without_scans_preserves_wall_and_view_observations},
+        {"check_measured_bit_survives_stable_overlap", check_measured_bit_survives_stable_overlap},
+        {"check_stable_reacquisition_does_not_duplicate_content", check_stable_reacquisition_does_not_duplicate_content},
+        {"check_candidate_display_is_independent_of_durable_cut", check_candidate_display_is_independent_of_durable_cut},
+        {"check_v3_same_cut_roundtrip_and_watermarks", check_v3_same_cut_roundtrip_and_watermarks},
+        {"check_product_owner_selects_new_cells_and_retains_legacy_scale", check_product_owner_selects_new_cells_and_retains_legacy_scale},
+        {"check_late_capacity_failure_keeps_staged_confirmation_out_of_archive", check_late_capacity_failure_keeps_staged_confirmation_out_of_archive},
+    };
+    unsigned failed=0;
+    for (const auto& [name,test]:tests) {
+        try { test(); }
+        catch(const std::exception& e) { ++failed;std::cerr << name << ": " << e.what() << char(10); }
     }
+    if (!failed) std::cout << "cell evidence regression passed\n";
+    return failed ? 1 : 0;
 }

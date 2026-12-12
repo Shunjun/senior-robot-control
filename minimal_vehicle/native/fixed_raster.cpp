@@ -6,6 +6,7 @@
 #include <set>
 #include <stdexcept>
 #include <variant>
+#include <unordered_set>
 
 namespace minimal_vehicle::native {
 namespace {
@@ -19,6 +20,34 @@ struct CellOrder {
         return left.x < right.x || (left.x == right.x && left.y < right.y);
     }
 };
+struct CellHash {
+    std::size_t operator()(Cell cell) const noexcept {
+        const auto x = std::hash<std::int64_t>{}(cell.x), y = std::hash<std::int64_t>{}(cell.y);
+        return x ^ (y + 0x9e3779b9 + (x << 6) + (x >> 2));
+    }
+};
+
+template<class T, class Order, class Apply>
+void visit_changes(const std::vector<T>& before, const std::vector<T>& after, Order order, Apply apply) {
+    // Unchanged contributors need no staged node, erase/reinsert or publication.
+    // Keep the generic path valid if a projection ever changes its enumeration.
+    if (!std::is_sorted(before.begin(), before.end(), order) || !std::is_sorted(after.begin(), after.end(), order)) {
+        for (const auto& value : before) apply(value, false);
+        for (const auto& value : after) apply(value, true);
+        return;
+    }
+    auto old = before.begin(), next = after.begin();
+    while (old != before.end() || next != after.end()) {
+        if (next == after.end() || (old != before.end() && order(*old, *next))) {
+            apply(*old++, false);
+        } else if (old == before.end() || order(*next, *old)) {
+            apply(*next++, true);
+        } else {
+            ++old;
+            ++next;
+        }
+    }
+}
 
 struct MemberKey {
     std::string id;  // Support ID, or anchor ID for a free tile.
@@ -260,30 +289,24 @@ struct FixedRaster::State {
                 --count;
             }
         };
-        const auto adjust = [&](const MemberKey& key, const Record& value, bool add) {
-            for (const auto cell : value.occupied) {
+        const std::vector<Cell> empty;
+        for (const auto& entry : edits) {
+            const auto& key = entry.first;
+            const auto& value = entry.second;
+            const auto found = members.find(key);
+            const auto* old = found == members.end() ? nullptr : found->second.get();
+            visit_changes(old ? old->occupied : empty, value ? value->occupied : empty, CellOrder{}, [&](Cell cell, bool add) {
                 auto& ids = stage_value(changed, reverse, cell).support_ids;
-                if (add) {
-                    ids.insert(key.id);
-                } else {
-                    ids.erase(key.id);
-                }
-            }
+                if (add) ids.insert(key.id);
+                else ids.erase(key.id);
+            });
             if (include_free) {
-                for (const auto cell : value.free.free) {
+                visit_changes(old ? old->free.free : empty, value ? value->free.free : empty, CellOrder{}, [&](Cell cell, bool add) {
                     auto& counts = stage_value(changed, reverse, cell);
                     change_count(counts.free, add);
                     if (key.layer == FreeLayer::measured) change_count(counts.measured, add);
                     if (key.layer == FreeLayer::inferred) change_count(counts.inferred, add);
-                }
-            }
-        };
-        for (const auto& [key, value] : edits) {
-            if (const auto old = members.find(key); old != members.end()) {
-                adjust(key, *old->second, false);
-            }
-            if (value) {
-                adjust(key, *value, true);
+                });
             }
         }
         return changed;
@@ -293,7 +316,9 @@ struct FixedRaster::State {
         // This lookup asks only whether supports occupy a cell. Free-only
         // changes cannot affect that answer; count them once at final staging.
         const auto staged = stage_reverse(edits, false);
-        std::set<Cell, CellOrder> occupied(hits.begin(), hits.end());
+        std::unordered_set<Cell, CellHash> occupied;
+        occupied.reserve(hits.size());
+        occupied.insert(hits.begin(), hits.end());
         for (const auto& [key, record] : edits) {
             if (!record) {
                 continue;
@@ -355,36 +380,36 @@ struct FixedRaster::State {
 
     BitReverse stage_bits(const Members& edits) const {
         BitReverse changed;
-        const auto adjust = [&](const MemberKey& key, const Record& record, bool add) {
-            for (const auto& [target, local] : record.free.overlaps) {
-                auto& bits = stage_value(changed, bit_reverse, target);
-                Bit bit{record.identity, local_bit(*key.tile, local)};
-                if (add) {
-                    bits.insert(std::move(bit));
-                } else {
-                    bits.erase(bit);
-                }
-            }
+        using Overlap = FreeBitOverlap;
+        const std::vector<Overlap> empty;
+        const auto order = [](const Overlap& a, const Overlap& b) {
+            if (a.local_cell.y != b.local_cell.y) return a.local_cell.y < b.local_cell.y;
+            if (a.local_cell.x != b.local_cell.x) return a.local_cell.x < b.local_cell.x;
+            if (a.target_cell.y != b.target_cell.y) return a.target_cell.y < b.target_cell.y;
+            return a.target_cell.x < b.target_cell.x;
         };
-        for (const auto& [key, record] : edits) {
-            if (!key.tile) {
-                continue;
-            }
-            if (const auto old = members.find(key); old != members.end()) {
-                adjust(key, *old->second, false);
-            }
-            if (record) {
-                const auto old = members.find(key);
-                record->identity = old == members.end() ? std::make_shared<const MemberKey>(key)
-                                                       : old->second->identity;
-                adjust(key, *record, true);
-            }
+        for (const auto& entry : edits) {
+            const auto& key = entry.first;
+            const auto& record = entry.second;
+            if (!key.tile) continue;
+            const auto found = members.find(key);
+            const auto* old = found == members.end() ? nullptr : found->second.get();
+            if (record) record->identity = old ? old->identity : std::make_shared<const MemberKey>(key);
+            visit_changes(old ? old->free.overlaps : empty, record ? record->free.overlaps : empty, order,
+                [&](const Overlap& overlap, bool add) {
+                    auto& bits = stage_value(changed, bit_reverse, overlap.target_cell);
+                    Bit bit{add ? record->identity : old->identity, local_bit(*key.tile, overlap.local_cell)};
+                    if (add) bits.insert(std::move(bit));
+                    else bits.erase(bit);
+                });
         }
         return changed;
     }
 
     void revoke_cell_inferred(Members& edits, const Anchors& poses, const std::vector<Cell>& cells) const {
-        std::set<Cell, CellOrder> targets(cells.begin(), cells.end());
+        std::unordered_set<Cell, CellHash> targets;
+        targets.reserve(cells.size());
+        targets.insert(cells.begin(), cells.end());
         std::map<MemberKey, std::set<std::size_t>> cleared;
         for (const auto cell : targets) {
             if (const auto old = bit_reverse.find(cell); old != bit_reverse.end()) {
