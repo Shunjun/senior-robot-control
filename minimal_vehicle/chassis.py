@@ -1,10 +1,8 @@
-"""Launch one vendor chassis and EKF with default-preserving C++ IMU correction."""
+"""Launch serial and installation TF. The supervisor owns localization."""
 
 import argparse
 from pathlib import Path
 from typing import TYPE_CHECKING
-
-CORRECTED_TOPIC = "/minimal_vehicle/imu_corrected"
 
 if TYPE_CHECKING:
     from launch import LaunchDescription
@@ -15,7 +13,6 @@ def build_launch_description(
     *,
     config_path: Path,
 ) -> tuple["LaunchDescription", list[str]]:
-    """Keep installed wheel/TF/EKF parameters; replace only the IMU input topic."""
     from launch import LaunchDescription
     from launch.actions import (
         EmitEvent,
@@ -25,7 +22,6 @@ def build_launch_description(
     from launch.event_handlers import OnProcessExit
     from launch.events import Shutdown
     from launch.launch_description_sources import PythonLaunchDescriptionSource
-    from launch_ros.actions import Node
 
     launch_dir = vendor_share / "launch"
 
@@ -35,19 +31,6 @@ def build_launch_description(
         )
 
     failures: list[str] = []
-    ekf = Node(
-        package="robot_localization",
-        executable="ekf_node",
-        name="ekf_filter_node",
-        parameters=[
-            str(vendor_share / "config" / "ekf.yaml"),
-            {
-                "imu0": CORRECTED_TOPIC,
-            },
-        ],
-        remappings=[("/odometry/filtered", "/odom_combined")],
-        output="screen",
-    )
 
     def stop_on_exit(label):
         def exited(event, context):
@@ -64,15 +47,13 @@ def build_launch_description(
             RegisterEventHandler(OnProcessExit(on_exit=stop_on_exit("Chassis launch process"))),
             include("base_serial.launch.py"),
             include("robot_mode_description.launch.py"),
-            ekf,
         ]
     ), failures
 
 
 def main() -> None:
-    """Use the installed vendor fusion parameters throughout calibration and application."""
     parser = argparse.ArgumentParser(description=__doc__)
-    # //Compatible: existing supervisor passes this path; only Agent reads calibration.
+    # //Compatible: existing supervisor passes this path; no calibration is applied.
     parser.add_argument("--config", required=True, type=Path)
     args = parser.parse_args()
     try:

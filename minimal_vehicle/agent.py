@@ -27,7 +27,6 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidSta
 
 from minimal_vehicle.drive import Drive
 from minimal_vehicle.driving_settings import DrivingSettings, drive_config
-from minimal_vehicle.imu_jobs import ImuJobs
 from minimal_vehicle.mapping import Mapping
 from minimal_vehicle.performance import Performance
 from minimal_vehicle.protocol import ControlSession, DeferredReply, InvalidFrame
@@ -61,7 +60,6 @@ class Agent:
         settings: DrivingSettings | None = None,
         mapping: Mapping | None = None,
         performance: Performance | None = None,
-        imu_jobs: ImuJobs | None = None,
         vehicle_dimensions: VehicleDimensions | None = None,
     ) -> None:
         if not robot_id or len(robot_id) > 128 or not token:
@@ -74,7 +72,6 @@ class Agent:
         self._settings = settings
         self._mapping = mapping
         self._performance = performance
-        self._imu_jobs = imu_jobs
         self._vehicle_dimensions = vehicle_dimensions
         self._reply_tasks: set[asyncio.Task[None]] = set()
 
@@ -138,7 +135,6 @@ class Agent:
             settings=self._settings,
             mapping=self._mapping,
             performance=self._performance,
-            imu_jobs=self._imu_jobs,
             vehicle_dimensions=self._vehicle_dimensions,
         )
         loop = asyncio.get_running_loop()
@@ -319,10 +315,7 @@ async def run_vehicle(
     )
     slam = None
     mapping = None
-    imu_jobs = None
     try:
-        if "imu_calibration" in config and config_path is not None:
-            imu_jobs = ImuJobs(config_path, ros.configure_imu(config_path))
         drive = Drive(drive_config(driving), ros.publish)
         settings = DrivingSettings(
             database.path, driving, drive, robot_id=robot_id, maximum=maximum
@@ -344,7 +337,6 @@ async def run_vehicle(
             settings=settings,
             mapping=mapping,
             performance=performance,
-            imu_jobs=imu_jobs,
             vehicle_dimensions=vehicle_dimensions,
         )
         ros_task = asyncio.create_task(
@@ -369,8 +361,6 @@ async def run_vehicle(
                     await mapping.close()
                     await asyncio.gather(mapping_task, return_exceptions=True)
     finally:
-        if imu_jobs is not None:
-            await imu_jobs.close()
         if slam is not None and mapping is None:
             await slam.close()
         ros.close()

@@ -41,7 +41,6 @@ from senior_contracts.workspace import MapManifestRequest, MapTileRequest
 
 from minimal_vehicle.drive import Drive
 from minimal_vehicle.driving_settings import DrivingSettings, SettingsRequest
-from minimal_vehicle.imu_jobs import ImuJobs
 from minimal_vehicle.mapping import MAP_COMMANDS, MapCommand, MapOperationStatus, Mapping
 from minimal_vehicle.performance import Performance
 from minimal_vehicle.telemetry import Telemetry
@@ -80,7 +79,6 @@ class ControlSession:
         settings: DrivingSettings | None = None,
         mapping: Mapping | None = None,
         performance: Performance | None = None,
-        imu_jobs: ImuJobs | None = None,
         vehicle_dimensions: VehicleDimensions | None = None,
     ) -> None:
         self.robot_id = robot_id
@@ -90,7 +88,6 @@ class ControlSession:
         self._settings = settings
         self._mapping = mapping
         self._performance = performance
-        self._imu_jobs = imu_jobs
         self._vehicle_dimensions = vehicle_dimensions
         self._map_reads = mapping.open_reads(epoch) if mapping is not None else None
         self.authority: Authority | None = None
@@ -147,11 +144,10 @@ class ControlSession:
             (SettingsGetEnvelope, SettingsApplyRequest, SettingsResultEnvelope),
         ):
             return self._settings_reply(self._settings, request)
-        if self._imu_jobs is not None and isinstance(
-            request,
-            (ImuCalibrationStartEnvelope, ImuCalibrationStatusEnvelope),
-        ):
-            return self._imu_reply(request)
+        # //Compatible: retired requests have no capability and the wire schema
+        # only permits an error code (no data or unsupported enum).
+        if isinstance(request, (ImuCalibrationStartEnvelope, ImuCalibrationStatusEnvelope)):
+            return [self._response(request, ErrorCode.UNAVAILABLE)]
         mapping = self._mapping
         if mapping is not None:
             if isinstance(request, MAP_COMMANDS + (OperationQueryRequest,)):
@@ -174,20 +170,6 @@ class ControlSession:
                     )
                 ]
         return [self._response(request, ErrorCode.UNAVAILABLE)]
-
-    async def _imu_reply(
-        self,
-        request: ImuCalibrationStartEnvelope | ImuCalibrationStatusEnvelope,
-    ) -> list[Outbound]:
-        assert self._imu_jobs is not None
-        try:
-            if isinstance(request, ImuCalibrationStartEnvelope):
-                result = await self._imu_jobs.start(request.payload.job_id)
-            else:
-                result = await self._imu_jobs.status(request.payload.job_id)
-        except (OSError, ValueError, KeyError, TypeError):
-            return [self._response(request, ErrorCode.UNAVAILABLE)]
-        return [self._response(request, data=result.model_dump(mode="json"))]
 
     async def _map_operation(
         self, mapping: Mapping, request: MapCommand | OperationQueryRequest
@@ -396,8 +378,6 @@ class ControlSession:
         # //Compatible: web status uses action and capability enums, separate from request names.
         actions = ["estop_reset"] if latched else ["acquire"]
         capabilities = ["runtime.v1", "motion.intent.v1"]
-        if self._imu_jobs is not None:
-            capabilities.append("imu.calibration.v1")
         if self._settings is not None:
             capabilities.append("settings.v1")
         mapping = self._mapping
