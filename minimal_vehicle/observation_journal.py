@@ -65,6 +65,7 @@ class ObservationCut:
     generation: int
     watermark: int
 
+    # 校验地图标识、内容代次与观测水位。
     def __post_init__(self) -> None:
         if not isinstance(self.map_id, str) or not self.map_id:
             raise ValueError("invalid cut map identity")
@@ -87,12 +88,14 @@ class _Batch:
     records: tuple[JournalRecord, ...]
 
 
+# 严格检查无符号整数范围，按调用要求决定是否允许零。
 def _uint64(value: int, *, zero: bool = True) -> int:
     if type(value) is not int or not (0 if zero else 1) <= value <= _UINT64_MAX:
         raise ValueError("expected a uint64 value")
     return value
 
 
+# 创建或核验私有目录，拒绝链接和宽松权限并同步父目录。
 def _private_directory(path: Path) -> bool:
     try:
         path.mkdir(mode=0o700)
@@ -108,6 +111,7 @@ def _private_directory(path: Path) -> bool:
     return created
 
 
+# 以禁止跟随链接的方式打开日志成员，核实为普通文件后交给调用方。
 @contextmanager
 def _regular_file(path: Path) -> Iterator[BinaryIO]:
     try:
@@ -120,6 +124,7 @@ def _regular_file(path: Path) -> Iterator[BinaryIO]:
         yield stream
 
 
+# 检查是否完整写入，再刷新缓冲并同步文件。
 def _write_synced(stream: BinaryIO, content: bytes) -> None:
     if stream.write(content) != len(content):
         raise OSError("short journal write")
@@ -144,6 +149,7 @@ class ObservationJournal:
     are retained after termination and counted by identity-prefixed lstat size.
     """
 
+    # 校验地图身份、代次和容量，准备归属标记并从磁盘恢复连续记录范围。
     def __init__(
         self,
         root: Path,
@@ -177,10 +183,12 @@ class ObservationJournal:
         self._uncertain: tuple[int, int] | None = None
         self._refresh()
 
+    # 按本日志身份前缀筛出初始化遗留的暂存项。
     def _initial_stages(self) -> list[Path]:
         prefix = f".owner-{self._identity.hex()}-"
         return [path for path in self._parent.iterdir() if path.name.startswith(prefix)]
 
+    # 检查现有成员和容量，通过暂存文件发布归属标记并同步目录。
     def _initialize_owner(self) -> None:
         entries = list(self.directory.iterdir())
         if any(path.name == ".owner" for path in entries):
@@ -208,11 +216,13 @@ class ObservationJournal:
             sync_directory(self._parent)
             raise
 
+    # 返回已经完成文件及目录同步的连续前缀末序号。
     @property
     def committed_through(self) -> int:
         """Last prefix confirmed by successful file and directory synchronization."""
         return self._committed_through
 
+    # 在已确认范围内生成观测截点，不推断后端是否已应用。
     def synced_cut(self, watermark: int | None = None) -> ObservationCut:
         """Snapshot a confirmed prefix without claiming SDK application.
 
@@ -225,6 +235,7 @@ class ObservationJournal:
             raise ValueError("cut must be inside the retained confirmed prefix")
         return ObservationCut(self._map_id, self._generation, watermark)
 
+    # 复核目录权限与归属，按序校验批次并检查基线后的缺口或重叠，重建水位。
     def _refresh(self) -> list[_Batch]:
         for directory in (self._parent, self.directory):
             mode = directory.lstat().st_mode
@@ -257,9 +268,11 @@ class ObservationJournal:
         self._uncertain = None
         return batches
 
+    # 用定宽首尾序号生成可按文件名排序的批次路径。
     def _batch_path(self, first: int, last: int) -> Path:
         return self.directory / f"{first:020d}-{last:020d}.batch"
 
+    # 重新读取发布结果不确定的批次，确认同步后推进水位。
     def _resolve_uncertain(self) -> _Batch | None:
         if self._uncertain is None:
             return
@@ -276,6 +289,7 @@ class ObservationJournal:
         self._uncertain = None
         return batch
 
+    # 核对批次头、长度和摘要，按长度逐条解包并拒绝残余字节。
     def _read_batch(self, path: Path, named_first: int, named_last: int) -> _Batch:
         with _regular_file(path) as stream:
             header = stream.read(_HEADER_SIZE)
@@ -317,6 +331,7 @@ class ObservationJournal:
             os.fsync(stream.fileno())
         return _Batch(path, first, last, tuple(records))
 
+    # 只追加连续且容量允许的批次，重试时核对已存内容，发布并同步后确认。
     def append(self, first_sequence: int, payloads: Sequence[bytes]) -> AppendResult:
         """Synchronize one contiguous batch, or confirm an identical stored retry.
 
@@ -389,6 +404,7 @@ class ObservationJournal:
         self._uncertain = None
         return AppendResult(first, last, True)
 
+    # 校验全量日志并返回指定水位之后的记录，拒绝早于基线的请求。
     def read_after(self, committed_baseline: int | None = None) -> tuple[JournalRecord, ...]:
         """Validate the entire published log, returning records beyond a baseline."""
         watermark = self._baseline if committed_baseline is None else _uint64(committed_baseline)
@@ -401,10 +417,12 @@ class ObservationJournal:
             if record.sequence > watermark
         )
 
+    # 返回基线之后需要回放的批次，跨越基线的批次保留完整内容。
     def replay_batches(self) -> tuple[tuple[JournalRecord, ...], ...]:
         """Validate retained batches and preserve the whole batch crossing the baseline."""
         return tuple(batch.records for batch in self._refresh() if batch.last > self._baseline)
 
+    # 只删除完全落在持久水位以内的批次，同步目录并返回删除数量。
     def collect(self, committed_baseline: int) -> int:
         """Remove only whole batches covered by an upper owner's durable baseline.
 

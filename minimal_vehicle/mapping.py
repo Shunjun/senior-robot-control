@@ -68,6 +68,7 @@ class JournalWriter:
 class Mapping:
     """Own the committed selection and admit one mutation or checkpoint at a time."""
 
+    # 绑定目录与 SLAM 后端，初始化操作锁、日志写入状态和保存调度。
     def __init__(self, storage: MapStorage, slam: SlamIO, catalog: Catalog) -> None:
         self._storage = storage
         self._slam = slam
@@ -94,6 +95,7 @@ class Mapping:
         self._retry_delay = 1.0
         self._save_timer: asyncio.TimerHandle | None = None
 
+    # 在线程中打开并恢复地图存储，再用返回的目录创建管理器。
     @classmethod
     async def open(
         cls,
@@ -107,17 +109,20 @@ class Mapping:
         catalog = await asyncio.to_thread(storage.open)
         return cls(storage, slam, catalog)
 
+    # 取得当前选中条目的地图引用，未选中时返回空值。
     @property
     def ref(self) -> MapRefPayload | None:
         active = self._catalog.entries.get(self._catalog.active_id)
         return active.map_ref if active is not None else None
 
+    # 将地图编号与选择代次组合为读取会话的标识。
     @property
     def generation(self) -> str | None:
         if self._catalog.active_id is None:
             return None
         return f"{self._catalog.active_id}:{self._catalog.generation}"
 
+    # 仅暴露当前存活后端的位姿与扫描观测。
     @property
     def observation(self) -> MappedObservation | None:
         """Only the selected backend may overlay a committed grid."""
@@ -126,6 +131,7 @@ class Mapping:
             return None
         return session.observation
 
+    # 汇总地图目录和栅格可用性，并将日志同步异常反映到运行状态。
     def catalog(self, robot_id: str) -> MapCatalogData:
         ref = self.ref
         state = "none" if ref is None else ("ready" if self.raster is not None else "matching")
@@ -139,16 +145,19 @@ class Mapping:
             phase="failed" if self._journal and self._journal.sync_failed else self._phase,
         )
 
+    # 为连接创建读取缓存并绑定当前选择代次。
     def open_reads(self, epoch: int) -> RasterReads:
         reads = RasterReads(epoch)
         reads.select(self.generation)
         self._reads.add(reads)
         return reads
 
+    # 释放该连接固定的栅格并取消跟踪。
     def close_reads(self, reads: RasterReads) -> None:
         reads.clear()
         self._reads.discard(reads)
 
+    # 恢复选中地图并监听变化，串行保存最新样本，原生模式另行处理预览和日志。
     async def run(self) -> None:
         """Restore the selected graph, then process only the latest SDK sample."""
         self._display_task = asyncio.create_task(self._refresh_display())
@@ -172,6 +181,7 @@ class Mapping:
                 if not self._closing:
                     await self._save_latest()
 
+    # 停止调度并等待已接纳操作结束，再释放旧会话和 SLAM 资源。
     async def close(self) -> None:
         """Finish admitted transactions before releasing the SLAM process."""
         self._closing = True
@@ -190,6 +200,7 @@ class Mapping:
                 self._retired = None
             await self._slam.close()
 
+    # 在临时目录中准备恢复文件，按后端类型选择原生或常规启动流程。
     async def _start(
         self, map_id: str, restoring: bool
     ) -> tuple[SlamSession, Raster | None, JournalWriter | None]:
@@ -201,6 +212,7 @@ class Mapping:
                 await asyncio.to_thread(self._storage.extract_graph, map_id, prefix)
             return await self._start_backend(prefix if restoring else None)
 
+    # 启动候选会话并核实所需的地图输出，失败时关闭候选会话。
     async def _start_backend(self, graph: Path | None) -> tuple[SlamSession, Raster | None, None]:
         session = await self._slam.start(graph, self._changed.set)
         try:
@@ -216,6 +228,7 @@ class Mapping:
             await session.close()
             raise
 
+    # 检查已存截点及运行时证据，按日志基线恢复和回放，异常时关闭候选会话。
     async def _start_native(self, map_id: str, restoring: bool, prefix: Path):
         saved = (
             await asyncio.to_thread(self._storage.read_checkpoint, map_id) if restoring else None
@@ -318,6 +331,7 @@ class Mapping:
                 raise SlamError("malformed native recovery evidence") from exc
             raise
 
+    # 将图、扫描、固定证据与可选运行时文件写到同一恢复前缀。
     @staticmethod
     def _stage_native_restore(saved, prefix: Path) -> None:
         posegraph, data = graph_files(prefix)
@@ -328,6 +342,7 @@ class Mapping:
         if saved.runtime is not None:
             prefix.with_suffix(".runtime").write_bytes(saved.runtime)
 
+    # 切换活动会话及预览回调，重置保存时机并通知各连接更新读取代次。
     def _select(
         self,
         catalog: Catalog,
@@ -361,6 +376,7 @@ class Mapping:
             reads.select(self.generation)
         self._phase = "idle" if session is None else "mapping"
 
+    # 合并显示更新并在线程中切片，只有会话、代次和原始帧仍匹配时才发布。
     async def _refresh_display(self) -> None:
         """Coalesce display samples independently of the durable transaction lock."""
         while not self._closing:
@@ -389,6 +405,7 @@ class Mapping:
                 self.raster = raster
                 self._preview_owner = (session, generation)
 
+    # 按秒同步活动日志，事务锁空闲时重试核验与回收，记录同步失败。
     async def _flush_journal(self) -> None:
         while not self._closing:
             try:
@@ -419,6 +436,7 @@ class Mapping:
                     LOGGER.exception("Could not synchronize the selected observation journal")
                 writer.sync_failed = True
 
+    # 确认写入器仍有效，将原生批次追加落盘后再确认其末序号。
     async def _drain_batch(self, writer: JournalWriter) -> None:
         # Both timed and forced drains use the same append lock.
         if self._journal is not writer:
@@ -447,6 +465,7 @@ class Mapping:
             # A lost ACK may replay the same immutable sealed batch.
             writer.session.acknowledge_observations(batch.last)
 
+    # 限时补齐冻结水位之前的观测，核对来源后将对应记录绑定到截点。
     async def _cover_cut(
         self, writer: JournalWriter, frozen: FixedCapture
     ) -> tuple[ObservationCut, bytes]:
@@ -480,6 +499,7 @@ class Mapping:
                 record = records[0].payload
             return cut, native.bind_record(record)
 
+    # 核对已提交检查点后回收覆盖的日志批次，保留未完成步骤供重试。
     async def _verify_commit(self, writer: JournalWriter) -> None:
         # Selection/publication and journal locks fence the pointer through unlink.
         key = writer.awaiting_verification or writer.awaiting_collection
@@ -509,12 +529,15 @@ class Mapping:
             writer.awaiting_collection = None
         self._phase = "mapping"
 
+    # 取消待触发的保存定时器并清除引用。
     def _cancel_save_timer(self) -> None:
         if self._save_timer is not None:
             self._save_timer.cancel()
             self._save_timer = None
 
+    # 只安排一个到期回调，在允许保存时唤醒处理循环。
     def _wake_at_save_deadline(self) -> None:
+        # 清除已触发的定时器并通知主循环检查变化。
         def wake() -> None:
             self._save_timer = None
             self._changed.set()
@@ -522,6 +545,7 @@ class Mapping:
         if self._save_timer is None and not self._closing:
             self._save_timer = asyncio.get_running_loop().call_at(self._save_not_before, wake)
 
+    # 按会话状态、证据变化和保存间隔决定是否冻结，关联日志截点后提交，失败时安排重试。
     async def _save_latest(self) -> None:
         session = self._slam.active
         if session is None:
@@ -582,6 +606,7 @@ class Mapping:
                         # A service timeout or cancelled caller cannot stop the
                         # SDK writing. Keep this unique prefix until the RPC settles.
                         cleanup = files.pop_all()
+                        # 待异步操作结束再释放暂存资源。
                         session.pending_serialization.add_done_callback(lambda _: cleanup.close())
                 if isinstance(frozen, FixedCapture):
                     raster = frozen.raster
@@ -647,6 +672,7 @@ class Mapping:
                 self._retry_delay = min(2 * self._retry_delay, FULL_SAVE_INTERVAL)
                 self._wake_at_save_deadline()
 
+    # 按操作编号与命令摘要去重，屏蔽调用方取消对已接纳任务的影响。
     async def command(self, request: MapCommand) -> ErrorCode | None:
         operation_id = request.payload.operation_id
         fingerprint = sha256(
@@ -668,6 +694,7 @@ class Mapping:
         self._pending[operation_id] = (fingerprint, task)
         return await asyncio.shield(task)
 
+    # 串行核对历史回执并执行变更，失败时登记结果，最终移除待处理项。
     async def _admitted(self, request: MapCommand, fingerprint: str) -> ErrorCode | None:
         operation_id = request.payload.operation_id
         try:
@@ -698,6 +725,7 @@ class Mapping:
         finally:
             self._pending.pop(operation_id, None)
 
+    # 优先持久化失败回执，无法写入时在内存保留命令摘要和错误。
     async def _record_failure(
         self, operation_id: str, fingerprint: str, error: ErrorCode, map_id: str | None = None
     ) -> None:
@@ -711,6 +739,7 @@ class Mapping:
             LOGGER.exception("Could not persist the map failure receipt")
             self._failures[operation_id] = (fingerprint, error)
 
+    # 检查地图数量和选择条件，先准备候选后端，存储变更成功后切换并释放旧会话。
     async def _change(self, request: MapCommand, fingerprint: str) -> ErrorCode | None:
         payload = request.payload
         body = payload.body
@@ -781,6 +810,7 @@ class Mapping:
             self._catalog = catalog
         return None
 
+    # 验证目标并清空持久状态，启动干净会话后完成回执，失败则标记异常阶段。
     async def _clear(self, request: MapClearRequest, fingerprint: str) -> ErrorCode | None:
         body = request.payload.body
         current = self._catalog
@@ -824,6 +854,7 @@ class Mapping:
             raise
         return None
 
+    # 结合内存失败记录、执行中任务和持久回执返回操作状态。
     async def query(self, operation_id: str) -> tuple[MapOperationStatus, ErrorCode | None]:
         """Return the status of the actual pending or recorded map operation."""
         failure = self._failures.get(operation_id)

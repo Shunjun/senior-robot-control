@@ -7,16 +7,19 @@
 
 namespace minimal_vehicle::telemetry {
 namespace {
+// 将第二个位姿旋转平移到第一个位姿下并规范合成航向。
 Pose compose_pose(const Pose& a, const Pose& b) {
     const auto c = std::cos(a.yaw), s = std::sin(a.yaw);
     return {a.x + c*b.x - s*b.y, a.y + s*b.x + c*b.y,
             std::atan2(std::sin(a.yaw+b.yaw), std::cos(a.yaw+b.yaw))};
 }
+// 反转航向并将负平移旋转到逆变换坐标系。
 Pose inverse_pose(const Pose& a) {
     const auto c = std::cos(a.yaw), s = std::sin(a.yaw);
     return {-c*a.x-s*a.y, s*a.x-c*a.y, -a.yaw};
 }
 // JSON strings must escape control characters too (std::quoted alone is insufficient).
+// 对字符串中的引号、反斜杠及控制字符做 JSON 转义。
 void quoted(std::ostream& out, const std::string& value) {
     out << '"';
     for (unsigned char c : value) {
@@ -27,6 +30,7 @@ void quoted(std::ostream& out, const std::string& value) {
     }
     out << '"';
 }
+// 仅输出存在且有限的数值，缺失或异常时写入空值。
 void number(std::ostream& out, std::optional<double> value) {
     // JSON has no NaN/Inf token: preserve an unrepresentable number as absent,
     // without rejecting the sample, changing its reason or resetting matcher state.
@@ -34,9 +38,11 @@ void number(std::ostream& out, std::optional<double> value) {
     else out << "null";
 }
 }
+// 假定两帧安装位姿相同，复用双时刻速度计算。
 Rates body_rates(const Pose& delta, const Pose& installation, double dt) {
     return body_rates(delta, installation, installation, dt);
 }
+// 用起止外参还原车体增量，通过平面刚体对数和时间间隔求速度，小角度采用展开式。
 Rates body_rates(const Pose& delta, const Pose& start, const Pose& end, double dt) {
     const auto body = compose_pose(compose_pose(start, delta), inverse_pose(end));
     // Stable continuous SE(2) logarithm, not a small-angle rejection threshold.
@@ -47,6 +53,7 @@ Rates body_rates(const Pose& delta, const Pose& start, const Pose& end, double d
     return {(a*body.x+b*body.y)/denominator,
             (-b*body.x+a*body.y)/denominator, theta/dt};
 }
+// 消去 IMU 安装旋转，计算车体俯仰与横滚并保留时间和来源。
 Attitude body_attitude(std::int64_t stamp, std::string frame,
                        const std::array<double,4>& q, const std::array<double,4>& installation) {
     // Hamilton product q * conjugate(installation); scale cancels in RPY conversion.
@@ -59,6 +66,7 @@ Attitude body_attitude(std::int64_t stamp, std::string frame,
     return {stamp, std::move(frame), std::asin(std::clamp(2*(w*y-z*x)/norm, -1.0, 1.0)),
             std::atan2(2*(w*x+y*z), norm-2*(x*x+y*y))};
 }
+// 用固定区域格式输出匹配状态、速度和姿态等遥测 JSON 字段。
 std::string encode(const Sample& s) {
     std::ostringstream out;
     out.imbue(std::locale::classic());

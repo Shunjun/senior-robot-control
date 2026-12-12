@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from launch import LaunchDescription
 
 
+# 组合厂商串口和模型启动项，保留 EKF 参数并将 IMU 输入改为校正话题。
 def build_launch_description(
     vendor_share: Path,
     *,
@@ -29,6 +30,7 @@ def build_launch_description(
 
     launch_dir = vendor_share / "launch"
 
+    # 从厂商启动目录加载指定的 Python 启动文件。
     def include(filename):
         return IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(launch_dir / filename)),
@@ -49,7 +51,9 @@ def build_launch_description(
         output="screen",
     )
 
+    # 为指定进程生成带名称的退出回调。
     def stop_on_exit(label):
+        # 正常关闭期间忽略退出事件，否则记录退出码并请求整体关闭。
         def exited(event, context):
             if context.is_shutdown:
                 return []
@@ -69,6 +73,7 @@ def build_launch_description(
     ), failures
 
 
+# 定位厂商资源并运行启动服务，将异常退出和启动错误反馈给调用方。
 def main() -> None:
     """Use the installed vendor fusion parameters throughout calibration and application."""
     parser = argparse.ArgumentParser(description=__doc__)

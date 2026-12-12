@@ -31,6 +31,7 @@ struct FreeObservation {
     bool direction_conflict = false;
 };
 
+// 按单元边长向下量化坐标，超出表示范围时返回空值。
 std::optional<Cell> quantize(Point point, double size) {
     const double x = std::floor(point.x / size);
     const double y = std::floor(point.y / size);
@@ -48,6 +49,7 @@ struct Axis {
     double crossing_delta;
 };
 
+// 计算单轴步进方向、首次越界位置和后续交点间隔。
 Axis traversal_axis(double origin, double endpoint, std::int64_t cell, double size) {
     const double delta = endpoint - origin;
     const double infinity = std::numeric_limits<double>::infinity();
@@ -59,6 +61,7 @@ Axis traversal_axis(double origin, double endpoint, std::int64_t cell, double si
     return {step, (boundary - origin) / delta, std::abs(size / delta)};
 }
 
+// 检查射线与容量，逐格遍历，证据路径越过终点时限制已完成轴并重算。
 FrameStatus trace_segment(
     const RaySegment& ray, double size, std::vector<Cell>& cells, bool stop_at_endpoint) {
     if (!std::isfinite(size) || size <= 0.0) {
@@ -73,6 +76,7 @@ FrameStatus trace_segment(
     if (distance > max_ray_distance) {
         return FrameStatus::ray_capacity;
     }
+    // 选择下一条相交网格线，恰经角点时两轴同时前进。
     auto walk = [&](bool clamp_at_end) {
         cells.clear();
         auto current = *origin;
@@ -120,16 +124,19 @@ FrameStatus trace_segment(
 
 }  // namespace
 
+// 清空输出并按原始网格遍历规则列出沿途单元。
 FrameStatus detail::segment_cells(const RaySegment& ray, double size, std::vector<Cell>& cells) {
     cells.clear();
     return trace_segment(ray, size, cells, false);
 }
 
+// 生成终点受限的证据路径，避免越过命中格。
 FrameStatus detail::evidence_cells(const RaySegment& ray, double size, std::vector<Cell>& cells) {
     cells.clear();
     return trace_segment(ray, size, cells, true);
 }
 
+// 以量化后的起终格构造射线身份。
 std::string detail::ray_identity(const RaySegment& ray) {
     const auto a = quantize(ray.origin, free_cell_size_m);
     const auto b = quantize(ray.endpoint, free_cell_size_m);
@@ -139,6 +146,7 @@ std::string detail::ray_identity(const RaySegment& ray) {
 }
 
 namespace {
+// 结合横向偏差、方向及投影范围判断两条射线是否同路。
 bool same_corridor(const RaySegment& ray, const RaySegment& hit) {
     const double dx = ray.endpoint.x - ray.origin.x, dy = ray.endpoint.y - ray.origin.y;
     const double length = std::hypot(dx, dy);
@@ -148,6 +156,7 @@ bool same_corridor(const RaySegment& ray, const RaySegment& hit) {
     const double roundoff = 64 * std::numeric_limits<double>::epsilon()
         * std::max({1.0, length, std::abs(ray.origin.x), std::abs(ray.origin.y),
                     std::abs(hit.origin.x), std::abs(hit.origin.y)});
+    // 计算点到射线所在直线的有符号横向偏移。
     const auto cross = [&](Point point) {
         return (point.x - ray.origin.x) * uy - (point.y - ray.origin.y) * ux;
     };
@@ -165,6 +174,7 @@ bool same_corridor(const RaySegment& ray, const RaySegment& hit) {
 }
 }  // namespace
 
+// 仅对同路命中计算其沿推断射线的遮挡距离。
 std::optional<double> detail::occlusion_distance(const RaySegment& ray, const RaySegment& hit) {
     if (!same_corridor(ray, hit)) return std::nullopt;
     const double dx = ray.endpoint.x - ray.origin.x, dy = ray.endpoint.y - ray.origin.y;
@@ -175,6 +185,7 @@ std::optional<double> detail::occlusion_distance(const RaySegment& ray, const Ra
     return std::nullopt;
 }
 
+// 逐项比较采集来源、参考代次和锚点身份。
 bool operator==(const AnchorScope& left, const AnchorScope& right) noexcept {
     return left.source.backend_boot == right.source.backend_boot
         && left.source.bridge_boot_id == right.source.bridge_boot_id
@@ -185,12 +196,14 @@ bool operator==(const AnchorScope& left, const AnchorScope& right) noexcept {
         && left.anchor_id == right.anchor_id;
 }
 
+// 组合两轴哈希以索引单元置信记录。
 std::size_t FreeEvidence::CellHash::operator()(Cell cell) const noexcept {
     const auto x = std::hash<std::int64_t>{}(cell.x);
     const auto y = std::hash<std::int64_t>{}(cell.y);
     return x ^ (y + 0x9e3779b9 + (x << 6) + (x >> 2));
 }
 
+// 校验分辨率，历史射线模式限定为原有格宽。
 FreeEvidence::FreeEvidence(double resolution_m, Mode mode) : resolution_(resolution_m), mode_(mode) {
     if (!std::isfinite(resolution_) || resolution_ <= 0)
         throw std::invalid_argument("free evidence resolution must be positive and finite");
@@ -199,12 +212,14 @@ FreeEvidence::FreeEvidence(double resolution_m, Mode mode) : resolution_(resolut
         throw std::invalid_argument("legacy ray evidence requires its historical resolution");
 }
 
+// 清除指定格的无回波连续计数，使其重新积累证据。
 void FreeEvidence::revoke_inferred(const std::vector<Cell>& cells) noexcept {
     for (const auto cell : cells) {
         if (auto found = cells_.find(cell); found != cells_.end()) found->second.no_return = {};
     }
 }
 
+// 检查作用域、时序和容量，区分命中与无回波，按连续次数、跨度和置信度筛选空闲格。
 FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& initial_belief) {
     const bool same_scope = scope_ && *scope_ == frame.scope;
     if (same_scope && frame.ros_stamp_ns <= last_ros_stamp_ns_) {
@@ -214,6 +229,7 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     std::unordered_map<Cell, FreeObservation, CellHash> free;
     std::unordered_set<Cell, CellHash> hits;
     std::size_t bound = 0;
+    // 预估单条射线跨格步数并计入扫描预算。
     const auto budget = [&](const RaySegment& ray) {
         const double steps = std::ceil(std::abs(ray.endpoint.x - ray.origin.x) / resolution_)
             + std::ceil(std::abs(ray.endpoint.y - ray.origin.y) / resolution_) + 1;
@@ -285,9 +301,11 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         return {FrameStatus::confidence_capacity, {}};
     }
 
+    // 判断当前置信表是否缺少该单元。
     const auto new_cell = [&](Cell cell) { return cells_.find(cell) == cells_.end(); };
     const auto added = same_scope
         ? std::count_if(hits.begin(), hits.end(), new_cell)
+            // 统计空闲观测中需要新建记录的单元。
             + std::count_if(free.begin(), free.end(), [&](const auto& entry) { return new_cell(entry.first); })
         : hits.size() + free.size();
     if ((same_scope ? cells_.size() : 0) + added > max_confidence_cells) {
@@ -298,6 +316,7 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     // existing confidence. The caller's prior lookup can throw.
     decltype(cells_) pending;
     pending.reserve(added);
+    // 作用域改变或首次见到单元时加载先验，暂存本帧更新。
     const auto add_prior = [&](Cell cell) {
         if (!same_scope || new_cell(cell)) {
             const double belief = initial_belief(frame.scope, cell);
@@ -340,6 +359,7 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         }
         run.count = run.last_stamp == last_ros_stamp_ns_ ? std::min(run.count + 1, clear_count) : 1;
         run.last_stamp = frame.ros_stamp_ns;
+        // 检查命中是否遮挡当前无回波路径。
         if (std::any_of(frame.hits.begin(), frame.hits.end(), [&](const auto& hit) {
                 return detail::occlusion_distance(ray, hit).has_value();
             })) run.count = 0;
@@ -355,6 +375,7 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
                     }
                 }
             }
+            // 移除本帧已被实际回波命中的推断格。
             observation.cells.erase(std::remove_if(observation.cells.begin(), observation.cells.end(), [&](Cell cell) {
                 return hits.find(cell) != hits.end();
             }), observation.cells.end());
@@ -420,6 +441,7 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         }
     }
     for (auto& observation : result.inferred) {
+        // 剔除本帧未满足连续无回波要求的单元。
         observation.cells.erase(std::remove_if(observation.cells.begin(), observation.cells.end(), [&](Cell cell) {
             const auto found = cells_.find(cell);
             return found == cells_.end() || found->second.no_return.count != clear_count
@@ -431,13 +453,17 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     return result;
 }
 
+// 在大小限制内冻结空闲置信和射线历史。
 std::vector<std::uint8_t> FreeEvidence::encode_runtime(std::size_t max_bytes) const {
+    // 按序写入模式、格宽、作用域、时间与两张历史表。
     return runtime::encode("MVFREERT",max_bytes,[&](auto& archive) {
         archive(mode_,resolution_,scope_,last_ros_stamp_ns_,cells_,rays_);
     });
 }
+// 恢复空闲状态并校验模式、分辨率及历史规模。
 FreeEvidence FreeEvidence::restore_runtime(const std::vector<std::uint8_t>& bytes,std::size_t max_bytes) {
     FreeEvidence result;
+    // 将归档字段读回新实例，保留原有观测进度。
     runtime::decode(bytes,"MVFREERT",max_bytes,[&](auto& archive) {
         archive(result.mode_,result.resolution_,result.scope_,result.last_ros_stamp_ns_,result.cells_,result.rays_);
     });

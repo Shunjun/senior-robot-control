@@ -9,6 +9,7 @@ from minimal_vehicle.database import Database, now_us
 from minimal_vehicle.imu_calibration import Calibration, calibration_from_row, insert_calibration
 
 
+# 只读导入地图标识、名称、版本和操作回执，核对唯一选择记录并递增选择代次，丢弃旧地图载荷。
 def _maps(db: sqlite3.Connection, path: Path, robot_id: str) -> None:
     # //Compatible: read only legacy identity and receipts; intentionally discard all map payloads.
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as source:
@@ -34,6 +35,7 @@ def _maps(db: sqlite3.Connection, path: Path, robot_id: str) -> None:
             )
 
 
+# 在事务内按来源导入已有数据并登记迁移记录，缺失文件留待后续导入。
 def import_legacy(
     database: Database,
     *,

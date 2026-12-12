@@ -45,10 +45,12 @@ SCHEMA = (
 )
 
 
+# 将系统纳秒时间戳截为整数微秒。
 def now_us() -> int:
     return time.time_ns() // 1000
 
 
+# 相对配置目录解析数据库路径，未指定时使用 vehicle.db。
 def database_path(config: dict, config_dir: Path) -> Path:
     return (config_dir / config.get("database", "vehicle.db")).resolve()
 
@@ -56,6 +58,7 @@ def database_path(config: dict, config_dir: Path) -> Path:
 class Database:
     """Initialize the schema atomically and open isolated transactions on demand."""
 
+    # 创建父目录，为空库建表并拒绝不支持的已有结构。
     def __init__(self, path: Path) -> None:
         self.path = path.resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -83,6 +86,7 @@ class Database:
             ):
                 raise ValueError("unsupported vehicle database schema")
 
+    # 启用外键，写入时立即申请写锁，由上下文管理事务提交、回滚和连接关闭。
     @contextmanager
     def connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         with closing(sqlite3.connect(self.path)) as db:

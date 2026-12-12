@@ -49,6 +49,7 @@ _COLUMNS = {
 }
 
 
+# 用内存参考库比对旧库结构和迁移版本。
 def _validate_schema(source: sqlite3.Connection) -> None:
     with closing(sqlite3.connect(":memory:")) as expected:
         for statement in SCHEMA:
@@ -83,16 +84,19 @@ def _validate_schema(source: sqlite3.Connection) -> None:
         raise ValueError("unsupported legacy database schema version")
 
 
+# 记录设备、文件编号、大小和时间戳以检测复制期间的变化。
 def _source_stamp(path: Path) -> tuple[int, int, int, int, int]:
     stat = path.stat()
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+# 发现回滚日志、预写日志或共享内存文件时要求先恢复源库。
 def _require_recovered(path: Path) -> None:
     if any(Path(str(path) + suffix).exists() for suffix in ("-journal", "-wal", "-shm")):
         raise ValueError("source has SQLite sidecars; stop owners and recover normally first")
 
 
+# 只读检查旧库完整性，复制轻量数据并递增地图代次，复核源文件后独占发布新库。
 def rebuild(source: Path, destination: Path) -> None:
     """Publish a new file exclusively; never replace, delete or write the source."""
     source = source.resolve(strict=True)
@@ -159,6 +163,7 @@ def rebuild(source: Path, destination: Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
+# 解析源库和目标路径并执行离线重建。
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)

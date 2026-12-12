@@ -25,11 +25,13 @@ ACTIVE = {"waiting", "sampling"}
 LOGGER = logging.getLogger(__name__)
 
 
+# 校验并提取允许对外返回的标定状态。
 def public_status(job: dict) -> ImuCalibrationStatus:
     """Project only bounded public fields, excluding planned content and local paths."""
     return ImuCalibrationStatus.model_validate(job["status"])
 
 
+# 在持锁期间将遗留的活动任务转入终态，仅在状态变化时写回。
 def reconcile(history: JobHistory, state: dict, *, reason: str = "service_interrupted") -> None:
     """Resolve abandoned jobs under the profile lock without ever resampling."""
     changed = False
@@ -44,6 +46,7 @@ def reconcile(history: JobHistory, state: dict, *, reason: str = "service_interr
         history.write(state)
 
 
+# 用服务端配置路径、任务编号和继承的锁描述符构造子进程参数。
 def worker_command(config_path: Path, job_id: str, descriptor: int) -> list[str]:
     """Build argv from server-owned paths and a validated business ID, never a shell."""
     return [
@@ -61,6 +64,7 @@ def worker_command(config_path: Path, job_id: str, descriptor: int) -> list[str]
 class ImuJobs:
     """One service instance; socket reconnections only reuse this manager and its journal."""
 
+    # 加载采样配置和任务历史，初始化启动互斥锁及进程跟踪集合。
     def __init__(
         self, config_path: Path, application: CalibrationApplication | None = None
     ) -> None:
@@ -75,6 +79,7 @@ class ImuJobs:
         self._watchers: set[asyncio.Task] = set()
         self._closing = False
 
+    # 尝试修复中断任务，查询指定或最新状态，并结合运行时确认判断是否已应用。
     def _status(
         self, job_id: str | None, reason: str = "service_interrupted"
     ) -> ImuCalibrationStatus:
@@ -98,10 +103,12 @@ class ImuJobs:
         )
         return result
 
+    # 在线程中查询状态，避免数据库操作阻塞事件循环。
     async def status(self, job_id: str | None = None) -> ImuCalibrationStatus:
         """Query one ID, or current/latest, with no job creation or automatic retry."""
         return await asyncio.to_thread(self._status, job_id)
 
+    # 持锁去重并先保存等待状态，再启动继承锁的子进程，锁忙时返回已有状态或忙提示。
     async def start(self, job_id: str) -> ImuCalibrationStatus:
         """Durably admit and spawn, then immediately return without awaiting the measurement."""
         async with self._guard:
@@ -149,6 +156,7 @@ class ImuJobs:
                     return public_status(latest).model_copy(update={"reason": "busy"})
                 return ImuCalibrationStatus(job_id=job_id, state="unknown", reason="busy")
 
+    # 移除结束的监控任务并记录需要后续查询重试的异常。
     def _finished(self, task: asyncio.Task) -> None:
         self._watchers.discard(task)
         if not task.cancelled() and task.exception() is not None:
@@ -157,6 +165,7 @@ class ImuJobs:
                 exc_info=task.exception(),
             )
 
+    # 限时等待并回收超时进程，核实终态后仅在服务仍运行时申请应用成功记录。
     async def _watch(self, job_id: str, process: asyncio.subprocess.Process) -> None:
         try:
             try:
@@ -179,6 +188,7 @@ class ImuJobs:
         finally:
             self._workers.pop(job_id, None)
 
+    # 停止并回收所有采样进程，等待监控任务处理完毕。
     async def close(self) -> None:
         """Service shutdown stops and reaps its workers; socket closure never calls this."""
         self._closing = True
@@ -193,6 +203,7 @@ class ImuJobs:
         await asyncio.gather(*tuple(self._watchers), return_exceptions=True)
 
 
+# 用进程闹钟限制独立采样时间，退出前解除闹钟。
 def worker(config_path: Path, job_id: str, descriptor: int) -> None:
     """Bound this worker even if its supervising service dies before it can reap us."""
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
@@ -203,6 +214,7 @@ def worker(config_path: Path, job_id: str, descriptor: int) -> None:
         signal.alarm(0)
 
 
+# 持继承锁处理等待中的任务，将采样结果与成功状态一起保存或记录失败。
 def _execute_worker(config_path: Path, job_id: str, descriptor: int) -> None:
     """Hold the inherited lock across sampling, save evidence and terminal state."""
     config = CaptureConfig.read(config_path)

@@ -17,6 +17,7 @@ _GRID = Struct("<ddd4q4Q")
 _HASH_BYTES = 32
 
 
+# 检查固定检查点布局与版本，提取图标识、网格参数、证据及校验值。
 def _native_header(payload: bytes) -> tuple[tuple[int, str, str], Geometry, int, int]:
     # Mirrors only the native format envelope. Native reconstruction validates
     # the support and mask records before a restored stable layer is installed.
@@ -28,6 +29,7 @@ def _native_header(payload: bytes) -> tuple[tuple[int, str, str], Geometry, int,
         raise ValueError("unsupported version or invalid checkpoint length")
     offset = _HEADER.size
 
+    # 按长度读取非空 UTF-8 字段并推进共享偏移量。
     def read_text() -> str:
         nonlocal offset
         if len(payload) - offset < _TEXT_LENGTH.size:
@@ -75,11 +77,13 @@ class FixedCheckpoint:
     payload: bytes
     proof: FixedCutProof
 
+    # 完整校验头部后返回编码版本。
     @property
     def format_version(self) -> int:
         _native_header(self.payload)
         return _HEADER.unpack_from(self.payload)[1]
 
+    # 用参考代次、图序号和证据修订号标识一次冻结。
     @property
     def identity(self) -> tuple[str, int, int]:
         return (
@@ -88,6 +92,7 @@ class FixedCheckpoint:
             _native_header(self.payload)[2],
         )
 
+    # 比对头部与证明，验证固定数据、位姿图和扫描文件的摘要。
     def validate(self, posegraph: bytes, scan_data: bytes) -> None:
         proof = self.proof
         if _native_header(self.payload)[0] != (
@@ -104,6 +109,7 @@ class FixedCheckpoint:
         ):
             raise ValueError("graph files differ from the fixed checkpoint proof")
 
+    # 核对第三版栅格几何，按行排除候选和非法像素并复算持久数据校验值。
     def validate_raster(self, raster: Raster) -> None:
         if self.format_version != 3:
             return  # //Compatible: historical installs retain their original paired-cut validation.
@@ -123,6 +129,7 @@ class FixedCheckpoint:
         if value != expected:
             raise ValueError("v3 raster belongs to a different native evidence cut")
 
+    # 从存储的头部及摘要重建证明，核对图文件后返回检查点。
     @classmethod
     def from_storage(
         cls,
@@ -145,6 +152,7 @@ class FixedCheckpoint:
         result.validate(posegraph, scan_data)
         return result
 
+    # 暂存固定数据和按约定顺序拼接的三份摘要。
     def stage_restore(self, prefix: Path) -> None:
         prefix.with_suffix(".fixed").write_bytes(self.payload)
         proof = self.proof
@@ -159,6 +167,7 @@ MAX_RECEIPT = 32 << 10
 MAX_RUNTIME = 32 << 20
 
 
+# 按记录版本检查交接桥接信息的存在性、序号、摘要和位姿。
 def _bridge_valid(meta: dict, sequence: int, modern: bool) -> bool:
     continuation = meta.get("continuation")
     bridge = continuation.get("bridge") if isinstance(continuation, dict) else None
@@ -167,6 +176,7 @@ def _bridge_valid(meta: dict, sequence: int, modern: bool) -> bool:
     if not isinstance(bridge, dict):
         return False
 
+    # 检查摘要是否为指定长度的小写十六进制串。
     def digest(text, size):
         return (
             isinstance(text, str)
@@ -191,6 +201,7 @@ def _bridge_valid(meta: dict, sequence: int, modern: bool) -> bool:
     )
 
 
+# 校验观测记录大小及头部后提取元数据。
 def observation_metadata(payload: bytes, sequence: int) -> dict:
     if not RECORD_HEADER.size <= len(payload) <= MAX_RECORD:
         raise ValueError("invalid native observation size")
@@ -215,10 +226,12 @@ class RuntimeProof:
     size: int
     digest: bytes
 
+    # 限制运行时文件大小并检查摘要长度。
     def __post_init__(self) -> None:
         if type(self.size) is not int or not 0 < self.size <= MAX_RUNTIME or len(self.digest) != 32:
             raise ValueError("invalid runtime size or digest")
 
+    # 按冻结大小读取普通文件，复核实际长度与摘要。
     def read(self, path: Path) -> bytes:
         content = read_regular(path, self.size)
         if len(content) != self.size or sha256(content).digest() != self.digest:
@@ -233,6 +246,7 @@ class NativeJournalCut:
     receipt: bytes
     runtime: RuntimeProof | None = None
 
+    # 解析限长回执，按版本核对日志水位、图和固定证据，提取运行时证明。
     @classmethod
     def decode(cls, raw: bytes, fixed: FixedCheckpoint, grid_digest: bytes) -> "NativeJournalCut":
         proof = fixed.proof
@@ -309,6 +323,7 @@ class NativeJournalCut:
                 raise ValueError("terminal context differs from frozen graph or evidence")
         return cls(owner, w, raw, runtime)
 
+    # 对携带地图身份的回执核验地图编号和内容代次。
     def check_map(self, map_id: str, generation: int) -> None:
         cut = json.loads(self.receipt)
         if cut["version"] >= 2 and (cut["map_id"], cut["content_generation"]) != (
@@ -317,6 +332,7 @@ class NativeJournalCut:
         ):
             raise ValueError("native journal cut belongs to a different map content generation")
 
+    # 核对水位记录和冻结回执，将带长度的回执与原始记录拼接。
     def bind_record(self, record: bytes) -> bytes:
         meta = observation_metadata(record, self.watermark)
         cut = json.loads(self.receipt)
@@ -346,6 +362,7 @@ class NativeJournalCut:
         return _TEXT_LENGTH.pack(len(self.receipt)) + self.receipt + record
 
 
+# 拆分持久上下文并复核栅格、截点水位和关联观测记录。
 def verify_observation_context(
     context: bytes, fixed: FixedCheckpoint, watermark: int
 ) -> NativeJournalCut:
@@ -375,6 +392,7 @@ class FixedCapture:
     raster: Raster
     journal_cut: NativeJournalCut | None = None
 
+    # 读取冻结证明及配套文件，按版本还原栅格，需要日志时核验截点和运行时文件。
     @classmethod
     def read(
         cls, prefix: Path, previous: Raster | None = None, *, journal: bool = False

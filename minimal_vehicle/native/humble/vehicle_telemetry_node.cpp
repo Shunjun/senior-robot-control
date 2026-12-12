@@ -12,9 +12,11 @@
 namespace minimal_vehicle::telemetry {
 namespace sm = senior_motion_estimation::scan_matching;
 namespace {
+// 将 ROS 秒与纳秒合并为有符号纳秒时间戳。
 std::int64_t nanos(const builtin_interfaces::msg::Time& stamp) {
     return static_cast<std::int64_t>(stamp.sec)*1000000000LL+stamp.nanosec;
 }
+// 从三维变换提取平面平移和航向。
 Pose planar(const geometry_msgs::msg::Transform& t) {
     double roll, pitch, yaw;
     tf2::Matrix3x3(tf2::Quaternion(t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w))
@@ -24,6 +26,7 @@ Pose planar(const geometry_msgs::msg::Transform& t) {
 }
 class VehicleTelemetry final : public rclcpp::Node {
 public:
+    // 生成本次遥测来源标识，配置发布器及只保留最新样本的传感器订阅。
     VehicleTelemetry() : Node("vehicle_telemetry"), buffer_(get_clock()), listener_(buffer_) {
         sample_.source_id = boost::uuids::to_string(boost::uuids::random_generator()());
         // Deployment fixes the body to the vendor's existing installation parent.
@@ -31,12 +34,15 @@ public:
         auto qos = rclcpp::SensorDataQoS().keep_last(1);
         scan_ = create_subscription<sensor_msgs::msg::LaserScan>(
             declare_parameter<std::string>("scan_topic", "/scan"), qos,
+            // 把收到的雷达帧交给持续匹配流程。
             [this](sensor_msgs::msg::LaserScan::ConstSharedPtr message) { observe_scan(*message); });
         imu_ = create_subscription<sensor_msgs::msg::Imu>(
             declare_parameter<std::string>("raw_imu_topic", "/imu/data_raw"), qos,
+            // 把原始 IMU 消息交给姿态换算流程。
             [this](sensor_msgs::msg::Imu::ConstSharedPtr message) { observe_imu(*message); });
     }
 private:
+    // 先清除旧姿态，只有方向可用且取得同时间安装变换时才更新。
     void observe_imu(const sensor_msgs::msg::Imu& message) {
         sample_.attitude.reset();
         // ROS Imu's explicit unavailable sentinel is an absent formula input, not a quality gate.
@@ -52,6 +58,7 @@ private:
             // Installation input not received: retain no invented orientation or identity TF.
         }
     }
+    // 用连续匹配器处理扫描，匹配有效时按两帧外参计算速度，发布结果并更新计时基准。
     void observe_scan(const sensor_msgs::msg::LaserScan& message) {
         const auto current = nanos(message.header.stamp);
         if (!origin_) origin_ = current;
@@ -98,6 +105,7 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_;
 };
 }
+// 初始化 ROS 并运行遥测节点，退出后关闭上下文。
 int main(int argc, char** argv) {
     rclcpp::init(argc, argv);
     rclcpp::spin(std::make_shared<minimal_vehicle::telemetry::VehicleTelemetry>());

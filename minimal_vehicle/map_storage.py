@@ -31,6 +31,7 @@ _CUT_SIZE = _CUT_HEADER.size + 32
 _MAX_CUT_SIZE = _CUT_SIZE + _RUNTIME_PROOF.size + 4 + MAX_RECEIPT + MAX_RECORD
 
 
+# 按上下文和运行时证明选择格式版本，编码观测截点并附加摘要。
 def _observation_cut_bytes(
     cut: ObservationCut,
     graph: bytes,
@@ -56,6 +57,7 @@ def _observation_cut_bytes(
     return body + sha256(body).digest()
 
 
+# 校验截点长度、摘要和版本，拆出地图代次、水位、上下文及可选运行时证明。
 def _read_observation_cut(
     payload: bytes,
     map_id: str,
@@ -120,6 +122,7 @@ class StoredCheckpoint:
     runtime: bytes | None = None
 
 
+# 从同一前缀派生位姿图和扫描数据路径。
 def graph_files(prefix: Path) -> tuple[Path, Path]:
     """The files written and consumed by slam_toolbox Serialize/DeserializePoseGraph."""
     return prefix.with_suffix(".posegraph"), prefix.with_suffix(".data")
@@ -128,6 +131,7 @@ def graph_files(prefix: Path) -> tuple[Path, Path]:
 class MapStorage:
     """Catalog and immutable checkpoints in the shared vehicle database."""
 
+    # 绑定地图根目录、车辆数据库及检查点文件管理器。
     def __init__(
         self, root: Path, *, database: Database | None = None, robot_id: str | None = None
     ) -> None:
@@ -137,9 +141,11 @@ class MapStorage:
         self._path = self.database.path
         self._files = CheckpointFiles(root)
 
+    # 按读写意图取得数据库事务上下文。
     def _connect(self, *, write: bool = False):
         return self.database.connect(write=write)
 
+    # 导入旧数据并清理未引用文件组，返回恢复后的目录。
     def open(self) -> Catalog:
         from minimal_vehicle.data_import import import_legacy
 
@@ -152,6 +158,7 @@ class MapStorage:
             self._recover(db)
             return self._catalog(db)
 
+    # 从地图行和选择记录重建条目、当前地图及选择代次。
     @staticmethod
     def _catalog(db: sqlite3.Connection) -> Catalog:
         active, generation = db.execute("SELECT map_id,generation FROM map_selection").fetchone()
@@ -171,6 +178,7 @@ class MapStorage:
         }
         return Catalog(entries, active, generation)
 
+    # 在同一事务中执行增删和选择变更，登记操作回执并返回新目录。
     def change(
         self,
         active_id: str | None,
@@ -200,6 +208,7 @@ class MapStorage:
             self._record(db, receipt, map_id=delete or (create[0] if create else active_id))
             return self._catalog(db)
 
+    # 把操作标识、地图、命令、代次和错误写入回执表。
     @staticmethod
     def _record(db: sqlite3.Connection, receipt: Receipt, *, map_id: str | None = None) -> None:
         db.execute(
@@ -214,10 +223,12 @@ class MapStorage:
             ),
         )
 
+    # 单独提交失败回执，供重试和查询使用。
     def record_failure(self, receipt: Receipt) -> None:
         with self._connect(write=True) as db:
             self._record(db, receipt)
 
+    # 按操作编号还原命令及错误枚举，无记录时返回空值。
     def receipt(self, operation_id: str) -> Receipt | None:
         with self._connect() as db:
             row = db.execute(
@@ -232,6 +243,7 @@ class MapStorage:
             operation_id, command, generation, ErrorCode(error) if error else None, map_id
         )
 
+    # 按数据库引用读取图和栅格，验证固定证据、观测上下文及运行时证明的一致性。
     def read_checkpoint(self, map_id: str) -> StoredCheckpoint:
         with self._connect() as db:
             row = db.execute(
@@ -274,6 +286,7 @@ class MapStorage:
                 key, graph, scans, grid, fixed, observation_cut, context, runtime
             )
 
+    # 将文件归属声明与数据库摘要交叉核对，仅按有效证明读取运行时数据。
     def _stored_observation_cut(
         self,
         map_id: str,
@@ -313,6 +326,7 @@ class MapStorage:
             )
         return cut, context, proof, runtime
 
+    # 收集仍被地图引用的组名，再清理其余受管文件。
     def _recover(self, db: sqlite3.Connection) -> None:
         # Called under the same writer lock as publication, including on reopen.
         references = {
@@ -323,6 +337,7 @@ class MapStorage:
         }
         self._files.recover(references)
 
+    # 提交后另开事务回收旧组，清理失败时记日志留待重试。
     def _collect_after_commit(self) -> None:
         try:
             with self._connect(write=True) as db:
@@ -331,6 +346,7 @@ class MapStorage:
             # The new pointer is already durable. Retry owned cleanup on reopen/save.
             logging.getLogger(__name__).warning("checkpoint cleanup deferred", exc_info=True)
 
+    # 按地图内容代次和已提交基线打开容量为 64 MiB 的观测日志。
     def open_journal(self, map_id: str, baseline: int = 0) -> ObservationJournal:
         with self._connect() as db:
             row = db.execute(
@@ -342,6 +358,7 @@ class MapStorage:
             self._root, map_id, row[0], max_bytes=64 << 20, committed_baseline=baseline
         )
 
+    # 将已核验的位姿图和扫描数据写到恢复前缀下。
     def extract_graph(self, map_id: str, prefix: Path) -> None:
         saved = self.read_checkpoint(map_id)
         for path, content in zip(
@@ -349,11 +366,13 @@ class MapStorage:
         ):
             path.write_bytes(content)
 
+    # 按预期代次保存普通栅格和图文件。
     def save(
         self, map_id: str, raster: Raster, prefix: Path, *, expected_generation: int
     ) -> Catalog:
         return self._save(map_id, raster, prefix, expected_generation=expected_generation)
 
+    # 将固定栅格、证据及可选观测范围作为同一检查点交给保存流程。
     def save_fixed(
         self,
         map_id: str,
@@ -386,6 +405,7 @@ class MapStorage:
             before_commit=before_commit,
         )
 
+    # 核验图与证据组合和代次，安装新文件组后更新数据库引用，提交后回收旧组。
     def _save(
         self,
         map_id: str,
@@ -517,6 +537,7 @@ class MapStorage:
         self._collect_after_commit()
         return catalog
 
+    # 按代次清空检查点引用并推进代次，事务完成后回收文件。
     def clear(self, map_id: str, receipt: Receipt, *, expected_generation: int) -> Catalog:
         """Advance the fence and forget the current group before removing owned files."""
         with self._connect(write=True) as db:
@@ -541,6 +562,7 @@ class MapStorage:
         self._collect_after_commit()
         return catalog
 
+    # 仅在清空操作回执仍匹配时标记新运行环境已就绪。
     def complete_clear(self, receipt: Receipt) -> None:
         """Complete only this committed clear after its clean runtime starts."""
         with self._connect(write=True) as db:

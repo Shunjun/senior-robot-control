@@ -14,16 +14,22 @@
 namespace minimal_vehicle::native {
 namespace {
 struct CellOrder {
+    // 按横坐标再按纵坐标排列栅格。
     bool operator()(Cell a, Cell b) const noexcept { return a.x < b.x || (a.x == b.x && a.y < b.y); }
 };
 using Cells = std::set<Cell, CellOrder>;
 using Masks = std::map<Cell, FreeMask, CellOrder>;
 
 struct Transform {
+    // 初始化零平移、零旋转的恒等变换。
     Transform() : p{{0,0},0}, c(1), s(0) {}
+    // 按固定顺序读写位姿与缓存的三角函数值。
     template<class A> void runtime_fields(A& a) { a(p.translation,p.yaw,c,s); }
+    // 保存锚点位姿并预计算旋转系数。
     explicit Transform(AnchorPose2D p) : p(p), c(std::cos(p.yaw)), s(std::sin(p.yaw)) {}
+    // 将局部点旋转平移到外部坐标系。
     Point apply(Point a) const { return {p.translation.x + c * a.x - s * a.y, p.translation.y + s * a.x + c * a.y}; }
+    // 先扣除平移，再用逆旋转还原局部点。
     Point inverse(Point a) const {
         const auto x = a.x - p.translation.x, y = a.y - p.translation.y;
         return {c * x + s * y, -s * x + c * y};
@@ -32,11 +38,15 @@ struct Transform {
     double c, s;
 };
 
+// 计算两点间的平面直线距离。
 double distance(Point a, Point b) { return std::hypot(a.x - b.x, a.y - b.y); }
+// 逐项精确比较平移和航向以识别锚点变化。
 bool same_pose(AnchorPose2D a, AnchorPose2D b) {
     return a.translation.x == b.translation.x && a.translation.y == b.translation.y && a.yaw == b.yaw;
 }
+// 按瓦片边长向下整除，使负坐标归入正确瓦片。
 std::int64_t tile_axis(std::int64_t value) { return value / free_tile_side - (value % free_tile_side < 0); }
+// 按瓦片聚合单元并置位对应的局部掩码。
 Masks masks_of(const std::vector<Cell>& cells) {
     Masks result;
     for (auto cell : cells) {
@@ -51,15 +61,18 @@ struct View {
     Point origin;
     Point point;
     double error;
+    // 归档视点原点、命中点和误差界。
     template<class A> void runtime_fields(A& a) { a(origin,point,error); }
 };
 
+// 将测距、位姿和扫描畸变折算为给定距离处的误差。
 double error_at(const GeometryProfile& p, double range) {
     constexpr double pi = 3.14159265358979323846;
     return p.range_sigma_m + p.odom_translation_error_m
         + 2 * range * std::sin(std::min(pi, p.odom_yaw_error_rad) / 2) + p.max_scan_distortion_m;
 }
 
+// 比较视线夹角和两侧角误差之和，判断视角能否区分。
 bool distinct_views(const View& a, const View& b) {
     const double ra = distance(a.origin, a.point), rb = distance(b.origin, b.point);
     if (ra <= a.error || rb <= b.error || distance(a.origin, b.origin) <= a.error + b.error) return false;
@@ -75,8 +88,10 @@ struct ViewRun {
     std::uint64_t first_stamp = 0;
     std::size_t count = 0;
 
+    // 保存观测样本、起始时间和连续帧数。
     template<class A> void runtime_fields(A& a) { a(sample,first_stamp,count); }
 
+    // 视角显著变化时重开计数窗口，帧数与跨度均达标才通过。
     bool observe(const View& view, const GeometryScan& scan, const GeometryProfile& profile) {
         const auto stamp = scan.key.ros_stamp_ns;
         if (!sample || distinct_views(*sample, view)) {
@@ -101,22 +116,26 @@ struct CandidateCell {
     ViewRun run;
     bool confirmed = false;
     std::uint64_t last_hit = 0;
+    // 读写候选单元的位置、锚点变换、视角历史和确认状态。
     template<class A> void runtime_fields(A& a) { a(anchor,local_cell,local_point,odom_point,display_cell,odom_anchor,first_view,run,confirmed,last_hit); }
 };
 struct Candidate {
     std::vector<CandidateCell> cells;
     std::map<std::string, std::string> support_ids;
     std::size_t missing_frames = 0;
+    // 归档候选集合、关联支撑编号和连续缺帧数。
     template<class A> void runtime_fields(A& a) { a(cells,support_ids,missing_frames); }
 };
 using Candidates = std::map<std::uint64_t, Candidate>;
 
 // The square belongs to the original anchor. A finite hit must cross its
 // interior and land beyond its exit by more than the observation error.
+// 裁剪射线与单元的交段，要求穿过内部且末端留有误差余量。
 bool penetrates(RaySegment ray, Cell square, double size, double margin) {
     const double length = distance(ray.origin, ray.endpoint);
     if (length <= margin) return false;
     double enter = 0, leave = 1;
+    // 沿单轴收紧射线进入和离开单元的参数区间。
     const auto clip = [&](double start, double end, std::int64_t cell) {
         const double low = cell * size, high = (cell + 1) * size;
         if (end == start) return start > low && start < high;
@@ -129,6 +148,7 @@ bool penetrates(RaySegment ray, Cell square, double size, double margin) {
         && (leave - enter) * length > 1e-9 && (1 - leave) * length > margin;
 }
 
+// 按空间分箱筛选候选单元，撤销被有效射线穿透的观测。
 void revoke_crossed(Candidates& candidates, const GeometryScan& scan, const GeometryProfile& profile,
                     double size) {
     struct Probe {
@@ -186,16 +206,19 @@ struct CellSupport {
 };
 using Supports = std::map<std::string, CellSupport>;
 
+// 逐字节异或并乘以固定质数计算内容校验值。
 std::uint64_t checksum(const std::vector<std::uint8_t>& pixels) {
     std::uint64_t value = 14695981039346656037ull;
     for (auto byte : pixels) value = (value ^ byte) * 1099511628211ull;
     return value;
 }
+// 要求摘要恰好由六十四个小写十六进制字符组成。
 bool digest_valid(const std::string& value) {
     return value.size() == 64 && value.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
 }  // namespace
 
+// 按顺序归档网格边界、原点和像素等显示数据。
 template<class A> void runtime_fields(A& a, FixedGrid& grid) {
     a(grid.extent.lower,grid.extent.upper,grid.origin,grid.version,grid.pixels);
 }
@@ -213,6 +236,7 @@ struct CellRuntimeCut::Data {
 };
 
 struct CellEvidence::State {
+    // 以相同原点和分辨率初始化投影、栅格及空闲证据。
     State(Point origin, RasterExtent extent, double size)
         : size(size), lattice_origin(origin), projection(size, origin),
           raster(size, origin, extent, FixedRaster::Mode::cells), free(size, FreeEvidence::Mode::cells) {}
@@ -234,10 +258,13 @@ struct CellEvidence::State {
     mutable std::shared_ptr<const FixedGrid> display;
 };
 
+// 创建指定范围和分辨率的独立单元证据状态。
 CellEvidence::CellEvidence(Point origin, RasterExtent extent, double resolution_m)
     : state_(std::make_unique<State>(origin, extent, resolution_m)) {}
+// 释放持有的栅格、跟踪器和候选状态。
 CellEvidence::~CellEvidence() = default;
 
+// 拒绝旧修订或缺失锚点的图，提交投影变化后按参考系或位姿变化清空临时证据。
 bool CellEvidence::apply_graph(std::uint64_t expected, const StableGraphCut& graph) {
     auto& s = *state_;
     if (expected != revision() || (s.graph && graph.sequence <= s.graph->sequence)) return false;
@@ -269,6 +296,7 @@ bool CellEvidence::apply_graph(std::uint64_t expected, const StableGraphCut& gra
     return true;
 }
 
+// 核对帧基准，联合空闲射线与几何跟踪更新候选和稳定支撑，栅格提交后发布新状态。
 StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasis& basis,
                                       const GeometryScan& scan, const GeometryProfile* profile,
                                       std::uint64_t now, bool historical_deadline) {
@@ -292,6 +320,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
     const auto geometry = tracker.update(scan, profile, now, historical_deadline, &tracks);
     const auto& graph = *s.graph;
     const Transform anchor(graph.anchors.at(basis.anchor_id)), odom(basis.odom_basis);
+    // 经里程计锚点逆变换将点映射到地图。
     const auto world = [&](Point p) { return anchor.apply(odom.inverse(p)); };
     const FixedProjection local(s.size, {0, 0});
     RasterBatch batch;
@@ -302,6 +331,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
     bool unresolved = false;
     try {
         std::optional<RasterExtent> extent;
+        // 把观测点所在单元纳入本帧所需范围。
         const auto include = [&](Point p) {
             const auto cell = s.projection.cell_at(p);
             if (!extent) extent = RasterExtent{cell, {cell.x + 1, cell.y + 1}};
@@ -336,6 +366,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         }
         batch.minimum_extent = extent;
         free.revoke_inferred(local_revocations);
+        // 将局部单元中心投到世界栅格，为空闲更新提供先验。
         const auto qualified = free.update(frame, [&](const AnchorScope&, Cell cell) {
             const Point p = anchor.apply({(cell.x + .5) * s.size, (cell.y + .5) * s.size});
             return s.raster.cell_evidence(s.projection.cell_at(p)).stable ? 5.0 : 0.0;
@@ -343,6 +374,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         if (qualified.status != FrameStatus::applied)
             return {StableFrameStatus::capacity, geometry.status, false};
         free.revoke_inferred(local_revocations);
+        // 将同一空闲层的单元打包成带锚点的瓦片编辑。
         const auto add_tiles = [&](const std::vector<Cell>& cells, FreeLayer layer) {
             for (const auto& [index, mask] : masks_of(cells)) {
                 auto replacement = s.raster.free_mask(basis.anchor_id, index, layer).value_or(FreeMask{});
@@ -479,6 +511,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                 const auto& sample = samples[pos];
                 if (!sample.first_ready) continue;
                 auto& cell = candidate.cells[sample.cell];
+                // 要求相邻样本来自另一单元，且已满足当前所需的第一或第二视角条件。
                 const auto corroborates = [&](const Sample& neighbour) {
                     return sample.cell != neighbour.cell &&
                         (sample.second_ready ? neighbour.second_ready : neighbour.first_ready);
@@ -518,6 +551,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         std::size_t count = 0;
         for (auto it = candidates.begin(); it != candidates.end();) {
             auto& cells = it->second.cells;
+            // 独立帧中剔除本次未命中且尚未取得首个有效视角的未确认单元。
             cells.erase(std::remove_if(cells.begin(), cells.end(), [&](const CandidateCell& cell) {
                 return independent && !cell.confirmed && !cell.first_view && cell.last_hit != scan.key.ros_stamp_ns;
             }), cells.end());
@@ -548,19 +582,27 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
     return {StableFrameStatus::applied, geometry.status, unresolved};
 }
 
+// 合并持久证据和候选层，稳定障碍优先于候选。
 CellEvidenceBits CellEvidence::cell(Cell world) const noexcept {
     const auto evidence = state_->raster.cell_evidence(world);
     return {evidence.measured, evidence.inferred, state_->candidate_world.count(world) != 0 && !evidence.stable,
             evidence.stable};
 }
+// 借用最近一次已提交的栅格结果。
 const RasterCommit& CellEvidence::raster() const noexcept { return state_->raster.current(); }
+// 导出区分实测和推断来源的空闲瓦片。
 std::vector<RasterFreeTile> CellEvidence::free_tiles() const { return state_->raster.classified_free_tiles(); }
+// 读取当前栅格提交的修订号。
 std::uint64_t CellEvidence::revision() const noexcept { return state_->raster.current().revision; }
+// 取得最近一次持久内容变化对应的修订号。
 std::uint64_t CellEvidence::persistent_revision() const noexcept { return state_->persistent_revision; }
+// 取得单元证据更新进度。
 std::uint64_t CellEvidence::evidence_revision() const noexcept { return state_->evidence_revision; }
 
+// 导出不包含临时候选层的分类像素。
 std::vector<std::uint8_t> CellEvidence::persistent_pixels() const { return state_->raster.classified_pixels(); }
 
+// 缓存有效时直接复用，否则在持久像素上叠加候选并刷新显示网格。
 const std::shared_ptr<const FixedGrid>& CellEvidence::display_grid() const {
     auto& s = *state_;
     if (!s.display_dirty && s.display) return s.display;
@@ -581,6 +623,7 @@ const std::shared_ptr<const FixedGrid>& CellEvidence::display_grid() const {
     return s.display;
 }
 
+// 核对图和分辨率后冻结第三版锚点、支撑和空闲证据。
 StableCheckpoint CellEvidence::capture_checkpoint() const {
     const auto& s = *state_;
     if (!s.graph || s.size != .03) throw std::logic_error("v3 capture requires a committed 3cm owner");
@@ -598,6 +641,7 @@ StableCheckpoint CellEvidence::capture_checkpoint() const {
     return cp;
 }
 
+// 检查版本和已加载图，重建支撑及空闲瓦片投影并核对恢复结果。
 std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheckpoint& cp, const StableGraphCut& loaded) {
     if (cp.format_version != 3 || cp.resolution_m != .03 || !cp.inferred_rays.empty()
         || !cp.graph.sequence || !loaded.sequence
@@ -649,6 +693,7 @@ std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheck
     return result;
 }
 
+// 冻结固定结构校验值以及自由空间、跟踪和候选等运行时状态。
 CellRuntimeCut CellEvidence::capture_runtime() const {
     const auto& s=*state_;
     auto cp=capture_checkpoint();cp.cut_revision=0;
@@ -661,11 +706,13 @@ CellRuntimeCut CellEvidence::capture_runtime() const {
     return CellRuntimeCut(std::move(data));
 }
 
+// 验证绑定字段，在字节预算内编码子模块和冻结状态。
 std::vector<std::uint8_t> CellRuntimeCut::encode(const CellRuntimeBinding& binding,std::size_t budget) const {
     if(!data_ || binding.map_id.empty() || binding.evidence_epoch.empty() || !digest_valid(binding.fixed_sha256))
         throw std::invalid_argument("invalid runtime binding");
     const auto& d=*data_;
     const auto free=d.free.encode_runtime(budget), tracker=d.tracker.encode_runtime(budget);
+    // 按归档顺序写入绑定、校验值、子模块数据和可选边界。
     return runtime::encode("MVCELLRT",budget,[&](auto& a) {
         a(binding,d.structural_checksum,free,tracker,d.candidates,d.candidate_world,d.last_stamp,
           d.persistent_revision,d.evidence_revision,d.identity,d.display_dirty,d.display,
@@ -674,9 +721,11 @@ std::vector<std::uint8_t> CellRuntimeCut::encode(const CellRuntimeBinding& bindi
     });
 }
 
+// 核验地图绑定与结构校验值，恢复跟踪及候选缓存并检查显示数据。
 std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheckpoint& cp,const StableGraphCut& loaded,
     const std::vector<std::uint8_t>& bytes,const CellRuntimeBinding& expected,std::size_t budget) {
     CellRuntimeBinding binding;CellRuntimeCut::Data d;runtime::Bytes free,tracker;bool extent=false;
+    // 按编码顺序解出各模块字节及可选范围。
     runtime::decode(bytes,"MVCELLRT",budget,[&](auto& a) {
         a(binding,d.structural_checksum,free,tracker,d.candidates,d.candidate_world,d.last_stamp,
           d.persistent_revision,d.evidence_revision,d.identity,d.display_dirty,d.display,extent);
@@ -712,6 +761,7 @@ std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheck
         const auto& g=*d.display;
         const auto width=g.extent.upper.x-g.extent.lower.x,height=g.extent.upper.y-g.extent.lower.y;
         if(width<=0 || height<=0 || width>10'000'000/height || g.pixels.size()!=static_cast<std::size_t>(width*height)
+           // 识别超出五态编码范围的缓存像素。
            || std::any_of(g.pixels.begin(),g.pixels.end(),[](auto p){return p>4;}))
             throw std::invalid_argument("runtime cached display invalid");
     }

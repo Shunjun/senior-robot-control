@@ -70,6 +70,7 @@ class Authority:
 class ControlSession:
     """Dispatch authenticated frames within one cloud-assigned epoch."""
 
+    # 绑定连接代次和业务接口，初始化手动控制权、序号及快照会话。
     def __init__(
         self,
         robot_id: str,
@@ -102,6 +103,7 @@ class ControlSession:
         self._snapshot_session = uuid4().hex
         self._closed = False
 
+    # 关闭连接时释放栅格读取缓存和手动控制权。
     def close(self) -> None:
         """Discard the current manual context on actual connection closure."""
         if not self._closed:
@@ -110,10 +112,12 @@ class ControlSession:
                 self._mapping.close_reads(self._map_reads)
             self._release()
 
+    # 清除控制者并立即停车。
     def _release(self) -> None:
         self.authority = None
         self.drive.stop()
 
+    # 校验入站帧后按业务分派，区分直接回复和需要异步完成的请求。
     def receive(self, raw: str) -> list[Outbound] | DeferredReply:
         """Process one frame and return its wire replies, if any."""
         if self._closed:
@@ -175,6 +179,7 @@ class ControlSession:
                 ]
         return [self._response(request, ErrorCode.UNAVAILABLE)]
 
+    # 按请求启动或查询 IMU 标定，将业务状态封装为协议回复。
     async def _imu_reply(
         self,
         request: ImuCalibrationStartEnvelope | ImuCalibrationStatusEnvelope,
@@ -189,6 +194,7 @@ class ControlSession:
             return [self._response(request, ErrorCode.UNAVAILABLE)]
         return [self._response(request, data=result.model_dump(mode="json"))]
 
+    # 执行地图命令或查询操作进度，将状态与操作编号一起返回。
     async def _map_operation(
         self, mapping: Mapping, request: MapCommand | OperationQueryRequest
     ) -> list[Outbound]:
@@ -210,6 +216,7 @@ class ControlSession:
         )
         return [self._response(request, operation=payload)]
 
+    # 等待设置处理完成，将数据或错误转换为响应。
     async def _settings_reply(
         self, settings: DrivingSettings, request: SettingsRequest
     ) -> list[Outbound]:
@@ -221,6 +228,7 @@ class ControlSession:
             )
         ]
 
+    # 仅在控制者代次和会话与当前授权匹配时返回持有者。
     def _current_source(self, request: SimpleEnvelope | ManualIntentEnvelope) -> Authority | None:
         owner = self.authority
         if (
@@ -231,6 +239,7 @@ class ControlSession:
             return None
         return owner
 
+    # 检查控制者代次及序号单调性，仅记录可接受的新序号。
     def _record_sequence(self, request: SimpleEnvelope | ManualIntentEnvelope) -> bool:
         generation = request.controller_generation
         if generation is None or generation < self._generation:
@@ -240,6 +249,7 @@ class ControlSession:
         self._source_sequences[generation] = request.seq
         return True
 
+    # 核对控制权、序号和手势顺序，按手势活动状态施加输入或停车。
     def _intent(self, request: ManualIntentEnvelope) -> None:
         owner = self._current_source(request)
         sample = request.payload
@@ -264,6 +274,7 @@ class ControlSession:
         else:
             self.drive.stop()
 
+    # 处理控制权申请、释放及手势停止，拒绝过期序号和急停期间的申请。
     def _manual_request(self, request: SimpleEnvelope) -> ResponseEnvelope:
         owner = self._current_source(request)
         generation = request.controller_generation
@@ -324,6 +335,7 @@ class ControlSession:
                 self.drive.stop()
         return self._response(request)
 
+    # 按会话和请求编号复用急停回执，执行急停或版本复位并附带状态快照。
     def _safety(self, request: SimpleEnvelope | RecoveryEnvelope) -> list[Outbound]:
         key = (request.session_id, request.request_id)
         revision = request.payload.revision if isinstance(request, RecoveryEnvelope) else None
@@ -349,6 +361,7 @@ class ControlSession:
         self._safety_replies[key] = (revision, response)
         return [response, self.snapshot()]
 
+    # 沿用请求身份和类型，按错误是否存在填写结果及可选数据。
     def _response(
         self,
         request: Request,
@@ -372,6 +385,7 @@ class ControlSession:
             or ResponsePayload(request_type=request.type, ok=error is None, error=error, data=data),
         )
 
+    # 按单调时钟判断地图观测中是否仍有有效扫描。
     def has_map_scan(self) -> bool:
         observation = self._mapping.observation if self._mapping is not None else None
         return (
@@ -380,6 +394,7 @@ class ControlSession:
             and observation.scan.expires_at > time.monotonic()
         )
 
+    # 汇总驾驶权限、急停和可用业务状态，仅将未过期扫描纳入地图预览。
     def snapshot(self) -> SnapshotEnvelope:
         """Describe process-local manual state and only the capabilities wired here."""
         now = time.time()

@@ -22,6 +22,7 @@ _OWNER_MAGIC = b"MVCPGRP\0"
 _OWNER_SIZE = _OWNER_HEADER.size + 32
 
 
+# 按运行时文件是否存在选择标记版本，将组标识、截点信息和头部摘要一起编码。
 def _owner_bytes(key: str, cut: bytes | None, *, runtime: bool = False) -> bytes:
     header = _OWNER_HEADER.pack(
         _OWNER_MAGIC,
@@ -33,6 +34,7 @@ def _owner_bytes(key: str, cut: bytes | None, *, runtime: bool = False) -> bytes
     return header + sha256(header).digest()
 
 
+# 禁止跟随符号链接，核对普通文件类型及大小后限量读取。
 def read_regular(path: Path, limit: int) -> bytes:
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -47,6 +49,7 @@ def read_regular(path: Path, limit: int) -> bytes:
         os.close(descriptor)
 
 
+# 验证归属标记的版本、组标识与摘要，返回截点摘要及运行时文件声明。
 def _owner_proof(group: Path) -> tuple[bytes | None, bool]:
     if (group / ".owner").is_symlink():
         raise ValueError("checkpoint owner is a symlink")
@@ -69,6 +72,7 @@ def _owner_proof(group: Path) -> tuple[bytes | None, bool]:
     return cut_digest if required else None, version == 3
 
 
+# 同步目录描述符，使目录项变更落盘。
 def sync_directory(path: Path) -> None:
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -78,6 +82,7 @@ def sync_directory(path: Path) -> None:
 
 
 class CheckpointFiles:
+    # 创建私有地图目录，拒绝符号链接和向组或其他用户开放的权限。
     def __init__(self, root: Path) -> None:
         self.root = root.resolve()
         self.directory = self.root / "map-files"
@@ -88,6 +93,7 @@ class CheckpointFiles:
             raise ValueError("checkpoint directory must be private")
         sync_directory(self.root)
 
+    # 校验引用层级、组名及归属标记，拒绝链接和异常文件类型，允许可选成员缺失。
     def member(self, relative: str, suffix: str) -> Path:
         path = Path(relative)
         if (
@@ -112,6 +118,7 @@ class CheckpointFiles:
                 raise ValueError("checkpoint member is not a regular file")
         return result
 
+    # 按归属标记核验观测截点的存在性和摘要，同时返回运行时文件标志。
     def observation_cut(self, relative: str, size: int) -> tuple[bytes | None, bool]:
         path = self.member(relative, ".observation-cut")
         digest, has_runtime = _owner_proof(path.parent)
@@ -125,6 +132,7 @@ class CheckpointFiles:
             raise ValueError("observation cut differs from checkpoint owner")
         return content, has_runtime
 
+    # 检查成员组合，逐个写入并同步暂存文件，再重命名目录并返回相对路径。
     def install(self, key: str, members: dict[str, bytes]) -> tuple[str, str]:
         if not re.fullmatch(r"[0-9a-f]{32}", key) or not set(members) <= _MEMBERS - {".owner"}:
             raise ValueError("invalid checkpoint group or members")
@@ -150,6 +158,7 @@ class CheckpointFiles:
         prefix = target.relative_to(self.root) / "map"
         return str(prefix.with_suffix(".posegraph")), str(prefix.with_suffix(".data"))
 
+    # 仅清理归属可验证且成员全部已知的组，最后删除标记并同步目录。
     def remove(self, group: Path) -> None:
         """Never follow links or delete unknown files, even in an owned group."""
         if group.parent != self.directory or not _GROUP.fullmatch(group.name):
@@ -173,6 +182,7 @@ class CheckpointFiles:
         group.rmdir()
         sync_directory(self.directory)
 
+    # 对数据库未引用的目录逐个尝试安全清理。
     def recover(self, references: set[str]) -> None:
         for group in self.directory.iterdir():
             if group.name not in references:

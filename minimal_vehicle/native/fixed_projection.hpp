@@ -39,6 +39,7 @@ struct FreeTileProjection {
 // Reduce retained independent members for one target cell.
 enum class OccupancyValue : std::uint8_t { free = 0, occupied = 100, unknown = 255 };
 
+// 有支撑时判占用，否则只有完整空闲覆盖才判空闲。
 constexpr OccupancyValue raster_value(bool has_support, bool has_full_free) noexcept {
     if (has_support) {
         return OccupancyValue::occupied;
@@ -49,13 +50,17 @@ constexpr OccupancyValue raster_value(bool has_support, bool has_full_free) noex
 class FixedProjection {
 public:
     // The lattice origin remains fixed when a dense view grows.
+    // 固定单元边长和世界原点，供后续投影共用。
     FixedProjection(double resolution_m, Point lattice_origin);
 
+    // 定位世界点所属的晶格单元。
     Cell cell_at(Point world) const;
 
     // The output is relative to the lattice, sorted by x then y. The caller
     // pairs it with the immutable member identity from the same anchor cut.
+    // 将锚点支撑几何映射为排序去重的占用格。
     std::vector<Cell> support_projection(const SupportGeometry& support, AnchorPose2D pose) const;
+    // 投影空闲掩码并同时保留部分重叠来源。
     FreeTileProjection free_projection(const FreeTileGeometry& tile, AnchorPose2D pose) const;
 
 private:

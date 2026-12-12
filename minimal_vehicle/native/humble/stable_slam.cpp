@@ -51,11 +51,13 @@ using Steady = std::chrono::steady_clock;
 using Bytes = std::vector<std::uint8_t>;
 using Digest = std::array<unsigned char, SHA256_DIGEST_LENGTH>;
 using Json = boost::property_tree::ptree;
+// 限制输入大小后将 JSON 解析为属性树。
 Json parse_json(const std::string& text) {
     if (text.size() > 3*1024*1024) throw std::length_error("journal command bounds");
     Json value; std::istringstream stream(text); boost::property_tree::read_json(stream,value);
     return value;
 }
+// 检查字段的十进制表示并完整转换为无符号六十四位整数。
 std::uint64_t json_u64(const Json& value, const std::string& key) {
     const auto text=value.get<std::string>(key);
     if (text.empty() || (text.size()>1 && text[0]=='0') || text.find_first_not_of("0123456789")!=std::string::npos)
@@ -64,6 +66,7 @@ std::uint64_t json_u64(const Json& value, const std::string& key) {
     if(end!=text.size()) throw std::invalid_argument("invalid uint64 "+key);
     return number;
 }
+// 提取三个有限数值组成平面位姿，拒绝长度不符的数组。
 std::array<double,3> json_pose(const Json& value) {
     std::array<double,3> result{};std::size_t i=0;
     for(const auto& entry:value) {
@@ -74,6 +77,7 @@ std::array<double,3> json_pose(const Json& value) {
     if(i!=3) throw std::invalid_argument("pose length");return result;
 }
 
+// 以二进制方式读取完整文件，打开失败时报告路径。
 Bytes read_bytes(const std::string& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input) {
@@ -82,6 +86,7 @@ Bytes read_bytes(const std::string& path) {
     return {std::istreambuf_iterator<char>(input), {}};
 }
 
+// 分块读取文件并累计 SHA-256，检查读取和摘要计算结果。
 Digest hash_file(const std::string& path) {
     std::ifstream input(path, std::ios::binary);
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
@@ -104,6 +109,7 @@ Digest hash_file(const std::string& path) {
     return result;
 }
 
+// 计算内存中检查点字节的 SHA-256。
 Digest hash_bytes(const Bytes& bytes) {
     Digest result;
     if (!SHA256(bytes.data(), bytes.size(), result.data())) {
@@ -112,6 +118,7 @@ Digest hash_bytes(const Bytes& bytes) {
     return result;
 }
 
+// 先写临时文件，检查输出成功后重命名到目标路径。
 void write_bytes(const std::string& path, const Bytes& bytes) {
     const auto staging = path + ".tmp";
     std::ofstream output(staging, std::ios::binary | std::ios::trunc);
@@ -123,6 +130,7 @@ void write_bytes(const std::string& path, const Bytes& bytes) {
     std::filesystem::rename(staging, path);
 }
 
+// 按固定顺序拼接证据、位姿图和扫描文件摘要。
 Bytes fixed_proof(const std::string& prefix, const Bytes& payload) {
     Bytes proof;
     for (const auto& part : {hash_bytes(payload), hash_file(prefix + ".posegraph"), hash_file(prefix + ".data")}) {
@@ -131,6 +139,7 @@ Bytes fixed_proof(const std::string& prefix, const Bytes& payload) {
     return proof;
 }
 
+// 写出固定证据和栅格，将像素摘要附到配套证明中。
 void write_fixed(const std::string& prefix, const Bytes& payload, const Bytes& pixels) {
     auto proof = fixed_proof(prefix, payload);
     const auto raster_hash = hash_bytes(pixels);
@@ -141,21 +150,26 @@ void write_fixed(const std::string& prefix, const Bytes& payload, const Bytes& p
     write_bytes(prefix + ".fixed-proof", proof);
 }
 
+// 生成随机 UUID 字符串作为独立身份。
 std::string new_identity() {
     return boost::uuids::to_string(boost::uuids::random_generator{}());
 }
 
+// 提取 Karto 位姿的平面平移和航向。
 AnchorPose2D anchor_pose(const karto::Pose2& value) {
     return {{value.GetX(), value.GetY()}, value.GetHeading()};
 }
 
+// 按锚点顺序编码标识及位姿，计算整张锚点表的十六进制摘要。
 std::string anchor_digest(const Anchors& anchors) {
     std::vector<unsigned char> bytes;
+    // 按小端序追加八字节整数。
     const auto append_u64 = [&](std::uint64_t value) {
         for (unsigned shift = 0; shift < 64; shift += 8) {
             bytes.push_back(static_cast<unsigned char>(value >> shift));
         }
     };
+    // 检查坐标有限后将其浮点位模式加入摘要输入。
     const auto append_coordinate = [&](double value) {
         if (!std::isfinite(value)) {
             throw std::invalid_argument("nonfinite corrected anchor");
@@ -195,8 +209,10 @@ std::string anchor_digest(const Anchors& anchors) {
 // Acquire the gate only after waiting for an executable.
 class OwnerExecutor final : public rclcpp::executors::SingleThreadedExecutor {
 public:
+    // 绑定与扫描回调共用的互斥锁。
     explicit OwnerExecutor(OwnerGate& gate) : gate_(gate) {}
 
+    // 拒绝重复运行，等待任务时不占锁，取得任务后在锁内执行，退出时复位运行标志。
     void spin() override {
         if (spinning.exchange(true)) {
             throw std::logic_error("SLAM executor already spinning");
@@ -228,9 +244,11 @@ struct BasisPin {
 
 class StableSlam final : public slam_toolbox::AsynchronousSlamToolbox {
 public:
+    // 初始化异步 SLAM 节点并接入统一的回调锁。
     explicit StableSlam(OwnerGate& gate)
         : AsynchronousSlamToolbox(rclcpp::NodeOptions{}), gate_(gate) {}
 
+    // 先停止变换监听，再拆除扫描过滤器及订阅。
     ~StableSlam() override {
         //Compatible: join the Humble TF listener before removing filter callbacks.
         tfL_.reset();
@@ -238,6 +256,7 @@ public:
         scan_filter_sub_.reset();
     }
 
+    // 配置 SDK、地图和观测发布器，并注册日志读取、控制和确认接口。
     void start() {
         std::lock_guard<OwnerGate> lock(gate_);
         raster_pub_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
@@ -247,6 +266,7 @@ public:
         observation_pub_ = create_publisher<std_msgs::msg::String>("stable_observation", 10);
         configure();
         journal_drain_ = create_service<std_srvs::srv::Trigger>("journal/drain",
+            // 在锁内取得可重发的日志批次，将异常信息填入服务响应。
             [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
                    std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
                 std::lock_guard<OwnerGate> lock(gate_);
@@ -255,14 +275,17 @@ public:
             });
         journal_result_ = create_publisher<std_msgs::msg::String>("journal/result", rclcpp::QoS(10).transient_local());
         journal_command_ = create_subscription<std_msgs::msg::String>("journal/command", 10,
+            // 把收到的命令正文交给日志状态机。
             [this](std_msgs::msg::String::ConstSharedPtr value) { journal_command(value->data); });
         journal_state_ = create_service<std_srvs::srv::Trigger>("journal/state",
+            // 持锁返回含最近命令结果的日志状态。
             [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
                    std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
                 std::lock_guard<OwnerGate> lock(gate_);response->success=true;
                 response->message=journal_state();
             });
         journal_ack_ = create_subscription<std_msgs::msg::UInt64>("journal/ack", 10,
+            // 核对已同步末序号，忽略并记录无效确认。
             [this](std_msgs::msg::UInt64::ConstSharedPtr value) {
                 std::lock_guard<OwnerGate> lock(gate_);
                 if (!journal_.acknowledge(value->data))
@@ -270,6 +293,7 @@ public:
             });
 #ifdef MINIMAL_VEHICLE_JOURNAL_TESTING
         journal_fault_ = create_service<std_srvs::srv::Trigger>("journal/test_fail_after_sdk",
+            // 测试构建中设置下一次 SDK 处理后的故障注入标志。
             [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
                    std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
                 std::lock_guard<OwnerGate> lock(gate_);
@@ -318,6 +342,7 @@ private:
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr journal_command_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr journal_state_;
 
+    // 将归档的 CDR 字节复制到 ROS 缓冲区并反序列化为指定消息。
     template<class Message> static Message uncdr(const Bytes& value) {
         rclcpp::SerializedMessage serialized(value.size());
         auto& raw=serialized.get_rcl_serialized_message();
@@ -331,6 +356,7 @@ private:
         Pose pose;
         std::string id, parent, previous, witness_hash;
         std::uint64_t through, stamp;
+        // 序列化交接身份链、见证摘要、截止序号和桥接位姿。
         std::string json() const {
             std::ostringstream out;out.imbue(std::locale::classic());out.precision(17);
             out<<"{\"id\":"<<observation_text(id)<<",\"parent\":"<<observation_text(parent)
@@ -345,31 +371,40 @@ private:
     // No TransformListener is ever attached to the historical validation buffer.
     std::unique_ptr<tf2_ros::Buffer> historical_tf_;
     std::unique_ptr<pose_utils::GetPoseHelper> historical_physical_, historical_pose_;
+    // 创建不接入实时监听的历史变换缓存及两套位姿查询器。
     void begin_historical_tf() {
         historical_pose_.reset();historical_physical_.reset();
         historical_tf_=std::make_unique<tf2_ros::Buffer>(get_clock());
         historical_physical_=std::make_unique<pose_utils::GetPoseHelper>(historical_tf_.get(),base_frame_,odom_frame_);
         historical_pose_=std::make_unique<pose_utils::GetPoseHelper>(historical_tf_.get(),base_frame_,odom_frame_);
     }
+    // 先释放历史位姿查询器，再释放其依赖的变换缓存。
     void end_historical_tf() noexcept {
         historical_pose_.reset();historical_physical_.reset();historical_tf_.reset();
     }
     Steady::time_point qualification_deadline_{};
     std::string terminal_digest_;
+    // 检查标识长度及小写十六进制字符范围。
     static bool hex_id(const std::string& s, std::size_t n) {
         return s.size()==n && s.find_first_not_of("0123456789abcdef")==std::string::npos;
     }
+    // 从 JSON 数组解析平面位置和航向。
     static Pose pose3(const Json& tree) {
         const auto a=json_pose(tree);return {a[0],a[1],a[2]};
     }
+    // 将锚点的平移和航向转换为匹配器位姿。
     static Pose pose3(const AnchorPose2D& p) {return {p.translation.x,p.translation.y,p.yaw};}
+    // 从实测变换提取平面位置与偏航角。
     static Pose physical_pose(const Transform& t) {
         return {t.transform.translation.x,t.transform.translation.y,tf2::getYaw(t.transform.rotation)};
     }
+    // 把平面位姿转换为仅绕竖轴旋转的刚体变换。
     static tf2::Transform rigid(Pose p) {
         tf2::Quaternion q;q.setRPY(0,0,p.yaw);return tf2::Transform(q,tf2::Vector3(p.x,p.y,0));
     }
+    // 存在交接变换时将物理位姿映射到续接坐标系。
     Pose canonical(Pose p) const {return bridge_?compose(bridge_->pose,p):p;}
+    // 读取可选的历史桥接信息并核验标识和位姿。
     static std::optional<Bridge> saved_bridge(const Json& metadata) {
         const auto b=metadata.get_child_optional("continuation.bridge");
         if(!b) return {};
@@ -379,6 +414,7 @@ private:
            || !hex_id(value.witness_hash,64) || !value.through || !value.stamp) throw std::invalid_argument("invalid stored bridge identity");
         return value;
     }
+    // 为续接里程计安装独立坐标系和位姿查询器，保留原物理位姿来源。
     void install_bridge(const Bridge& next) {
         // One private child of physical odom, never broadcast on the ROS graph.
         const auto frame="mv_journal_odom_"+boot_;
@@ -394,16 +430,19 @@ private:
         pose_helper_ = std::make_unique<pose_utils::GetPoseHelper>(tf_.get(), base_frame_, frame);
         bridge_=next;
     }
+    // 检查见证变换的数值与平面运动假设。
     static void planar(const Transform& tf) {
         const auto& v=tf.transform.translation;const auto& q=tf.transform.rotation;
         for(auto n:{v.x,v.y,v.z,q.x,q.y,q.z,q.w}) if(!std::isfinite(n)) throw std::invalid_argument("nonfinite witness TF");
         if(std::abs(q.x)>1e-4 || std::abs(q.y)>1e-4 ||
            std::abs(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w-1)>1e-6) throw std::invalid_argument("unsupported nonplanar witness");
     }
+    // 把 ROS 扫描时间、角度、量程和距离数组转为匹配器输入。
     static senior_motion_estimation::scan_matching::LaserScan pair_scan(const Scan& s) {
         return {rclcpp::Time(s.header.stamp).seconds(),s.angle_min,s.angle_increment,s.range_min,s.range_max,
                 std::vector<double>(s.ranges.begin(),s.ranges.end())};
     }
+    // 核对回放末帧与两组新见证的时钟、安装和运动，只有静止匹配一致时才签发短时交接资格。
     void qualify_handoff(const Json& c, const std::string& id) {
         using namespace senior_motion_estimation::scan_matching;
         qualified_.reset();
@@ -469,6 +508,7 @@ private:
         }
     }
 
+    // 汇总恢复阶段、日志水位、地图身份及可选最近回执。
     std::string journal_state(bool include_result=true) const {
         std::ostringstream out;
         out.imbue(std::locale::classic());out.precision(17);
@@ -485,6 +525,7 @@ private:
             << ",\"acked\":" << journal_.acked() << ",\"poisoned\":" << (journal_.poisoned()?"true":"false")
             << ",\"last_result\":" << (include_result?last_result_:"null") << '}';return out.str();
     }
+    // 核对保存的后端上下文，恢复 SDK 筛选进度和锚点基准。
     void apply_continuation(const Json& metadata) {
         if(metadata.get<std::string>("backend")!="slam_toolbox-2.6.10"
             || metadata.get<std::string>("profile_digest")!=n10plus_geometry_profile.evidence_digest)
@@ -517,6 +558,7 @@ private:
         if(!graph_ || !graph_->anchors.count(std::to_string(id))) throw std::invalid_argument("basis not in loaded graph");
         basis_=BasisPin{id,{{raw[0],raw[1]},raw[2]}};
     }
+    // 只在全新实例上恢复，核验地图、文件摘要和运行时绑定后重建证据并设置回放起点。
     void restore_command(const Json& command) {
         if(journal_.assigned() || managed_restore_ || sdk_callback_seen_) throw std::logic_error("restore needs fresh owner");
         const auto map=command.get<std::string>("map_id");
@@ -602,9 +644,11 @@ private:
                 throw std::runtime_error("restore extrinsic missing");
         }
     }
+    // 将属性树输出为紧凑 JSON 文本。
     static std::string json_string(const Json& tree) {
         std::ostringstream out;boost::property_tree::write_json(out,tree,false);return out.str();
     }
+    // 验证序号、记录和变换，使用历史输入重走处理流程并比对保存结果，异常时清理回放状态。
     void replay_record(std::uint64_t sequence,const Bytes& bytes) {
         const auto value=decode_observation(bytes);
         if(value.sequence!=sequence) throw std::invalid_argument("record sequence envelope");
@@ -650,6 +694,7 @@ private:
             throw std::invalid_argument("record installation extrinsic");
         // Authenticate identities/stamps above; validate physical consistency below.
         // TF2's matrix/quaternion roundtrip is not a byte-preserving decoder.
+        // 检查变换的平移和四元数是否合法。
         const auto checked_transform=[](const auto& message) {
             const auto& t=message.transform.translation;const auto& q=message.transform.rotation;
             for(double number:{t.x,t.y,t.z,q.x,q.y,q.z,q.w})
@@ -672,10 +717,12 @@ private:
             install_bridge(*next_bridge);
         } else if(next_bridge && next_bridge->json()!=bridge_->json()) throw std::invalid_argument("journal bridge changed");
         processing_=prepare_observation(*scan,sampled,true);
+        // 逐项比较重建变换和原始消息的坐标系、时间及数值。
         const auto same_physical_transform=[&](const auto& reconstructed,const auto& original) {
             if(reconstructed.header!=original.header || reconstructed.child_frame_id!=original.child_frame_id)
                 throw std::invalid_argument("record reconstructed TF identity/time differs");
             checked_transform(reconstructed);
+            // 按数值尺度和机器精度判断两分量是否足够接近。
             const auto near=[](double a,double b) {
                 return std::abs(a-b)<=64*std::numeric_limits<double>::epsilon()*std::max({1.0,std::abs(a),std::abs(b)});
             };
@@ -727,6 +774,7 @@ private:
             processing_.reset();processing_replay_=false;
         } catch(...) { journal_.poison();mode_="failed";processing_.reset();processing_replay_=false;throw; }
     }
+    // 仅在健康的回放阶段接收批次，检查记录范围后逐条重放。
     void replay_command(const Json& command) {
         if(mode_!="replay" || journal_.poisoned()) throw std::logic_error("not a clean replay owner");
         std::vector<std::pair<std::uint64_t,Bytes>> records;Bytes proof;std::size_t total=0;
@@ -742,6 +790,7 @@ private:
         if(records.empty() || observation_digest(proof)!=command.get<std::string>("batch_sha256")) throw std::invalid_argument("replay batch proof");
         for(const auto& record:records) replay_record(record.first,record.second);
     }
+    // 用保存的时间和位姿有限次重建 SDK 扫描筛选状态，若图或证据被改变则标记失败。
     void prime_live_gate() {
         if(!sdk_gate_calls_) return;
         //Compatible: Humble 2.6.10 keeps predicate state in function statics.
@@ -765,6 +814,7 @@ private:
             journal_.poison();mode_="failed";throw std::runtime_error("SDK predicate seed changed graph/evidence");
         }
     }
+    // 按编号和正文摘要去重，分派恢复、回放与交接命令，核验水位和资格后才切回实时模式。
     void journal_command(const std::string& text) {
         std::lock_guard<OwnerGate> lock(gate_);std::string id, operation;bool success=false, cache_new=false;std::string error;
         try {
@@ -809,6 +859,7 @@ private:
     }
 
 
+    // 将 ROS 消息序列化为可写入观测记录的 CDR 字节。
     template <class Message>
     static Bytes cdr(const Message& value) {
         rclcpp::SerializedMessage buffer;
@@ -817,6 +868,7 @@ private:
         const auto& raw = buffer.get_rcl_serialized_message();
         return Bytes(raw.buffer, raw.buffer + raw.buffer_length);
     }
+    // 限制扫描大小与时间，按实时或历史来源取得同一时刻的变换并记录处理前版本。
     PreparedObservation prepare_observation(const Scan& scan, std::uint64_t sampled, bool historical=false) {
         if(last_context_!="{}" && parse_json(last_context_).get<std::string>("laser_frame")!=scan.header.frame_id)
             throw std::invalid_argument("observation sensor frame changed within content stream");
@@ -839,6 +891,7 @@ private:
                 static_cast<std::uint64_t>(stamp.nanoseconds()), graph_ ? graph_->sequence : 0,
                 evidence_->evidence_revision(), evidence_->persistent_revision()};
     }
+    // 编码后续重建 SDK 筛选、锚点和桥接关系所需的上下文。
     std::string continuation() const {
         std::ostringstream out;
         out.imbue(std::locale::classic()); out.precision(17);
@@ -863,10 +916,12 @@ private:
         }
         out << '}'; return out.str();
     }
+    // 规范化检查点修订信息后计算持久内容摘要。
     std::string persistent_state_digest() const {
         auto cp=evidence_->capture_checkpoint();cp.cut_revision=0;
         return observation_digest(encode_checkpoint(cp));
     }
+    // 记录本帧来源、变换、SDK 处理结果和证据变化，附带续接上下文。
     std::string outcome_metadata(const std::string& error) {
         const auto& input = *processing_;
         const auto& physical_raw = bridge_ ? input.raw : sdk_raw_;
@@ -908,6 +963,7 @@ private:
             << ",\"continuation\":" << continuation() << '}';
         return out.str();
     }
+    // 将日志水位、地图身份、上下文及文件证明写成冻结回执。
     void write_journal_cut(const std::string& prefix, std::uint64_t watermark) {
         std::ostringstream out;
         out << '{';if(bridge_) out << "\"record_sha256\":"<<observation_text(terminal_digest_)<<',';
@@ -948,11 +1004,13 @@ private:
     rclcpp::Publisher<std_msgs::msg::UInt8MultiArray>::SharedPtr cell_pub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr observation_pub_;
 
+    // 在 SDK 锁内取得当前建图器地址，用于识别实例更换。
     std::uintptr_t mapper_identity() {
         boost::mutex::scoped_lock lock(smapper_mutex_);
         return reinterpret_cast<std::uintptr_t>(smapper_->getMapper());
     }
 
+    // 从 SDK 图提取锚点并计算摘要，在图发生变化时更新证据基准。
     bool refresh_graph() {
         Anchors anchors;
         {
@@ -987,6 +1045,7 @@ private:
     }
 
     //Compatible: retain the standard Humble SerializePoseGraph response.
+    // 持锁检查日志可冻结性，保存图及配套证据和运行时数据，复核锚点未变后写出证明。
     bool serializePoseGraphCallback(
         const std::shared_ptr<rmw_request_id_t> header,
         const std::shared_ptr<slam_toolbox::srv::SerializePoseGraph::Request> request,
@@ -1050,6 +1109,7 @@ private:
 
     //Compatible: SDK load replaces the mapper. A rejected load that leaves
     // the existing mapper in place leaves the evidence session in place.
+    // 核验恢复材料并调用 SDK 加载图，按证据版本重建地图状态并反馈恢复结果。
     bool deserializePoseGraphCallback(
         const std::shared_ptr<rmw_request_id_t> header,
         const std::shared_ptr<slam_toolbox::srv::DeserializePoseGraph::Request> request,
@@ -1112,6 +1172,7 @@ private:
     }
 
     //Compatible: the raw basis precedes any SDK reprocessing transform.
+    // 跟踪 SDK 实际接纳的扫描，将已提交节点编号与原始里程计位姿配对。
     karto::LocalizedRangeScan* addScan(
         karto::LaserRangeFinder* laser, const Scan::ConstSharedPtr& scan, karto::Pose2& odom) override {
         const auto predicate_pose = anchor_pose(odom);
@@ -1144,6 +1205,7 @@ private:
         return committed;
     }
 
+    // 历史后端直接处理扫描，单元后端先检查实时阶段和时间连续性，再预留日志并记录 SDK 处理结果。
     void laserCallback(Scan::ConstSharedPtr scan) override {
         std::lock_guard<OwnerGate> lock(gate_);
         //Compatible: historical stock/v1/v2 owners have no incremental consumer.
@@ -1220,6 +1282,7 @@ private:
         processing_.reset();
     }
 
+    // 在图和基准有效时转换各束观测，更新证据并发布对应的地图和处理状态。
     void consume_scan(const Scan& scan, std::uint64_t sampled) {
         if (legacy_ || !refresh_graph() || !basis_) {
             return;
@@ -1272,6 +1335,7 @@ private:
         if (result.status == StableFrameStatus::applied) {
             if (!fixed_) {
                 const auto& pixels = evidence_->raster().grid->pixels;
+                // 检查是否已有非未知像素作为固定地图内容。
                 fixed_ = std::any_of(pixels.begin(), pixels.end(), [](auto value) {
                     return value != static_cast<std::uint8_t>(OccupancyValue::unknown);
                 });
@@ -1282,6 +1346,7 @@ private:
         }
     }
 
+    // 按网格版本和时间判断是否需要更新，分流发布私有单元帧或常规占据栅格。
     void publish_raster(const rclcpp::Time& stamp) {
         const auto& grid = *evidence_->preview_grid();
         if (published_version_ == grid.version && published_graph_ == graph_->sequence) {
@@ -1316,6 +1381,7 @@ private:
         published_stamp_ns_ = stamp.nanoseconds();
     }
 
+    // 编码扫描注册情况、图与证据版本及几何处理结果并发布观测事件。
     void publish_observation(const char* kind, std::int64_t stamp, bool registered,
                              std::size_t beams, std::size_t hits, const StableFrameResult* result) {
         std::ostringstream json;
@@ -1352,6 +1418,7 @@ private:
 }  // namespace
 }  // namespace minimal_vehicle::native
 
+// 初始化 ROS、节点和共用互斥锁的执行器，处理异常并关闭上下文。
 int main(int argc, char** argv) {
     using namespace minimal_vehicle::native;
     rclcpp::init(argc, argv);
