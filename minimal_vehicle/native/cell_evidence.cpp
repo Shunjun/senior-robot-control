@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <set>
@@ -77,17 +78,6 @@ struct ViewRun {
 
     template<class A> void runtime_fields(A& a) { a(sample,first_stamp,count); }
 
-    bool observe(const View& view, const GeometryScan& scan, const GeometryProfile& profile) {
-        const auto stamp = scan.key.ros_stamp_ns;
-        if (!sample || distinct_views(*sample, view)) {
-            sample = view;
-            first_stamp = stamp;
-            count = 0;
-        }
-        ++count;
-        return count >= profile.min_independent_frames
-            && stamp - first_stamp >= static_cast<std::uint64_t>(std::ceil(profile.min_span_s * 1e9));
-    }
 };
 
 struct CandidateCell {
@@ -101,7 +91,17 @@ struct CandidateCell {
     ViewRun run;
     bool confirmed = false;
     std::uint64_t last_hit = 0;
-    template<class A> void runtime_fields(A& a) { a(anchor,local_cell,local_point,odom_point,display_cell,odom_anchor,first_view,run,confirmed,last_hit); }
+    struct Hit {
+        std::uint64_t frame;
+        Point point;
+        template<class A> void runtime_fields(A& a) { a(frame, point); }
+    };
+    Point tangent{};
+    std::vector<Hit> hits{};
+    template<class A> void runtime_fields(A& a) {
+        a(anchor, local_cell, local_point, odom_point, display_cell, odom_anchor, first_view,
+          run, confirmed, last_hit, tangent, hits);
+    }
 };
 struct Candidate {
     std::vector<CandidateCell> cells;
@@ -110,6 +110,72 @@ struct Candidate {
     template<class A> void runtime_fields(A& a) { a(cells,support_ids,missing_frames); }
 };
 using Candidates = std::map<std::uint64_t, Candidate>;
+
+//Compatible: v1 temporary evidence is decoded for structural validation only;
+// its two-view counters must never become votes for the new five-frame rule.
+struct LegacyCandidateCell {
+    std::string anchor;
+    Cell local_cell;
+    Point local_point, odom_point;
+    Cell display_cell;
+    std::shared_ptr<const Transform> odom_anchor;
+    std::optional<View> first_view;
+    ViewRun run;
+    bool confirmed = false;
+    std::uint64_t last_hit = 0;
+
+    template<class A> void runtime_fields(A& a) {
+        a(anchor, local_cell, local_point, odom_point, display_cell, odom_anchor, first_view,
+          run, confirmed, last_hit);
+    }
+};
+struct LegacyCandidate {
+    std::vector<LegacyCandidateCell> cells;
+    std::map<std::string, std::string> support_ids;
+    std::size_t missing_frames = 0;
+    template<class A> void runtime_fields(A& a) { a(cells, support_ids, missing_frames); }
+};
+
+Point unit(Point p) {
+    const auto length = std::hypot(p.x, p.y);
+    return length > 1e-9 ? Point{p.x / length, p.y / length} : Point{};
+}
+double dot(Point a, Point b) { return a.x * b.x + a.y * b.y; }
+Point difference(Point a, Point b) { return {a.x - b.x, a.y - b.y}; }
+struct RayErrors {
+    double radial, lateral;
+};
+RayErrors ray_errors(const GeometryProfile& profile, double range) {
+    const double yaw = std::min(3.14159265358979323846, profile.odom_yaw_error_rad);
+    const double motion = profile.odom_translation_error_m + profile.max_scan_distortion_m;
+    return {profile.range_sigma_m + motion + range * (1 - std::cos(yaw)),
+            motion + range * std::sin(std::min(1.57079632679489661923, yaw))};
+}
+
+// Range noise acts along the measured ray. Pose/yaw uncertainty also spreads
+// across it; neither term is silently treated as isotropic range inflation.
+bool same_surface(Point point, Point reference, Point origin, Point tangent,
+                  Point previous_tangent, const GeometryProfile& profile) {
+    if (std::abs(dot(tangent, previous_tangent)) < .9) return false;
+    const auto ray = difference(point, origin);
+    const auto direction = unit(ray), delta = difference(point, reference);
+    const auto [radial, lateral] = ray_errors(profile, std::hypot(ray.x, ray.y));
+    return std::abs(dot(delta, direction)) <= std::min(2 * radial, profile.stable_residual_m)
+        && std::abs(direction.x * delta.y - direction.y * delta.x) <= std::min(2 * lateral, profile.stable_residual_m);
+}
+
+bool observe_surface(CandidateCell& cell, Point point, Point origin, Point tangent,
+                     const GeometryProfile& profile, std::uint64_t frame) {
+    auto& hits = cell.hits;
+    hits.erase(std::remove_if(hits.begin(), hits.end(), [&](const auto& hit) {
+        return frame - hit.frame >= 5;
+    }), hits.end());
+    for (const auto& hit : hits) {
+        if (!same_surface(point, hit.point, origin, tangent, cell.tangent, profile)) return false;
+    }
+    if (hits.empty() || hits.back().frame != frame) hits.push_back({frame, point});
+    return hits.size() >= 3;
+}
 
 // The square belongs to the original anchor. A finite hit must cross its
 // interior and land beyond its exit by more than the observation error.
@@ -136,6 +202,7 @@ void revoke_crossed(Candidates& candidates, const GeometryScan& scan, const Geom
         const Transform* anchor;
         bool crossed = false;
         bool nearby_hit = false;
+        std::size_t last_ray = 0;
     };
     std::vector<Probe> probes;
     // The coarse lattice is only a lookup accelerator. Include every bin
@@ -156,7 +223,9 @@ void revoke_crossed(Candidates& candidates, const GeometryScan& scan, const Geom
     }
     if (probes.empty()) return;
     std::vector<Cell> path;
+    std::size_t ray_number = 0;
     for (const auto& beam : scan.beams) {
+        ++ray_number;
         if (beam.kind != BeamKind::hit || !beam.endpoint_odom) continue;
         const auto end = *beam.endpoint_odom;
         const auto range = distance(beam.origin_odom, end);
@@ -168,6 +237,10 @@ void revoke_crossed(Candidates& candidates, const GeometryScan& scan, const Geom
             if (bucket == buckets.end()) continue;
             for (const auto index : bucket->second) {
                 auto& p = probes[index];
+                // A square is indexed in several coarse bins. Its exact
+                // intersection and endpoint protection need testing once per ray.
+                if (p.last_ray == ray_number) continue;
+                p.last_ray = ray_number;
                 if (distance(p.cell->odom_point, end) <= std::min(padding, margin)) p.nearby_hit = true;
                 if (p.crossed || p.nearby_hit) continue;
                 p.crossed = penetrates({p.anchor->inverse(beam.origin_odom), p.anchor->inverse(end)},
@@ -186,6 +259,78 @@ struct CellSupport {
 };
 using Supports = std::map<std::string, CellSupport>;
 
+struct CrossingContext {
+    double size;
+    const FixedProjection& projection;
+    const Transform& anchor;
+    const Transform& odom;
+    const StableGraphCut& graph;
+    const GeometryScan& scan;
+    const GeometryProfile* profile;
+};
+void stage_crossings(const CrossingContext& context, const std::vector<Cell>& measured,
+                     const FixedRaster& raster, const Supports& originals, Supports& supports, RasterBatch& batch) {
+    const auto profile = context.profile;
+    const auto& graph = context.graph;
+    const auto& anchor = context.anchor;
+    const auto& scan = context.scan;
+    const auto world = [&](Point p) { return anchor.apply(context.odom.inverse(p)); };
+    // Only multi-frame measured free evidence can retire a stable member.
+    // Inferred clears never do. Require an actual through-ray on this scan
+    // as well, and let every current hit protect its entire error region.
+    std::set<std::string> crossed_supports;
+    Cells measured_world;
+    if (!originals.empty()) {
+        for (const auto cell : measured) {
+            const auto w = context.projection.cell_at(
+                anchor.apply({(cell.x + .5) * context.size, (cell.y + .5) * context.size}));
+            measured_world.insert(w);
+            const auto ids = raster.nearby_supports({w, {w.x + 1, w.y + 1}}, 100'000);
+            if (ids) crossed_supports.insert(ids->begin(), ids->end());
+        }
+    }
+    if (profile) {
+        for (const auto& id : crossed_supports) {
+            const auto old = originals.find(id);
+            if (old == originals.end()) continue;
+            const Transform installed(graph.anchors.at(old->second.member.anchor_id));
+            auto replacement = old->second;
+            auto& geometry = replacement.member.geometry;
+            geometry.local_cells.clear();
+            geometry.local_endpoints.clear();
+            const auto& original = old->second.member.geometry;
+            for (std::size_t i = 0; i < original.local_cells.size(); ++i) {
+                const auto cell = original.local_cells[i];
+                const auto point = installed.apply(original.local_endpoints[i]);
+                bool crossed = false, protected_hit = false;
+                if (measured_world.count(context.projection.cell_at(point))) {
+                    for (const auto& beam : scan.beams) {
+                        if (beam.kind != BeamKind::hit || !beam.endpoint_odom) continue;
+                        const auto endpoint = world(*beam.endpoint_odom);
+                        const auto margin = error_at(*profile, distance(beam.origin_odom, *beam.endpoint_odom));
+                        protected_hit |= distance(point, endpoint) <= margin + context.size;
+                        crossed |= penetrates({installed.inverse(world(beam.origin_odom)), installed.inverse(endpoint)},
+                                               cell, context.size, margin + context.size);
+                    }
+                }
+                if (!crossed || protected_hit) {
+                    geometry.local_cells.push_back(cell);
+                    geometry.local_endpoints.push_back(original.local_endpoints[i]);
+                }
+            }
+            if (geometry.local_cells.size() != original.local_cells.size()) {
+                if (geometry.local_cells.empty()) {
+                    batch.supports.push_back({id, std::nullopt});
+                } else {
+                    batch.supports.push_back({id, replacement.member});
+                    supports.emplace(id, std::move(replacement));
+                }
+            }
+        }
+    }
+}
+
+
 std::uint64_t checksum(const std::vector<std::uint8_t>& pixels) {
     std::uint64_t value = 14695981039346656037ull;
     for (auto byte : pixels) value = (value ^ byte) * 1099511628211ull;
@@ -201,13 +346,15 @@ template<class A> void runtime_fields(A& a, FixedGrid& grid) {
 }
 
 struct CellRuntimeCut::Data {
-    FreeEvidence free{.03,FreeEvidence::Mode::cells};
+    FreeEvidence free{.03, FreeEvidence::Mode::cells};
     GeometryTracker tracker;
     Candidates candidates;
     Cells candidate_world;
     std::optional<std::uint64_t> last_stamp;
-    std::uint64_t persistent_revision=0, evidence_revision=0, identity=0, structural_checksum=0;
-    bool display_dirty=true;
+    std::uint64_t persistent_revision = 0, evidence_revision = 0, identity = 0, structural_checksum = 0;
+    std::uint64_t independent_frame = 0, last_sample = 0, last_received = 0;
+    std::optional<ScanSource> independent_source;
+    bool display_dirty = true;
     std::shared_ptr<const FixedGrid> display;
     std::optional<RasterExtent> minimum_extent;
 };
@@ -230,6 +377,8 @@ struct CellEvidence::State {
     std::uint64_t persistent_revision = 0;
     std::uint64_t evidence_revision = 0;
     std::uint64_t identity = 0;
+    std::uint64_t independent_frame = 0, last_sample = 0, last_received = 0;
+    std::optional<ScanSource> independent_source;
     mutable bool display_dirty = true;
     mutable std::shared_ptr<const FixedGrid> display;
 };
@@ -271,7 +420,17 @@ bool CellEvidence::apply_graph(std::uint64_t expected, const StableGraphCut& gra
 
 StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasis& basis,
                                       const GeometryScan& scan, const GeometryProfile* profile,
-                                      std::uint64_t now, bool historical_deadline) {
+                                      std::uint64_t now, bool historical_deadline, CellFrameTiming* timing) {
+    using Clock = std::chrono::steady_clock;
+    const auto started = timing ? Clock::now() : Clock::time_point{};
+    auto stage = started;
+    if (timing) *timing = {};
+    const auto mark = [&](double CellFrameTiming::*field) {
+        if (!timing) return;
+        const auto end = Clock::now();
+        timing->*field = std::chrono::duration<double, std::milli>(end - stage).count();
+        stage = end;
+    };
     static_assert(std::is_nothrow_move_assignable_v<FreeEvidence>);
     auto& s = *state_;
     if (expected != revision() || !s.graph || basis.graph_sequence != s.graph->sequence
@@ -279,17 +438,30 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         return {StableFrameStatus::stale_cut, GeometryStatus::non_independent, false};
     if (s.last_stamp && scan.key.ros_stamp_ns <= *s.last_stamp)
         return {StableFrameStatus::duplicate, GeometryStatus::non_independent, false};
+    const auto& source = scan.key.source;
+    const bool same_source = s.independent_source && s.independent_source->backend_boot == source.backend_boot
+        && s.independent_source->bridge_boot_id == source.bridge_boot_id
+        && s.independent_source->capture_generation == source.capture_generation
+        && s.independent_source->clock_generation == source.clock_generation;
+    if (same_source && s.independent_frame
+        && (scan.sample_steady_ns <= s.last_sample || scan.received_steady_ns <= s.last_received))
+        return {StableFrameStatus::duplicate, GeometryStatus::non_independent, false};
     if (s.evidence_revision == std::numeric_limits<std::uint64_t>::max()) throw std::overflow_error("evidence exhausted");
 
+    auto next_source = scan.key.source;
     auto tracker = s.tracker;
     auto free = s.free;
     auto candidates = s.candidates;
+    mark(&CellFrameTiming::copy_ms);
     // Stage only edited support records. Unrelated archived geometry is not
     // copied on every scan; node transfer publishes edits after raster commit.
     Supports supports;
     auto identity = s.identity;
     CellTrackFrame tracks;
     const auto geometry = tracker.update(scan, profile, now, historical_deadline, &tracks);
+    if (geometry.status == GeometryStatus::non_independent)
+        return {StableFrameStatus::duplicate, geometry.status, false};
+    mark(&CellFrameTiming::tracking_ms);
     const auto& graph = *s.graph;
     const Transform anchor(graph.anchors.at(basis.anchor_id)), odom(basis.odom_basis);
     const auto world = [&](Point p) { return anchor.apply(odom.inverse(p)); };
@@ -319,6 +491,26 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
             else {
                 frame.hits.push_back(ray);
                 batch.transient_hits.push_back(s.projection.cell_at(endpoint));
+                if (profile) {
+                    const auto range = distance(ray.origin, ray.endpoint);
+                    const auto direction = unit(difference(ray.endpoint, ray.origin));
+                    const auto [radial, lateral] = ray_errors(*profile, range);
+                    const auto radius = std::max(radial, lateral) + s.size;
+                    const auto lo = local.cell_at({ray.endpoint.x - radius, ray.endpoint.y - radius});
+                    const auto hi = local.cell_at({ray.endpoint.x + radius, ray.endpoint.y + radius});
+                    if (hi.x - lo.x > 256 || hi.y - lo.y > 256)
+                        throw std::length_error("hit error footprint capacity");
+                    for (auto x = lo.x; x <= hi.x; ++x) {
+                        for (auto y = lo.y; y <= hi.y; ++y) {
+                            const Point centre{(x + .5) * s.size, (y + .5) * s.size};
+                            const auto d = difference(centre, ray.endpoint);
+                            if (std::abs(dot(d, direction)) > radial + s.size * .707107
+                               || std::abs(d.x * direction.y - d.y * direction.x) > lateral + s.size * .707107)
+                                continue;
+                            frame.protected_cells.push_back({x, y});
+                        }
+                    }
+                }
                 const double length = distance(origin, endpoint);
                 if (length > 0 && length <= 5) {
                     const Point end{origin.x + 5 * (endpoint.x - origin.x) / length,
@@ -334,12 +526,41 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                 }
             }
         }
+        // Aggregate in anchor lattice before projection. Exact measured world
+        // endpoints above remain in the union; this only removes duplicates.
+        if (timing) {
+            timing->protected_cells = frame.protected_cells.size();
+            timing->transient_cells = batch.transient_hits.size() + frame.protected_cells.size();
+        }
+        const auto deduplicate = [](std::vector<Cell>& cells) {
+            std::sort(cells.begin(), cells.end(), CellOrder{});
+            cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+        };
+        deduplicate(frame.protected_cells);
+        for (const auto cell : frame.protected_cells) {
+            const Point centre{(cell.x + .5) * s.size, (cell.y + .5) * s.size};
+            batch.transient_hits.push_back(s.projection.cell_at(anchor.apply(centre)));
+        }
+        deduplicate(batch.transient_hits);
+        if (timing) {
+            timing->protected_unique = frame.protected_cells.size();
+            timing->transient_unique = batch.transient_hits.size();
+        }
         batch.minimum_extent = extent;
         free.revoke_inferred(local_revocations);
+        mark(&CellFrameTiming::rays_ms);
+        FreeFrameTiming free_timing;
         const auto qualified = free.update(frame, [&](const AnchorScope&, Cell cell) {
             const Point p = anchor.apply({(cell.x + .5) * s.size, (cell.y + .5) * s.size});
             return s.raster.cell_evidence(s.projection.cell_at(p)).stable ? 5.0 : 0.0;
-        });
+        }, timing ? &free_timing : nullptr);
+        if (timing) {
+            timing->free_trace_ms = free_timing.trace_ms;
+            timing->free_aggregate_ms = free_timing.aggregate_ms;
+            timing->free_prior_ms = free_timing.prior_ms;
+            timing->free_stage_ms = free_timing.stage_ms;
+            timing->free_write_ms = free_timing.write_ms;
+        }
         if (qualified.status != FrameStatus::applied)
             return {StableFrameStatus::capacity, geometry.status, false};
         free.revoke_inferred(local_revocations);
@@ -352,10 +573,46 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         };
         add_tiles(qualified.measured, FreeLayer::measured);
         add_tiles(qualified.inferred_cells, FreeLayer::inferred);
+        mark(&CellFrameTiming::free_ms);
 
-        const std::set<std::string> removed(geometry.moved_support_ids.begin(), geometry.moved_support_ids.end());
+        stage_crossings({s.size, s.projection, anchor, odom, graph, scan, profile}, qualified.measured,
+                        s.raster, s.supports, supports, batch);
+        mark(&CellFrameTiming::crossing_ms);
+
+        std::set<std::string> removed(geometry.moved_support_ids.begin(), geometry.moved_support_ids.end());
+        for (const auto& edit : batch.supports) {
+            if (!edit.replacement) removed.insert(edit.id);
+        }
         for (const auto& id : removed) {
-            batch.supports.push_back({id, std::nullopt});
+            const auto existing = std::find_if(batch.supports.begin(), batch.supports.end(), [&](const auto& edit) {
+                return edit.id == id;
+            });
+            if (existing == batch.supports.end()) batch.supports.push_back({id, std::nullopt});
+            else existing->replacement.reset();
+            supports.erase(id);
+        }
+        for (auto& [track, candidate] : candidates) {
+            (void)track;
+            for (auto& cell : candidate.cells) {
+                if (!cell.confirmed) continue;
+                const auto owner = candidate.support_ids.find(cell.anchor);
+                if (owner == candidate.support_ids.end()) continue;
+                bool retired = removed.count(owner->second);
+                const auto replacement = supports.find(owner->second);
+                if (replacement != supports.end()) {
+                    const auto& cells = replacement->second.member.geometry.local_cells;
+                    retired |= std::find(cells.begin(), cells.end(), cell.local_cell) == cells.end();
+                }
+                if (retired) {
+                    cell.confirmed = false;
+                    cell.hits.clear();
+                    cell.first_view.reset();
+                }
+            }
+            for (auto it = candidate.support_ids.begin(); it != candidate.support_ids.end();) {
+                if (removed.count(it->second)) it = candidate.support_ids.erase(it);
+                else ++it;
+            }
         }
         // An unmatched track can bridge a short occlusion in the display.
         // Its ID is never reused. Ambiguity, motion and source resets retire
@@ -415,11 +672,42 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                 const auto index = indices[pos];
                 const auto& beam = *hits_by_index.at(index);
                 const auto point = *beam.endpoint_odom;
+                Point tangent{};
+                if (pos) tangent = unit(difference(point, *hits_by_index.at(indices[pos - 1])->endpoint_odom));
+                if (pos + 1 < indices.size()) {
+                    const auto next = unit(difference(*hits_by_index.at(indices[pos + 1])->endpoint_odom, point));
+                    if (pos && std::abs(dot(tangent, next)) < .9) {
+                        unresolved = true;
+                        continue;
+                    }
+                    tangent = next;
+                }
+                if (dot(tangent, tangent) < .5) continue;
                 const bool qualified_hit = qualified_indices.count(index) != 0;
                 // Reacquisition after a window reset cannot create another
                 // persistent contributor for an already-confirmed world cell.
                 const auto target_world = s.projection.cell_at(world(point));
                 if (s.raster.cell_evidence(target_world).stable) {
+                    const auto stable_bin = local.cell_at(point);
+                    for (auto x = stable_bin.x - 1; x <= stable_bin.x + 1; ++x) {
+                        for (auto y = stable_bin.y - 1; y <= stable_bin.y + 1; ++y) {
+                            const auto found = by_odom_cell.find({x, y});
+                            if (found == by_odom_cell.end()) continue;
+                            auto& existing = candidate.cells[found->second];
+                            if (!existing.confirmed || existing.last_hit == scan.key.ros_stamp_ns
+                                || !same_surface(point, existing.odom_point, beam.origin_odom, tangent, existing.tangent, *profile)
+                                || distance(point, existing.odom_point) > s.size) continue;
+                            existing.last_hit = scan.key.ros_stamp_ns;
+                            observe_surface(existing, point, beam.origin_odom, tangent, *profile, s.independent_frame + 1);
+                            const View view{beam.origin_odom, existing.odom_point,
+                                            error_at(*profile, distance(beam.origin_odom, point))};
+                            if (existing.first_view && distinct_views(*existing.first_view, view)) {
+                                existing.run.count = std::min<std::size_t>(3, existing.run.count + 1);
+                                existing.run.sample = view;
+                                existing.run.first_stamp = scan.key.ros_stamp_ns;
+                            }
+                        }
+                    }
                     if (!qualified_hit) continue;
                     const auto owners = s.raster.nearby_supports(
                         {target_world, {target_world.x + 1, target_world.y + 1}});
@@ -440,13 +728,22 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                         const auto found = by_odom_cell.find({x, y});
                         if (found == by_odom_cell.end() || found->second >= previous_cells) continue;
                         const auto j = found->second;
+                        if (!same_surface(point, candidate.cells[j].odom_point, beam.origin_odom, tangent,
+                                          candidate.cells[j].tangent, *profile)) continue;
                         const double d = distance(point, candidate.cells[j].odom_point);
                         if (d > std::min(2 * error, profile->stable_residual_m)) continue;
                         if (std::abs(d - nearest) < 1e-10) ambiguous = true;
-                        else if (d < nearest) { best = j; nearest = d; ambiguous = false; }
+                        else if (d < nearest) {
+                            best = j;
+                            nearest = d;
+                            ambiguous = false;
+                        }
                     }
                 }
-                if (ambiguous) { unresolved = true; continue; }
+                if (ambiguous) {
+                    unresolved = true;
+                    continue;
+                }
                 if (best == candidate.cells.size()) {
                     const Point p = odom.inverse(point);
                     const auto local_cell = local.cell_at(p);
@@ -454,6 +751,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                     anchor_cells.insert(local_cell);
                     if (!frame_anchor) frame_anchor = std::make_shared<const Transform>(odom);
                     candidate.cells.push_back({basis.anchor_id, local_cell, p, point, target_world, frame_anchor, {}, {}});
+                    candidate.cells.back().tangent = tangent;
                 }
                 auto& cell = candidate.cells[best];
                 if (cell.last_hit == scan.key.ros_stamp_ns || cell.confirmed) continue;
@@ -463,14 +761,11 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                 auto& sample = samples[pos];
                 sample.cell = best;
                 sample.qualified = qualified_hit;
-                if (!cell.first_view) {
-                    sample.first_ready = cell.run.observe(view, scan, *profile);
-                } else {
-                    sample.first_ready = true;
-                    if (distinct_views(*cell.first_view, view))
-                        sample.second_ready = cell.run.observe(view, scan, *profile);
-                    else cell.run = {};
-                }
+                if (!cell.first_view) cell.first_view = view;
+                sample.first_ready = observe_surface(cell, point, beam.origin_odom, tangent, *profile, s.independent_frame + 1);
+                // A changed bearing strengthens the same surface association;
+                // static observations can already confirm it independently.
+                sample.second_ready = distinct_views(*cell.first_view, view);
             }
             // Two adjacent measured rays in this uniquely associated contour
             // each repeated at a fixed odom cell. They certify their local
@@ -480,18 +775,11 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                 if (!sample.first_ready) continue;
                 auto& cell = candidate.cells[sample.cell];
                 const auto corroborates = [&](const Sample& neighbour) {
-                    return sample.cell != neighbour.cell &&
-                        (sample.second_ready ? neighbour.second_ready : neighbour.first_ready);
+                    return sample.cell != neighbour.cell && neighbour.first_ready;
                 };
                 const bool proved = sample.qualified || (pos && corroborates(samples[pos - 1])) ||
                     (pos + 1 < samples.size() && corroborates(samples[pos + 1]));
                 if (!proved) continue;
-                if (!cell.first_view) {
-                    cell.first_view = cell.run.sample;
-                    cell.run = {};
-                    continue;
-                }
-                if (!sample.second_ready) continue;
                 cell.confirmed = true;
                 auto& support_id = candidate.support_ids[cell.anchor];
                 if (support_id.empty()) {
@@ -508,7 +796,10 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                 changed_supports.insert(support_id);
             }
             for (const auto& id : changed_supports) batch.supports.push_back({id, supports.at(id).member});
-            for (const auto& [owner, id] : candidate.support_ids) { (void)owner; bound.insert(id); }
+            for (const auto& [owner, id] : candidate.support_ids) {
+                (void)owner;
+                bound.insert(id);
+            }
             if (!bound.empty() && (contour || !changed_supports.empty())) {
                 tracker.bind_support(id, {bound.begin(), bound.end()}, !changed_supports.empty());
                 reserved.insert(bound.begin(), bound.end());
@@ -529,9 +820,14 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         }
         if (count > 100'000) throw std::length_error("cell candidate capacity");
         const bool candidate_change = candidate_world != s.candidate_world;
+        mark(&CellFrameTiming::candidates_ms);
         if (!s.raster.commit(batch)) return {StableFrameStatus::stale_cut, geometry.status, unresolved};
+        mark(&CellFrameTiming::raster_ms);
         for (const auto& id : removed) s.supports.erase(id);
-        for (const auto& [id, support] : supports) { (void)support; s.supports.erase(id); }
+        for (const auto& [id, support] : supports) {
+            (void)support;
+            s.supports.erase(id);
+        }
         s.supports.merge(supports);
         s.display_dirty |= candidate_change || s.raster.current().content_changed;
         s.candidate_world.swap(candidate_world);
@@ -545,6 +841,13 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
     s.candidates.swap(candidates);
     s.identity = identity;
     s.last_stamp = scan.key.ros_stamp_ns;
+    s.independent_source = std::move(next_source);
+    ++s.independent_frame;
+    s.last_sample = scan.sample_steady_ns;
+    s.last_received = scan.received_steady_ns;
+    mark(&CellFrameTiming::state_ms);
+    if (timing) timing->commit_ms = timing->raster_ms + timing->state_ms;
+    if (timing) timing->total_ms = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
     return {StableFrameStatus::applied, geometry.status, unresolved};
 }
 
@@ -552,6 +855,21 @@ CellEvidenceBits CellEvidence::cell(Cell world) const noexcept {
     const auto evidence = state_->raster.cell_evidence(world);
     return {evidence.measured, evidence.inferred, state_->candidate_world.count(world) != 0 && !evidence.stable,
             evidence.stable};
+}
+CellSurfaceQuality CellEvidence::surface_quality(Cell world) const noexcept {
+    CellSurfaceQuality quality;
+    for (const auto& [id, candidate] : state_->candidates) {
+        (void)id;
+        for (const auto& cell : candidate.cells) {
+            if (cell.display_cell == world) {
+                std::size_t hits = 0;
+                for (const auto& hit : cell.hits) hits += state_->independent_frame - hit.frame < 5;
+                quality.recent_hits = std::max(quality.recent_hits, hits);
+                quality.second_view_hits = std::max(quality.second_view_hits, cell.run.count);
+            }
+        }
+    }
+    return quality;
 }
 const RasterCommit& CellEvidence::raster() const noexcept { return state_->raster.current(); }
 std::vector<RasterFreeTile> CellEvidence::free_tiles() const { return state_->raster.classified_free_tiles(); }
@@ -650,78 +968,160 @@ std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheck
 }
 
 CellRuntimeCut CellEvidence::capture_runtime() const {
-    const auto& s=*state_;
-    auto cp=capture_checkpoint();cp.cut_revision=0;
-    auto data=std::make_shared<CellRuntimeCut::Data>();
-    data->free=s.free;GeometryTracker tracker(s.tracker);data->tracker.swap(tracker);data->candidates=s.candidates;
-    data->candidate_world=s.candidate_world;data->last_stamp=s.last_stamp;
-    data->persistent_revision=s.persistent_revision;data->evidence_revision=s.evidence_revision;
-    data->identity=s.identity;data->structural_checksum=checksum(encode_checkpoint(cp));
-    data->display_dirty=s.display_dirty;data->display=s.display;data->minimum_extent=s.graph->minimum_extent;
+    const auto& s = *state_;
+    auto cp = capture_checkpoint();
+    cp.cut_revision = 0;
+    auto data = std::make_shared<CellRuntimeCut::Data>();
+    data->free = s.free;
+    GeometryTracker tracker(s.tracker);
+    data->tracker.swap(tracker);
+    data->candidates = s.candidates;
+    data->candidate_world = s.candidate_world;
+    data->last_stamp = s.last_stamp;
+    data->persistent_revision = s.persistent_revision;
+    data->evidence_revision = s.evidence_revision;
+    data->identity = s.identity;
+    data->structural_checksum = checksum(encode_checkpoint(cp));
+    data->independent_source = s.independent_source;
+    data->independent_frame = s.independent_frame;
+    data->last_sample = s.last_sample;
+    data->last_received = s.last_received;
+    data->display_dirty = s.display_dirty;
+    data->display = s.display;
+    data->minimum_extent = s.graph->minimum_extent;
     return CellRuntimeCut(std::move(data));
 }
 
-std::vector<std::uint8_t> CellRuntimeCut::encode(const CellRuntimeBinding& binding,std::size_t budget) const {
-    if(!data_ || binding.map_id.empty() || binding.evidence_epoch.empty() || !digest_valid(binding.fixed_sha256))
+std::vector<std::uint8_t> CellRuntimeCut::encode(const CellRuntimeBinding& binding, std::size_t budget) const {
+    if (!data_ || binding.map_id.empty() || binding.evidence_epoch.empty() || !digest_valid(binding.fixed_sha256))
         throw std::invalid_argument("invalid runtime binding");
-    const auto& d=*data_;
-    const auto free=d.free.encode_runtime(budget), tracker=d.tracker.encode_runtime(budget);
-    return runtime::encode("MVCELLRT",budget,[&](auto& a) {
-        a(binding,d.structural_checksum,free,tracker,d.candidates,d.candidate_world,d.last_stamp,
-          d.persistent_revision,d.evidence_revision,d.identity,d.display_dirty,d.display,
+    const auto& d = *data_;
+    const auto free = d.free.encode_runtime(budget), tracker = d.tracker.encode_runtime(budget);
+    return runtime::encode("MVCEL2RT", budget, [&](auto& a) {
+        a(binding, d.structural_checksum, free, tracker, d.candidates, d.candidate_world, d.last_stamp,
+          d.persistent_revision, d.evidence_revision, d.identity, d.display_dirty, d.display,
           d.minimum_extent.has_value());
-        if(d.minimum_extent) a(d.minimum_extent->lower,d.minimum_extent->upper);
+        if (d.minimum_extent) a(d.minimum_extent->lower, d.minimum_extent->upper);
+        a(d.independent_frame, d.last_sample, d.last_received, d.independent_source);
     });
 }
 
-std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheckpoint& cp,const StableGraphCut& loaded,
-    const std::vector<std::uint8_t>& bytes,const CellRuntimeBinding& expected,std::size_t budget) {
-    CellRuntimeBinding binding;CellRuntimeCut::Data d;runtime::Bytes free,tracker;bool extent=false;
-    runtime::decode(bytes,"MVCELLRT",budget,[&](auto& a) {
-        a(binding,d.structural_checksum,free,tracker,d.candidates,d.candidate_world,d.last_stamp,
-          d.persistent_revision,d.evidence_revision,d.identity,d.display_dirty,d.display,extent);
-        if(extent) { d.minimum_extent.emplace();a(d.minimum_extent->lower,d.minimum_extent->upper); }
-    });
-    if(binding.map_id!=expected.map_id || binding.content_generation!=expected.content_generation
-       || binding.watermark!=expected.watermark || binding.fixed_sha256!=expected.fixed_sha256
-       || binding.evidence_epoch!=expected.evidence_epoch || binding.map_id.empty()
-       || binding.evidence_epoch.empty() || !digest_valid(binding.fixed_sha256))
-        throw std::invalid_argument("runtime binding mismatch");
-    auto normalized=cp;normalized.cut_revision=0;
-    if(d.structural_checksum!=checksum(encode_checkpoint(normalized)) || d.evidence_revision!=cp.evidence_revision
-       || d.identity!=cp.support_high_water || d.persistent_revision>d.evidence_revision
-       || loaded.reference_generation!=cp.graph.reference_generation || loaded.sequence!=cp.graph.sequence
-       || d.candidates.size()>256 || d.candidate_world.size()>100'000)
-        throw std::invalid_argument("runtime fixed-cut mismatch");
-    std::size_t cells=0;
-    for(const auto& [id,candidate]:d.candidates) {
-        if(!id || candidate.missing_frames>GeometryLimits{}.max_frames || candidate.support_ids.size()>100'000)
-            throw std::invalid_argument("runtime candidate bounds");
-        for(const auto& cell:candidate.cells) {
-            if(++cells>100'000 || !cp.graph.anchors.count(cell.anchor) || !cell.odom_anchor || !d.last_stamp
-               || cell.last_hit>*d.last_stamp || cell.run.first_stamp>*d.last_stamp
-               || (cell.run.count && !cell.run.sample)
-               || (cell.first_view && cell.first_view->error<0) || (cell.run.sample && cell.run.sample->error<0))
-                throw std::invalid_argument("runtime candidate invalid");
+std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheckpoint& cp, const StableGraphCut& loaded,
+    const std::vector<std::uint8_t>& bytes, const CellRuntimeBinding& expected, std::size_t budget) {
+    CellRuntimeBinding binding;
+    CellRuntimeCut::Data d;
+    runtime::Bytes free, tracker;
+    bool extent = false;
+    const bool legacy = bytes.size() >= 8 && std::equal(bytes.begin(), bytes.begin() + 8, "MVCELLRT");
+    std::map<std::uint64_t, LegacyCandidate> old_candidates;
+    runtime::decode(bytes, legacy ? "MVCELLRT" : "MVCEL2RT", budget, [&](auto& a) {
+        a(binding, d.structural_checksum, free, tracker);
+        if (legacy) a(old_candidates);
+        else a(d.candidates);
+        a(d.candidate_world, d.last_stamp,
+          d.persistent_revision, d.evidence_revision, d.identity, d.display_dirty, d.display, extent);
+        if (extent) {
+            d.minimum_extent.emplace();
+            a(d.minimum_extent->lower, d.minimum_extent->upper);
         }
-        for(const auto& [anchor,support]:candidate.support_ids)
-            if(!cp.graph.anchors.count(anchor) || !cp.supports.count(support))
-                throw std::invalid_argument("runtime candidate support mismatch");
+        if (!legacy) a(d.independent_frame, d.last_sample, d.last_received, d.independent_source);
+    });
+    if (binding.map_id != expected.map_id || binding.content_generation != expected.content_generation
+        || binding.watermark != expected.watermark || binding.fixed_sha256 != expected.fixed_sha256
+        || binding.evidence_epoch != expected.evidence_epoch || binding.map_id.empty()
+        || binding.evidence_epoch.empty() || !digest_valid(binding.fixed_sha256))
+        throw std::invalid_argument("runtime binding mismatch");
+    auto normalized = cp;
+    normalized.cut_revision = 0;
+    if (d.structural_checksum != checksum(encode_checkpoint(normalized)) || d.evidence_revision != cp.evidence_revision
+        || d.identity != cp.support_high_water || d.persistent_revision > d.evidence_revision
+        || loaded.reference_generation != cp.graph.reference_generation || loaded.sequence != cp.graph.sequence
+        || d.candidates.size() > 256 || d.candidate_world.size() > 100'000)
+        throw std::invalid_argument("runtime fixed-cut mismatch");
+    if (!legacy && (d.independent_frame > d.evidence_revision
+        || (d.independent_frame && (!d.independent_source || !d.last_stamp))))
+        throw std::invalid_argument("runtime independent scan frontier invalid");
+    std::size_t cells = 0;
+    if (legacy) {
+        for (const auto& [id, candidate] : old_candidates) {
+            if (!id || old_candidates.size() > 256 || candidate.missing_frames > GeometryLimits{}.max_frames)
+                throw std::invalid_argument("legacy runtime candidate bounds");
+            for (const auto& cell : candidate.cells) {
+                if (++cells > 100'000 || !cp.graph.anchors.count(cell.anchor) || !cell.odom_anchor || !d.last_stamp
+                   || cell.last_hit > *d.last_stamp || cell.run.first_stamp > *d.last_stamp
+                   || (cell.run.count && !cell.run.sample) || (cell.first_view && cell.first_view->error < 0))
+                    throw std::invalid_argument("legacy runtime candidate invalid");
+            }
+            for (const auto& [anchor, id] : candidate.support_ids) {
+                if (!cp.graph.anchors.count(anchor) || !cp.supports.count(id))
+                    throw std::invalid_argument("legacy runtime support invalid");
+            }
+        }
     }
-    if(d.display) {
-        const auto& g=*d.display;
-        const auto width=g.extent.upper.x-g.extent.lower.x,height=g.extent.upper.y-g.extent.lower.y;
-        if(width<=0 || height<=0 || width>10'000'000/height || g.pixels.size()!=static_cast<std::size_t>(width*height)
-           || std::any_of(g.pixels.begin(),g.pixels.end(),[](auto p){return p>4;}))
+    cells = 0;
+    for (const auto& [id, candidate] : d.candidates) {
+        if (!id || candidate.missing_frames > GeometryLimits{}.max_frames || candidate.support_ids.size() > 100'000)
+            throw std::invalid_argument("runtime candidate bounds");
+        for (const auto& cell : candidate.cells) {
+            if (++cells > 100'000 || !cp.graph.anchors.count(cell.anchor) || !cell.odom_anchor || !d.last_stamp
+               || cell.last_hit > *d.last_stamp || cell.run.first_stamp > *d.last_stamp
+               || (cell.run.count && !cell.run.sample)
+               || (cell.first_view && cell.first_view->error < 0) || (cell.run.sample && cell.run.sample->error < 0))
+                throw std::invalid_argument("runtime candidate invalid");
+            if (cell.hits.size() > 5) throw std::invalid_argument("runtime hit window capacity");
+            const auto tangent_norm = dot(cell.tangent, cell.tangent);
+            if (cell.run.count > 3 || (!cell.hits.empty() && (tangent_norm < .5 || tangent_norm > 1.5)))
+                throw std::invalid_argument("runtime surface statistics invalid");
+            std::uint64_t previous = 0;
+            for (const auto& hit : cell.hits) {
+                if (!hit.frame || hit.frame <= previous || hit.frame > d.independent_frame)
+                    throw std::invalid_argument("runtime hit window order");
+                previous = hit.frame;
+            }
+        }
+        for (const auto& [anchor, support] : candidate.support_ids) {
+            if (!cp.graph.anchors.count(anchor) || !cp.supports.count(support))
+                throw std::invalid_argument("runtime candidate support mismatch");
+        }
+    }
+    if (d.display) {
+        const auto& g = *d.display;
+        const auto width = g.extent.upper.x - g.extent.lower.x, height = g.extent.upper.y - g.extent.lower.y;
+        if (width <= 0 || height <= 0 || width > 10'000'000 / height
+           || g.pixels.size() != static_cast<std::size_t>(width * height)
+           || std::any_of(g.pixels.begin(), g.pixels.end(), [](auto p) { return p > 4; }))
             throw std::invalid_argument("runtime cached display invalid");
     }
-    d.free=FreeEvidence::restore_runtime(free,budget);
-    auto restored_tracker=GeometryTracker::restore_runtime(tracker,budget);d.tracker.swap(restored_tracker);
-    auto result=restore_checkpoint(cp,loaded);auto& s=*result->state_;
-    s.free=std::move(d.free);s.tracker.swap(d.tracker);s.candidates=std::move(d.candidates);
-    s.candidate_world=std::move(d.candidate_world);s.last_stamp=d.last_stamp;
-    s.persistent_revision=d.persistent_revision;s.evidence_revision=d.evidence_revision;s.identity=d.identity;
-    s.display_dirty=d.display_dirty;s.display=std::move(d.display);s.graph->minimum_extent=d.minimum_extent;
+    d.free = FreeEvidence::restore_runtime(free, budget);
+    auto restored_tracker = GeometryTracker::restore_runtime(tracker, budget);
+    d.tracker.swap(restored_tracker);
+    if (legacy) {
+        //Compatible: retain the durable cut and watermarks, discard legacy
+        // temporary windows and preview rather than inventing new-rule votes.
+        d.candidates.clear();
+        d.candidate_world.clear();
+        d.tracker.reset();
+        d.free = FreeEvidence(cp.resolution_m, FreeEvidence::Mode::cells);
+        d.display.reset();
+        d.display_dirty = true;
+    }
+    auto result = restore_checkpoint(cp, loaded);
+    auto& s = *result->state_;
+    s.free = std::move(d.free);
+    s.tracker.swap(d.tracker);
+    s.candidates = std::move(d.candidates);
+    s.candidate_world = std::move(d.candidate_world);
+    s.last_stamp = d.last_stamp;
+    s.persistent_revision = d.persistent_revision;
+    s.evidence_revision = d.evidence_revision;
+    s.identity = d.identity;
+    s.independent_source = std::move(d.independent_source);
+    s.independent_frame = d.independent_frame;
+    s.last_sample = d.last_sample;
+    s.last_received = d.last_received;
+    s.display_dirty = d.display_dirty;
+    s.display = std::move(d.display);
+    s.graph->minimum_extent = d.minimum_extent;
     return result;
 }
 }  // namespace minimal_vehicle::native

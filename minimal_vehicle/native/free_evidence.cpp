@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
@@ -29,6 +30,69 @@ struct FreeObservation {
     Point direction{};
     double radius = 0;
     bool direction_conflict = false;
+    bool active = true;
+};
+
+// A frame keeps observations contiguous and resolves cells through small page
+// indices. Ray traversal usually stays in one page for many consecutive cells.
+template<class Hash>
+class FrameCells {
+    static constexpr std::uint32_t absent = std::numeric_limits<std::uint32_t>::max();
+    struct Index {
+        std::array<std::uint32_t, 1024> slots;
+        Index() { slots.fill(absent); }
+    };
+    std::unordered_map<Cell, std::unique_ptr<Index>, Hash> pages_;
+    std::vector<std::pair<Cell, FreeObservation>> values_;
+    Cell cached_key_{};
+    Index* cached_ = nullptr;
+    std::size_t count_ = 0;
+
+    static Cell key(Cell cell) noexcept {
+        return {cell.x / 32 - (cell.x % 32 < 0), cell.y / 32 - (cell.y % 32 < 0)};
+    }
+    static std::size_t offset(Cell cell) noexcept {
+        return (static_cast<std::uint64_t>(cell.y) & 31) * 32
+            + (static_cast<std::uint64_t>(cell.x) & 31);
+    }
+
+public:
+    void reserve(std::size_t count) { values_.reserve(count); }
+    std::size_t size() const noexcept { return count_; }
+    auto begin() const noexcept { return values_.begin(); }
+    auto end() const noexcept { return values_.end(); }
+
+    FreeObservation& operator[](Cell cell) {
+        const auto page = key(cell);
+        if (!cached_ || !(cached_key_ == page)) {
+            auto& index = pages_[page];
+            if (!index) index = std::make_unique<Index>();
+            cached_ = index.get();
+            cached_key_ = page;
+        }
+        auto& slot = cached_->slots[offset(cell)];
+        if (slot == absent) {
+            values_.emplace_back(cell, FreeObservation{});
+            slot = static_cast<std::uint32_t>(values_.size() - 1);
+            ++count_;
+        }
+        auto& value = values_[slot].second;
+        if (!value.active) {
+            value = {};
+            ++count_;
+        }
+        return value;
+    }
+
+    void erase(Cell cell) noexcept {
+        const auto found = pages_.find(key(cell));
+        if (found == pages_.end()) return;
+        const auto slot = found->second->slots[offset(cell)];
+        if (slot != absent && values_[slot].second.active) {
+            values_[slot].second.active = false;
+            --count_;
+        }
+    }
 };
 
 std::optional<Cell> quantize(Point point, double size) {
@@ -199,19 +263,92 @@ FreeEvidence::FreeEvidence(double resolution_m, Mode mode) : resolution_(resolut
         throw std::invalid_argument("legacy ray evidence requires its historical resolution");
 }
 
-void FreeEvidence::revoke_inferred(const std::vector<Cell>& cells) noexcept {
-    for (const auto cell : cells) {
-        if (auto found = cells_.find(cell); found != cells_.end()) found->second.no_return = {};
-    }
+Cell FreeEvidence::page_key(Cell cell) noexcept {
+    constexpr std::int64_t side = 32;
+    return {cell.x / side - (cell.x % side < 0), cell.y / side - (cell.y % side < 0)};
 }
 
-FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& initial_belief) {
+std::size_t FreeEvidence::ConfidencePage::offset(Cell cell) noexcept {
+    return (static_cast<std::uint64_t>(cell.y) & 31) * 32
+        + (static_cast<std::uint64_t>(cell.x) & 31);
+}
+
+const FreeEvidence::Confidence* FreeEvidence::ConfidencePage::find(Cell cell) const noexcept {
+    const auto slot = index[offset(cell)];
+    return slot == absent ? nullptr : &values[slot].second;
+}
+
+FreeEvidence::Confidence& FreeEvidence::ConfidencePage::at(Cell cell) {
+    const auto slot = index[offset(cell)];
+    if (slot == absent) throw std::logic_error("missing staged confidence");
+    return values[slot].second;
+}
+
+void FreeEvidence::ConfidencePage::emplace(Cell cell, const Confidence& value) {
+    auto& slot = index[offset(cell)];
+    if (slot != absent) return;
+    values.emplace_back(cell, value);
+    slot = static_cast<std::uint16_t>(values.size() - 1);
+}
+
+const FreeEvidence::Confidence* FreeEvidence::confidence(Cell cell) const noexcept {
+    const auto page = pages_.find(page_key(cell));
+    if (page == pages_.end()) return nullptr;
+    return page->second->find(cell);
+}
+FreeEvidence::Confidence& FreeEvidence::mutable_confidence(Cell cell) {
+    return pages_.at(page_key(cell))->at(cell);
+}
+
+FreeEvidence::Pages FreeEvidence::stage_pages(const std::vector<Cell>& touched,
+                                             const ConfidenceMap& added, bool retain) const {
+    Pages result = retain ? pages_ : Pages{};
+    std::unordered_set<Cell, CellHash> keys;
+    keys.reserve(touched.size() / 64 + added.size() / 64 + 1);
+    for (const auto cell : touched) keys.insert(page_key(cell));
+    for (const auto& entry : added) keys.insert(page_key(entry.first));
+    for (const auto key : keys) {
+        auto found = result.find(key);
+        auto page = found == result.end() ? std::make_shared<ConfidencePage>()
+                                         : std::make_shared<ConfidencePage>(*found->second);
+        if (found == result.end()) result.emplace(key, std::move(page));
+        else found->second = std::move(page);
+    }
+    for (const auto& [cell, value] : added) {
+        result.at(page_key(cell))->emplace(cell, value);
+    }
+    return result;
+}
+
+void FreeEvidence::revoke_inferred(const std::vector<Cell>& cells) {
+    std::vector<Cell> touched;
+    for (const auto cell : cells) {
+        const auto value = confidence(cell);
+        if (value && (value->no_return.count || value->no_return.last_stamp)) touched.push_back(cell);
+    }
+    if (touched.empty()) return;
+    auto staged = stage_pages(touched, {}, true);
+    pages_.swap(staged);
+    for (const auto cell : touched) mutable_confidence(cell).no_return = {};
+}
+
+FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& initial_belief,
+                                FreeFrameTiming* timing) {
+    using Clock = std::chrono::steady_clock;
+    auto stage = timing ? Clock::now() : Clock::time_point{};
+    if (timing) *timing = {};
+    const auto mark = [&](double FreeFrameTiming::*field) {
+        if (!timing) return;
+        const auto end = Clock::now();
+        timing->*field = std::chrono::duration<double, std::milli>(end - stage).count();
+        stage = end;
+    };
     const bool same_scope = scope_ && *scope_ == frame.scope;
     if (same_scope && frame.ros_stamp_ns <= last_ros_stamp_ns_) {
         return {FrameStatus::repeated_or_older, {}};
     }
 
-    std::unordered_map<Cell, FreeObservation, CellHash> free;
+    FrameCells<CellHash> free;
     std::unordered_set<Cell, CellHash> hits;
     std::size_t bound = 0;
     const auto budget = [&](const RaySegment& ray) {
@@ -234,8 +371,16 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     if (bound) free.reserve(bound);
     if (!frame.hits.empty()) hits.reserve(std::min(frame.hits.size(), max_confidence_cells + 1));
     std::vector<Cell> segment;
+    const auto trace = [&](const RaySegment& ray) {
+        const auto start = timing ? Clock::now() : Clock::time_point{};
+        const auto status = trace_segment(ray, resolution_, segment, true);
+        if (timing) {
+            timing->trace_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        }
+        return status;
+    };
     for (const auto& hit : frame.hits) {
-        const auto status = trace_segment(hit, resolution_, segment, true);
+        const auto status = trace(hit);
         if (status != FrameStatus::applied) {
             return {status, {}};
         }
@@ -250,9 +395,9 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         }
     }
     std::vector<std::vector<Cell>> clear_paths;
-    clear_paths.reserve(frame.clears.size());
+    if (mode_ == Mode::legacy_rays) clear_paths.reserve(frame.clears.size());
     for (const auto& clear : frame.clears) {
-        const auto status = trace_segment(clear, resolution_, segment, true);
+        const auto status = trace(clear);
         if (status != FrameStatus::applied) {
             return {status, {}};
         }
@@ -276,27 +421,34 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         if (free.size() > max_confidence_cells) {
             return {FrameStatus::scan_capacity, {}};
         }
-        clear_paths.push_back(std::move(segment));
+        // Cell evidence consumes the observations above directly. Retain the
+        // traversal buffer for the next ray instead of allocating every path.
+        if (mode_ == Mode::legacy_rays) clear_paths.push_back(std::move(segment));
     }
+    for (Cell cell : frame.protected_cells) hits.insert(cell);
     for (Cell cell : hits) {
         free.erase(cell);
     }
     if (hits.size() + free.size() > max_confidence_cells) {
         return {FrameStatus::confidence_capacity, {}};
     }
+    mark(&FreeFrameTiming::aggregate_ms);
+    if (timing) timing->aggregate_ms -= timing->trace_ms;
 
-    const auto new_cell = [&](Cell cell) { return cells_.find(cell) == cells_.end(); };
+    const auto new_cell = [&](Cell cell) { return confidence(cell) == nullptr; };
     const auto added = same_scope
         ? std::count_if(hits.begin(), hits.end(), new_cell)
-            + std::count_if(free.begin(), free.end(), [&](const auto& entry) { return new_cell(entry.first); })
+            + std::count_if(free.begin(), free.end(), [&](const auto& entry) {
+                return entry.second.active && new_cell(entry.first);
+            })
         : hits.size() + free.size();
-    if ((same_scope ? cells_.size() : 0) + added > max_confidence_cells) {
+    if ((same_scope ? cell_count_ : 0) + added > max_confidence_cells) {
         return {FrameStatus::confidence_capacity, {}};
     }
 
     // Stage new entries and all potentially allocating work before updating
     // existing confidence. The caller's prior lookup can throw.
-    decltype(cells_) pending;
+    ConfidenceMap pending;
     pending.reserve(added);
     const auto add_prior = [&](Cell cell) {
         if (!same_scope || new_cell(cell)) {
@@ -312,9 +464,10 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
             add_prior(cell);
         }
         for (const auto& entry : free) {
-            add_prior(entry.first);
+            if (entry.second.active) add_prior(entry.first);
         }
     }
+    mark(&FreeFrameTiming::prior_ms);
     FreeUpdate result{FrameStatus::applied, {}};
     result.qualified.reserve(free.size());
     result.measured.reserve(free.size());
@@ -361,19 +514,21 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
             result.inferred.push_back(std::move(observation));
         }
     }
-    if (same_scope) {
-        if (added != 0) {
-            cells_.reserve(cells_.size() + added);
-            cells_.merge(pending);
-        }
-    } else {
-        auto next_scope = frame.scope;
-        cells_.swap(pending);
-        scope_.emplace(std::move(next_scope));
+    std::vector<Cell> touched;
+    touched.reserve(hits.size() + free.size());
+    for (const auto cell : hits) touched.push_back(cell);
+    for (const auto& entry : free) {
+        if (entry.second.active) touched.push_back(entry.first);
     }
+    auto next_pages = stage_pages(touched, pending, same_scope);
+    auto next_scope = frame.scope;
+    pages_.swap(next_pages);
+    cell_count_ = (same_scope ? cell_count_ : 0) + added;
+    scope_.emplace(std::move(next_scope));
+    mark(&FreeFrameTiming::stage_ms);
 
     for (Cell cell : hits) {
-        auto& confidence = cells_.find(cell)->second;
+        auto& confidence = mutable_confidence(cell);
         if (mode_ == Mode::cells) confidence.no_return = {};
         confidence.count = 0;
         confidence.first_free_ns.reset();
@@ -381,7 +536,8 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     }
     const auto now = frame.sample_steady_ns;
     for (const auto& [cell, observation] : free) {
-        auto& confidence = cells_.find(cell)->second;
+        if (!observation.active) continue;
+        auto& confidence = mutable_confidence(cell);
         bool no_return_confirmed = false;
         if (observation.no_return) {
             // Observations of other cells cannot bridge a missing frame for this one.
@@ -419,43 +575,57 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
             if (!no_return_confirmed) result.qualified.push_back(cell);
         }
     }
+    mark(&FreeFrameTiming::write_ms);
     for (auto& observation : result.inferred) {
         observation.cells.erase(std::remove_if(observation.cells.begin(), observation.cells.end(), [&](Cell cell) {
-            const auto found = cells_.find(cell);
-            return found == cells_.end() || found->second.no_return.count != clear_count
-                || found->second.no_return.last_stamp != frame.ros_stamp_ns;
+            const auto found = confidence(cell);
+            return !found || found->no_return.count != clear_count
+                || found->no_return.last_stamp != frame.ros_stamp_ns;
         }), observation.cells.end());
     }
     last_ros_stamp_ns_ = frame.ros_stamp_ns;
     rays_.swap(next_rays);
+    mark(&FreeFrameTiming::finish_ms);
     return result;
 }
 
 std::vector<std::uint8_t> FreeEvidence::encode_runtime(std::size_t max_bytes) const {
-    return runtime::encode("MVFREERT",max_bytes,[&](auto& archive) {
-        archive(mode_,resolution_,scope_,last_ros_stamp_ns_,cells_,rays_);
+    //Compatible: the private page layout retains the historical wire representation.
+    ConfidenceMap cells;
+    cells.reserve(cell_count_);
+    for (const auto& [key, page] : pages_) {
+        (void)key;
+        cells.insert(page->values.begin(), page->values.end());
+    }
+    return runtime::encode("MVFREERT", max_bytes, [&](auto& archive) {
+        archive(mode_, resolution_, scope_, last_ros_stamp_ns_, cells, rays_);
     });
 }
-FreeEvidence FreeEvidence::restore_runtime(const std::vector<std::uint8_t>& bytes,std::size_t max_bytes) {
+
+FreeEvidence FreeEvidence::restore_runtime(const std::vector<std::uint8_t>& bytes, std::size_t max_bytes) {
     FreeEvidence result;
-    runtime::decode(bytes,"MVFREERT",max_bytes,[&](auto& archive) {
-        archive(result.mode_,result.resolution_,result.scope_,result.last_ros_stamp_ns_,result.cells_,result.rays_);
+    ConfidenceMap cells;
+    runtime::decode(bytes, "MVFREERT", max_bytes, [&](auto& archive) {
+        archive(result.mode_, result.resolution_, result.scope_, result.last_ros_stamp_ns_, cells, result.rays_);
     });
-    if((result.mode_!=Mode::legacy_rays && result.mode_!=Mode::cells) || result.resolution_<=0
-        || result.cells_.size()>max_confidence_cells || result.rays_.size()>max_confidence_cells
-        || (!result.scope_ && (!result.cells_.empty() || !result.rays_.empty())))
+    if ((result.mode_ != Mode::legacy_rays && result.mode_ != Mode::cells) || result.resolution_ <= 0
+        || cells.size() > max_confidence_cells || result.rays_.size() > max_confidence_cells
+        || (!result.scope_ && (!cells.empty() || !result.rays_.empty())))
         throw std::invalid_argument("invalid free runtime state");
-    for(const auto& [cell,value]:result.cells_) {
+    for (const auto& [cell, value] : cells) {
         (void)cell;
-        if(value.belief<belief_min || value.belief>belief_max || value.count>clear_count
-            || value.no_return.count>clear_count || value.no_return.last_stamp>result.last_ros_stamp_ns_ || value.radius<0)
+        if (value.belief < belief_min || value.belief > belief_max || value.count > clear_count
+            || value.no_return.count > clear_count || value.no_return.last_stamp > result.last_ros_stamp_ns_
+            || value.radius < 0)
             throw std::invalid_argument("invalid free confidence runtime");
     }
-    for(const auto& [id,value]:result.rays_) {
-        if(value.run.count>clear_count || value.run.last_stamp>result.last_ros_stamp_ns_
-            || id!=value.geometry_id+":"+detail::ray_identity(value.ray))
+    for (const auto& [id, value] : result.rays_) {
+        if (value.run.count > clear_count || value.run.last_stamp > result.last_ros_stamp_ns_
+            || id != value.geometry_id + ":" + detail::ray_identity(value.ray))
             throw std::invalid_argument("invalid free ray runtime");
     }
+    result.pages_ = result.stage_pages({}, cells, false);
+    result.cell_count_ = cells.size();
     return result;
 }
 
