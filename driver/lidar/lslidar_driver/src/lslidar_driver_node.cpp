@@ -30,6 +30,8 @@
 #include "lslidar_driver/n10plus_parser.hpp"
 #include "lslidar_driver/scan_builder.hpp"
 #include "lslidar_driver/serial_port.hpp"
+#include "lslidar_driver/deskew/beam_timing.hpp"
+#include "lslidar_driver/timed_sweep_ros.hpp"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -61,7 +63,14 @@ lslidar_driver::ScanConfig parameters(const rclcpp::Node::SharedPtr& node) {
 }
 
 void run(const rclcpp::Node::SharedPtr& node) {
-    lslidar_driver::ScanBuilder builder(parameters(node));
+    const auto config = parameters(node);
+    lslidar_driver::ScanBuilder builder(config);
+    // Process-start identity plus monotonic counters avoids reconnect identity reuse.
+    lslidar_driver::deskew::BeamTiming timing(
+        "n10plus:" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()),
+        config.frequency, config.min_range, config.max_range);
+    auto timed_publisher = node->create_publisher<lslidar_msgs::msg::TimedSweep>(
+        node->declare_parameter<std::string>("timed_sweep_topic", "/lidar/timed_sweep"), rclcpp::SensorDataQoS());
     const auto alias = node->declare_parameter<std::string>("serial_port", "/dev/wheeltec_lidar");
     if (alias.empty()) throw std::invalid_argument("serial_port must name an N10Plus UART device");
     const auto topic = node->declare_parameter<std::string>("laserscan_topic", "/scan");
@@ -92,6 +101,7 @@ void run(const rclcpp::Node::SharedPtr& node) {
             connected = false;
             parser.reset();
             builder.reset();
+            timing.reset();
             retry_at = Clock::now() + std::chrono::seconds(1);
             RCLCPP_WARN(node->get_logger(), "disconnected %s: %s; retry in 1s", alias.c_str(), std::strerror(result.error));
             continue;
@@ -100,9 +110,14 @@ void run(const rclcpp::Node::SharedPtr& node) {
         for (std::size_t i = 0; i < result.size && rclcpp::ok(); ++i) {
             const auto packet = parser.push(input[i]);
             if (!packet) continue;
-            auto scan = builder.accept(*packet, node->get_clock()->now().seconds());
+            const double received = node->get_clock()->now().seconds();
+            auto scan = builder.accept(*packet, received);
             // Synchronous publication: no old-connection task can outlive reset or fd close.
             if (scan && publish_scan && rclcpp::ok()) publisher->publish(std::move(*scan));
+            auto timed = timing.accept(packet->data, received);
+            if (timed) {
+                timed_publisher->publish(lslidar_driver::timed_message(*timed, config));
+            }
         }
     }
     serial.close();

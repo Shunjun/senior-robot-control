@@ -25,7 +25,7 @@ def main():
 
     source = Path(__file__).resolve().parents[2] / "lslidar_msgs"
     definitions = sorted(source.glob("msg/*.msg")) + sorted(source.glob("srv/*.srv"))
-    assert len(list(source.glob("msg/*.msg"))) == 2
+    assert len(list(source.glob("msg/*.msg"))) == 4
     assert len(list(source.glob("srv/*.srv"))) == 11
     for definition in definitions:
         kind = definition.parent.name

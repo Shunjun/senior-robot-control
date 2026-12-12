@@ -8,6 +8,8 @@ find_package(builtin_interfaces REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/LslidarInformation.msg"
   "msg/LslidarPacket.msg"
+  "msg/TimedBeam.msg"
+  "msg/TimedSweep.msg"
   "srv/AngleDistortionCorrection.srv"
   "srv/FrameRate.srv"
   "srv/InvalidData.srv"

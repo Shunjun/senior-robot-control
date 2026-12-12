@@ -1,0 +1,118 @@
+#pragma once
+#include "beam_timing.hpp"
+#include <algorithm>
+#include <memory>
+
+namespace lslidar_driver::deskew {
+struct Pose { double x = 0, y = 0, yaw = 0; };
+struct PredictionPoint {
+    double time = 0;
+    Pose pose;
+    double position_uncertainty = 0, yaw_uncertainty = 0;
+};
+struct Prediction {
+    std::uint64_t version = 0;
+    // Caller supplies a frozen prediction made BEFORE this sweep's measurement update.
+    std::vector<PredictionPoint> points;
+};
+struct CompensatedBeam {
+    Beam raw;
+    State state = State::unknown;
+    Pose origin, endpoint;
+    bool geometry_valid = false;
+    double position_uncertainty = 0, yaw_uncertainty = 0;
+};
+struct Result {
+    std::string source;
+    std::uint64_t circle = 0, prediction_version = 0;
+    double reference_time = 0;
+    std::vector<CompensatedBeam> beams;
+};
+inline bool finite(const Pose& p) {
+    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.yaw);
+}
+inline Pose compose(const Pose& a, const Pose& b) {
+    const double c = std::cos(a.yaw), s = std::sin(a.yaw);
+    return {a.x + c*b.x - s*b.y, a.y + s*b.x + c*b.y, a.yaw + b.yaw};
+}
+inline std::optional<PredictionPoint> sample(const Prediction& p, double t) {
+    if (!std::isfinite(t) || p.points.empty() || t < p.points.front().time || t > p.points.back().time)
+        return std::nullopt;
+    auto next = std::lower_bound(p.points.begin(), p.points.end(), t,
+        [](const auto& point, double time) { return point.time < time; });
+    if (next->time == t) return *next;
+    const auto& a = *(next - 1);
+    const double f = (t - a.time) / (next->time - a.time);
+    const double yaw_delta = std::remainder(next->pose.yaw - a.pose.yaw, 2 * 3.14159265358979323846);
+    return PredictionPoint{t, {a.pose.x + f*(next->pose.x-a.pose.x),
+        a.pose.y + f*(next->pose.y-a.pose.y), a.pose.yaw + f*yaw_delta},
+        std::max(a.position_uncertainty, next->position_uncertainty),
+        std::max(a.yaw_uncertainty, next->yaw_uncertainty)};
+}
+// Pure result, shared as const by every consumer; no EKF or mapping ownership here.
+inline std::shared_ptr<const Result> compensate(const Sweep& sweep, const Prediction& prediction,
+                                               const Pose& body_from_sensor) {
+    if (!finite(body_from_sensor)) throw std::invalid_argument("invalid extrinsic");
+    double previous = -INFINITY;
+    std::vector<double> distance_prefix{0}, yaw_prefix{0};
+    double position_error = 0, yaw_error = 0;
+    for (const auto& p : prediction.points) {
+        if (!std::isfinite(p.time) || p.time <= previous || !finite(p.pose) ||
+            !std::isfinite(p.position_uncertainty) || p.position_uncertainty < 0 ||
+            !std::isfinite(p.yaw_uncertainty) || p.yaw_uncertainty < 0)
+            throw std::invalid_argument("invalid frozen prediction");
+        if (previous != -INFINITY) {
+            const auto& before = prediction.points[distance_prefix.size()-1];
+            distance_prefix.push_back(distance_prefix.back() + std::hypot(
+                p.pose.x-before.pose.x, p.pose.y-before.pose.y));
+            yaw_prefix.push_back(yaw_prefix.back() + std::abs(std::remainder(
+                p.pose.yaw-before.pose.yaw, 2*3.14159265358979323846)));
+        }
+        position_error = std::max(position_error, p.position_uncertainty);
+        yaw_error = std::max(yaw_error, p.yaw_uncertainty);
+        previous = p.time;
+    }
+    // Arc-length prefix queries bound excursions without rescanning trajectory
+    // history per beam. Prediction interpolation is piecewise linear/shortest yaw.
+    const auto path_at = [&](const std::vector<double>& prefix, double t) {
+        auto next = std::lower_bound(prediction.points.begin(), prediction.points.end(), t,
+            [](const auto& point, double time) { return point.time < time; });
+        const auto i = static_cast<std::size_t>(next - prediction.points.begin());
+        if (next->time == t) return prefix[i];
+        const double f = (t-prediction.points[i-1].time)/(next->time-prediction.points[i-1].time);
+        return prefix[i-1] + f*(prefix[i]-prefix[i-1]);
+    };
+    auto result = std::make_shared<Result>();
+    result->source = sweep.source; result->circle = sweep.circle;
+    result->prediction_version = prediction.version; result->reference_time = sweep.end_time;
+    const auto reference = sample(prediction, sweep.end_time);
+    for (const auto& beam : sweep.beams) {
+        CompensatedBeam out; out.raw = beam;
+        // Acquisition precedes packet reception. The estimated latency allowance
+        // extends into history; the latest possible time is reception, not an
+        // invented symmetric future pose. Require all of that observed interval.
+        const auto at = sample(prediction, beam.time);
+        const double oldest = beam.time - beam.time_uncertainty;
+        const double latest = beam.received_at;
+        const bool covered = beam.time_uncertainty >= 0 && std::isfinite(beam.time_uncertainty) &&
+            latest >= beam.time && sample(prediction, oldest) && sample(prediction, latest);
+        if (reference && at && covered && beam.state != State::unknown && std::isfinite(beam.angle)) {
+            const auto& r = reference->pose;
+            const Pose inverse{-std::cos(r.yaw)*r.x-std::sin(r.yaw)*r.y,
+                                std::sin(r.yaw)*r.x-std::cos(r.yaw)*r.y, -r.yaw};
+            out.origin = compose(compose(inverse, at->pose), body_from_sensor);
+            out.endpoint = compose(out.origin, {beam.raw_mm*.001*std::cos(beam.angle),
+                                               beam.raw_mm*.001*std::sin(beam.angle), 0});
+            out.state = beam.state; out.geometry_valid = true;
+            const double motion_position = path_at(distance_prefix, latest) - path_at(distance_prefix, oldest);
+            const double motion_yaw = path_at(yaw_prefix, latest) - path_at(yaw_prefix, oldest);
+            out.yaw_uncertainty = 2*yaw_error + motion_yaw;
+            out.position_uncertainty = 2*position_error +
+                motion_position + (std::hypot(body_from_sensor.x, body_from_sensor.y) +
+                beam.raw_mm * .001) * out.yaw_uncertainty;
+        }
+        result->beams.push_back(out);
+    }
+    return result;
+}
+}  // namespace lslidar_driver::deskew
