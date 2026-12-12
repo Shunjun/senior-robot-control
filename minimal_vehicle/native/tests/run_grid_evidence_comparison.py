@@ -49,14 +49,17 @@ def instrument_baseline(source):
     text = text.replace(
         "std::uint64_t now, bool historical_deadline) {",
         "std::uint64_t now, bool historical_deadline, CellFrameTiming* timing) {\n"
-        "    using Clock=std::chrono::steady_clock; const auto started=Clock::now();auto stage=started;\n"
+        "    using Clock=std::chrono::steady_clock; "
+        "const auto started=Clock::now();auto stage=started;\n"
         "    if(timing)*timing={};\n"
-        "    const auto mark=[&](double CellFrameTiming::*field){if(!timing)return;const auto end=Clock::now();"
+        "    const auto mark=[&](double CellFrameTiming::*field){"
+        "if(!timing)return;const auto end=Clock::now();"
         "timing->*field=std::chrono::duration<double,std::milli>(end-stage).count();stage=end;};",
     )
     hooks = {
         "auto candidates = s.candidates;": "copy_ms",
-        "const auto geometry = tracker.update(scan, profile, now, historical_deadline, &tracks);": "tracking_ms",
+        "const auto geometry = tracker.update(scan, profile, now, "
+        "historical_deadline, &tracks);": "tracking_ms",
         "batch.minimum_extent = extent;": "rays_ms",
         "add_tiles(qualified.inferred_cells, FreeLayer::inferred);": "free_ms",
         "const bool candidate_change = candidate_world != s.candidate_world;": "candidates_ms",
@@ -199,7 +202,9 @@ def main():
                 report["runs"].append({"iteration": iteration, "version": label, **measured})
         report["identical_digests"] = len(digests) == 1
         report["semantic_change"] = (
-            "Three-of-five stationary confirmation and hit uncertainty protection intentionally replace baseline semantics; paged storage is separately compared byte-for-byte against the full baseline map."
+            "Three-of-five stationary confirmation and hit uncertainty protection "
+            "intentionally replace baseline semantics; paged storage is separately compared "
+            "byte-for-byte against the full baseline map."
         )
     print(json.dumps(report, indent=2))
 
