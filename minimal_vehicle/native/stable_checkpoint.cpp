@@ -1,4 +1,5 @@
 #include "stable_evidence.hpp"
+#include "cell_evidence.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +12,7 @@ namespace minimal_vehicle::native {
 namespace {
 
 constexpr std::string_view magic{"MVFIXED\0", 8};
-constexpr std::uint32_t version = 2;
+constexpr std::uint32_t version = 3;
 constexpr std::size_t length_offset = 12;
 static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
 
@@ -146,7 +147,7 @@ struct Reader {
 std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) {
     Writer out;
     out.bytes.insert(out.bytes.end(), magic.begin(), magic.end());
-    if (checkpoint.format_version != 1 && checkpoint.format_version != version) {
+    if (checkpoint.format_version < 1 || checkpoint.format_version > version) {
         throw std::invalid_argument("unsupported checkpoint encoding version");
     }
     out.integer(checkpoint.format_version, 4);
@@ -154,7 +155,9 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
     out.integer(checkpoint.graph.sequence);
     out.text(checkpoint.graph.reference_generation);
     out.text(checkpoint.graph.anchor_digest);
-    out.real(free_cell_size_m);
+    const double resolution = checkpoint.format_version == 3 ? .03 : free_cell_size_m;
+    if (checkpoint.resolution_m != resolution) throw std::invalid_argument("checkpoint version/resolution mismatch");
+    out.real(resolution);
     out.point(checkpoint.lattice_origin);
     out.cell(checkpoint.extent.lower);
     out.cell(checkpoint.extent.upper);
@@ -173,7 +176,7 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
         out.text(id);
         out.text(support.member.anchor_id);
         const auto& geometry = support.member.geometry;
-        if (geometry.resolution_m != free_cell_size_m) {
+        if (geometry.resolution_m != resolution) {
             throw std::invalid_argument("checkpoint support uses a different resolution");
         }
         out.count(geometry.local_cells.size());
@@ -181,6 +184,11 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
             out.cell(cell);
         }
         out.points(geometry.local_endpoints);
+        if (checkpoint.format_version == 3) {
+            out.text(support.profile_id);
+            out.text(support.evidence_digest);
+            continue;
+        }
         out.points(support.local_summary);
         out.key(support.first_key);
         out.key(support.last_key);
@@ -194,7 +202,11 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
         out.text(tile.anchor_id);
         out.cell(tile.tile_index);
         out.bytes.insert(out.bytes.end(), tile.mask.begin(), tile.mask.end());
-        if (checkpoint.format_version >= 2) {
+        if (checkpoint.format_version == 3) {
+            if ((tile.layer != FreeLayer::measured && tile.layer != FreeLayer::inferred) || !tile.source.empty())
+                throw std::invalid_argument("v3 requires source-free cell masks");
+            out.integer(static_cast<std::uint8_t>(tile.layer), 1);
+        } else if (checkpoint.format_version == 2) {
             out.integer(static_cast<std::uint8_t>(tile.layer), 1);
             // Empty is valid for legacy and measured, but Writer::text expects nonempty.
             out.count(tile.source.size());
@@ -203,7 +215,7 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
             throw std::invalid_argument("v1 cannot encode classified evidence");
         }
     }
-    if (checkpoint.format_version >= 2) {
+    if (checkpoint.format_version == 2) {
         out.count(checkpoint.inferred_rays.size());
         for (const auto& ray : checkpoint.inferred_rays) {
             out.text(ray.id);
@@ -211,7 +223,7 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
             out.point(ray.ray.origin);
             out.point(ray.ray.endpoint);
         }
-    } else if (!checkpoint.inferred_rays.empty()) throw std::invalid_argument("v1 inferred rays");
+    } else if (!checkpoint.inferred_rays.empty()) throw std::invalid_argument("cell/v1 cannot encode inferred rays");
     for (unsigned i = 0; i < 8; ++i) {
         out.bytes[length_offset + i] = static_cast<std::uint8_t>(
             static_cast<std::uint64_t>(out.bytes.size()) >> (i * 8));
@@ -227,7 +239,7 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
     }
     in.offset = magic.size();
     const auto saved_version = in.integer(4);
-    if ((saved_version != 1 && saved_version != version) || in.integer() != bytes.size()) {
+    if ((saved_version < 1 || saved_version > version) || in.integer() != bytes.size()) {
         throw std::invalid_argument("unsupported version or invalid checkpoint length");
     }
     StableCheckpoint checkpoint{};
@@ -235,7 +247,8 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
     checkpoint.graph.sequence = in.integer();
     checkpoint.graph.reference_generation = in.text();
     checkpoint.graph.anchor_digest = in.text();
-    if (in.real() != free_cell_size_m) {
+    checkpoint.resolution_m = in.real();
+    if (checkpoint.resolution_m != (saved_version == 3 ? .03 : free_cell_size_m)) {
         throw std::invalid_argument("checkpoint resolution is unsupported");
     }
     checkpoint.lattice_origin = in.point();
@@ -257,15 +270,25 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
     for (std::size_t i = 0; i < supports; ++i) {
         auto id = in.text();
         auto anchor_id = in.text();
-        SupportGeometry geometry{free_cell_size_m, {}, {}};
+        SupportGeometry geometry{checkpoint.resolution_m, {}, {}};
         const auto cells = in.count(16);
         geometry.local_cells.reserve(cells);
         for (std::size_t j = 0; j < cells; ++j) {
             geometry.local_cells.push_back(in.cell());
         }
         geometry.local_endpoints = in.points();
-        StableSupport support{{std::move(anchor_id), std::move(geometry)}, in.points(),
-                              in.key(), in.key(), in.text(), in.text(), in.integer(), in.integer()};
+        StableSupport support{};
+        support.member = {std::move(anchor_id), std::move(geometry)};
+        if (saved_version == 3) {
+            support.profile_id = in.text();
+            support.evidence_digest = in.text();
+        } else {
+            //Compatible: old support provenance retains its exact byte layout.
+            support.local_summary = in.points();
+            support.first_key = in.key(); support.last_key = in.key();
+            support.profile_id = in.text(); support.evidence_digest = in.text();
+            support.created_revision = in.integer(); support.updated_revision = in.integer();
+        }
         if (!checkpoint.supports.emplace(std::move(id), std::move(support)).second) {
             throw std::invalid_argument("duplicate checkpoint support");
         }
@@ -281,14 +304,18 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
             const auto layer = in.integer(1);
             if (layer > static_cast<std::uint8_t>(FreeLayer::inferred)) throw std::invalid_argument("invalid free layer");
             tile.layer = static_cast<FreeLayer>(layer);
-            const auto size = in.count(1);
-            in.need(size);
-            tile.source.assign(bytes.begin() + in.offset, bytes.begin() + in.offset + size);
-            in.offset += size;
+            if (saved_version == 3) {
+                if (tile.layer == FreeLayer::legacy) throw std::invalid_argument("v3 unclassified free mask");
+            } else {
+                const auto size = in.count(1);
+                in.need(size);
+                tile.source.assign(bytes.begin() + in.offset, bytes.begin() + in.offset + size);
+                in.offset += size;
+            }
         } //Compatible: v1 masks retain their unclassified legacy source.
         checkpoint.free_tiles.push_back(std::move(tile));
     }
-    if (saved_version >= 2) {
+    if (saved_version == 2) {
         const auto count = in.count(40);
         for (std::size_t i = 0; i < count; ++i) {
             checkpoint.inferred_rays.push_back({in.text(), in.text(), {in.point(), in.point()}});
@@ -298,6 +325,27 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
         throw std::invalid_argument("trailing bytes in stable checkpoint");
     }
     return checkpoint;
+}
+
+std::vector<std::uint8_t> encode_cell_display(const FixedGrid& grid, double resolution, std::uint64_t graph_sequence) {
+    const auto width = grid.extent.upper.x - grid.extent.lower.x;
+    const auto height = grid.extent.upper.y - grid.extent.lower.y;
+    if (resolution != .03 || !graph_sequence || !grid.version || width <= 0 || height <= 0
+        || width > 65536 || height > 65536 || width > 1'048'576 / height
+        || grid.pixels.size() != static_cast<std::size_t>(width * height)
+        || std::any_of(grid.pixels.begin(), grid.pixels.end(), [](auto value) { return value > 4; }))
+        throw std::invalid_argument("invalid private cell display");
+    Writer out;
+    constexpr std::string_view display_magic{"MVCELLS\0", 8};
+    out.bytes.insert(out.bytes.end(), display_magic.begin(), display_magic.end());
+    out.integer(1, 4);
+    out.integer(graph_sequence);
+    out.integer(grid.version);
+    out.integer(width, 4);
+    out.integer(height, 4);
+    out.real(resolution); out.point(grid.origin); out.real(0);
+    out.bytes.insert(out.bytes.end(), grid.pixels.begin(), grid.pixels.end());
+    return std::move(out.bytes);
 }
 
 }  // namespace minimal_vehicle::native

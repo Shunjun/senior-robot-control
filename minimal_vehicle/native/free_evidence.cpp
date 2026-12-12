@@ -1,4 +1,5 @@
 #include "free_evidence.hpp"
+#include "runtime_codec.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +26,9 @@ constexpr double belief_max = 5.0;
 struct FreeObservation {
     bool measured = false;
     bool no_return = false;
+    Point direction{};
+    double radius = 0;
+    bool direction_conflict = false;
 };
 
 std::optional<Cell> quantize(Point point, double size) {
@@ -187,6 +191,20 @@ std::size_t FreeEvidence::CellHash::operator()(Cell cell) const noexcept {
     return x ^ (y + 0x9e3779b9 + (x << 6) + (x >> 2));
 }
 
+FreeEvidence::FreeEvidence(double resolution_m, Mode mode) : resolution_(resolution_m), mode_(mode) {
+    if (!std::isfinite(resolution_) || resolution_ <= 0)
+        throw std::invalid_argument("free evidence resolution must be positive and finite");
+    //Compatible: v1/v2 ray-source owners keep the exact old lattice contract.
+    if (mode_ == Mode::legacy_rays && resolution_ != free_cell_size_m)
+        throw std::invalid_argument("legacy ray evidence requires its historical resolution");
+}
+
+void FreeEvidence::revoke_inferred(const std::vector<Cell>& cells) noexcept {
+    for (const auto cell : cells) {
+        if (auto found = cells_.find(cell); found != cells_.end()) found->second.no_return = {};
+    }
+}
+
 FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& initial_belief) {
     const bool same_scope = scope_ && *scope_ == frame.scope;
     if (same_scope && frame.ros_stamp_ns <= last_ros_stamp_ns_) {
@@ -197,8 +215,8 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     std::unordered_set<Cell, CellHash> hits;
     std::size_t bound = 0;
     const auto budget = [&](const RaySegment& ray) {
-        const double steps = std::ceil(std::abs(ray.endpoint.x - ray.origin.x) / free_cell_size_m)
-            + std::ceil(std::abs(ray.endpoint.y - ray.origin.y) / free_cell_size_m) + 1;
+        const double steps = std::ceil(std::abs(ray.endpoint.x - ray.origin.x) / resolution_)
+            + std::ceil(std::abs(ray.endpoint.y - ray.origin.y) / resolution_) + 1;
         const auto remaining = max_confidence_cells + 1 - bound;
         bound += std::isfinite(steps) && steps >= 0 && steps < static_cast<double>(remaining)
             ? static_cast<std::size_t>(steps) : remaining;
@@ -217,7 +235,7 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     if (!frame.hits.empty()) hits.reserve(std::min(frame.hits.size(), max_confidence_cells + 1));
     std::vector<Cell> segment;
     for (const auto& hit : frame.hits) {
-        const auto status = trace_segment(hit, free_cell_size_m, segment, true);
+        const auto status = trace_segment(hit, resolution_, segment, true);
         if (status != FrameStatus::applied) {
             return {status, {}};
         }
@@ -234,12 +252,26 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     std::vector<std::vector<Cell>> clear_paths;
     clear_paths.reserve(frame.clears.size());
     for (const auto& clear : frame.clears) {
-        const auto status = trace_segment(clear, free_cell_size_m, segment, true);
+        const auto status = trace_segment(clear, resolution_, segment, true);
         if (status != FrameStatus::applied) {
             return {status, {}};
         }
+        const double length = std::hypot(clear.endpoint.x - clear.origin.x, clear.endpoint.y - clear.origin.y);
+        const Point direction = length > 0 ? Point{(clear.endpoint.x - clear.origin.x) / length,
+                                                   (clear.endpoint.y - clear.origin.y) / length} : Point{};
         for (Cell cell : segment) {
-            free[cell].no_return = true;
+            auto& observation = free[cell];
+            if (mode_ == Mode::cells) {
+                const double radius = std::hypot((cell.x + .5) * resolution_ - clear.origin.x,
+                                                  (cell.y + .5) * resolution_ - clear.origin.y);
+                if (observation.no_return
+                    && std::hypot(direction.x - observation.direction.x, direction.y - observation.direction.y)
+                        * std::max(radius, observation.radius) > resolution_ / 2)
+                    observation.direction_conflict = true;
+                observation.direction = direction;
+                observation.radius = radius;
+            }
+            observation.no_return = true;
         }
         if (free.size() > max_confidence_cells) {
             return {FrameStatus::scan_capacity, {}};
@@ -286,10 +318,11 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     FreeUpdate result{FrameStatus::applied, {}};
     result.qualified.reserve(free.size());
     result.measured.reserve(free.size());
+    result.inferred_cells.reserve(mode_ == Mode::cells ? free.size() : 0);
     // Stage only this frame's ray runs. Missing rays cannot borrow a different
     // observation's qualified cells to restore a previously revoked suffix.
     decltype(rays_) next_rays;
-    for (std::size_t index = 0; index < frame.clears.size(); ++index) {
+    for (std::size_t index = 0; mode_ == Mode::legacy_rays && index < frame.clears.size(); ++index) {
         const auto& ray = frame.clears[index];
         auto ray_id = detail::ray_identity(ray);
         const auto id = frame.geometry_id + ":" + ray_id;
@@ -341,6 +374,7 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
 
     for (Cell cell : hits) {
         auto& confidence = cells_.find(cell)->second;
+        if (mode_ == Mode::cells) confidence.no_return = {};
         confidence.count = 0;
         confidence.first_free_ns.reset();
         confidence.belief = std::min(belief_max, confidence.belief + hit_weight);
@@ -352,11 +386,19 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         if (observation.no_return) {
             // Observations of other cells cannot bridge a missing frame for this one.
             auto& run = confidence.no_return;
-            run.count = run.last_stamp == last_ros_stamp_ns_ ? std::min(run.count + 1, clear_count) : 1;
+            const bool same_direction = mode_ == Mode::legacy_rays
+                || std::hypot(observation.direction.x - confidence.direction.x,
+                              observation.direction.y - confidence.direction.y)
+                    * std::max(observation.radius, confidence.radius) <= resolution_ / 2;
+            run.count = observation.direction_conflict ? 0
+                : run.last_stamp == last_ros_stamp_ns_ && same_direction ? std::min(run.count + 1, clear_count) : 1;
             run.last_stamp = frame.ros_stamp_ns;
+            confidence.direction = observation.direction;
+            confidence.radius = observation.radius;
             no_return_confirmed = run.count == clear_count;
             if (no_return_confirmed) {
                 result.qualified.push_back(cell);
+                if (mode_ == Mode::cells) result.inferred_cells.push_back(cell);
             }
         }
         if (!observation.measured) {
@@ -386,6 +428,34 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     }
     last_ros_stamp_ns_ = frame.ros_stamp_ns;
     rays_.swap(next_rays);
+    return result;
+}
+
+std::vector<std::uint8_t> FreeEvidence::encode_runtime(std::size_t max_bytes) const {
+    return runtime::encode("MVFREERT",max_bytes,[&](auto& archive) {
+        archive(mode_,resolution_,scope_,last_ros_stamp_ns_,cells_,rays_);
+    });
+}
+FreeEvidence FreeEvidence::restore_runtime(const std::vector<std::uint8_t>& bytes,std::size_t max_bytes) {
+    FreeEvidence result;
+    runtime::decode(bytes,"MVFREERT",max_bytes,[&](auto& archive) {
+        archive(result.mode_,result.resolution_,result.scope_,result.last_ros_stamp_ns_,result.cells_,result.rays_);
+    });
+    if((result.mode_!=Mode::legacy_rays && result.mode_!=Mode::cells) || result.resolution_<=0
+        || result.cells_.size()>max_confidence_cells || result.rays_.size()>max_confidence_cells
+        || (!result.scope_ && (!result.cells_.empty() || !result.rays_.empty())))
+        throw std::invalid_argument("invalid free runtime state");
+    for(const auto& [cell,value]:result.cells_) {
+        (void)cell;
+        if(value.belief<belief_min || value.belief>belief_max || value.count>clear_count
+            || value.no_return.count>clear_count || value.no_return.last_stamp>result.last_ros_stamp_ns_ || value.radius<0)
+            throw std::invalid_argument("invalid free confidence runtime");
+    }
+    for(const auto& [id,value]:result.rays_) {
+        if(value.run.count>clear_count || value.run.last_stamp>result.last_ros_stamp_ns_
+            || id!=value.geometry_id+":"+detail::ray_identity(value.ray))
+            throw std::invalid_argument("invalid free ray runtime");
+    }
     return result;
 }
 

@@ -99,10 +99,10 @@ export function decodeMapManifest(value: unknown): MapManifest {
     (display_only === undefined || typeof display_only === "boolean") &&
     (waypoint_writes === undefined || typeof waypoint_writes === "boolean") &&
     (navigation_ready === undefined || typeof navigation_ready === "boolean"));
-  valid(raster_version === undefined || raster_version === 1);
+  valid(raster_version === undefined || raster_version === 1 || raster_version === 2);
   let page: MapManifest["raster_page"];
   if (raster_page !== undefined) {
-    valid(isObject(raster_page) && raster_version === 1 &&
+    valid(isObject(raster_page) && raster_version !== undefined &&
       isText(raster_page.read_id) && raster_page.read_id.length <= 128 &&
       (raster_page.map_generation === null || isText(raster_page.map_generation)) &&
       isInteger(raster_page.offset, 0) &&
@@ -126,6 +126,7 @@ export function decodeMapManifest(value: unknown): MapManifest {
 
 export async function getMapTile(
   link: RobotLink, robotId: string, mapRef: MapRef, gridId: string, tileX: number, tileY: number, readId?: string,
+  rasterVersion: 1 | 2 = 1,
 ): Promise<MapTile> {
   //Compatible: without a fixed read, tiles use the existing live-grid request.
   const data = await read(link, robotId, "map.tile", {
@@ -135,17 +136,18 @@ export async function getMapTile(
   if (data.grid_id !== gridId || data["tile_x"] !== tileX || data["tile_y"] !== tileY) {
     throw new CommandError("conflict", "map grid changed");
   }
-  return decodeMapTile(data);
+  return decodeMapTile(data, rasterVersion);
 }
 
-export function decodeMapTile(value: unknown): MapTile {
+//Compatible: absent/v1 metadata retains occupancy probabilities, never five-state classes.
+export function decodeMapTile(value: unknown, rasterVersion: 1 | 2 = 1): MapTile {
   const data = decodeWorkspaceIdentity(value);
   const tileX = data["tile_x"], tileY = data["tile_y"];
   valid(isInteger(tileX, 0) && isInteger(tileY, 0));
   const { width, height, cells } = data;
   valid(isInteger(width, 1, TILE_SIZE) && isInteger(height, 1, TILE_SIZE) &&
     Array.isArray(cells) && cells.length === width * height &&
-    cells.every((cell: unknown) => isInteger(cell, -1, 100)));
+    cells.every((cell: unknown) => rasterVersion === 2 ? isInteger(cell, 0, 4) : isInteger(cell, -1, 100)));
   return { ...data, tile_x: tileX, tile_y: tileY, width, height, cells };
 }
 

@@ -8,8 +8,8 @@ namespace minimal_vehicle::native {
 // The digest identifies this preset (comma-separated ID and values in order),
 // pending a measured calibration record.
 inline const GeometryProfile n10plus_geometry_profile{
-    "n10plus-wheeltec-v1",
-    "28c71888889672ca60f452e1444bb5be75d321d611e45effe12bd7d7a65a18f8",
+    "n10plus-wheeltec-v2",
+    "057f593296fc3d4e900f6e9590056d46a5badde000df1729c3ca9edf44b58e60",
     0.03,   // range_sigma_m
     0.01,   // odom_translation_error_m
     0.005,  // odom_yaw_error_rad
@@ -21,7 +21,6 @@ inline const GeometryProfile n10plus_geometry_profile{
     0.80,   // min_common_fraction
     5,      // min_independent_frames
     0.5,    // min_span_s
-    0.25,   // max_gap_s
 };
 
 }  // namespace minimal_vehicle::native

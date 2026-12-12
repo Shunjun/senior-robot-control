@@ -1,0 +1,558 @@
+"""Private classified display and real native v3 cut -> existing paired storage."""
+
+import asyncio
+import json
+import math
+import os
+import sqlite3
+import tempfile
+import unittest
+from hashlib import sha256
+from pathlib import Path
+from struct import pack, unpack_from
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+
+from senior_contracts.mapping import MapRefPayload
+
+from minimal_vehicle.map_storage import MapStorage, Receipt, graph_files
+from minimal_vehicle.mapping import Mapping
+from minimal_vehicle.raster import Raster, cell_raster, decode_cell_display
+from minimal_vehicle.slam_io import SealedObservations, SlamError, SlamIO, SlamSession
+from minimal_vehicle.stable_checkpoint import RECORD_HEADER, FixedCapture, observation_metadata
+
+
+def display_packet(cells, *, revision=1, resolution=0.03):
+    return pack(
+        "<8sIQQIIdddd", b"MVCELLS\0", 1, 7, revision, len(cells), 1, resolution, 0.0, 0.0, 0.0
+    ) + bytes(cells)
+
+
+class CellDisplayTests(unittest.TestCase):
+    def test_candidate_only_change_has_distinct_typed_tile_identity(self):
+        before = cell_raster(decode_cell_display(display_packet([0, 1, 2, 0, 4])))
+        after = cell_raster(
+            decode_cell_display(display_packet([0, 1, 2, 3, 4], revision=2)), before
+        )
+        self.assertNotEqual(before.grid_id, after.grid_id)
+        self.assertEqual(after.tiles, (bytes([0, 1, 2, 3, 4]),))
+        manifest = after.manifest("robot", MapRefPayload(map_id="map", reference_revision=0))
+        self.assertEqual(manifest.raster_version, 2)
+        # Identical numeric bytes may mean probabilities to the historical reader.
+        occupancy = Raster.build(after.geometry, bytes([0, 1, 2, 3, 4]))
+        self.assertNotEqual(occupancy.grid_id, after.grid_id)
+
+    def test_private_envelope_rejects_wrong_version_scale_and_cells(self):
+        for payload in (
+            display_packet([0, 5]),
+            display_packet([0], resolution=0.05),
+            display_packet([0])[:-1],
+            b"bad-magic" + display_packet([0])[9:],
+        ):
+            with self.subTest(payload=payload[:16]), self.assertRaises(ValueError):
+                decode_cell_display(payload)
+
+
+class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
+    def session(self, mode):
+        session = SlamSession.__new__(SlamSession)
+        session._closed = False
+        session._process = NS(returncode=None)
+        session.cell_owner = mode
+        session.latest = NS(data="stock pixels")
+        session.stable_grid = None
+        session.display_changed = None
+        session.fixed_hint = None
+        session.restored_fixed = None
+        session._forwarding = True
+        session._live_after_ns = None
+        session.pending_serialization = None
+        session.journal_owner = None
+        session.journal_poisoned = False
+        session._io = NS(
+            native=True,
+            loop=asyncio.get_running_loop(),
+            config=NS(service_timeout=0.1),
+            pause_type=NS(Request=lambda: NS()),
+            serialize_type=NS(Request=lambda **kw: NS(**kw)),
+        )
+        session._pause, session._serialize = object(), object()
+        session._map_seen = asyncio.Event()
+        session.wakes = []
+        session._changed = lambda: session.wakes.append(True)
+        return session
+
+    @unittest.skipUnless(
+        os.getenv("MV_NATIVE_RESTORE_FIXTURE"), "requires a recorded ROS scan and extrinsic"
+    )
+    async def test_passive_stationary_clock_odom_and_lidar_qualification(self):
+        packet = json.loads(
+            (Path(os.environ["MV_NATIVE_RESTORE_FIXTURE"]) / "durable-batch.json").read_bytes()
+        )
+        last = packet["records"][-1]
+        record = bytes.fromhex(last["payload_hex"])
+        meta = observation_metadata(record, last["sequence"])
+        old_stamp, old_steady = meta["source_stamp_ns"], meta["sampled_steady_ns"]
+        _, _, _, m, n, _, _ = RECORD_HEADER.unpack_from(record)
+        scan_cdr = record[RECORD_HEADER.size + m : RECORD_HEADER.size + m + n]
+
+        def stamp(ns):
+            return NS(sec=ns // 10**9, nanosec=ns % 10**9)
+
+        def ros_text(raw, offset):
+            (size,) = unpack_from("<I", raw, offset)
+            return raw[offset + 4 : offset + 3 + size].decode(), (offset + 4 + size + 3) // 4 * 4
+
+        frame, rest = ros_text(scan_cdr, 12)
+        low, high, step, _, _, rmin, rmax, count = unpack_from("<7fI", scan_cdr, rest)
+        ranges = unpack_from(f"<{count}f", scan_cdr, rest + 32)
+
+        def scan(ns, values):
+            return NS(
+                header=NS(stamp=stamp(ns), frame_id=frame),
+                ranges=values,
+                angle_min=low,
+                angle_max=high,
+                angle_increment=step,
+                range_min=rmin,
+                range_max=rmax,
+            )
+
+        saved = scan(old_stamp, ranges)
+        mount_cdr = bytes.fromhex(meta["base_laser_cdr_hex"])
+        parent, offset = ros_text(mount_cdr, 12)
+        child, _ = ros_text(mount_cdr, offset)
+        x, y, z, qx, qy, qz, qw = unpack_from("<7d", mount_cdr, len(mount_cdr) - 56)
+        mount = NS(translation=NS(x=x, y=y, z=z), rotation=NS(x=qx, y=qy, z=qz, w=qw))
+        archived_mount = NS(header=NS(frame_id=parent), child_frame_id=child, transform=mount)
+
+        def deserialize(raw, kind):
+            self.assertEqual(raw, scan_cdr if kind == "scan" else mount_cdr)
+            return saved if kind == "scan" else archived_mount
+
+        for case in (
+            "same",
+            "local_yaw",
+            "large_yaw",
+            "moved",
+            "reset",
+            "reboot",
+            "clock_jump",
+            "no_exact_tf",
+        ):
+            with self.subTest(case=case):
+                io = SlamIO.__new__(SlamIO)
+                io.config = NS(odom_frame="odom", base_frame=parent, service_timeout=0.12)
+                io.scan_type, io._transform_type = "scan", lambda: NS(header=NS())
+                io._serialize_message = lambda message: repr(message).encode()
+                witnesses = []
+
+                async def qualify(frames, stamp_ns, base, witnesses=witnesses):
+                    self.assertEqual(len(frames), 2)
+                    self.assertLess(frames[0]["steady_ns"], frames[1]["steady_ns"])
+                    self.assertTrue(all(f["scan"] and f["odom"] and f["mount"] for f in frames))
+                    witnesses.extend(frames)
+
+                io._qualify_recovery = qualify
+                io._deserialize_message = deserialize
+                io._time_type = NS(from_msg=lambda msg: msg)
+                io._transform = lambda *_: mount
+                raw_x, raw_y, _ = meta["raw_odom"]
+                yaw = meta["raw_odom"][2] + {"local_yaw": 0.0358123, "large_yaw": 0.08}.get(case, 0)
+                base = NS(
+                    translation=NS(x=0.0 if case == "reset" else raw_x, y=raw_y, z=0),
+                    rotation=NS(x=0, y=0, z=math.sin(yaw / 2), w=math.cos(yaw / 2)),
+                )
+                transform = None if case == "no_exact_tf" else base
+                io.odom_transform = lambda *_, transform=transform: transform
+                io._passive_scans = []
+                clock = NS(elapsed=2_000_000_000)
+                clocks = NS(
+                    CLOCK_BOOTTIME=7,
+                    monotonic_ns=lambda clock=clock: old_steady + clock.elapsed,
+                    time_ns=lambda clock=clock: old_stamp + clock.elapsed,
+                    clock_gettime_ns=lambda _, clock=clock, reboot=case == "reboot": (
+                        10 if reboot else old_steady + clock.elapsed
+                    ),
+                )
+                with patch("minimal_vehicle.slam_io.time", clocks):
+                    task = asyncio.create_task(io.confirm_continuation(record, last["sequence"]))
+                    await asyncio.sleep(0)
+                    for increment in (50_000_000, 100_000_000):
+                        now = clock.elapsed + increment
+                        values = [r + 1 for r in ranges] if case == "moved" else ranges
+                        source = old_stamp + now + (1_000_000_000 if case == "clock_jump" else 0)
+                        io._passive_scans.append((old_steady + now, scan(source, values)))
+                    clock.elapsed += 100_000_000
+                    if case in ("same", "local_yaw"):
+                        self.assertEqual(await task, old_stamp + clock.elapsed)
+                        self.assertEqual(len(witnesses), 2)
+                    else:
+                        with self.assertRaises(SlamError):
+                            await task
+
+    async def test_terminal_poison_before_scan_hint_is_latched(self):
+        session = self.session(None)
+        for kind in ("journal_failed", "journal_processed"):
+            session._receive_fixed(
+                NS(
+                    data=json.dumps(
+                        dict(
+                            kind=kind,
+                            journal_owner_id="owner",
+                            cell_owner=True,
+                            journal_poisoned=kind == "journal_failed",
+                            journal_completed=1,
+                        )
+                    )
+                )
+            )
+        await asyncio.sleep(0)
+        self.assertTrue(session.cell_owner)
+        self.assertTrue(session.journal_poisoned)
+        self.assertIsNone(session.fixed_hint)
+        self.assertEqual(len(session.wakes), 1)
+        with self.assertRaises(SlamError):
+            session.require_clean_journal()
+
+    def test_bridge_source_has_an_explicit_format_and_bounded_predecessor(self):
+        bridge = dict(
+            id="a" * 32,
+            previous="",
+            parent="b" * 64,
+            witness_sha256="c" * 64,
+            through=8,
+            stamp_ns=99,
+            pose=[0.12, -0.18, -0.036],
+        )
+
+        def source(version, transform):
+            meta = json.dumps(dict(source_stamp_ns=100, continuation=transform)).encode()
+            return RECORD_HEADER.pack(b"MVOBSRC\0", version, 9, len(meta), 1, 1, 1) + meta + b"abc"
+
+        self.assertEqual(
+            observation_metadata(source(2, dict(bridge=bridge)), 9)["continuation"]["bridge"],
+            bridge,
+        )
+        for version, transform in [
+            (1, dict(bridge=bridge)),
+            (2, {}),
+            (2, dict(bridge=dict(bridge, through=9))),
+            (2, dict(bridge=dict(bridge, witness_sha256="wrong"))),
+        ]:
+            with self.assertRaises(ValueError):
+                observation_metadata(source(version, transform), 9)
+
+    def test_sealed_batch_validates_source_length_and_hash(self):
+        owner = "00000000-0000-4000-8000-000000000001"
+        metadata = json.dumps({"owner_id": owner, "fixed_status": 0, "legacy": False}).encode()
+        payload = pack("<8sIQ4I", b"MVOBSRC\0", 1, 1, len(metadata), 1, 1, 1) + metadata + b"abc"
+        digest = sha256(pack("<QI", 1, len(payload)) + payload).hexdigest()
+        data = dict(
+            version=1,
+            owner_id=owner,
+            first_sequence=1,
+            last_sequence=1,
+            batch_sha256=digest,
+            records=[dict(sequence=1, payload_hex=payload.hex())],
+        )
+        self.assertEqual(SealedObservations.decode(json.dumps(data)).records, (payload,))
+        for change in (
+            {"batch_sha256": "0" * 64},
+            {"last_sequence": 2},
+            {"records": [dict(sequence=2, payload_hex=payload.hex())]},
+            {"records": [dict(sequence=1, payload_hex=(payload + b"a").hex())]},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                SealedObservations.decode(json.dumps(data | change))
+
+    async def test_unidentified_fresh_owner_ignores_stock_save_signal(self):
+        session = self.session(None)
+        session._store_grid(session.latest)
+        self.assertEqual(session.wakes, [])
+        session._store_owner(True)
+        session._store_grid(session.latest)
+        self.assertEqual(session.wakes, [])
+        display = decode_cell_display(display_packet([0, 1, 2, 3, 4], revision=4))
+        session._store_cells(display)
+        session._store_cells(decode_cell_display(display_packet([0, 1, 2, 0, 4], revision=3)))
+        self.assertIs(session.stable_grid, display)
+        self.assertEqual(session.wakes, [])
+
+    async def test_missing_cell_receipt_fails_without_stock_two_map_wait(self):
+        session = self.session(True)
+        session.fixed_hint = ("owner", 7, 4)
+
+        class NoMapWait:
+            def clear(self):
+                raise AssertionError("fresh cell owner entered historical two-map wait")
+
+        session._map_seen = NoMapWait()
+
+        loop = asyncio.get_running_loop()
+        pending = loop.create_future()
+        entered = asyncio.Event()
+        pauses = []
+
+        def pause(request):
+            pauses.append(request)
+            result = loop.create_future()
+            result.set_result(NS(status=True))
+            return result
+
+        def serialize(request):
+            entered.set()
+            return pending
+
+        def client(call):
+            return NS(
+                service_is_ready=lambda: True,
+                call_async=call,
+                remove_pending_request=lambda _: None,
+            )
+
+        session._pause = client(pause)
+        session._serialize = client(serialize)
+        published = []
+        session._scan = None
+        session._publisher = NS(publish=published.append)
+        with tempfile.TemporaryDirectory() as root, self.assertRaises(SlamError):
+            saving = asyncio.create_task(session.checkpoint(Path(root) / "cut"))
+            await asyncio.wait_for(entered.wait(), 1)
+            session.forward_scan("during capture")
+            pending.set_result(NS(result=0, RESULT_SUCCESS=0))
+            await saving
+        self.assertEqual(published, ["during capture"])
+        self.assertEqual(pauses, [])
+        self.assertTrue(session._forwarding)
+
+    async def test_timeout_keeps_one_native_capture_until_actual_reply(self):
+        session = self.session(True)
+        session.fixed_hint = ("owner", 7, 4)
+        loop = asyncio.get_running_loop()
+        calls = []
+
+        def start(request):
+            pending = loop.create_future()
+            calls.append((Path(request.filename), pending))
+            return pending
+
+        def pause(request):
+            pending = loop.create_future()
+            pending.set_result(NS(status=True))
+            return pending
+
+        session._pause = NS(
+            service_is_ready=lambda: True, call_async=pause, remove_pending_request=lambda _: None
+        )
+        session._serialize = NS(
+            service_is_ready=lambda: True, call_async=start, remove_pending_request=lambda _: None
+        )
+        session._io.config.service_timeout = 0.01
+        with tempfile.TemporaryDirectory() as root:
+            storage = MapStorage(Path(root))
+            storage.open()
+            catalog = storage.change("a", Receipt("a", "a", 1), create=("a", "First"))
+            mapping = Mapping(storage, NS(active=None, native=False), catalog)
+            mapping._select(catalog, session, None)
+            with self.assertLogs("minimal_vehicle.mapping", level="ERROR") as logged:
+                await mapping._save_latest()
+            self.assertIn("native capture timed out", logged.output[0])
+            abandoned, pending = calls[0]
+            self.assertTrue(abandoned.parent.is_dir())
+            with self.assertRaises(SlamError):
+                await session.checkpoint(Path(root) / "second")
+            self.assertEqual(len(calls), 1)
+            # A late SDK reply may still write to its unique prefix after selection changes.
+            catalog = storage.change("b", Receipt("b", "b", 2), create=("b", "Second"))
+            replacement = self.session(True)
+            mapping._select(catalog, replacement, None)
+            self.assertIsNone(mapping._save_timer)
+            graph_files(abandoned)[0].write_bytes(b"late graph")
+            pending.set_result(NS(result=0, RESULT_SUCCESS=0))
+            for _ in range(4):
+                await asyncio.sleep(0)
+            self.assertFalse(abandoned.parent.exists())
+            await mapping._save_latest()
+            self.assertIsNone(mapping._saved_fixed)
+            self.assertTrue(
+                all(entry.checkpoint_id is None for entry in storage.open().entries.values())
+            )
+            with self.assertRaisesRegex(SlamError, "timed out"):
+                await session.checkpoint(Path(root) / "third")
+            self.assertEqual(len(calls), 2)
+            calls[1][1].set_exception(RuntimeError("client lost the reply"))
+            for _ in range(4):
+                await asyncio.sleep(0)
+            self.assertIsNotNone(session.pending_serialization)
+            session._process.returncode = 1
+            session._process.wait = lambda: asyncio.sleep(0)
+            await session._watch_exit()
+            await asyncio.sleep(0)
+            self.assertIsNone(session.pending_serialization)
+
+    async def test_historical_stock_owner_keeps_original_map_wait(self):
+        session = self.session(False)
+
+        class MapWait:
+            count = 0
+
+            def clear(self):
+                pass
+
+            async def wait(self):
+                self.count += 1
+
+        session._map_seen = MapWait()
+
+        async def call(client, request):
+            return NS(status=True) if client is session._pause else NS(result=0, RESULT_SUCCESS=0)
+
+        session._call = call
+        with tempfile.TemporaryDirectory() as root:
+            captured = await session.checkpoint(Path(root) / "cut")
+        self.assertIs(captured, session.latest)
+        self.assertEqual(session._map_seen.count, 2)
+
+    async def test_cell_receipt_wakes_only_for_durable_high_water(self):
+        session = self.session(None)
+        event = dict(
+            kind="scan",
+            fixed=True,
+            cell_owner=True,
+            reference_generation="owner",
+            graph_sequence=7,
+            evidence_revision=10,
+            persistent_revision=4,
+        )
+        session._receive_fixed(NS(data=json.dumps(event)))
+        await asyncio.sleep(0)
+        self.assertTrue(session.cell_owner)
+        self.assertEqual(session.fixed_hint, ("owner", 7, 4))
+        self.assertEqual(len(session.wakes), 1)
+        event["evidence_revision"] = 11
+        session._receive_fixed(NS(data=json.dumps(event)))
+        await asyncio.sleep(0)
+        self.assertEqual(len(session.wakes), 1)
+        event.update(evidence_revision=12, persistent_revision=5)
+        session._receive_fixed(NS(data=json.dumps(event)))
+        await asyncio.sleep(0)
+        self.assertEqual(len(session.wakes), 2)
+
+    async def test_historical_fixed_changes_keep_sdk_map_coalescing(self):
+        session = self.session(False)
+        session._store_fixed(("old-owner", 1, 1))
+        session._store_fixed(("old-owner", 1, 2))
+        self.assertEqual(len(session.wakes), 1)
+        session._store_grid(session.latest)
+        self.assertEqual(len(session.wakes), 2)
+
+
+@unittest.skipUnless(
+    os.getenv("MV_CELL_CUT"), "requires an explicitly generated current native v3 cut"
+)
+class NativeCellCaptureTests(unittest.TestCase):
+    def test_native_same_cut_installs_v3_pair_and_rejects_candidate_archive(self):
+        source = Path(os.environ["MV_CELL_CUT"])
+        live = decode_cell_display(source.with_suffix(".display").read_bytes())
+        self.assertIn(3, live.cells)
+        self.assertNotIn(4, live.cells)
+        self.assertEqual(cell_raster(live).version, 2)
+        with tempfile.TemporaryDirectory() as root:
+            prefix = Path(root) / "cut"
+            payload = source.with_suffix(".fixed").read_bytes()
+            pixels = source.with_suffix(".fixed-grid").read_bytes()
+            self.assertTrue({1, 2, 4}.issubset(pixels))
+            graph, scans = graph_files(prefix)
+            graph.write_bytes(b"owner-supplied SDK graph fixture")
+            scans.write_bytes(b"owner-supplied SDK scan data fixture")
+            prefix.with_suffix(".fixed").write_bytes(payload)
+            prefix.with_suffix(".fixed-grid").write_bytes(pixels)
+
+            def receipt():
+                prefix.with_suffix(".fixed-proof").write_bytes(
+                    b"".join(
+                        sha256(p.read_bytes()).digest()
+                        for p in (
+                            prefix.with_suffix(".fixed"),
+                            graph,
+                            scans,
+                            prefix.with_suffix(".fixed-grid"),
+                        )
+                    )
+                )
+
+            receipt()
+            capture = FixedCapture.read(prefix)
+            self.assertEqual(capture.raster.geometry.resolution, 0.03)
+            self.assertEqual(capture.raster.version, 2)
+            storage = MapStorage(Path(root) / "storage")
+            storage.open()
+            catalog = storage.change(
+                "map", Receipt("create", "create", 1), create=("map", "Cell map")
+            )
+            wrong = bytearray(pixels)
+            wrong[0] = 3
+            with self.assertRaises(ValueError):
+                storage.save_fixed(
+                    "map",
+                    Raster.build(capture.raster.geometry, wrong, version=2),
+                    prefix,
+                    capture.fixed,
+                    expected_generation=catalog.generation,
+                    expected_checkpoint_id=None,
+                )
+            wrong[0] = 1
+            with self.assertRaises(ValueError):
+                storage.save_fixed(
+                    "map",
+                    Raster.build(capture.raster.geometry, wrong, version=2),
+                    prefix,
+                    capture.fixed,
+                    expected_generation=catalog.generation,
+                    expected_checkpoint_id=None,
+                )
+            self.assertIsNone(storage.open().entries["map"].checkpoint_id)
+            storage.save_fixed(
+                "map",
+                capture.raster,
+                prefix,
+                capture.fixed,
+                expected_generation=catalog.generation,
+                expected_checkpoint_id=None,
+            )
+            restored = storage.read_checkpoint("map")
+            self.assertEqual(restored.fixed.payload, payload)
+            self.assertEqual(restored.grid_id, capture.raster.grid_id)
+            with storage._connect(write=True) as db:
+                db.execute("""CREATE TRIGGER reject_cell_install
+                              BEFORE UPDATE OF checkpoint_key ON maps
+                              BEGIN SELECT RAISE(ABORT, 'fixture cell install failure'); END""")
+            with self.assertRaises(sqlite3.IntegrityError):
+                storage.save_fixed(
+                    "map",
+                    capture.raster,
+                    prefix,
+                    capture.fixed,
+                    expected_generation=catalog.generation,
+                    expected_checkpoint_id=restored.checkpoint_id,
+                )
+            self.assertEqual(storage.read_checkpoint("map"), restored)
+            malformed = bytearray(payload)
+            malformed[8:12] = pack("<I", 2)  # 3cm bytes can never masquerade as v2/5cm.
+            prefix.with_suffix(".fixed").write_bytes(malformed)
+            receipt()
+            with self.assertRaises(ValueError):
+                FixedCapture.read(prefix)
+            prefix.with_suffix(".fixed").write_bytes(payload)
+            # All hashes still agree, but a C class may never enter the durable cut.
+            candidate = bytearray(pixels)
+            candidate[0] = 3
+            prefix.with_suffix(".fixed-grid").write_bytes(candidate)
+            receipt()
+            with self.assertRaises(ValueError):
+                FixedCapture.read(prefix)
+
+
+if __name__ == "__main__":
+    unittest.main()

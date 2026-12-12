@@ -50,6 +50,8 @@ struct StableCheckpoint {
     std::vector<RasterFreeTile> free_tiles;
     std::vector<InferredRay> inferred_rays{};
     std::uint32_t format_version = 2;
+    //Compatible: v1/v2 are always 5cm; v3 is explicitly 3cm cell evidence.
+    double resolution_m = free_cell_size_m;
 };
 
 std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint);
@@ -74,6 +76,9 @@ public:
 
     std::uint64_t revision() const noexcept;
     std::uint64_t evidence_revision() const noexcept;
+    // Latest applied watermark that changed persistent content. Runtime-only;
+    // the next real checkpoint still carries the latest evidence/cut watermarks.
+    std::uint64_t persistent_revision() const noexcept;
     const RasterCommit& raster() const noexcept;
     const std::map<std::string, StableSupport>& supports() const noexcept;
     std::vector<RasterFreeTile> free_tiles() const;

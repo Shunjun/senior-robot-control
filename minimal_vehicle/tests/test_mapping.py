@@ -3,14 +3,17 @@ import inspect
 import json
 import math
 import os
+import shutil
 import sqlite3
 import tempfile
 import unittest
 from array import array
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
-from struct import pack
+from struct import calcsize, pack, pack_into, unpack_from
+from threading import Event
 from time import monotonic
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -22,19 +25,27 @@ from websockets.asyncio.server import serve
 
 from minimal_vehicle.agent import Agent, run_vehicle
 from minimal_vehicle.drive import Drive, DriveConfig, Velocity
-from minimal_vehicle.map_storage import MapStorage, Receipt, graph_files
+from minimal_vehicle.map_storage import MapStorage, Receipt, _observation_cut_bytes, graph_files
 from minimal_vehicle.mapping import Mapping
+from minimal_vehicle.observation_journal import JournalConflict, ObservationJournal
 from minimal_vehicle.protocol import ControlSession
+from minimal_vehicle.raster import CellDisplay, Geometry, cell_raster
 from minimal_vehicle.slam_io import (
     MappedObservation,
     MappedScan,
     ReceivedScan,
+    SealedObservations,
     SlamError,
     SlamIO,
     SlamSession,
     occupancy_raster,
 )
-from minimal_vehicle.stable_checkpoint import FixedCapture, FixedCheckpoint, FixedCutProof
+from minimal_vehicle.stable_checkpoint import (
+    FixedCapture,
+    FixedCheckpoint,
+    FixedCutProof,
+    observation_metadata,
+)
 from minimal_vehicle.telemetry import Telemetry
 
 
@@ -72,15 +83,23 @@ class FixtureSession:
     def __init__(self, wake):
         self.wake = wake
         self.latest = None
+        self.stable_grid = None
+        self.display_changed = None
         self.observation = None
         self.alive = True
         self.fail_save = False
+        self.pending_serialization = None
+        self.journal_poisoned = False
         self.fixed_hint = None
         self.restored_fixed = None
+        self.cell_owner = False
 
     def emit(self, message):
         self.latest = message
         self.wake()
+
+    async def resume_journal(self, map_id, generation, prefix, cut, last_record, batches):
+        assert prefix is None and not batches and cut is None
 
     async def checkpoint(self, prefix):
         if self.fail_save:
@@ -374,6 +393,538 @@ class CheckpointStorageTests(unittest.TestCase):
         self.assertEqual(self.storage.open(), deleted)
 
 
+@unittest.skipUnless(
+    os.getenv("MV_NATIVE_RUNTIME_FIXTURE"), "requires captured Humble runtime cuts and journal"
+)
+class JournalRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.fixture = Path(os.environ["MV_NATIVE_RUNTIME_FIXTURE"])
+        self.source = self.fixture / "A-baseline"
+        self.frozen = FixedCapture.read(self.source, journal=True)
+        self.batch = SealedObservations.decode(
+            json.dumps(json.loads((self.fixture / "durable-batches.json").read_bytes())[0])
+        )
+        meta = observation_metadata(self.batch.records[-1], self.batch.last)
+        self.map_id, self.generation = meta["map_id"], meta["content_generation"]
+        self.storage = MapStorage(self.root)
+        self.storage.open()
+        self.catalog = self.storage.change(
+            self.map_id, Receipt("create", "create", 1), create=(self.map_id, "Map")
+        )
+        with self.storage._connect(write=True) as db:
+            db.execute("UPDATE maps SET generation=? WHERE id=?", (self.generation, self.map_id))
+        self.log = self.storage.open_journal(self.map_id)
+        self.log.append(1, self.batch.records)
+        self.ops = []
+
+    def save_baseline(self):
+        cut = self.frozen.journal_cut
+        self.catalog = self.storage.save_fixed(
+            self.map_id,
+            self.frozen.raster,
+            self.source,
+            self.frozen.fixed,
+            expected_checkpoint_id=None,
+            expected_generation=1,
+            observation_cut=self.log.synced_cut(cut.watermark),
+            observation_context=cut.bind_record(self.batch.records[cut.watermark - 1]),
+        )
+
+    def mapping_with_peer(self, *, position=True, stale=False, state_fault=None):
+        # Use the actual command publisher/state-query adapter. The transport returns
+        # the native wire shape; archive, journal, graph staging and all replay bytes are real.
+        session = SlamSession.__new__(SlamSession)
+        session._closed = False
+        session._process = NS(returncode=None)
+        session._forwarding = True
+        session._result_event = asyncio.Event()
+        session.restored_fixed = None
+        session.cell_owner = None
+        session.journal_poisoned = False
+        session.journal_owner = None
+        session.fixed_hint = None
+        session.display_changed = None
+        frontier = 0
+        stream = "00000000-0000-4000-8000-000000000001"
+        ref = "fresh-reference"
+        result = None
+        checked = False
+
+        self.commands = []
+        self.state_queries = []
+        self.pending_states = set()
+
+        def publish(message):
+            nonlocal result, frontier, stream, ref
+            cmd = json.loads(message.data)
+            self.commands.append(cmd)
+            if len(self.commands) > 1 and cmd == self.commands[-2]:
+                return
+            op = cmd["op"]
+            self.ops.append(op)
+            self.assertFalse(session._forwarding)
+            if op == "restore":
+                self.assertEqual(
+                    (cmd["map_id"], cmd["content_generation"]), (self.map_id, self.generation)
+                )
+                if cmd["prefix"]:
+                    self.assertEqual(cmd["cut"], json.loads(self.frozen.journal_cut.receipt))
+                    prefix = Path(cmd["prefix"])
+                    self.assertNotIn(self.root, prefix.parents)
+                    for ext in (".posegraph", ".data", ".fixed", ".runtime"):
+                        self.assertEqual(
+                            prefix.with_suffix(ext).read_bytes(),
+                            self.source.with_suffix(ext).read_bytes(),
+                        )
+                    for ext in (".fixed-proof", ".fixed-grid"):
+                        shutil.copyfile(self.source.with_suffix(ext), prefix.with_suffix(ext))
+                    prefix.with_suffix(".restored").write_bytes(b"fixed")
+                    frontier = self.frozen.journal_cut.watermark
+                    stream = self.batch.owner
+                    ref = self.frozen.fixed.identity[0]
+            elif op == "replay":
+                self.assertEqual(cmd["batch_sha256"], self.batch.digest)
+                self.assertEqual(
+                    [r["sequence"] for r in cmd["records"]], list(range(1, self.batch.last + 1))
+                )
+                self.assertEqual(
+                    tuple(bytes.fromhex(r["payload_hex"]) for r in cmd["records"]),
+                    self.batch.records,
+                )
+                frontier = self.batch.last
+                stream = self.batch.owner
+                ref = self.frozen.fixed.identity[0]
+            elif op == "start_live":
+                self.assertTrue(checked)
+                self.assertEqual(
+                    (cmd["through"], cmd["basis"]), (frontier, "continuous_odom_same_position")
+                )
+            state = dict(
+                version=1,
+                mode="live" if op == "start_live" else "replay",
+                cell_owner=True,
+                poisoned=False,
+                map_id=self.map_id,
+                content_generation=self.generation,
+                owner_id=stream,
+                reference_generation=ref,
+                assigned=frontier,
+                completed=frontier,
+                acked=frontier,
+                last_result=None,
+            )
+            result = dict(
+                request_id="old-id" if stale else cmd["request_id"],
+                success=state_fault != "rejected",
+                error="fixture rejection" if state_fault == "rejected" else "",
+                state=state,
+            )
+            if (
+                op != "restore" or stale
+            ):  # Lost result for restore must be recovered by journal/state.
+                session._receive_result(NS(data=json.dumps(result)))
+
+        def query(_request):
+            self.assertFalse(self.pending_states, "overlapping state queries")
+            pending = asyncio.get_running_loop().create_future()
+            self.pending_states.add(pending)
+            self.state_queries.append(session._request_id)
+            if state_fault == "drop_all" or (
+                state_fault == "drop_first" and len(self.state_queries) == 1
+            ):
+                return pending  # DDS never delivers this response.
+            current = dict(result["state"], last_result=result)
+            if state_fault == "changed":
+                current["assigned"] += 1
+            pending.set_result(
+                NS(success=state_fault != "query_failed", message=json.dumps(current))
+            )
+            return pending
+
+        session._state = NS(
+            service_is_ready=lambda: True,
+            call_async=query,
+            remove_pending_request=self.pending_states.remove,
+        )
+
+        async def basis(payload, through):
+            nonlocal checked
+            self.assertEqual((payload, through), (self.batch.records[-1], self.batch.last))
+            if not position:
+                raise SlamError("stationary handoff not observed")
+            checked = True
+            return observation_metadata(payload, through)["source_stamp_ns"]
+
+        async def start(graph, changed):
+            self.assertIsNone(graph)
+            session._changed = changed
+            return session
+
+        async def close():
+            session._closed = True
+
+        session.close = close
+        session._io = NS(
+            loop=asyncio.get_running_loop(),
+            config=NS(service_timeout=0.4 if stale or state_fault == "drop_all" else 2),
+            string_type=lambda **kw: NS(**kw),
+            trigger_type=NS(Request=lambda: None),
+            confirm_continuation=basis,
+        )
+        session._command = NS(get_subscription_count=lambda: 1, publish=publish)
+        return Mapping(
+            self.storage, NS(native=True, start=start, active=None), self.catalog
+        ), session
+
+    async def test_crossing_batch_and_next_real_source(self):
+        self.save_baseline()
+        before = self.storage.read_checkpoint(self.map_id)
+        mapping, session = self.mapping_with_peer(state_fault="drop_first")
+        candidate, raster, writer = await mapping._start(self.map_id, True)
+        mapping._select(self.catalog, candidate, raster, writer)
+        self.assertEqual(self.ops, ["restore", "replay", "start_live"])
+        ids = [command["request_id"] for command in self.commands]
+        self.assertEqual(self.state_queries, [ids[0], *ids])
+        self.assertFalse(self.pending_states)
+        self.assertTrue(session._forwarding)
+        self.assertEqual(session.journal_owner, self.batch.owner)
+        self.assertEqual((writer.committed_w, writer.next_source), (15, 60))
+        self.assertEqual(self.storage.read_checkpoint(self.map_id), before)
+        # The native run produced the next real source after replaying through 59.
+        native_log = ObservationJournal(
+            self.fixture, self.map_id, self.generation, max_bytes=64 << 20
+        )
+        (record,) = native_log.read_after(59)
+        new_meta = observation_metadata(record.payload, 60)
+        self.assertNotEqual(new_meta["backend_boot_id"], new_meta["owner_id"])
+        proof = sha256(
+            pack("<QI", record.sequence, len(record.payload)) + record.payload
+        ).hexdigest()
+        batch = SealedObservations.decode(
+            json.dumps(
+                dict(
+                    version=1,
+                    owner_id=self.batch.owner,
+                    first_sequence=60,
+                    last_sequence=60,
+                    batch_sha256=proof,
+                    records=[dict(sequence=60, payload_hex=record.payload.hex())],
+                )
+            )
+        )
+        session.drain_observations = lambda: asyncio.sleep(0, result=batch)
+        acks = []
+        session.acknowledge_observations = acks.append
+        with patch(
+            "minimal_vehicle.observation_journal.sync_directory", side_effect=OSError("sync")
+        ):
+            with self.assertRaises(OSError):
+                await mapping._drain_batch(writer)
+        self.assertEqual(acks, [])
+        # Retrying pre-crash cleanup at W15 fsyncs the existing batch 60.
+        # Its bytes are now durable, but we have not cached the seal for a lost ACK.
+        async with mapping._lock, mapping._journal_lock:
+            await mapping._verify_commit(writer)
+        self.assertEqual(writer.log.committed_through, 60)
+        self.assertEqual(self.log.read_after(59), (record,))
+
+        # Publish the native W60 cut through the ordinary mapping writer.
+        async def capture(prefix):
+            for suffix in (
+                ".posegraph",
+                ".data",
+                ".fixed",
+                ".fixed-grid",
+                ".fixed-proof",
+                ".journal-cut",
+                ".runtime",
+            ):
+                shutil.copyfile(
+                    (self.fixture / "D-live").with_suffix(suffix), prefix.with_suffix(suffix)
+                )
+            return FixedCapture.read(prefix, journal=True)
+
+        session.checkpoint = capture
+        session.pending_serialization = None
+        mapping._save_not_before = 0
+        await mapping._save_latest()
+        after = self.storage.read_checkpoint(self.map_id)
+        self.assertEqual(after.observation_cut.watermark, 60)
+        self.assertNotEqual(after.checkpoint_id, before.checkpoint_id)
+        await mapping._drain_batch(writer)
+        self.assertEqual(acks, [60])
+        async with mapping._lock, mapping._journal_lock:
+            await mapping._verify_commit(writer)
+        self.assertEqual(list(writer.log.directory.glob("*.batch")), [])
+        await mapping._drain_batch(writer)
+        self.assertEqual(acks, [60, 60])
+        self.assertEqual(self.storage.open_journal(self.map_id, 60).committed_through, 60)
+
+    async def test_reopened_cut_retries_readback_and_collection_without_new_sources(self):
+        # Model a kill after the SQLite pointer commits but before its covered batch is removed.
+        self.source = self.fixture / "final-W15-tail"
+        self.frozen = FixedCapture.read(self.source, journal=True)
+        self.save_baseline()
+        mapping, session = self.mapping_with_peer()
+        candidate, raster, writer = await mapping._start(self.map_id, True)
+        mapping._select(self.catalog, candidate, raster, writer)
+        deadline = mapping._save_not_before
+        (batch,) = writer.log.directory.glob("*.batch")
+        session.journal_owner = "00000000-0000-4000-8000-000000000002"
+        async with mapping._lock, mapping._journal_lock:
+            with self.assertRaisesRegex(SlamError, "different observation owner"):
+                await mapping._verify_commit(writer)
+        self.assertTrue(batch.exists())
+        session.journal_owner = self.batch.owner
+        key = self.catalog.entries[self.map_id].checkpoint_id
+        runtime = self.root / "map-files" / key / "map.runtime"
+        original = runtime.read_bytes()
+        runtime.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        session.drain_observations = lambda: asyncio.sleep(0, result=NS(records=()))
+        failed_unlink = Event()
+        unlink = Path.unlink
+
+        def interrupt_once(path, *args, **kwargs):
+            if path == batch and not failed_unlink.is_set():
+                failed_unlink.set()
+                raise OSError("interrupted batch cleanup")
+            return unlink(path, *args, **kwargs)
+
+        with (
+            self.assertLogs("minimal_vehicle.mapping", level="ERROR"),
+            patch.object(Path, "unlink", interrupt_once),
+        ):
+            ticking = asyncio.create_task(mapping._flush_journal())
+            try:
+                await until(lambda: writer.sync_failed)
+                self.assertTrue(batch.exists())
+                self.assertFalse(failed_unlink.is_set())
+                runtime.write_bytes(original)
+                await until(failed_unlink.is_set)
+                self.assertTrue(batch.exists())
+                await until(lambda: not batch.exists() and not writer.sync_failed)
+            finally:
+                mapping._journal_stop.set()
+                await ticking
+        restored = self.storage.read_checkpoint(self.map_id)
+        self.assertEqual(restored.checkpoint_id, key)
+        self.assertEqual(restored.observation_context, writer.context)
+        reopened = self.storage.open_journal(self.map_id, restored.observation_cut.watermark)
+        self.assertEqual((reopened.committed_through, reopened.replay_batches()), (59, ()))
+        self.assertEqual(mapping._save_not_before, deadline)
+
+    def test_final_sdk_w15_tail_rejects_equal_length_runtime_from_w45(self):
+        self.save_baseline()
+        baseline = self.storage.read_checkpoint(self.map_id)
+        final = self.fixture / "final-W15-tail"
+        frozen = FixedCapture.read(final, journal=True)
+        prefix = self.root / "incoming"
+        for suffix in (".posegraph", ".data", ".journal-cut"):
+            shutil.copyfile(final.with_suffix(suffix), prefix.with_suffix(suffix))
+        runtime = prefix.with_suffix(".runtime")
+        shutil.copyfile(self.fixture / "A-stable.runtime", runtime)
+        self.assertEqual(runtime.stat().st_size, frozen.journal_cut.runtime.size)
+
+        def install():
+            return self.storage.save_fixed(
+                self.map_id,
+                frozen.raster,
+                prefix,
+                frozen.fixed,
+                expected_checkpoint_id=baseline.checkpoint_id,
+                expected_generation=1,
+                observation_cut=self.log.synced_cut(59),
+                observation_context=frozen.journal_cut.bind_record(self.batch.records[58]),
+            )
+
+        with self.assertRaisesRegex(ValueError, "runtime member"):
+            install()
+        self.assertEqual(self.storage.read_checkpoint(self.map_id), baseline)
+        self.assertEqual(len(self.log.read_after()), 59)
+        shutil.copyfile(final.with_suffix(".runtime"), runtime)
+        install()
+        committed = self.storage.read_checkpoint(self.map_id)
+        self.assertEqual(committed.observation_cut.watermark, 59)
+        self.assertEqual(committed.runtime, runtime.read_bytes())
+        self.assertEqual(committed.fixed, frozen.fixed)
+        self.assertEqual(len(self.log.read_after()), 59)
+
+    async def test_empty_owner_bootstraps_all_durable_sources(self):
+        mapping, session = self.mapping_with_peer()
+        _, raster, writer = await mapping._start(self.map_id, False)
+        self.assertIsNone(raster)
+        self.assertTrue(session._forwarding)
+        self.assertEqual((writer.committed_w, writer.next_source), (0, 60))
+        self.assertEqual(self.ops, ["restore", "replay", "start_live"])
+        self.assertEqual(self.log.read_after()[0].sequence, 1)
+
+    async def test_stale_result_or_unproven_position_preserves_official_group(self):
+        self.save_baseline()
+        before = self.storage.read_checkpoint(self.map_id)
+        for stale in (True, False):
+            self.ops.clear()
+            mapping, session = self.mapping_with_peer(position=False, stale=stale)
+            with self.assertRaises(SlamError):
+                await mapping._start(self.map_id, True)
+            self.assertTrue(session._closed)
+            self.assertFalse(session._forwarding)
+            self.assertNotIn("start_live", self.ops)
+            self.assertFalse(self.pending_states)
+            if stale:
+                self.assertGreater(len(self.commands), 1)
+                self.assertTrue(all(cmd == self.commands[0] for cmd in self.commands))
+            if not stale:
+                self.assertEqual(mapping.raster.grid_id, before.grid_id)
+                self.assertIsNone(mapping.observation)
+            self.assertEqual(self.storage.read_checkpoint(self.map_id), before)
+            self.assertEqual(len(self.log.read_after()), 59)
+
+    async def test_explicit_restore_rejection_and_changed_state_stop_before_replay(self):
+        self.save_baseline()
+        for fault, error in (
+            ("rejected", "fixture rejection"),
+            ("changed", "state changed"),
+            ("query_failed", "state query failed"),
+            ("drop_all", "authenticate native restore"),
+        ):
+            with self.subTest(fault=fault):
+                self.ops.clear()
+                mapping, session = self.mapping_with_peer(state_fault=fault)
+                with self.assertRaisesRegex(SlamError, error):
+                    await mapping._start(self.map_id, True)
+                self.assertEqual(self.ops, ["restore"])
+                if fault == "drop_all":
+                    self.assertGreaterEqual(len(self.state_queries), 2)
+                    self.assertEqual(len(self.commands), 1)
+                else:
+                    self.assertEqual(len(self.state_queries), 1)
+                self.assertFalse(self.pending_states)
+                self.assertFalse(session._forwarding)
+
+    @unittest.skipUnless(
+        os.getenv("MV_NATIVE_RESTORE_FIXTURE") and os.getenv("MV_NATIVE_JOURNAL_FIXTURE"),
+        "requires both historical native receipt versions",
+    )
+    async def test_historical_v1_and_v2_groups_render_without_reopening_live_or_collecting(self):
+        for version, directory, name, batch_name in (
+            (1, "MV_NATIVE_JOURNAL_FIXTURE", "normal-pending", "normal-batches.json"),
+            (2, "MV_NATIVE_RESTORE_FIXTURE", "A-baseline", "durable-batch.json"),
+        ):
+            with self.subTest(version=version):
+                fixture = Path(os.environ[directory])
+                source = fixture / name
+                frozen = FixedCapture.read(source, journal=True)
+                cut = frozen.journal_cut
+                self.assertEqual(json.loads(cut.receipt)["version"], version)
+                raw = json.loads((fixture / batch_name).read_bytes())
+                batch = SealedObservations.decode(json.dumps(raw[0] if version == 1 else raw))
+                context = cut.bind_record(batch.records[cut.watermark - 1])
+                root = self.root / str(version)
+                archive = MapStorage(root)
+                archive.open()
+                map_id, generation = batch.content_identity or ("historical", 0)
+                archive.change(map_id, Receipt("old", "create", 1), create=(map_id, "Old"))
+                with archive._connect(write=True) as db:
+                    db.execute("UPDATE maps SET generation=? WHERE id=?", (generation, map_id))
+                log = archive.open_journal(map_id)
+                log.append(batch.first, batch.records)
+                # Seed the pre-upgrade bytes and pointer from the historical writer.
+                key = "1" * 32
+                graph, scans = (path.read_bytes() for path in graph_files(source))
+                sidecar = _observation_cut_bytes(
+                    log.synced_cut(cut.watermark), graph, scans, frozen.fixed.payload, context
+                )
+                paths = archive._files.install(
+                    key,
+                    {
+                        "map.posegraph": graph,
+                        "map.data": scans,
+                        "map.fixed": frozen.fixed.payload,
+                        "map.observation-cut": sidecar,
+                    },
+                )
+                proof = frozen.fixed.proof
+                with archive._connect(write=True) as db:
+                    db.execute(
+                        """UPDATE maps SET checkpoint_key=?, posegraph_path=?, scan_data_path=?,
+                        grid_id=?, payload_sha256=?, posegraph_sha256=?, scan_data_sha256=?
+                        WHERE id=?""",
+                        (
+                            key,
+                            *paths,
+                            frozen.raster.grid_id,
+                            proof.payload_sha256,
+                            proof.posegraph_sha256,
+                            proof.scan_data_sha256,
+                            map_id,
+                        ),
+                    )
+                initial = archive.read_checkpoint(map_id)
+                self.assertIsNone(initial.runtime)
+                with self.assertRaisesRegex(ValueError, "read-only"):
+                    archive.save_fixed(
+                        map_id,
+                        frozen.raster,
+                        source,
+                        frozen.fixed,
+                        expected_checkpoint_id=key,
+                        expected_generation=1,
+                        observation_cut=log.synced_cut(cut.watermark),
+                        observation_context=context,
+                    )
+
+                async def render(prefix, _changed, root=root, source=source):
+                    self.assertNotIn(root, prefix.parents)
+                    self.assertFalse(prefix.with_suffix(".runtime").exists())
+                    for ext in (".fixed-proof", ".fixed-grid"):
+                        shutil.copyfile(source.with_suffix(ext), prefix.with_suffix(ext))
+                    return NS(
+                        restored_fixed=FixedCapture.read(prefix), close=lambda: asyncio.sleep(0)
+                    )
+
+                mapping = Mapping(
+                    archive, NS(native=True, active=None, start=render), archive.open()
+                )
+                with self.assertRaisesRegex(SlamError, "historical"):
+                    await mapping._start(map_id, True)
+                self.assertIsNone(mapping._slam.active)
+                self.assertEqual(mapping.raster.grid_id, initial.grid_id)
+                self.assertEqual(archive.read_checkpoint(map_id), initial)
+                self.assertEqual(tuple(r.payload for r in log.read_after()), batch.records)
+
+    def test_runtime_requires_map_generation_and_byte_exact_terminal_metadata(self):
+        cut = self.frozen.journal_cut
+        for map_id, generation in (
+            ("different", self.generation),
+            (self.map_id, self.generation + 1),
+        ):
+            with self.assertRaises(ValueError):
+                cut.check_map(map_id, generation)
+        with self.assertRaisesRegex(ValueError, "different map content generation"):
+            self.storage.save_fixed(
+                self.map_id,
+                self.frozen.raster,
+                self.source,
+                self.frozen.fixed,
+                expected_checkpoint_id=None,
+                expected_generation=1,
+                observation_cut=replace(
+                    self.log.synced_cut(cut.watermark), generation=self.generation + 1
+                ),
+                observation_context=cut.bind_record(self.batch.records[cut.watermark - 1]),
+            )
+        self.assertIsNone(self.storage.open().entries[self.map_id].checkpoint_id)
+        data = json.loads(cut.receipt)
+        context = bytes.fromhex(data["context_hex"]) + b" "
+        data.update(context_hex=context.hex(), context_sha256=sha256(context).hexdigest())
+        changed = replace(cut, receipt=json.dumps(data).encode())
+        with self.assertRaisesRegex(ValueError, "original W metadata"):
+            changed.bind_record(self.batch.records[cut.watermark - 1])
+
+
 class MappingTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.scratch = tempfile.TemporaryDirectory()
@@ -383,8 +934,9 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         await self.open_mapping()
         self.addAsyncCleanup(self.close_mapping)
 
-    async def open_mapping(self):
+    async def open_mapping(self, *, native=False):
         self.slam = FixtureSlam()
+        self.slam.native = native
         self.mapping = await Mapping.open(self.root, self.slam)
         self.worker = asyncio.create_task(self.mapping.run())
         self.session = ControlSession("robot", 5, self.drive, mapping=self.mapping)
@@ -403,6 +955,635 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
 
     async def catalog(self):
         return (await self.reply(frame("map.catalog", 1))).data
+
+    async def test_native_content_hint_keeps_running_watermark_separate(self):
+        session = SlamSession.__new__(SlamSession)
+        session._closed = False
+        session._process = NS(returncode=None)
+        session._io = NS(loop=asyncio.get_running_loop())
+        session.fixed_hint = None
+        session.cell_owner = False
+        session.latest = None
+        wakes = []
+        session._changed = lambda: wakes.append(True)
+        event = {
+            "kind": "scan",
+            "fixed": True,
+            "reference_generation": "owner",
+            "graph_sequence": 1,
+            "evidence_revision": 3,
+            "persistent_revision": 3,
+        }
+        session._receive_fixed(NS(data=json.dumps(event)))
+        await asyncio.sleep(0)
+        self.assertEqual(session.fixed_hint, ("owner", 1, 3))
+        for revision in range(4, 101):
+            event["evidence_revision"] = revision
+            session._receive_fixed(NS(data=json.dumps(event)))
+        await asyncio.sleep(0)
+        self.assertEqual(session.fixed_hint, ("owner", 1, 3))
+        self.assertEqual(len(wakes), 1)
+        event["graph_sequence"] = 2
+        session._receive_fixed(NS(data=json.dumps(event)))
+        await asyncio.sleep(0)
+        self.assertEqual(session.fixed_hint, ("owner", 2, 3))
+        del event["persistent_revision"]
+        session._receive_fixed(NS(data=json.dumps(event)))
+        await asyncio.sleep(0)
+        self.assertEqual(session.fixed_hint, ("owner", 2, 100))
+        event.update(graph_sequence=3, persistent_revision=0)
+        session._receive_fixed(NS(data=json.dumps(event)))
+        await asyncio.sleep(0)
+        self.assertEqual(session.fixed_hint, ("owner", 3, 0))
+
+    async def test_late_stable_conversion_is_fenced_by_clear_and_owner(self):
+        await self.reply(operation("map.create", 1, "preview", 0, name="Preview"))
+        old = self.slam.active
+        grid = sample(56)
+        entered, release = Event(), Event()
+        active, maximum = 0, 0
+
+        def convert(message, previous=None):
+            nonlocal active, maximum
+            active += 1
+            maximum = max(maximum, active)
+            try:
+                if message is grid:
+                    entered.set()
+                    if not release.wait(5):
+                        raise RuntimeError("conversion gate timed out")
+                return occupancy_raster(message, previous)
+            finally:
+                active -= 1
+
+        with patch("minimal_vehicle.mapping.occupancy_raster", convert):
+            old.stable_grid = grid
+            old.display_changed()
+            await until(entered.is_set)
+            try:
+                for value in (67, 78, 89):
+                    old.stable_grid = sample(value)
+                    old.display_changed()
+                ref = self.mapping.ref.model_dump()
+                await self.reply(operation("map.clear", 2, "clear-preview", 1, **ref))
+                current = self.slam.active
+                current.stable_grid = sample(90)
+                current.display_changed()
+            finally:
+                release.set()
+            expected = occupancy_raster(current.stable_grid)
+            await until(lambda: self.mapping.raster is not None)
+            self.assertEqual(self.mapping.raster.grid_id, expected.grid_id)
+            self.assertEqual(maximum, 1)
+            self.assertIsNone(old.display_changed)
+            self.assertIsNone(self.mapping._saved_fixed)
+
+    async def test_fresh_cell_candidates_update_display_without_stock_save(self):
+        await self.reply(operation("map.create", 1, "cells", 0, name="Cells"))
+        session = self.slam.active
+        session.cell_owner = None
+        session.latest = sample(34)
+        async with self.mapping._lock:
+            await self.mapping._save_latest()
+        self.assertIsNone(self.mapping._catalog.entries[self.mapping.ref.map_id].checkpoint_id)
+        session.cell_owner = True
+        geometry = Geometry(2, 1, 0.03, 0, 0, 0)
+        session.stable_grid = CellDisplay(1, 1, geometry, bytes([0, 0]))
+        session.display_changed()
+        await until(lambda: self.mapping.raster is not None)
+        before = self.mapping.raster.grid_id
+        session.stable_grid = CellDisplay(1, 2, geometry, bytes([0, 3]))
+        session.display_changed()
+        await until(lambda: self.mapping.raster.grid_id != before)
+        self.assertEqual(self.mapping.raster.version, 2)
+        self.assertEqual(self.mapping.raster.tiles, (bytes([0, 3]),))
+        manifest = await self.reply(
+            frame("map.manifest", 2, {"map_ref": self.mapping.ref.model_dump()})
+        )
+        self.assertEqual(manifest.data.raster_version, 2)
+        async with self.mapping._lock:
+            await self.mapping._save_latest()
+        self.assertIsNone(self.mapping._catalog.entries[self.mapping.ref.map_id].checkpoint_id)
+
+    async def test_late_cell_conversion_is_fenced_by_clear_and_owner(self):
+        await self.reply(operation("map.create", 1, "cells-late", 0, name="Cells"))
+        old = self.slam.active
+        old.cell_owner = True
+        grid = CellDisplay(1, 1, Geometry(2, 1, 0.03, 0, 0, 0), bytes([0, 3]))
+        entered, release = Event(), Event()
+
+        def convert(message, previous=None):
+            if message is grid:
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("cell conversion gate timed out")
+            return cell_raster(message, previous)
+
+        with patch("minimal_vehicle.mapping.cell_raster", convert):
+            old.stable_grid = grid
+            old.display_changed()
+            await until(entered.is_set)
+            try:
+                ref = self.mapping.ref.model_dump()
+                await self.reply(operation("map.clear", 2, "clear-cells-late", 1, **ref))
+                current = self.slam.active
+                current.cell_owner = True
+                current.stable_grid = CellDisplay(1, 1, grid.geometry, bytes([1, 0]))
+                current.display_changed()
+            finally:
+                release.set()
+            await until(lambda: self.mapping.raster is not None)
+            self.assertEqual(self.mapping.raster.grid_id, cell_raster(current.stable_grid).grid_id)
+            self.assertIsNone(old.display_changed)
+
+    def v3_capture(self, prefix, revision=None):
+        source = Path(os.environ["MV_CELL_CUT"])
+        payload = bytearray(source.with_suffix(".fixed").read_bytes())
+        # Vary only the running E in the native fixture. All masks, supports,
+        # pixel bytes and their checksum still come from the real C++ cut.
+        if revision is not None:
+            offset = calcsize("<8sIQQ")
+            for _ in range(2):
+                (size,) = unpack_from("<I", payload, offset)
+                offset += 4 + size
+            pack_into("<Q", payload, offset + calcsize("<ddd4qQ"), revision)
+        graph, scans = graph_files(prefix)
+        graph.write_bytes(b"SDK graph fixture")
+        scans.write_bytes(b"SDK scans fixture")
+        fixed = prefix.with_suffix(".fixed")
+        grid = prefix.with_suffix(".fixed-grid")
+        fixed.write_bytes(payload)
+        grid.write_bytes(source.with_suffix(".fixed-grid").read_bytes())
+        prefix.with_suffix(".fixed-proof").write_bytes(
+            b"".join(sha256(p.read_bytes()).digest() for p in (fixed, graph, scans, grid))
+        )
+        return FixedCapture.read(prefix)
+
+    @unittest.skipUnless(os.getenv("MV_CELL_CUT"), "requires explicitly generated native v3 cut")
+    async def test_v3_deadline_coalesces_and_retries_without_more_scans(self):
+        await self.reply(operation("map.create", 1, "scheduled", 0, name="Cells"))
+        session = self.slam.active
+        session.cell_owner = True
+        captures = []
+
+        async def capture(prefix):
+            revision = session.fixed_hint[2]
+            captures.append(revision)
+            return self.v3_capture(prefix, revision)
+
+        session.checkpoint = capture
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        offset = 0
+        map_id = self.mapping.ref.map_id
+        with (
+            patch.object(loop, "slow_callback_duration", float("inf")),
+            patch.object(loop, "time", lambda: clock() + offset),
+        ):
+            session.fixed_hint = ("map", 1, 10)
+            session.wake()
+            await until(lambda: self.mapping._saved_fixed == ("map", 1, 10))
+            first = self.mapping._storage.read_checkpoint(map_id)
+            for elapsed, revision in ((1, 11), (20, 12), (28, 13)):
+                offset = elapsed
+                session.fixed_hint = ("map", 1, revision)
+                session.wake()
+                await asyncio.sleep(0.015)
+            self.assertEqual(captures, [10], "dirty samples bypassed the 30s deadline")
+            with sqlite3.connect(self.root / "vehicle.db") as db:
+                db.execute("""CREATE TRIGGER reject_scheduled
+                              BEFORE UPDATE OF checkpoint_key ON maps
+                              BEGIN SELECT RAISE(ABORT, 'fixture failure'); END""")
+            with self.assertLogs("minimal_vehicle.mapping", level="ERROR"):
+                offset = 31
+                await until(lambda: self.mapping.catalog("robot").phase == "failed")
+            self.assertEqual(captures, [10, 13])
+            self.assertEqual(self.mapping._saved_fixed, ("map", 1, 10))
+            self.assertEqual(self.mapping._storage.read_checkpoint(map_id), first)
+            with sqlite3.connect(self.root / "vehicle.db") as db:
+                db.execute("DROP TRIGGER reject_scheduled")
+            offset += 2
+            await until(lambda: self.mapping._saved_fixed == ("map", 1, 13))
+            self.assertEqual(captures, [10, 13, 13])
+            saved = self.mapping._storage.read_checkpoint(map_id)
+            self.assertEqual(saved.grid_id, first.grid_id)
+            self.assertNotEqual(saved.checkpoint_id, first.checkpoint_id)
+
+            session.fixed_hint = ("map", 1, 14)
+            session.wake()
+            await asyncio.sleep(0.015)
+            ref = self.mapping.ref.model_dump()
+            self.assertTrue((await self.reply(operation("map.clear", 2, "clean", 1, **ref))).ok)
+            session.wake()
+            offset += 35
+            await asyncio.sleep(0.015)
+            self.assertEqual(captures, [10, 13, 13])
+            self.assertIsNone(self.mapping._saved_fixed)
+            self.assertIsNone(self.mapping._catalog.entries[map_id].checkpoint_id)
+
+    @unittest.skipUnless(os.getenv("MV_CELL_CUT"), "requires explicitly generated native v3 cut")
+    async def test_frozen_v3_save_never_replaces_live_candidate_preview(self):
+        await self.reply(operation("map.create", 1, "cell-save", 0, name="Cells"))
+        session = self.slam.active
+        session.cell_owner = True
+        pixels = Path(os.environ["MV_CELL_CUT"]).with_suffix(".fixed-grid").read_bytes()
+        captures = []
+
+        async def capture(prefix):
+            frozen = self.v3_capture(prefix, session.fixed_hint[2] if captures else None)
+            captures.append(frozen)
+            return frozen
+
+        session.checkpoint = capture
+        entered, release = Event(), Event()
+        save = self.mapping._storage.save_fixed
+
+        def blocked(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("v3 install gate timed out")
+            return save(*args, **kwargs)
+
+        self.mapping._storage.save_fixed = blocked
+        session.fixed_hint = ("map", 1, 1)
+        self.mapping._changed.set()
+        await until(entered.is_set)
+        frozen = captures[0]
+        later = frozen.fixed.identity[2] + 1
+        try:
+            session.fixed_hint = ("map", 1, later)
+            session.wake()
+            live = bytearray(pixels)
+            live[0] = 3
+            session.stable_grid = CellDisplay(1, 100, frozen.raster.geometry, bytes(live))
+            session.display_changed()
+            await until(
+                lambda: (
+                    self.mapping.raster is not None
+                    and self.mapping.raster.grid_id != frozen.raster.grid_id
+                )
+            )
+            displayed = self.mapping.raster
+        finally:
+            release.set()
+        await until(
+            lambda: self.mapping._catalog.entries[self.mapping.ref.map_id].checkpoint_id is not None
+        )
+        self.assertIs(self.mapping.raster, displayed)
+        stored = self.mapping._storage.read_checkpoint(self.mapping.ref.map_id)
+        self.assertEqual(stored.grid_id, frozen.raster.grid_id)
+        self.assertEqual(stored.fixed.payload, frozen.fixed.payload)
+        self.assertEqual(self.mapping._saved_fixed, frozen.fixed.identity)
+        await until(lambda: self.mapping._save_timer is not None)
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        with (
+            patch.object(loop, "slow_callback_duration", float("inf")),
+            patch.object(loop, "time", lambda: clock() + 31),
+        ):
+            await until(lambda: self.mapping._saved_fixed == ("map", 1, later))
+        self.assertEqual(len(captures), 2)
+        self.assertIs(self.mapping.raster, displayed)
+
+    async def native_journal_fixture(self):
+        await self.close_mapping()
+        await self.open_mapping(native=True)
+        fixture = Path(os.environ["MV_NATIVE_RUNTIME_FIXTURE"])
+        original = json.loads((fixture / "durable-batches.json").read_bytes())[0]
+        whole = SealedObservations.decode(json.dumps(original))
+        map_id, generation = whole.content_identity
+        with patch("minimal_vehicle.mapping.uuid4", return_value=NS(hex=map_id)):
+            await self.reply(operation("map.create", 1, "journal-map", 0, name="Journal"))
+        with self.mapping._storage.database.connect(write=True) as db:
+            db.execute("UPDATE maps SET generation=? WHERE id=?", (generation, map_id))
+        session = self.slam.active
+        session.cell_owner = True
+        session.journal_poisoned = False
+        session.require_clean_journal = SlamSession.require_clean_journal.__get__(session)
+        session.service_timeout = 2
+        session.journal_owner = whole.owner
+        # Re-seal the same real native sources at the capture W45 to exercise separate drain calls.
+        batches = []
+        for start, end in ((1, 45), (46, 59)):
+            items = original["records"][start - 1 : end]
+            digest = sha256()
+            for i, payload in enumerate(whole.records[start - 1 : end], start):
+                digest.update(pack("<QI", i, len(payload)) + payload)
+            batches.append(
+                SealedObservations.decode(
+                    json.dumps(
+                        dict(
+                            original,
+                            records=items,
+                            first_sequence=start,
+                            last_sequence=end,
+                            batch_sha256=digest.hexdigest(),
+                        )
+                    )
+                )
+            )
+        writer = self.mapping._journal
+        writer.log = self.mapping._storage.open_journal(writer.map_id)
+        return session, fixture, batches, writer
+
+    async def native_capture(self, prefix, source):
+        for suffix in (
+            ".fixed",
+            ".fixed-grid",
+            ".fixed-proof",
+            ".journal-cut",
+            ".runtime",
+            ".posegraph",
+            ".data",
+        ):
+            shutil.copyfile(source.with_suffix(suffix), prefix.with_suffix(suffix))
+        return await asyncio.to_thread(FixedCapture.read, prefix, journal=True)
+
+    @contextmanager
+    def stalled_checkpoint_update(self):
+        entered, release = Event(), Event()
+        storage = self.mapping._storage
+        connect = storage._connect
+
+        def stall():
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("SQLite update fixture timed out")
+            return 0
+
+        @contextmanager
+        def traced(*, write=False):
+            with connect(write=write) as db:
+                db.create_function("stall_cut", 0, stall)
+                yield db
+
+        with storage._connect(write=True) as db:
+            db.execute("""CREATE TRIGGER stall_cut BEFORE UPDATE OF checkpoint_key ON maps
+                          BEGIN SELECT stall_cut(); END""")
+        with patch.object(storage, "_connect", traced):
+            try:
+                yield entered, release
+            finally:
+                release.set()
+
+    @unittest.skipUnless(os.getenv("MV_NATIVE_RUNTIME_FIXTURE"), "requires native ledger capture")
+    async def test_incremental_sync_continues_during_stalled_sql_commit(self):
+        session, fixture, batches, writer = await self.native_journal_fixture()
+        source = fixture / "A-stable"
+        exported = batches[0]
+
+        async def drain():
+            return exported
+
+        session.checkpoint = lambda prefix: self.native_capture(prefix, source)
+        session.drain_observations = drain
+        session.acknowledge_observations = lambda _: None
+        with self.stalled_checkpoint_update() as (entered, release):
+            session.fixed_hint = FixedCapture.read(source).fixed.identity
+            session.wake()
+            try:
+                await until(entered.is_set)
+                exported = batches[1]
+                await until(lambda: writer.log.committed_through == 59)
+                self.assertEqual(writer.committed_w, 0)
+                with self.assertRaisesRegex(OSError, "missing SLAM checkpoint"):
+                    self.mapping._storage.read_checkpoint(writer.map_id)
+            finally:
+                release.set()
+            await until(lambda: writer.committed_w == 45 and not writer.awaiting_verification)
+        saved = self.mapping._storage.read_checkpoint(writer.map_id)
+        self.assertEqual(saved.observation_cut.watermark, 45)
+        self.assertEqual([r.sequence for r in writer.log.read_after(45)], list(range(46, 60)))
+
+    @unittest.skipUnless(os.getenv("MV_NATIVE_RUNTIME_FIXTURE"), "requires native ledger capture")
+    async def test_unlink_failure_keeps_the_next_full_save_deadline(self):
+        session, fixture, batches, writer = await self.native_journal_fixture()
+        source = fixture / "A-stable"
+        captures = []
+
+        async def capture(prefix):
+            captures.append(source.name)
+            return await self.native_capture(prefix, source)
+
+        session.checkpoint = capture
+        session.acknowledge_observations = lambda _: None
+        for batch in batches:
+            session.drain_observations = lambda batch=batch: asyncio.sleep(0, result=batch)
+            await self.mapping._drain_batch(writer)
+        session.drain_observations = lambda: asyncio.sleep(0, result=NS(records=()))
+        unlink = Path.unlink
+        blocked = True
+
+        def deny_collection(path, *args, **kwargs):
+            if blocked and path.parent == writer.log.directory and path.suffix == ".batch":
+                raise OSError("batch still in use")
+            return unlink(path, *args, **kwargs)
+
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        with (
+            self.assertLogs("minimal_vehicle.mapping", level="ERROR"),
+            patch.object(Path, "unlink", deny_collection),
+        ):
+            session.fixed_hint = FixedCapture.read(source).fixed.identity
+            session.wake()
+            await until(lambda: self.mapping._save_timer is not None)
+            self.assertEqual(writer.committed_w, 45)
+            self.assertAlmostEqual(self.mapping._save_not_before - clock(), 30, delta=2)
+            source = fixture / "final-W15-tail"
+            with (
+                patch.object(loop, "slow_callback_duration", float("inf")),
+                patch.object(loop, "time", lambda: clock() + 31),
+            ):
+                await until(lambda: writer.committed_w == 59)
+                await until(lambda: not self.mapping._lock.locked())
+                self.assertEqual(len(list(writer.log.directory.glob("*.batch"))), 2)
+                blocked = False
+                await until(lambda: not list(writer.log.directory.glob("*.batch")))
+        self.assertEqual(captures, ["A-stable", "final-W15-tail"])
+        self.assertEqual(
+            self.mapping._storage.read_checkpoint(writer.map_id).observation_cut.watermark, 59
+        )
+
+    @unittest.skipUnless(os.getenv("MV_NATIVE_RUNTIME_FIXTURE"), "requires native ledger capture")
+    async def test_sealed_journal_retry_and_sqlite_rollback(self):
+        session, fixture, batches, writer = await self.native_journal_fixture()
+        acked = []
+        exported = batches[0]
+
+        async def drain():
+            return exported
+
+        session.drain_observations = drain
+        session.acknowledge_observations = acked.append
+        # Failed directory sync must not ACK even if the exclusive file link exists.
+        with patch(
+            "minimal_vehicle.observation_journal.sync_directory", side_effect=OSError("sync")
+        ):
+            with self.assertRaises(OSError):
+                await self.mapping._drain_batch(writer)
+        self.assertEqual(acked, [])
+        for _ in range(2):
+            await self.mapping._drain_batch(writer)
+        self.assertEqual(acked, [45, 45])
+        self.assertEqual([r.sequence for r in writer.log.read_after()], list(range(1, 46)))
+
+        # After authenticated readback a repeated sealed batch must still be acknowledged.
+        requested = []
+        source = fixture / "A-stable"
+
+        async def capture(prefix):
+            requested.append(source.name)
+            return await self.native_capture(prefix, source)
+
+        session.checkpoint = capture
+        session.fixed_hint = FixedCapture.read(source).fixed.identity
+        session.wake()
+        await until(lambda: writer.committed_w == 45 and not writer.awaiting_verification)
+        first = self.mapping._storage.read_checkpoint(writer.map_id)
+        self.assertEqual(first.observation_cut.watermark, 45)
+        self.assertTrue(first.observation_context.endswith(batches[0].records[-1]))
+        await self.mapping._drain_batch(writer)
+        self.assertEqual(acked[-1], 45)
+        self.assertEqual(list(writer.log.directory.glob("*.batch")), [])
+        self.assertEqual(
+            self.mapping._storage.open_journal(writer.map_id, 45).committed_through, 45
+        )
+
+        # Without another persistent hint, the newer durable batch schedules W59.
+        exported = batches[1]
+        await until(lambda: writer.log.committed_through == 59)
+        source = fixture / "final-W15-tail"
+        clock = asyncio.get_running_loop()
+        real_time = clock.time
+        offset = 31
+        with sqlite3.connect(self.root / "vehicle.db") as db:
+            db.execute("""CREATE TRIGGER reject_journal BEFORE UPDATE OF checkpoint_key ON maps
+                          BEGIN SELECT RAISE(ABORT, 'failed journal cut install'); END""")
+        with (
+            patch.object(clock, "slow_callback_duration", float("inf")),
+            patch.object(clock, "time", lambda: real_time() + offset),
+        ):
+            with self.assertLogs("minimal_vehicle.mapping", level="ERROR"):
+                await until(lambda: self.mapping.catalog("robot").phase == "failed")
+            self.assertEqual(self.mapping._storage.read_checkpoint(writer.map_id), first)
+            self.assertEqual([r.sequence for r in writer.log.read_after(45)], list(range(46, 60)))
+            with sqlite3.connect(self.root / "vehicle.db") as db:
+                db.execute("DROP TRIGGER reject_journal")
+            offset += 2
+            await until(lambda: writer.committed_w == 59 and not writer.awaiting_verification)
+        self.assertEqual(requested, ["A-stable", "final-W15-tail", "final-W15-tail"])
+        second = self.mapping._storage.read_checkpoint(writer.map_id)
+        self.assertEqual(second.observation_cut.watermark, 59)
+        self.assertEqual(first.grid_id, second.grid_id)
+        self.assertEqual(writer.log.read_after(59), ())
+        self.assertTrue(second.observation_context.endswith(batches[1].records[-1]))
+        self.assertEqual(self.mapping._storage.read_checkpoint(writer.map_id), second)
+        # A superseded seal cannot claim the latest batch's idempotent ACK.
+        exported = batches[0]
+        previous_acks = list(acked)
+        with self.assertRaises(JournalConflict):
+            await self.mapping._drain_batch(writer)
+        self.assertEqual(acked, previous_acks)
+
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed():
+            entered.set()
+            await release.wait()
+            return batches[1]
+
+        async def old_drain():
+            async with self.mapping._journal_lock:
+                await self.mapping._drain_batch(writer)
+
+        session.drain_observations = delayed
+        previous_acks = list(acked)
+        draining = asyncio.create_task(old_drain())
+        await asyncio.wait_for(entered.wait(), 2)
+        ref = self.mapping.ref.model_dump()
+        clear = asyncio.create_task(
+            self.reply(operation("map.clear", 2, "journal-clear", 1, **ref))
+        )
+        try:
+            await until(lambda: self.mapping._journal is not writer)
+        finally:
+            release.set()
+        await draining
+        self.assertTrue((await clear).ok)
+        self.assertEqual(acked, previous_acks)
+        clean = self.mapping._storage.open_journal(writer.map_id)
+        self.assertEqual(
+            (clean.synced_cut().generation, clean.committed_through),
+            (batches[0].content_identity[1] + 1, 0),
+        )
+
+    @unittest.skipUnless(os.getenv("MV_NATIVE_RUNTIME_FIXTURE"), "requires native ledger capture")
+    async def test_frozen_cut_inside_batch_and_poison_during_real_sql_update(self):
+        session, fixture, batches, writer = await self.native_journal_fixture()
+        # Re-seal the actual unmodified native records as one legal export.
+        payloads = batches[0].records + batches[1].records
+        digest = sha256()
+        for seq, record in enumerate(payloads, 1):
+            digest.update(pack("<QI", seq, len(record)) + record)
+        batch = SealedObservations.decode(
+            json.dumps(
+                dict(
+                    version=1,
+                    owner_id=batches[0].owner,
+                    first_sequence=1,
+                    last_sequence=59,
+                    batch_sha256=digest.hexdigest(),
+                    records=[
+                        dict(sequence=i, payload_hex=record.hex())
+                        for i, record in enumerate(payloads, 1)
+                    ],
+                )
+            )
+        )
+        source = fixture / "A-stable"
+        observations = []
+
+        async def capture(prefix):
+            observations.append(("capture", writer.log.committed_through))
+            return await self.native_capture(prefix, source)
+
+        async def drain():
+            observations.append(("drain", writer.log.committed_through))
+            return batch
+
+        session.checkpoint = capture
+        session.drain_observations = drain
+        session.acknowledge_observations = lambda seq: observations.append(("ack", seq))
+        session.fixed_hint = FixedCapture.read(source).fixed.identity
+        session.wake()
+        await until(lambda: writer.committed_w == 45 and not writer.awaiting_verification)
+        first = self.mapping._storage.read_checkpoint(writer.map_id)
+        self.assertEqual(observations[:3], [("capture", 0), ("drain", 0), ("ack", 59)])
+        self.assertEqual((first.observation_cut.watermark, writer.log.committed_through), (45, 59))
+        self.assertEqual([r.payload for r in writer.log.read_after(45)], list(payloads[45:]))
+        self.assertEqual(len(list(writer.log.directory.glob("*.batch"))), 1)
+
+        storage = self.mapping._storage
+        source = fixture / "final-W15-tail"
+        loop = asyncio.get_running_loop()
+        now = loop.time
+        with (
+            self.stalled_checkpoint_update() as (entered, release),
+            patch.object(loop, "slow_callback_duration", float("inf")),
+            patch.object(loop, "time", lambda: now() + 31),
+        ):
+            with self.assertLogs("minimal_vehicle.mapping", level="ERROR"):
+                try:
+                    await until(entered.is_set)
+                    self.assertEqual(storage.read_checkpoint(writer.map_id), first)
+                    session.journal_poisoned = True
+                    session.wake()
+                finally:
+                    release.set()
+                await until(lambda: self.mapping.catalog("robot").phase == "failed")
+        self.assertEqual(storage.read_checkpoint(writer.map_id), first)
+        self.assertEqual([r.sequence for r in writer.log.read_after(45)], list(range(46, 60)))
 
     async def test_clear_same_identity_fences_reads_samples_and_restart(self):
         await self.reply(operation("map.create", 2, "create", 0, name="Keep name"))
@@ -653,8 +1834,10 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         raster = self.mapping.raster
         map_id = self.mapping.ref.map_id
         first = self.mapping._storage.read_checkpoint(map_id)
+        captures = []
 
         async def save_fixed(prefix):
+            captures.append(session.fixed_hint)
             posegraph, scans = graph_files(prefix)
             posegraph.write_bytes(first.posegraph)
             scans.write_bytes(first.scan_data)
@@ -682,6 +1865,68 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
             return FixedCapture(fixed, raster)
 
         session.checkpoint = save_fixed
+        # Block the actual application storage seam, not a replacement save loop.
+        entered, release = Event(), Event()
+        original_save = self.mapping._storage.save_fixed
+
+        def blocked_save(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("storage gate timed out")
+            return original_save(*args, **kwargs)
+
+        self.mapping._storage.save_fixed = blocked_save
+        before = self.mapping._catalog.entries[map_id]
+        session.fixed_hint = ("ref", 1, 1)
+        session.emit(sample(34))
+        await until(entered.is_set)
+        try:
+            session.stable_grid = sample(67)
+            session.display_changed()
+            preview = await until(
+                lambda: self.mapping.raster if self.mapping.raster is not raster else None
+            )
+            self.assertEqual(self.session.snapshot().payload.map_grid_id, preview.grid_id)
+            self.assertEqual(self.mapping._catalog.entries[map_id], before)
+            self.assertEqual(self.mapping._storage.read_checkpoint(map_id), first)
+            ref = self.mapping.ref.model_dump()
+            raw = json.loads(frame("map.manifest", 3, {"map_ref": ref, "raster_read": {}}))
+            raw["raster_owner"] = {
+                "epoch": 5,
+                "controller_generation": 1,
+                "active_controllers": [1],
+                "sequence": 1,
+            }
+            manifest = (await self.reply(json.dumps(raw))).data
+            self.assertEqual(manifest.grid_id, preview.grid_id)
+            pinned = manifest.raster_page.read_id
+            tile = json.loads(
+                frame(
+                    "map.tile",
+                    4,
+                    {
+                        "map_ref": ref,
+                        "grid_id": preview.grid_id,
+                        "tile_x": 1,
+                        "tile_y": 0,
+                        "read_id": pinned,
+                    },
+                )
+            )
+            tile["raster_owner"] = dict(raw["raster_owner"], sequence=2)
+            self.assertEqual((await self.reply(json.dumps(tile))).data.cells[-1], 67)
+            session.stable_grid = sample(78)
+            session.display_changed()
+            await until(lambda: self.mapping.raster is not preview)
+            raw["payload"]["raster_read"] = {"read_id": pinned}
+            raw["raster_owner"]["sequence"] = 3
+            self.assertEqual((await self.reply(json.dumps(raw))).data.grid_id, preview.grid_id)
+            preview = self.mapping.raster
+            session.emit(sample(99))
+        finally:
+            release.set()
+        await until(lambda: self.mapping._catalog.entries[map_id].version == 2)
+        self.mapping._storage.save_fixed = original_save
         for revision in (1, 2):
             session.fixed_hint = ("ref", 1, revision)
             session.emit(sample(34))
@@ -691,18 +1936,53 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
         saved = self.mapping._storage.read_checkpoint(map_id)
-        self.assertIs(self.mapping.raster, raster)
+        self.assertIs(self.mapping.raster, preview)
+        self.assertEqual(saved.grid_id, raster.grid_id)
         self.assertEqual(saved.fixed.identity, ("ref", 1, 2))
+        count = len(captures)
+        session._io = NS(loop=asyncio.get_running_loop())
+        session._changed = session.wake
+        session._store_fixed = lambda identity: SlamSession._store_fixed(session, identity)
+        for running in range(3, 101):
+            SlamSession._receive_fixed(
+                session,
+                NS(
+                    data=json.dumps(
+                        {
+                            "kind": "scan",
+                            "fixed": True,
+                            "reference_generation": "ref",
+                            "graph_sequence": 1,
+                            "evidence_revision": running,
+                            "persistent_revision": 2,
+                        }
+                    )
+                ),
+            )
+            session.emit(sample(34))
+        await asyncio.sleep(0.03)
+        self.assertEqual(len(captures), count, "saved content hint was checkpointed again")
         with sqlite3.connect(self.root / "vehicle.db") as db:
             db.execute("""CREATE TRIGGER reject_native BEFORE UPDATE OF checkpoint_key ON maps
                           WHEN NEW.payload_sha256 IS NOT NULL
                           BEGIN SELECT RAISE(ABORT, 'fixture native write failure'); END""")
         with self.assertLogs("minimal_vehicle.mapping", level="ERROR"):
+            session.stable_grid = sample(88)
+            session.display_changed()
+            newer = await until(
+                lambda: self.mapping.raster if self.mapping.raster is not preview else None
+            )
             session.fixed_hint = ("ref", 1, 3)
             session.emit(sample(34))
             await until(lambda: self.mapping.catalog("robot").phase == "failed")
         self.assertEqual(self.mapping._storage.read_checkpoint(map_id), saved)
-        self.assertIs(self.mapping.raster, raster)
+        self.assertIs(self.mapping.raster, newer)
+        with sqlite3.connect(self.root / "vehicle.db") as db:
+            db.execute("DROP TRIGGER reject_native")
+        session.emit(sample(34))
+        await until(lambda: self.mapping._saved_fixed == ("ref", 1, 3))
+        saved = self.mapping._storage.read_checkpoint(map_id)
+        self.assertEqual(saved.fixed.identity, ("ref", 1, 3))
         ref = self.mapping.ref.model_dump()
         self.assertTrue((await self.reply(operation("map.create", 2, "other", 1, name="Other"))).ok)
         active = self.slam.active
@@ -710,7 +1990,6 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         old_grid = await until(lambda: self.mapping.raster)
         self.slam.native = True
         with sqlite3.connect(self.root / "vehicle.db") as db:
-            db.execute("DROP TRIGGER reject_native")
             db.execute(
                 "UPDATE maps SET payload_sha256 = zeroblob(32) WHERE id = ?",
                 (map_id,),

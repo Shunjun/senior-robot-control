@@ -246,7 +246,9 @@ LocalMatcher::LocalMatcher(MatcherLimits limits) : impl_(std::make_unique<Impl>(
 LocalMatcher::~LocalMatcher() = default;
 void LocalMatcher::reset() { impl_->clear(); }
 
-MatchResult LocalMatcher::update(const LaserScan & scan)
+MatchResult LocalMatcher::update(const LaserScan & scan) { return update_impl(scan, true); }
+
+MatchResult LocalMatcher::update_impl(const LaserScan & scan, bool continuous)
 {
   MatchResult out;
   out.end = scan.stamp;
@@ -282,7 +284,7 @@ MatchResult LocalMatcher::update(const LaserScan & scan)
   if (!m.same_geometry(scan)) {
     m.clear(); m.drop_sensor(); out.reason = "geometry_discontinuity"; return out;
   }
-  if (scan.stamp <= m.previous.stamp || scan.stamp - m.previous.stamp > m.limits.max_interval_ms / 1000) {
+  if (scan.stamp <= m.previous.stamp || (continuous && scan.stamp - m.previous.stamp > m.limits.max_interval_ms / 1000)) {
     m.clear(); out.reason = "geometry_or_time_discontinuity"; return out;
   }
   m.prepare_reference();
@@ -362,6 +364,181 @@ MatchResult LocalMatcher::update(const LaserScan & scan)
     m.previous_covariance = current_covariance;
     m.matched_previous = true;
   }
+  return out;
+}
+
+namespace {
+constexpr int xy_steps = 8, yaw_steps = 16, sector_count = 8;
+constexpr double xy_step = resolution / 2, yaw_step = 0.005;
+constexpr double still_distance = 0.03, still_yaw = 0.02;
+using Scores = std::array<double, sector_count>;
+struct Hypothesis {
+  Pose sensor, body;
+  Scores scores{};
+  double mean = 0;
+  bool edge = false;
+};
+struct Beam {
+  Point point;
+  unsigned sector;
+};
+
+// Score candidate poses against the reference's actual range samples. Continuous
+// near surfaces can be interpolated; do not invent a hit between depth edges.
+class RangeProfile {
+public:
+  explicit RangeProfile(const LaserScan & scan) : scan_(scan),
+    full_(std::abs(scan.angle_increment*scan.ranges.size() - tau) <= scan.angle_increment) {}
+
+  double agreement(double x, double y) const {
+    double angle = std::atan2(y,x) - scan_.angle_min;
+    angle -= tau * std::floor(angle/tau);
+    const double beam = angle / scan_.angle_increment;
+    const int n = static_cast<int>(scan_.ranges.size());
+    int left = static_cast<int>(beam);
+    if (left >= n || (!full_ && beam > n-1)) return 0;
+    const int right = left+1<n ? left+1 : (full_ ? 0 : left);
+    const double a = scan_.ranges[left], b = scan_.ranges[right], f = beam-left;
+    double r = f < 0.5 ? a : b;
+    if (valid(a) && valid(b) && std::abs(a-b) <= range_band) r = a + f*(b-a);
+    if (!valid(r)) return 0;
+    const double residual = std::abs(std::sqrt(x*x+y*y)-r);
+    return std::max(0.0, 1-residual/range_band);
+  }
+private:
+  bool valid(double r) const {
+    return std::isfinite(r) && r >= scan_.range_min && r < scan_.range_max && r <= MatcherLimits{}.range_limit;
+  }
+  static constexpr double tau = 6.2831853071795864769;
+  static constexpr double range_band = 0.06;
+  const LaserScan & scan_;
+  bool full_;
+};
+
+std::vector<Hypothesis> profile(const LaserScan & reference, const LaserScan & scan,
+  const Pose & mount, unsigned & sectors)
+{
+  const RangeProfile old(reference);
+  std::vector<Beam> beams;
+  std::array<unsigned, sector_count> counts{};
+  for (std::size_t i = 0; i < scan.ranges.size(); ++i) {
+    const double r = scan.ranges[i];
+    if (!std::isfinite(r) || r < scan.range_min || r >= scan.range_max || r > MatcherLimits{}.range_limit)
+      continue;
+    const double a = scan.angle_min + i * scan.angle_increment;
+    const auto s = static_cast<unsigned>(i * sector_count / scan.ranges.size());
+    beams.push_back({{r * std::cos(a), r * std::sin(a)}, s});
+    ++counts[s];
+  }
+  sectors = std::count_if(counts.begin(), counts.end(), [](unsigned n){ return n >= 3; });
+  if (sectors < 6) return {};
+  std::vector<Hypothesis> poses;
+  poses.reserve((2*xy_steps+1)*(2*xy_steps+1)*(2*yaw_steps+1));
+  std::vector<Beam> rotated;
+  rotated.reserve(beams.size());
+  for (int k = -yaw_steps; k <= yaw_steps; ++k) {
+    const double yaw = k * yaw_step, c = std::cos(yaw), s = std::sin(yaw);
+    rotated.clear();
+    for (const auto & beam : beams) {
+      const auto [x,y] = beam.point;
+      rotated.push_back({{c*x - s*y,
+                          s*x + c*y}, beam.sector});
+    }
+    for (int j = -xy_steps; j <= xy_steps; ++j) {
+      for (int i = -xy_steps; i <= xy_steps; ++i) {
+        Hypothesis h;
+        h.sensor = {i * xy_step, j * xy_step, yaw};
+        h.body = to_body_delta(h.sensor, mount);
+        h.edge = std::abs(i)==xy_steps || std::abs(j)==xy_steps || std::abs(k)==yaw_steps;
+        for (const auto & beam : rotated) {
+          h.scores[beam.sector] += old.agreement(beam.point.first+h.sensor.x,
+                                                beam.point.second+h.sensor.y);
+        }
+        for (unsigned s = 0; s < counts.size(); ++s) {
+          h.scores[s] = counts[s] >= 3 ? h.scores[s] / counts[s] : 0.0;
+          h.mean += h.scores[s] / sectors;
+        }
+        poses.push_back(h);
+      }
+    }
+  }
+  return poses;
+}
+}
+
+HandoffPair match_handoff_pair(const LaserScan & anchor, const LaserScan & query, Pose mount)
+{
+  HandoffPair out;
+  if (!std::isfinite(mount.x) || !std::isfinite(mount.y) || !std::isfinite(mount.yaw) ||
+      anchor.ranges.size() > 2048 || query.ranges.size() > 2048 || !(query.stamp > anchor.stamp) ||
+      !(anchor.angle_increment * anchor.ranges.size() >= std::acos(-1.0)) ||
+      anchor.angle_increment * (anchor.ranges.size()-1) > 2*std::acos(-1.0) + 1e-5) {
+    out.reason = "invalid_pair"; return out;
+  }
+  LocalMatcher m;
+  const auto base = m.update(anchor);
+  if (base.reason != "initializing") { out.reason = base.reason; return out; }
+  const auto seed = m.update_impl(query, false);
+  if (!seed.valid) { out.reason = seed.reason; return out; }
+
+  const auto poses = profile(anchor, query, mount, out.sectors);
+  if (poses.empty()) { out.reason = "insufficient_sectors"; return out; }
+  const auto & best = *std::max_element(poses.begin(), poses.end(),
+    [](const Hypothesis & a, const Hypothesis & b){return a.mean < b.mean;});
+  out.peak_score = best.mean;
+  out.body_delta = best.body;
+  out.sensor_delta = best.sensor;
+  // In particular, an optimum at the boundary is not a bounded alignment.
+  if (std::hypot(seed.sensor_delta.x - best.sensor.x, seed.sensor_delta.y - best.sensor.y) > resolution ||
+      std::abs(seed.sensor_delta.yaw - best.sensor.yaw) > angular_step) {
+    out.reason = "inconsistent_optima"; return out;
+  }
+  if (best.edge) { out.reason = "boundary_optimum"; return out; }
+  const int side = 2*xy_steps+1;
+  const std::array<int,6> neighbors{-1,1,-side,side,-side*side,side*side};
+  const auto best_index = &best - poses.data();
+  double cell_score_loss = 0;
+  for (const int offset : neighbors)
+    cell_score_loss = std::max(cell_score_loss, best.mean-poses[best_index+offset].mean);
+  bool edge = false;
+  out.separation = std::numeric_limits<double>::infinity();
+  for (const auto & p : poses) {
+    const double gap = best.mean - p.mean;
+    double sum = 0;
+    for (unsigned s = 0; s < sector_count; ++s) {
+      const double delta = best.scores[s] - p.scores[s];
+      sum += delta*delta;
+    }
+    // Compare paired sector responses, not hundreds of correlated beam samples.
+    const double variance = std::max(0.0, (sum - out.sectors*gap*gap) / (out.sectors-1));
+    double separation = gap - 2 * std::sqrt(variance / out.sectors);
+    const double d = std::hypot(p.body.x - best.body.x, p.body.y - best.body.y);
+    const double a = std::abs(p.body.yaw - best.body.yaw);
+    if (d >= still_distance || a >= still_yaw) {
+      // Two distinct maxima can sample the same physical silhouette at different
+      // lattice phases. Treat differences within a primary grid step as unresolved.
+      const auto index = &p - poses.data();
+      if (p.edge || std::all_of(neighbors.begin(), neighbors.end(), [&](int offset) {
+          return p.mean >= poses[index+offset].mean;
+        })) separation -= cell_score_loss;
+      out.competitor_score = std::max(out.competitor_score, p.mean);
+      out.separation = std::min(out.separation, separation);
+    }
+    if (separation <= 1e-12) {
+      edge |= p.edge;
+      out.translation_error = std::max(out.translation_error, d);
+      out.yaw_error = std::max(out.yaw_error, a);
+    }
+  }
+  out.translation_error += std::hypot(xy_step,xy_step)/2 + std::hypot(mount.x,mount.y)*yaw_step/2;
+  out.yaw_error += yaw_step/2;
+  if (edge || out.separation <= 0) { out.reason = "ambiguous"; return out; }
+  if (std::hypot(out.body_delta.x,out.body_delta.y) + out.translation_error > still_distance ||
+      std::abs(out.body_delta.yaw) + out.yaw_error > still_yaw) {
+    out.reason = "motion_or_uncertainty"; return out;
+  }
+  out.stationary = true;
+  out.reason = "stationary";
   return out;
 }
 }

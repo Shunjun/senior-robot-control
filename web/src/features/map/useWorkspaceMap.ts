@@ -60,7 +60,9 @@ export async function listCurrentWaypoints(
 }
 
 function sameLayout(a: MapManifest, b: MapManifest): boolean {
-  return a.width === b.width && a.height === b.height && a.tile_size === b.tile_size &&
+  //Compatible: omitted raster_version has the same occupancy semantics as v1.
+  return (a.raster_version ?? 1) === (b.raster_version ?? 1) &&
+    a.width === b.width && a.height === b.height && a.tile_size === b.tile_size &&
     a.resolution === b.resolution && a.origin.x === b.origin.x &&
     a.origin.y === b.origin.y && a.origin.yaw === b.origin.yaw;
 }
@@ -112,7 +114,7 @@ export function useWorkspaceMap(link: RobotLink, snapshot: RobotSnapshot, { enab
         // vehicles continue to use one unextended manifest per load.
         if (supportsRaster !== true) {
           manifest = await getMapManifest(link, robotId, mapRef);
-          supportsRaster = manifest.raster_version === 1;
+          supportsRaster = manifest.raster_version !== undefined;
           signal.throwIfAborted();
         }
         if (supportsRaster) {
@@ -164,7 +166,7 @@ export function useWorkspaceMap(link: RobotLink, snapshot: RobotSnapshot, { enab
             const index = tileY * columns + tileX;
             if (base !== undefined && base.hashes[index] === hashes[index]) continue;
             signal.throwIfAborted();
-            const tile = await getMapTile(link, robotId, mapRef, gridId, tileX, tileY, readId);
+            const tile = await getMapTile(link, robotId, mapRef, gridId, tileX, tileY, readId, manifest.raster_version);
             const x = tileX * size;
             const y = tileY * size;
             if (tile.width !== Math.min(size, width - x) || tile.height !== Math.min(size, height - y)) {
@@ -179,7 +181,7 @@ export function useWorkspaceMap(link: RobotLink, snapshot: RobotSnapshot, { enab
         signal.throwIfAborted();
         const map = values === base?.values ? base.map :
           { map_ref: mapRef, resolution, origin, cells: [], grid: {
-            width, height, values,
+            width, height, values, rasterVersion: manifest.raster_version ?? 1,
             ...(readId === undefined ? {} : { tiles: { size, hashes, scope } }),
           } };
         cached = { manifest, map, values, hashes };

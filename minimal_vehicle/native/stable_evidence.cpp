@@ -457,6 +457,7 @@ struct StableEvidence::State {
     Supports supports;
     std::optional<std::uint64_t> last_stamp;
     std::uint64_t evidence_revision = 0;
+    std::uint64_t persistent_revision = 0;
     std::uint64_t support_identity = 0;
 };
 
@@ -479,6 +480,8 @@ StableCheckpoint StableEvidence::capture_checkpoint() const {
 
 std::unique_ptr<StableEvidence> StableEvidence::restore_checkpoint(const StableCheckpoint& checkpoint,
                                                                    const StableGraphCut& loaded) {
+    if (checkpoint.format_version > 2 || checkpoint.resolution_m != free_cell_size_m)
+        throw std::invalid_argument("historical owner requires a 5cm v1/v2 checkpoint");
     if (checkpoint.graph.anchors.empty() || !same_anchors(checkpoint.graph, loaded)
         || checkpoint.graph.anchor_digest.size() != 64
         || checkpoint.graph.anchor_digest.find_first_not_of("0123456789abcdef") != std::string::npos
@@ -540,6 +543,7 @@ std::unique_ptr<StableEvidence> StableEvidence::restore_checkpoint(const StableC
     }
     state.graph = loaded;
     state.evidence_revision = checkpoint.evidence_revision;
+    state.persistent_revision = checkpoint.evidence_revision;
     state.support_identity = checkpoint.support_high_water;
     state.supports = checkpoint.supports;
     return candidate;
@@ -652,6 +656,8 @@ StableFrameResult StableEvidence::consume(std::uint64_t expected_revision, const
     } catch (const std::length_error&) {
         return {StableFrameStatus::capacity, geometry.status, plan.unresolved};
     }
+    const bool persistent_change = state.raster.current().content_changed
+        || !plan.replacements.empty() || !plan.removals.empty() || next_id != state.support_identity;
     for (const auto& id : plan.removals) {
         state.supports.erase(id);
     }
@@ -662,6 +668,9 @@ StableFrameResult StableEvidence::consume(std::uint64_t expected_revision, const
     state.tracker.swap(tracker);
     state.free = std::move(free);
     state.evidence_revision = next_revision;
+    if (persistent_change) {
+        state.persistent_revision = next_revision;
+    }
     state.support_identity = next_id;
     state.last_stamp = scan.key.ros_stamp_ns;
     return {StableFrameStatus::applied, geometry.status, plan.unresolved};
@@ -672,6 +681,7 @@ std::uint64_t StableEvidence::revision() const noexcept {
 }
 
 std::uint64_t StableEvidence::evidence_revision() const noexcept { return state_->evidence_revision; }
+std::uint64_t StableEvidence::persistent_revision() const noexcept { return state_->persistent_revision; }
 const RasterCommit& StableEvidence::raster() const noexcept { return state_->raster.current(); }
 const Supports& StableEvidence::supports() const noexcept { return state_->supports; }
 std::vector<RasterFreeTile> StableEvidence::free_tiles() const { return state_->raster.free_tiles(); }

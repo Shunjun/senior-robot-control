@@ -1,15 +1,24 @@
 #include "n10plus_geometry_profile.hpp"
+#include "observation_ledger.hpp"
 #include "stable_evidence.hpp"
+#include "cell_evidence.hpp"
+#include "senior_motion_estimation/scan_matcher.hpp"
 
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "rclcpp/any_executable.hpp"
 #include "rclcpp/executors/single_threaded_executor.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "rclcpp/serialization.hpp"
+#include "std_msgs/msg/u_int64.hpp"
+#include "std_srvs/srv/trigger.hpp"
 #include "slam_toolbox/slam_toolbox_async.hpp"
 #include "std_msgs/msg/string.hpp"
+#include "std_msgs/msg/u_int8_multi_array.hpp"
 #include "tf2/LinearMath/Quaternion.h"
 #include "tf2/exceptions.h"
 
+#include <boost/property_tree/ptree.hpp>
+#include <boost/property_tree/json_parser.hpp>
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <openssl/evp.h>
@@ -24,6 +33,7 @@
 #include <fstream>
 #include <iterator>
 #include <locale>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -40,6 +50,29 @@ using OwnerGate = std::recursive_mutex;
 using Steady = std::chrono::steady_clock;
 using Bytes = std::vector<std::uint8_t>;
 using Digest = std::array<unsigned char, SHA256_DIGEST_LENGTH>;
+using Json = boost::property_tree::ptree;
+Json parse_json(const std::string& text) {
+    if (text.size() > 3*1024*1024) throw std::length_error("journal command bounds");
+    Json value; std::istringstream stream(text); boost::property_tree::read_json(stream,value);
+    return value;
+}
+std::uint64_t json_u64(const Json& value, const std::string& key) {
+    const auto text=value.get<std::string>(key);
+    if (text.empty() || (text.size()>1 && text[0]=='0') || text.find_first_not_of("0123456789")!=std::string::npos)
+        throw std::invalid_argument("invalid uint64 "+key);
+    std::size_t end=0;const auto number=std::stoull(text,&end);
+    if(end!=text.size()) throw std::invalid_argument("invalid uint64 "+key);
+    return number;
+}
+std::array<double,3> json_pose(const Json& value) {
+    std::array<double,3> result{};std::size_t i=0;
+    for(const auto& entry:value) {
+        if(i==3) throw std::invalid_argument("pose length");
+        result[i]=entry.second.get_value<double>();
+        if(!std::isfinite(result[i++])) throw std::invalid_argument("nonfinite pose");
+    }
+    if(i!=3) throw std::invalid_argument("pose length");return result;
+}
 
 Bytes read_bytes(const std::string& path) {
     std::ifstream input(path, std::ios::binary);
@@ -209,27 +242,710 @@ public:
         std::lock_guard<OwnerGate> lock(gate_);
         raster_pub_ = create_publisher<nav_msgs::msg::OccupancyGrid>(
             "stable_map", rclcpp::QoS(1).transient_local());
+        cell_pub_ = create_publisher<std_msgs::msg::UInt8MultiArray>(
+            "stable_cells_v1", rclcpp::QoS(1).transient_local());
         observation_pub_ = create_publisher<std_msgs::msg::String>("stable_observation", 10);
         configure();
+        journal_drain_ = create_service<std_srvs::srv::Trigger>("journal/drain",
+            [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+                   std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
+                std::lock_guard<OwnerGate> lock(gate_);
+                try { response->message = journal_.drain(); response->success = true; }
+                catch (const std::exception& error) { response->message = error.what(); }
+            });
+        journal_result_ = create_publisher<std_msgs::msg::String>("journal/result", rclcpp::QoS(10).transient_local());
+        journal_command_ = create_subscription<std_msgs::msg::String>("journal/command", 10,
+            [this](std_msgs::msg::String::ConstSharedPtr value) { journal_command(value->data); });
+        journal_state_ = create_service<std_srvs::srv::Trigger>("journal/state",
+            [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+                   std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
+                std::lock_guard<OwnerGate> lock(gate_);response->success=true;
+                response->message=journal_state();
+            });
+        journal_ack_ = create_subscription<std_msgs::msg::UInt64>("journal/ack", 10,
+            [this](std_msgs::msg::UInt64::ConstSharedPtr value) {
+                std::lock_guard<OwnerGate> lock(gate_);
+                if (!journal_.acknowledge(value->data))
+                    RCLCPP_WARN(get_logger(), "Invalid journal ACK ignored");
+            });
+#ifdef MINIMAL_VEHICLE_JOURNAL_TESTING
+        journal_fault_ = create_service<std_srvs::srv::Trigger>("journal/test_fail_after_sdk",
+            [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+                   std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
+                std::lock_guard<OwnerGate> lock(gate_);
+                fail_after_sdk_ = true;
+                response->success = true;
+            });
+#endif
     }
 
 private:
-    static std::unique_ptr<StableEvidence> empty_evidence() {
-        return std::make_unique<StableEvidence>(Point{0.0, 0.0}, RasterExtent{{0, 0}, {1, 1}});
-    }
-
     OwnerGate& gate_;
     const std::string boot_ = new_identity();
+    std::string evidence_epoch_ = boot_;
+    std::uint64_t runtime_freeze_ns_=0,runtime_encode_ns_=0,runtime_bytes_=0;
+    static constexpr std::size_t runtime_budget_ = 32u*1024u*1024u;
     std::string reference_ = new_identity();
-    std::unique_ptr<StableEvidence> evidence_ = empty_evidence();
+    ObservationLedger journal_{boot_};
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr journal_drain_;
+    rclcpp::Subscription<std_msgs::msg::UInt64>::SharedPtr journal_ack_;
+#ifdef MINIMAL_VEHICLE_JOURNAL_TESTING
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr journal_fault_;
+    bool fail_after_sdk_ = false;
+#endif
+    struct PreparedObservation {
+        Bytes scan, odom, laser;
+        geometry_msgs::msg::TransformStamped laser_tf, base_laser_tf;
+        AnchorPose2D raw{};
+        std::uint64_t sampled=0, stamp=0;
+        std::uint64_t graph_before=0, evidence_before=0, persistent_before=0;
+    };
+    std::optional<PreparedObservation> processing_;
+    bool sdk_addscan_entered_ = false;
+    AnchorPose2D sdk_raw_{};
+    int fixed_status_ = 4;
+    std::string last_continuation_ = "{}";
+    std::optional<geometry_msgs::msg::TransformStamped> continuation_extrinsic_;
+    std::string cached_result_ = "null";
+    std::string last_context_ = "{}", map_id_, mode_ = "live", last_request_id_, last_request_hash_, last_result_ = "null";
+    std::uint64_t content_generation_ = 0, restored_watermark_ = 0;
+    std::map<std::uint64_t,std::string> replay_hashes_;
+    bool managed_restore_ = false, processing_replay_ = false, sdk_callback_seen_ = false;
+    std::uint64_t sdk_gate_calls_=0, sdk_gate_stamp_=0;
+    AnchorPose2D sdk_gate_pose_{};
+    std::size_t sdk_seed_iterations_=0;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr journal_result_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr journal_command_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr journal_state_;
+
+    template<class Message> static Message uncdr(const Bytes& value) {
+        rclcpp::SerializedMessage serialized(value.size());
+        auto& raw=serialized.get_rcl_serialized_message();
+        std::memcpy(raw.buffer,value.data(),value.size());raw.buffer_length=value.size();
+        Message message;rclcpp::Serialization<Message> codec;codec.deserialize_message(&serialized,&message);return message;
+    }
+
+    using Pose = senior_motion_estimation::scan_matching::Pose;
+    using Transform = geometry_msgs::msg::TransformStamped;
+    struct Bridge {
+        Pose pose;
+        std::string id, parent, previous, witness_hash;
+        std::uint64_t through, stamp;
+        std::string json() const {
+            std::ostringstream out;out.imbue(std::locale::classic());out.precision(17);
+            out<<"{\"id\":"<<observation_text(id)<<",\"parent\":"<<observation_text(parent)
+               <<",\"previous\":"<<observation_text(previous)<<",\"witness_sha256\":"<<observation_text(witness_hash)<<",\"through\":"<<through
+               <<",\"stamp_ns\":"<<stamp<<",\"pose\":["<<pose.x<<','<<pose.y<<','<<pose.yaw<<"]}";
+            return out.str();
+        }
+    };
+    std::optional<Bridge> bridge_, qualified_;
+    Pose qualified_map_odom_{};
+    std::unique_ptr<pose_utils::GetPoseHelper> physical_pose_helper_;
+    // No TransformListener is ever attached to the historical validation buffer.
+    std::unique_ptr<tf2_ros::Buffer> historical_tf_;
+    std::unique_ptr<pose_utils::GetPoseHelper> historical_physical_, historical_pose_;
+    void begin_historical_tf() {
+        historical_pose_.reset();historical_physical_.reset();
+        historical_tf_=std::make_unique<tf2_ros::Buffer>(get_clock());
+        historical_physical_=std::make_unique<pose_utils::GetPoseHelper>(historical_tf_.get(),base_frame_,odom_frame_);
+        historical_pose_=std::make_unique<pose_utils::GetPoseHelper>(historical_tf_.get(),base_frame_,odom_frame_);
+    }
+    void end_historical_tf() noexcept {
+        historical_pose_.reset();historical_physical_.reset();historical_tf_.reset();
+    }
+    Steady::time_point qualification_deadline_{};
+    std::string terminal_digest_;
+    static bool hex_id(const std::string& s, std::size_t n) {
+        return s.size()==n && s.find_first_not_of("0123456789abcdef")==std::string::npos;
+    }
+    static Pose pose3(const Json& tree) {
+        const auto a=json_pose(tree);return {a[0],a[1],a[2]};
+    }
+    static Pose pose3(const AnchorPose2D& p) {return {p.translation.x,p.translation.y,p.yaw};}
+    static Pose physical_pose(const Transform& t) {
+        return {t.transform.translation.x,t.transform.translation.y,tf2::getYaw(t.transform.rotation)};
+    }
+    static tf2::Transform rigid(Pose p) {
+        tf2::Quaternion q;q.setRPY(0,0,p.yaw);return tf2::Transform(q,tf2::Vector3(p.x,p.y,0));
+    }
+    Pose canonical(Pose p) const {return bridge_?compose(bridge_->pose,p):p;}
+    static std::optional<Bridge> saved_bridge(const Json& metadata) {
+        const auto b=metadata.get_child_optional("continuation.bridge");
+        if(!b) return {};
+        Bridge value{pose3(b->get_child("pose")),b->get<std::string>("id"),b->get<std::string>("parent"),
+                     b->get<std::string>("previous"),b->get<std::string>("witness_sha256"),json_u64(*b,"through"),json_u64(*b,"stamp_ns")};
+        if(!hex_id(value.id,32) || !hex_id(value.parent,64) || (!value.previous.empty()&&!hex_id(value.previous,32))
+           || !hex_id(value.witness_hash,64) || !value.through || !value.stamp) throw std::invalid_argument("invalid stored bridge identity");
+        return value;
+    }
+    void install_bridge(const Bridge& next) {
+        // One private child of physical odom, never broadcast on the ROS graph.
+        const auto frame="mv_journal_odom_"+boot_;
+        Transform link;link.header.frame_id=odom_frame_;link.child_frame_id=frame;
+        link.transform=tf2::toMsg(rigid(next.pose).inverse());
+        if(!tf_->setTransform(link,"private-journal-bridge",true)) throw std::runtime_error("cannot install private odom");
+        if(historical_tf_) {
+            if(!historical_tf_->setTransform(link,"private-journal-bridge",true))
+                throw std::runtime_error("cannot install historical private odom");
+            historical_pose_=std::make_unique<pose_utils::GetPoseHelper>(historical_tf_.get(),base_frame_,frame);
+        }
+        if (!physical_pose_helper_) physical_pose_helper_ = std::move(pose_helper_);
+        pose_helper_ = std::make_unique<pose_utils::GetPoseHelper>(tf_.get(), base_frame_, frame);
+        bridge_=next;
+    }
+    static void planar(const Transform& tf) {
+        const auto& v=tf.transform.translation;const auto& q=tf.transform.rotation;
+        for(auto n:{v.x,v.y,v.z,q.x,q.y,q.z,q.w}) if(!std::isfinite(n)) throw std::invalid_argument("nonfinite witness TF");
+        if(std::abs(q.x)>1e-4 || std::abs(q.y)>1e-4 ||
+           std::abs(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w-1)>1e-6) throw std::invalid_argument("unsupported nonplanar witness");
+    }
+    static senior_motion_estimation::scan_matching::LaserScan pair_scan(const Scan& s) {
+        return {rclcpp::Time(s.header.stamp).seconds(),s.angle_min,s.angle_increment,s.range_min,s.range_max,
+                std::vector<double>(s.ranges.begin(),s.ranges.end())};
+    }
+    void qualify_handoff(const Json& c, const std::string& id) {
+        using namespace senior_motion_estimation::scan_matching;
+        qualified_.reset();
+        const auto d=json_u64(c,"through");
+        if(mode_!="replay" || !d || d!=journal_.completed() || !journal_.cut_ready() || !graph_ || !basis_
+           || c.get<std::string>("map_id")!=map_id_ || json_u64(c,"content_generation")!=content_generation_
+           || c.get<std::string>("owner_id")!=journal_.owner() || c.get<std::string>("reference_generation")!=reference_
+           || !hex_id(id,32)) throw std::invalid_argument("handoff frontier or identity differs");
+        const auto bytes=observation_unhex(c.get<std::string>("terminal_hex"),ObservationLedger::max_record_bytes);
+        const auto record=decode_observation(bytes);
+        if(record.sequence!=d || record.metadata!=last_context_ || observation_digest(bytes)!=terminal_digest_)
+            throw std::invalid_argument("handoff terminal record differs");
+        const auto meta=parse_json(record.metadata);
+        const auto old=uncdr<Scan>(record.scan);
+        const auto odom=uncdr<Transform>(record.odom);
+        const auto mount=uncdr<Transform>(observation_unhex(meta.get<std::string>("base_laser_cdr_hex"),4096));
+        planar(odom);planar(mount);
+        const auto old_pose=pose3(meta.get_child("raw_odom"));
+        const auto old_stamp=json_u64(meta,"source_stamp_ns"),old_steady=json_u64(meta,"sampled_steady_ns");
+        std::uint64_t stamp=old_stamp,steady=old_steady;
+        const auto& witnesses=c.get_child("witnesses");
+        if(witnesses.size()!=2 || mount.header.frame_id!=base_frame_ || mount.child_frame_id!=old.header.frame_id)
+            throw std::invalid_argument("handoff needs two mounted observations");
+        const auto reference=pair_scan(old);
+        std::optional<HandoffPair> first;
+        for(const auto& item:witnesses) {
+            const auto& w=item.second;
+            const auto scan=uncdr<Scan>(observation_unhex(w.get<std::string>("scan"),65536));
+            const auto base=uncdr<Transform>(observation_unhex(w.get<std::string>("odom"),4096));
+            const auto e=uncdr<Transform>(observation_unhex(w.get<std::string>("mount"),4096));
+            planar(base);planar(e);
+            const auto now=rclcpp::Time(scan.header.stamp).nanoseconds();
+            const auto received=json_u64(w,"steady_ns");
+            if(now<=0 || static_cast<std::uint64_t>(now)<=stamp || received<=steady ||
+               std::abs((static_cast<double>(now)-old_stamp)-(static_cast<double>(received)-old_steady))>5e8 ||
+               scan.header.frame_id!=old.header.frame_id || base.header.stamp!=scan.header.stamp ||
+               e.header.stamp!=scan.header.stamp || base.header.frame_id!=odom_frame_ || base.child_frame_id!=base_frame_
+               || e.header.frame_id!=base_frame_ || e.child_frame_id!=mount.child_frame_id)
+                throw std::invalid_argument("handoff witness clock or frame differs");
+            const auto& m=mount.transform;const auto& n=e.transform;
+            const auto& a=m.rotation;const auto& b=n.rotation;
+            if(std::hypot(std::hypot(m.translation.x-n.translation.x,m.translation.y-n.translation.y),m.translation.z-n.translation.z)>.002 ||
+               std::abs(a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w)<.99999)
+                throw std::invalid_argument("handoff mounting changed");
+            const Pose fresh=physical_pose(base);
+            if(std::hypot(fresh.x-old_pose.x,fresh.y-old_pose.y)>.03 ||
+               std::abs(std::remainder(fresh.yaw-old_pose.yaw,2*M_PI))>M_PI/60)
+                throw std::invalid_argument("handoff physical odometry outside local window");
+            const auto result=match_handoff_pair(reference,pair_scan(scan),physical_pose(mount));
+            if(!result.stationary) throw std::runtime_error("handoff pair: "+result.reason);
+            if(first && (std::hypot(first->body_delta.x-result.body_delta.x,first->body_delta.y-result.body_delta.y)>
+                         first->translation_error+result.translation_error ||
+                         std::abs(first->body_delta.yaw-result.body_delta.yaw)>first->yaw_error+result.yaw_error))
+                throw std::invalid_argument("handoff pairs disagree");
+            if(first) {
+                const Pose h=compose(compose(canonical(old_pose),result.body_delta),inverse(fresh));
+                qualified_=Bridge{h,id,terminal_digest_,bridge_?bridge_->id:"",last_request_hash_,d,static_cast<std::uint64_t>(now)};
+                qualification_deadline_=Steady::now()+std::chrono::seconds(1);
+                const auto graph_pose=pose3(graph_->anchors.at(std::to_string(basis_->anchor_id)));
+                qualified_map_odom_=compose(compose(graph_pose,inverse(pose3(basis_->raw_odom))),h);
+            }
+            first=result;stamp=now;steady=received;
+        }
+    }
+
+    std::string journal_state(bool include_result=true) const {
+        std::ostringstream out;
+        out.imbue(std::locale::classic());out.precision(17);
+        if(qualified_) out<<"{\"handoff_id\":"<<observation_text(qualified_->id)
+            <<",\"handoff_stamp_ns\":"<<qualified_->stamp<<",\"map_from_odom\":["<<qualified_map_odom_.x<<','
+            <<qualified_map_odom_.y<<','<<qualified_map_odom_.yaw<<"],";
+        else out<<'{';
+        out << "\"version\":1,\"mode\":" << observation_text(mode_)
+            << ",\"owner_id\":" << observation_text(journal_.owner()) << ",\"reference_generation\":" << observation_text(reference_) << ",\"map_id\":" << observation_text(map_id_)
+            << ",\"content_generation\":" << content_generation_
+            << ",\"cell_owner\":" << (evidence_->cell_mode()?"true":"false") << ",\"assigned\":" << journal_.assigned() << ",\"completed\":" << journal_.completed()
+            << ",\"active_handoff\":" << observation_text(mode_=="live" && bridge_?bridge_->id:"")
+            << ",\"gate_calls\":" << sdk_gate_calls_ << ",\"gate_seed_iterations\":" << sdk_seed_iterations_
+            << ",\"acked\":" << journal_.acked() << ",\"poisoned\":" << (journal_.poisoned()?"true":"false")
+            << ",\"last_result\":" << (include_result?last_result_:"null") << '}';return out.str();
+    }
+    void apply_continuation(const Json& metadata) {
+        if(metadata.get<std::string>("backend")!="slam_toolbox-2.6.10"
+            || metadata.get<std::string>("profile_digest")!=n10plus_geometry_profile.evidence_digest)
+            throw std::invalid_argument("unsupported continuation backend/profile");
+        const auto transform_bytes=observation_unhex(metadata.get<std::string>("base_laser_cdr_hex"),4096);
+        const auto extrinsic=uncdr<geometry_msgs::msg::TransformStamped>(transform_bytes);
+        if(extrinsic.header.frame_id!=base_frame_ || extrinsic.child_frame_id!=metadata.get<std::string>("laser_frame"))
+            throw std::invalid_argument("continuation extrinsic frame");
+        continuation_extrinsic_=extrinsic;
+        const auto& context=metadata.get_child("continuation");
+        if(context.get<int>("throttle_scans")!=throttle_scans_
+            || json_u64(context,"minimum_time_interval_ns")!=static_cast<std::uint64_t>(minimum_time_interval_.nanoseconds())
+            || context.get<double>("minimum_travel_distance")!=smapper_->getMapper()->getParamMinimumTravelDistance())
+            throw std::invalid_argument("SDK gate parameters differ from durable continuation");
+        sdk_gate_calls_=json_u64(context,"gate_calls");sdk_gate_stamp_=json_u64(context,"gate_stamp_ns");
+        const auto gate_pose=json_pose(context.get_child("gate_pose"));
+        sdk_gate_pose_={{gate_pose[0],gate_pose[1]},gate_pose[2]};
+        if(!sdk_gate_calls_ || !sdk_gate_stamp_) throw std::invalid_argument("missing SDK gate continuation");
+        if(context.get<int>("processor_type")!=static_cast<int>(slam_toolbox::PROCESS)
+            || context.get<bool>("first_measurement")) throw std::invalid_argument("unsupported processor continuation");
+        const auto pose=json_pose(context.get_child("reprocessing"));
+        // Restore an authenticated saved transform; this is never a guessed new live pose.
+        tf2::Quaternion rotation;rotation.setRPY(0,0,pose[2]);
+        reprocessing_transform_=tf2::Transform(rotation,tf2::Vector3(pose[0],pose[1],0));
+        processor_type_=slam_toolbox::PROCESS;first_measurement_=false;
+        const auto basis=context.get_child_optional("basis");
+        if(!basis) throw std::invalid_argument("continuation lacks raw basis");
+        const auto raw=json_pose(basis->get_child("raw_odom"));
+        const auto id=basis->get<int>("anchor_id");
+        if(!graph_ || !graph_->anchors.count(std::to_string(id))) throw std::invalid_argument("basis not in loaded graph");
+        basis_=BasisPin{id,{{raw[0],raw[1]},raw[2]}};
+    }
+    void restore_command(const Json& command) {
+        if(journal_.assigned() || managed_restore_ || sdk_callback_seen_) throw std::logic_error("restore needs fresh owner");
+        const auto map=command.get<std::string>("map_id");
+        const auto generation=json_u64(command,"content_generation");
+        if(map.empty() || map.size()>128) throw std::invalid_argument("map identity bounds");
+        const auto prefix=command.get<std::string>("prefix");
+        if(prefix.size()>4096) throw std::invalid_argument("prefix bounds");
+        begin_historical_tf();
+        Json context;std::uint64_t watermark=0;
+        const auto& cut=command.get_child("cut");
+        if(!prefix.empty()) {
+            if((cut.get<int>("version")!=3 && cut.get<int>("version")!=4) || cut.get<std::string>("map_id")!=map
+                || json_u64(cut,"content_generation")!=generation || cut.get<bool>("poisoned"))
+                throw std::invalid_argument("cut map generation/version");
+            watermark=json_u64(cut,"watermark");
+            if(!watermark || json_u64(cut,"assigned_through")!=watermark) throw std::invalid_argument("cut frontier");
+            const auto runtime_path=prefix+".runtime";
+            if(!std::filesystem::is_regular_file(std::filesystem::symlink_status(runtime_path))
+                || std::filesystem::file_size(runtime_path)>runtime_budget_)
+                throw std::invalid_argument("runtime file type/byte budget");
+            const auto bytes=observation_unhex(cut.get<std::string>("context_hex"),8192);
+            if(observation_digest(bytes)!=cut.get<std::string>("context_sha256")) throw std::invalid_argument("cut context hash");
+            context=parse_json(std::string(bytes.begin(),bytes.end()));
+            for(const auto& member:std::array<std::pair<const char*,const char*>,4>{{
+                {"posegraph",".posegraph"},{"data",".data"},{"fixed",".fixed"},{"runtime",".runtime"}}}) {
+                const auto digest=hash_file(prefix+member.second);
+                if(observation_hex(digest.data(),digest.size())!=cut.get<std::string>(std::string("proof_sha256.")+member.first))
+                    throw std::invalid_argument("cut graph/fixed proof");
+            }
+            const auto cp=decode_checkpoint(read_bytes(prefix+".fixed"));
+            if(cp.format_version!=3) throw std::invalid_argument("journal restore requires five-state checkpoint");
+            if(context.get<std::string>("map_id")!=map || json_u64(context,"content_generation")!=generation
+                || json_u64(context,"graph_after")!=cp.graph.sequence || json_u64(context,"evidence_after")!=cp.evidence_revision
+                || context.get<std::string>("owner_id")!=cut.get<std::string>("owner_id")
+                || context.get<std::string>("reference_generation")!=cp.graph.reference_generation
+                || cut.get<std::string>("reference_generation")!=cp.graph.reference_generation
+                || context.get<int>("fixed_status")!=0 || !context.get<std::string>("error").empty())
+                throw std::invalid_argument("cut context differs from frozen evidence");
+            const auto saved_epoch=context.get<std::string>("evidence_epoch_id");
+            // Validate the entire bounded window before the SDK can replace its mapper.
+            auto runtime_candidate=MappingEvidence::restore_checkpoint(cp,cp.graph,read_bytes(runtime_path),
+                {map,generation,watermark,cut.get<std::string>("proof_sha256.fixed"),saved_epoch},runtime_budget_);
+            const auto request=std::make_shared<slam_toolbox::srv::DeserializePoseGraph::Request>();
+            const auto response=std::make_shared<slam_toolbox::srv::DeserializePoseGraph::Response>();
+            request->filename=prefix;request->match_type=request->START_AT_FIRST_NODE;
+            mode_="replay";managed_restore_=true;
+            if(!deserializePoseGraphCallback(std::make_shared<rmw_request_id_t>(),request,response)
+                || !fixed_ || legacy_ || !graph_) throw std::runtime_error("native baseline restore failed");
+            reference_=cp.graph.reference_generation;graph_->reference_generation=reference_;graph_->sequence=cp.graph.sequence;
+            evidence_epoch_=saved_epoch;
+            evidence_=std::move(runtime_candidate);
+            const auto pixels=evidence_->persistent_pixels();
+            if(observation_digest(pixels)!=cut.get<std::string>("proof_sha256.fixed_grid"))
+                throw std::invalid_argument("cut raster proof");
+            if(persistent_state_digest()!=context.get<std::string>("persistent_state_sha256"))
+                throw std::invalid_argument("cut persistent state differs from continuation");
+            const auto restored_bridge=saved_bridge(context);
+            if(bool(restored_bridge)!=(cut.get<int>("version")==4)) throw std::invalid_argument("cut bridge version");
+            if(restored_bridge && (restored_bridge->through>=watermark || restored_bridge->stamp>=json_u64(context,"source_stamp_ns")))
+                throw std::invalid_argument("cut bridge frontier");
+            bridge_=restored_bridge;
+            terminal_digest_=command.get<std::string>("terminal_sha256","");
+            if(restored_bridge && (!hex_id(terminal_digest_,64) || cut.get<std::string>("record_sha256")!=terminal_digest_))
+                throw std::invalid_argument("cut terminal digest differs");
+            apply_continuation(context);
+            last_context_=std::string(bytes.begin(),bytes.end());
+            last_continuation_=continuation();
+        } else {
+            if(cut.data()!="null" || !cut.empty() || graph_) throw std::invalid_argument("empty restore must be empty");
+            managed_restore_=true;mode_="replay";
+        }
+        map_id_=map;content_generation_=generation;
+        restored_watermark_=watermark;journal_.restore_frontier(watermark,prefix.empty()?boot_:cut.get<std::string>("owner_id"));
+        if(graph_) {
+            published_version_.reset();published_graph_.reset();publish_raster(now());
+            publish_observation("journal_restore_ready",0,false,0,0,nullptr);
+        }
+        scan_filter_->clear();
+        if(!prefix.empty()) {
+            tf_->clear();
+            if(bridge_) install_bridge(*bridge_);
+            if(!continuation_extrinsic_ || !tf_->setTransform(*continuation_extrinsic_,"observation-continuation",true))
+                throw std::runtime_error("restore extrinsic missing");
+        }
+    }
+    static std::string json_string(const Json& tree) {
+        std::ostringstream out;boost::property_tree::write_json(out,tree,false);return out.str();
+    }
+    void replay_record(std::uint64_t sequence,const Bytes& bytes) {
+        const auto value=decode_observation(bytes);
+        if(value.sequence!=sequence) throw std::invalid_argument("record sequence envelope");
+        const auto metadata=parse_json(value.metadata);
+        if(metadata.get<int>("fixed_status")!=0 || !metadata.get<std::string>("error").empty()
+            || metadata.get<bool>("legacy") || metadata.get<std::string>("profile_digest")!=n10plus_geometry_profile.evidence_digest)
+            throw std::invalid_argument("tainted/unsupported observation cannot replay");
+        const auto record_map=metadata.get<std::string>("map_id",map_id_);
+        if(record_map!=map_id_ || json_u64(metadata,"content_generation")!=content_generation_)
+            throw std::invalid_argument("record content generation");
+        const auto origin=metadata.get<std::string>("owner_id");
+        if(origin.size()!=36 || origin.find_first_not_of("0123456789abcdef-")!=std::string::npos)
+            throw std::invalid_argument("record stream owner");
+        if(!journal_.assigned() && sequence==1) {
+            journal_.restore_frontier(0,origin);
+            reference_=metadata.get<std::string>("reference_generation");
+        }
+        if(metadata.get<std::string>("reference_generation")!=reference_)
+            throw std::invalid_argument("record reference generation differs");
+        if(origin!=journal_.owner()) throw std::invalid_argument("record belongs to another content stream");
+        const auto digest=observation_digest(bytes);
+        if(sequence<=restored_watermark_) return;
+        if(sequence<=journal_.completed()) {
+            if(!replay_hashes_.count(sequence) || replay_hashes_.at(sequence)!=digest)
+                throw std::invalid_argument("replay retry differs/expired");
+            return;
+        }
+        if(journal_.completed()==std::numeric_limits<std::uint64_t>::max() || sequence!=journal_.completed()+1
+            || replay_hashes_.size()>=ObservationLedger::max_records) throw std::invalid_argument("replay gap/capacity");
+        const auto record_epoch=metadata.get<std::string>("evidence_epoch_id");
+        if(record_epoch.empty() || (sequence!=1 && record_epoch!=evidence_epoch_))
+            throw std::invalid_argument("unconfirmed evidence runtime epoch transition");
+        evidence_epoch_=record_epoch;
+        const auto scan=std::make_shared<Scan>(uncdr<Scan>(value.scan));
+        const auto odom=uncdr<geometry_msgs::msg::TransformStamped>(value.odom);
+        const auto laser=uncdr<geometry_msgs::msg::TransformStamped>(value.laser);
+        if(odom.header.frame_id!=odom_frame_ || odom.child_frame_id!=base_frame_
+            || laser.header.frame_id!=odom_frame_ || laser.child_frame_id!=scan->header.frame_id
+            || odom.header.stamp!=scan->header.stamp || laser.header.stamp!=scan->header.stamp)
+            throw std::invalid_argument("record exact TF identity");
+        const auto extrinsic=uncdr<geometry_msgs::msg::TransformStamped>(observation_unhex(metadata.get<std::string>("base_laser_cdr_hex"),4096));
+        if(extrinsic.header.frame_id!=base_frame_ || extrinsic.child_frame_id!=scan->header.frame_id)
+            throw std::invalid_argument("record installation extrinsic");
+        // Authenticate identities/stamps above; validate physical consistency below.
+        // TF2's matrix/quaternion roundtrip is not a byte-preserving decoder.
+        const auto checked_transform=[](const auto& message) {
+            const auto& t=message.transform.translation;const auto& q=message.transform.rotation;
+            for(double number:{t.x,t.y,t.z,q.x,q.y,q.z,q.w})
+                if(!std::isfinite(number)) throw std::invalid_argument("nonfinite durable TF");
+            const double norm=q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w;
+            if(std::abs(norm-1)>64*std::numeric_limits<double>::epsilon())
+                throw std::invalid_argument("nonunit durable TF rotation");
+        };
+        for(const auto* transform:{&odom,&laser,&extrinsic}) checked_transform(*transform);
+        if(!historical_tf_ || !historical_tf_->setTransform(odom,"observation-journal",false)
+            || !historical_tf_->setTransform(extrinsic,"observation-journal",true))
+            throw std::runtime_error("record TF insertion failed");
+        const auto sampled=json_u64(metadata,"sampled_steady_ns");
+        const auto next_bridge=saved_bridge(metadata);
+        if(bool(next_bridge)!=(value.version==2) || (bridge_&&!next_bridge)) throw std::invalid_argument("journal bridge version");
+        if(next_bridge && (!bridge_ || bridge_->id!=next_bridge->id)) {
+            if(next_bridge->through!=sequence-1 || next_bridge->previous!=(bridge_?bridge_->id:"")
+                || next_bridge->parent!=terminal_digest_ || next_bridge->stamp>=json_u64(metadata,"source_stamp_ns"))
+                throw std::invalid_argument("journal bridge predecessor differs");
+            install_bridge(*next_bridge);
+        } else if(next_bridge && next_bridge->json()!=bridge_->json()) throw std::invalid_argument("journal bridge changed");
+        processing_=prepare_observation(*scan,sampled,true);
+        const auto same_physical_transform=[&](const auto& reconstructed,const auto& original) {
+            if(reconstructed.header!=original.header || reconstructed.child_frame_id!=original.child_frame_id)
+                throw std::invalid_argument("record reconstructed TF identity/time differs");
+            checked_transform(reconstructed);
+            const auto near=[](double a,double b) {
+                return std::abs(a-b)<=64*std::numeric_limits<double>::epsilon()*std::max({1.0,std::abs(a),std::abs(b)});
+            };
+            const auto& a=reconstructed.transform;const auto& b=original.transform;
+            if(!near(a.translation.x,b.translation.x) || !near(a.translation.y,b.translation.y) || !near(a.translation.z,b.translation.z))
+                throw std::invalid_argument("record TF physical translation differs");
+            const double sign=a.rotation.x*b.rotation.x+a.rotation.y*b.rotation.y+a.rotation.z*b.rotation.z+a.rotation.w*b.rotation.w<0?-1:1;
+            if(!near(a.rotation.x,sign*b.rotation.x) || !near(a.rotation.y,sign*b.rotation.y)
+                || !near(a.rotation.z,sign*b.rotation.z) || !near(a.rotation.w,sign*b.rotation.w))
+                throw std::invalid_argument("record TF physical rotation differs");
+        };
+        same_physical_transform(uncdr<geometry_msgs::msg::TransformStamped>(processing_->odom),odom);
+        same_physical_transform(processing_->laser_tf,laser);
+        same_physical_transform(processing_->base_laser_tf,extrinsic);
+        if(processing_->stamp!=json_u64(metadata,"source_stamp_ns")) throw std::invalid_argument("record source time");
+        const auto raw=json_pose(metadata.get_child("raw_odom"));
+        if(std::abs(raw[0]-processing_->raw.translation.x)>1e-9 || std::abs(raw[1]-processing_->raw.translation.y)>1e-9
+            || std::abs(raw[2]-processing_->raw.yaw)>1e-9) throw std::invalid_argument("record raw TF pose differs");
+        // Consume exactly the authenticated original values, never the recomposed
+        // lookup's rounded coordinates. SDK acceptance and every fixed proof stay exact.
+        processing_->scan=value.scan;processing_->odom=value.odom;processing_->laser=value.laser;
+        processing_->laser_tf=laser;processing_->base_laser_tf=extrinsic;
+        processing_->raw={{raw[0],raw[1]},raw[2]};
+        processing_replay_=true;
+        registered_.reset();sdk_addscan_entered_=false;sdk_raw_=processing_->raw;fixed_status_=4;
+        try {
+            if(metadata.get<bool>("sdk_registered")) {
+                if(!tf_->setTransform(extrinsic,"observation-journal-installation",true))
+                    throw std::runtime_error("record SDK installation TF insertion failed");
+                const auto logical=canonical({raw[0],raw[1],raw[2]});karto::Pose2 pose(logical.x,logical.y,logical.yaw);auto* laser_model=getLaser(scan);
+                if(!laser_model) throw std::runtime_error("replay laser unavailable");
+                // The first durable source is the known original PROCESS frame, not localization.
+                processor_type_=slam_toolbox::PROCESS;first_measurement_=false;
+                if(!addScan(laser_model,scan,pose) || !registered_
+                    || registered_->anchor_id!=metadata.get<int>("sdk_unique_id")) throw std::runtime_error("SDK replay acceptance differs");
+                basis_=registered_;
+            }
+            consume_scan(*scan,sampled);
+            if(fixed_status_!=0) throw std::runtime_error("fixed replay rejected observation");
+            if((registered_.has_value())!=metadata.get<bool>("sdk_registered")) throw std::runtime_error("replay terminal differs");
+            if(!graph_ || graph_->anchor_digest!=metadata.get<std::string>("anchor_digest"))
+                throw std::runtime_error("SDK replay anchor table differs");
+            if(persistent_state_digest()!=metadata.get<std::string>("persistent_state_sha256"))
+                throw std::runtime_error("persistent replay state differs: runtime continuation unavailable");
+            apply_continuation(metadata);
+            last_context_=value.metadata;last_continuation_=continuation();
+            terminal_digest_=digest;replay_hashes_.emplace(sequence,digest);journal_.replay_completed(sequence);
+            if(graph_) publish_observation("journal_replayed",processing_->stamp,registered_.has_value(),scan->ranges.size(),0,nullptr);
+            processing_.reset();processing_replay_=false;
+        } catch(...) { journal_.poison();mode_="failed";processing_.reset();processing_replay_=false;throw; }
+    }
+    void replay_command(const Json& command) {
+        if(mode_!="replay" || journal_.poisoned()) throw std::logic_error("not a clean replay owner");
+        std::vector<std::pair<std::uint64_t,Bytes>> records;Bytes proof;std::size_t total=0;
+        for(const auto& item:command.get_child("records")) {
+            if(records.size()>=128) throw std::length_error("replay batch count");
+            const auto sequence=json_u64(item.second,"sequence");
+            auto bytes=observation_unhex(item.second.get<std::string>("payload_hex"),ObservationLedger::max_record_bytes);
+            if(!records.empty() && sequence!=records.back().first+1) throw std::invalid_argument("batch sequence gap");
+            total+=bytes.size();if(total>ObservationLedger::max_record_bytes) throw std::length_error("replay batch bytes");
+            observation_integer(proof,sequence,8);observation_integer(proof,bytes.size(),4);proof.insert(proof.end(),bytes.begin(),bytes.end());
+            records.emplace_back(sequence,std::move(bytes));
+        }
+        if(records.empty() || observation_digest(proof)!=command.get<std::string>("batch_sha256")) throw std::invalid_argument("replay batch proof");
+        for(const auto& record:records) replay_record(record.first,record.second);
+    }
+    void prime_live_gate() {
+        if(!sdk_gate_calls_) return;
+        //Compatible: Humble 2.6.10 keeps predicate state in function statics.
+        // Restore that predicate through its own method, without addScan, DDS,
+        // new observations, or a changed graph. The seed is an actual durable
+        // last SDK-entered raw pose/stamp; helper returns are not accept receipts.
+        if(sdk_callback_seen_ || throttle_scans_<=0) throw std::logic_error("SDK gate already used");
+        const auto modulus=static_cast<std::uint64_t>(throttle_scans_);
+        const auto count=sdk_gate_calls_<5?sdk_gate_calls_:5+(sdk_gate_calls_-5)%modulus;
+        if(count>4096) throw std::length_error("SDK gate restore bound");
+        const auto seed=std::make_shared<Scan>();
+        seed->header.stamp=rclcpp::Time(static_cast<std::int64_t>(sdk_gate_stamp_),get_clock()->get_clock_type());
+        seed->header.frame_id=continuation_extrinsic_?continuation_extrinsic_->child_frame_id:"";
+        const karto::Pose2 pose(sdk_gate_pose_.translation.x,sdk_gate_pose_.translation.y,sdk_gate_pose_.yaw);
+        const auto digest=graph_?graph_->anchor_digest:"";
+        const auto evidence=evidence_->evidence_revision();
+        first_measurement_=true;
+        for(std::uint64_t i=0;i<count;++i) (void)shouldProcessScan(seed,pose);
+        sdk_seed_iterations_=count;
+        if(first_measurement_ || !refresh_graph() || graph_->anchor_digest!=digest || evidence_->evidence_revision()!=evidence) {
+            journal_.poison();mode_="failed";throw std::runtime_error("SDK predicate seed changed graph/evidence");
+        }
+    }
+    void journal_command(const std::string& text) {
+        std::lock_guard<OwnerGate> lock(gate_);std::string id, operation;bool success=false, cache_new=false;std::string error;
+        try {
+            const auto command=parse_json(text);id=command.get<std::string>("request_id");
+            if(id.empty() || id.size()>128 || (command.get<int>("version")!=1 && command.get<int>("version")!=2)) throw std::invalid_argument("command identity/version");
+            const auto digest=observation_digest(Bytes(text.begin(),text.end()));
+            if(id==last_request_id_) {
+                if(digest!=last_request_hash_) throw std::invalid_argument("request ID reused with different body");
+                std_msgs::msg::String result;result.data=cached_result_;journal_result_->publish(result);return;
+            }
+            last_request_id_=id;last_request_hash_=digest;cache_new=true;
+            const auto op=command.get<std::string>("op");operation=op;
+            if(op=="restore") restore_command(command);
+            else if(op=="replay") { qualified_.reset();replay_command(command); }
+            else if(op=="qualify_handoff" && command.get<int>("version")==2) qualify_handoff(command,id);
+            else if(op=="start_live") {
+                if(mode_!="replay" || !journal_.cut_ready() || json_u64(command,"through")!=journal_.completed()
+                    || command.get<std::string>("basis")!="continuous_odom_same_position") throw std::logic_error("live continuation not confirmed");
+                if(journal_.completed() && (command.get<int>("version")!=2 || !qualified_ ||
+                   command.get<std::string>("handoff_id","")!=qualified_->id || qualified_->through!=journal_.completed() || Steady::now()>qualification_deadline_))
+                    throw std::invalid_argument("missing witnessed handoff");
+                prime_live_gate();
+                scan_filter_->clear();
+                if(continuation_extrinsic_) {
+                    tf_->clear();
+                    if(!tf_->setTransform(*continuation_extrinsic_,"observation-continuation",true))
+                        throw std::runtime_error("live extrinsic installation failed");
+                }
+                if(qualified_) install_bridge(*qualified_);
+                end_historical_tf();
+                qualified_.reset();mode_="live";
+            } else throw std::invalid_argument("unknown journal command");
+            last_request_id_=id;last_request_hash_=digest;success=true;
+        } catch(const std::exception& failure) {error=failure.what();
+            if(managed_restore_ && journal_.assigned()==0 && mode_=="replay") {journal_.poison();mode_="failed";}
+            if(managed_restore_ && (processing_ || journal_.poisoned() || (mode_=="replay" && operation=="replay"))) {journal_.poison();mode_="failed";processing_.reset();}
+        }
+        std::ostringstream result;result<<"{\"request_id\":"<<observation_text(id)<<",\"success\":"<<(success?"true":"false")
+            <<",\"error\":"<<observation_text(error)<<",\"state\":"<<journal_state(false)<<'}';
+        // journal_state embeds the previous result, so do not recursively retain it.
+        last_result_=result.str();if(cache_new) cached_result_=last_result_;std_msgs::msg::String message;message.data=last_result_;journal_result_->publish(message);
+    }
+
+
+    template <class Message>
+    static Bytes cdr(const Message& value) {
+        rclcpp::SerializedMessage buffer;
+        rclcpp::Serialization<Message> codec;
+        codec.serialize_message(&value, &buffer);
+        const auto& raw = buffer.get_rcl_serialized_message();
+        return Bytes(raw.buffer, raw.buffer + raw.buffer_length);
+    }
+    PreparedObservation prepare_observation(const Scan& scan, std::uint64_t sampled, bool historical=false) {
+        if(last_context_!="{}" && parse_json(last_context_).get<std::string>("laser_frame")!=scan.header.frame_id)
+            throw std::invalid_argument("observation sensor frame changed within content stream");
+        if (scan.ranges.size() > 65536 || scan.intensities.size() > 65536 || scan.header.frame_id.size() > 4096)
+            throw std::length_error("observation input bounds");
+        const rclcpp::Time stamp(scan.header.stamp, get_clock()->get_clock_type());
+        if (stamp.nanoseconds() <= 0) throw std::invalid_argument("invalid observation stamp");
+        karto::Pose2 raw;
+        auto* physical = historical ? historical_physical_.get()
+            : (physical_pose_helper_ ? physical_pose_helper_.get() : pose_helper_.get());
+        auto* buffer = historical ? historical_tf_.get() : tf_.get();
+        if(!physical || !buffer) throw std::logic_error("historical TF was not initialized");
+        if (!physical->getOdomPose(raw, scan.header.stamp)) throw std::runtime_error("exact odom unavailable");
+        if (!std::isfinite(raw.GetX()) || !std::isfinite(raw.GetY()) || !std::isfinite(raw.GetHeading()))
+            throw std::invalid_argument("nonfinite raw odom");
+        const auto odom = buffer->lookupTransform(odom_frame_, base_frame_, stamp);
+        auto laser = buffer->lookupTransform(odom_frame_, scan.header.frame_id, stamp);
+        auto base_laser = buffer->lookupTransform(base_frame_, scan.header.frame_id, stamp);
+        return {cdr(scan), cdr(odom), cdr(laser), std::move(laser), std::move(base_laser), anchor_pose(raw), sampled,
+                static_cast<std::uint64_t>(stamp.nanoseconds()), graph_ ? graph_->sequence : 0,
+                evidence_->evidence_revision(), evidence_->persistent_revision()};
+    }
+    std::string continuation() const {
+        std::ostringstream out;
+        out.imbue(std::locale::classic()); out.precision(17);
+        out << "{\"processor_type\":" << static_cast<int>(processor_type_)
+            << ",\"first_measurement\":" << (first_measurement_ ? "true" : "false")
+            << ",\"gate_calls\":" << sdk_gate_calls_ << ",\"gate_stamp_ns\":" << sdk_gate_stamp_
+            << ",\"gate_pose\":[" << sdk_gate_pose_.translation.x << ',' << sdk_gate_pose_.translation.y << ',' << sdk_gate_pose_.yaw << ']'
+            << ",\"throttle_scans\":" << throttle_scans_
+            << ",\"minimum_time_interval_ns\":" << minimum_time_interval_.nanoseconds()
+            << ",\"minimum_travel_distance\":" << smapper_->getMapper()->getParamMinimumTravelDistance()
+            << ",\"reprocessing\":[" << reprocessing_transform_.getOrigin().x() << ','
+            << reprocessing_transform_.getOrigin().y() << ',' << tf2::getYaw(reprocessing_transform_.getRotation()) << ']';
+        if (bridge_) out << ",\"bridge\":" << bridge_->json();
+        if (basis_) out << ",\"basis\":{\"anchor_id\":" << basis_->anchor_id << ",\"raw_odom\":["
+                        << basis_->raw_odom.translation.x << ',' << basis_->raw_odom.translation.y << ',' << basis_->raw_odom.yaw << "]}";
+        if (processing_) out << ",\"source_stamp_ns\":" << processing_->stamp
+                             << ",\"sampled_steady_ns\":" << processing_->sampled;
+        else if(last_context_!="{}") {
+            const auto previous=parse_json(last_context_);
+            out << ",\"source_stamp_ns\":" << json_u64(previous,"source_stamp_ns")
+                << ",\"sampled_steady_ns\":" << json_u64(previous,"sampled_steady_ns");
+        }
+        out << '}'; return out.str();
+    }
+    std::string persistent_state_digest() const {
+        auto cp=evidence_->capture_checkpoint();cp.cut_revision=0;
+        return observation_digest(encode_checkpoint(cp));
+    }
+    std::string outcome_metadata(const std::string& error) {
+        const auto& input = *processing_;
+        const auto& physical_raw = bridge_ ? input.raw : sdk_raw_;
+        const auto& extrinsic=input.base_laser_tf;
+        continuation_extrinsic_=extrinsic;
+        const auto extrinsic_bytes=cdr(extrinsic);
+        std::size_t sdk_anchors = 0;
+        {
+            boost::mutex::scoped_lock sdk_lock(smapper_mutex_);
+            for (const auto& sensor : smapper_->getMapper()->GetGraph()->GetVertices()) sdk_anchors += sensor.second.size();
+        }
+        std::ostringstream out;
+        out.imbue(std::locale::classic()); out.precision(17);
+        out << "{\"owner_id\":" << observation_text(journal_.owner())
+            << ",\"map_id\":" << observation_text(map_id_) << ",\"content_generation\":" << content_generation_
+            << ",\"reference_generation\":" << observation_text(reference_)
+            << ",\"evidence_epoch_id\":" << observation_text(evidence_epoch_)
+            << ",\"backend_boot_id\":" << observation_text(boot_)
+            << ",\"backend\":\"slam_toolbox-2.6.10\",\"profile_id\":" << observation_text(n10plus_geometry_profile.profile_id)
+            << ",\"profile_digest\":" << observation_text(n10plus_geometry_profile.evidence_digest)
+            << ",\"source_stamp_ns\":" << input.stamp
+            << ",\"sampled_steady_ns\":" << input.sampled
+            << ",\"sdk_addscan_entered\":" << (sdk_addscan_entered_ ? "true" : "false")
+            << ",\"sdk_registered\":" << (registered_ ? "true" : "false")
+            << ",\"sdk_unique_id\":" << (registered_ ? registered_->anchor_id : -1)
+            << ",\"raw_odom\":[" << physical_raw.translation.x << ',' << physical_raw.translation.y << ',' << physical_raw.yaw << ']'
+            << ",\"laser_frame\":" << observation_text(input.laser_tf.child_frame_id)
+            << ",\"base_laser_cdr_hex\":" << observation_text(observation_hex(extrinsic_bytes.data(),extrinsic_bytes.size()))
+            << ",\"sdk_callback_entered\":" << (processing_replay_?"false":"true")
+            << ",\"receipted_replay\":" << (processing_replay_?"true":"false") << ",\"sdk_anchor_count\":" << sdk_anchors
+            << ",\"anchor_digest\":" << observation_text(graph_?graph_->anchor_digest:"")
+            << ",\"legacy\":" << (legacy_ ? "true" : "false")
+            << ",\"fixed_status\":" << fixed_status_
+            << ",\"graph_before\":" << input.graph_before << ",\"graph_after\":" << (graph_ ? graph_->sequence : 0)
+            << ",\"evidence_before\":" << input.evidence_before << ",\"evidence_after\":" << evidence_->evidence_revision()
+            << ",\"persistent_before\":" << input.persistent_before << ",\"persistent_after\":" << evidence_->persistent_revision()
+            << ",\"persistent_state_sha256\":" << observation_text(persistent_state_digest())
+            << ",\"error\":" << observation_text(error.substr(0, 256))
+            << ",\"continuation\":" << continuation() << '}';
+        return out.str();
+    }
+    void write_journal_cut(const std::string& prefix, std::uint64_t watermark) {
+        std::ostringstream out;
+        out << '{';if(bridge_) out << "\"record_sha256\":"<<observation_text(terminal_digest_)<<',';
+        out << "\"version\":" << (map_id_.empty()?2:(bridge_?4:3)) << ",\"owner_id\":" << observation_text(journal_.owner())
+            << ",\"map_id\":" << observation_text(map_id_) << ",\"content_generation\":" << content_generation_
+            << ",\"context_hex\":" << observation_text(observation_hex(reinterpret_cast<const unsigned char*>(last_context_.data()),last_context_.size()))
+            << ",\"context_sha256\":" << observation_text(observation_digest(Bytes(last_context_.begin(),last_context_.end())))
+            << ",\"watermark\":" << watermark << ",\"assigned_through\":" << journal_.assigned()
+            << ",\"runtime_bytes\":" << runtime_bytes_ << ",\"runtime_freeze_ns\":" << runtime_freeze_ns_
+            << ",\"runtime_encode_ns\":" << runtime_encode_ns_
+            << ",\"acked_through\":" << journal_.acked() << ",\"poisoned\":false,\"reference_generation\":"
+            << observation_text(reference_) << ",\"continuation\":" << last_continuation_ << ",\"proof_sha256\":{";
+        bool first = true;
+        for (const auto& member : std::array<std::pair<const char*, const char*>, 4>{{
+            {"posegraph", ".posegraph"}, {"data", ".data"}, {"fixed", ".fixed"}, {"fixed_grid", ".fixed-grid"}}}) {
+            if (!first) out << ','; first = false;
+            const auto digest = hash_file(prefix + member.second);
+            out << observation_text(member.first) << ":\"" << observation_hex(digest.data(), digest.size()) << '\"';
+        }
+        if(!map_id_.empty()) {
+            const auto digest=hash_file(prefix+".runtime");
+            out << ",\"runtime\":\"" << observation_hex(digest.data(),digest.size()) << '\"';
+        }
+        out << "}}";
+        const auto text = out.str();
+        write_bytes(prefix + ".journal-cut", Bytes(text.begin(), text.end()));
+    }
+    std::unique_ptr<MappingEvidence> evidence_ = std::make_unique<MappingEvidence>();
     std::optional<StableGraphCut> graph_;
     std::optional<BasisPin> basis_;
     std::optional<BasisPin> registered_;
     bool legacy_ = false;
-    bool fixed_ = false;
+    bool fixed_ = true;  // Fresh/cleared maps have a v3 cut even before the first confirmed obstacle.
     std::optional<std::uint64_t> published_version_;
+    std::optional<std::uint64_t> published_graph_;
     std::int64_t published_stamp_ns_ = 0;
     rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr raster_pub_;
+    rclcpp::Publisher<std_msgs::msg::UInt8MultiArray>::SharedPtr cell_pub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr observation_pub_;
 
     std::uintptr_t mapper_identity() {
@@ -276,6 +992,12 @@ private:
         const std::shared_ptr<slam_toolbox::srv::SerializePoseGraph::Request> request,
         std::shared_ptr<slam_toolbox::srv::SerializePoseGraph::Response> response) override {
         std::lock_guard<OwnerGate> lock(gate_);
+        std::error_code receipt_error;
+        std::filesystem::remove(request->filename + ".journal-cut", receipt_error);
+        if (receipt_error || (bridge_ && journal_.completed()<=bridge_->through) || (evidence_->cell_mode() && !journal_.cut_ready())) {
+            response->result = response->RESULT_FAILED_TO_WRITE_FILE;
+            return true;
+        }
         if (!fixed_) {
             return AsynchronousSlamToolbox::serializePoseGraphCallback(header, request, response);
         }
@@ -284,8 +1006,25 @@ private:
             if (!refresh_graph()) {
                 throw std::runtime_error("fixed save requires its SDK graph");
             }
+            const auto watermark = journal_.completed();
+            const auto running = evidence_->evidence_revision();
             const auto captured = evidence_->capture_checkpoint();
-            const auto grid = evidence_->raster().grid;
+            const auto pixels = evidence_->persistent_pixels();
+            const auto freeze_started=std::chrono::steady_clock::now();
+            //Compatible: ordinary pre-journal SDK callers have no map/generation binding.
+            // Their existing v2 receipt remains diagnostic, never a managed restore cut.
+            const auto frozen_runtime = evidence_->cell_mode() && !map_id_.empty()
+                ? std::optional<CellRuntimeCut>{evidence_->capture_runtime()} : std::nullopt;
+            const auto freeze_finished=std::chrono::steady_clock::now();
+            const auto fixed_bytes=encode_checkpoint(captured);
+            const auto encode_started=std::chrono::steady_clock::now();
+            const auto runtime_bytes = frozen_runtime
+                ? frozen_runtime->encode({map_id_,content_generation_,watermark,observation_digest(fixed_bytes),evidence_epoch_},runtime_budget_)
+                : Bytes{};
+            const auto encode_finished=std::chrono::steady_clock::now();
+            runtime_freeze_ns_=std::chrono::duration_cast<std::chrono::nanoseconds>(freeze_finished-freeze_started).count();
+            runtime_encode_ns_=std::chrono::duration_cast<std::chrono::nanoseconds>(encode_finished-encode_started).count();
+            runtime_bytes_=runtime_bytes.size();
             const bool serialized = AsynchronousSlamToolbox::serializePoseGraphCallback(header, request, response);
             if (!serialized) {
                 response->result = response->RESULT_FAILED_TO_WRITE_FILE;
@@ -297,7 +1036,11 @@ private:
             if (!refresh_graph() || graph_->sequence != captured.graph.sequence) {
                 throw std::runtime_error("SDK anchors changed during serialization");
             }
-            write_fixed(request->filename, encode_checkpoint(captured), grid->pixels);
+            if ((evidence_->cell_mode() && (!journal_.cut_ready() || journal_.completed() != watermark)) || evidence_->evidence_revision() != running)
+                throw std::runtime_error("observation cut changed during SDK serialization");
+            write_fixed(request->filename, fixed_bytes, pixels);
+            if(frozen_runtime) write_bytes(request->filename+".runtime",runtime_bytes);
+            if(evidence_->cell_mode()) write_journal_cut(request->filename, watermark);
         } catch (const std::exception& error) {
             RCLCPP_WARN(get_logger(), "Stable checkpoint save: %s", error.what());
             response->result = response->RESULT_FAILED_TO_WRITE_FILE;
@@ -318,6 +1061,10 @@ private:
             RCLCPP_WARN(get_logger(), "Could not clear previous restore receipt: %s", error.message().c_str());
             return false;
         }
+        if (evidence_->cell_mode() && journal_.assigned() != 0) {
+            RCLCPP_WARN(get_logger(), "Restore requires a fresh journal owner");
+            return false;
+        }
         const auto before = mapper_identity();
         const bool accepted = AsynchronousSlamToolbox::deserializePoseGraphCallback(header, request, response);
         if (mapper_identity() != before) {
@@ -325,7 +1072,8 @@ private:
             basis_.reset();
             registered_.reset();
             published_version_.reset();
-            evidence_ = empty_evidence();
+            published_graph_.reset();
+            evidence_ = MappingEvidence::historical_empty();
             reference_ = new_identity();
             fixed_ = false;
             legacy_ = true;
@@ -345,8 +1093,8 @@ private:
                     if (proof != fixed_proof(prefix, payload)) {
                         throw std::invalid_argument("fixed payload and SDK files differ from restore proof");
                     }
-                    auto candidate = StableEvidence::restore_checkpoint(decode_checkpoint(payload), *graph_);
-                    write_fixed(prefix, payload, candidate->raster().grid->pixels);
+                    auto candidate = MappingEvidence::restore_checkpoint(decode_checkpoint(payload), *graph_);
+                    write_fixed(prefix, payload, candidate->persistent_pixels());
                     evidence_ = std::move(candidate);
                     fixed_ = true;
                     legacy_ = false;
@@ -366,31 +1114,110 @@ private:
     //Compatible: the raw basis precedes any SDK reprocessing transform.
     karto::LocalizedRangeScan* addScan(
         karto::LaserRangeFinder* laser, const Scan::ConstSharedPtr& scan, karto::Pose2& odom) override {
+        const auto predicate_pose = anchor_pose(odom);
+        if(processing_ && bridge_) {
+            const auto logical=canonical(pose3(processing_->raw));
+            if(std::hypot(odom.GetX()-logical.x,odom.GetY()-logical.y)>1e-8 ||
+               std::abs(std::remainder(odom.GetHeading()-logical.yaw,2*M_PI))>1e-8)
+                throw std::runtime_error("SDK private odometry differs");
+            odom=karto::Pose2(logical.x,logical.y,logical.yaw);
+        }
         const auto raw = anchor_pose(odom);
+        sdk_addscan_entered_ = true;
+        sdk_raw_ = raw;
+        sdk_gate_pose_=predicate_pose;sdk_gate_stamp_=static_cast<std::uint64_t>(rclcpp::Time(scan->header.stamp).nanoseconds());
+        if (!bridge_ && processing_ && (std::abs(raw.translation.x - processing_->raw.translation.x) > 1e-9
+            || std::abs(raw.translation.y - processing_->raw.translation.y) > 1e-9
+            || std::abs(raw.yaw - processing_->raw.yaw) > 1e-9))
+            throw std::runtime_error("odom changed after preflight");
         auto* committed = AsynchronousSlamToolbox::addScan(laser, scan, odom);
         if (committed) {
             boost::mutex::scoped_lock lock(smapper_mutex_);
             registered_ = BasisPin{committed->GetUniqueId(), raw};
         }
+#ifdef MINIMAL_VEHICLE_JOURNAL_TESTING
+        if (committed && fail_after_sdk_) {
+            fail_after_sdk_ = false;
+            throw std::runtime_error("injected failure after SDK graph mutation");
+        }
+#endif
         return committed;
     }
 
     void laserCallback(Scan::ConstSharedPtr scan) override {
         std::lock_guard<OwnerGate> lock(gate_);
-        const auto sampled = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            Steady::now().time_since_epoch()).count();
-        registered_.reset();
-        AsynchronousSlamToolbox::laserCallback(scan);
-        if (registered_) {
-            basis_ = registered_;
+        //Compatible: historical stock/v1/v2 owners have no incremental consumer.
+        // They must never reserve unacknowledged journal entries or hit its budget.
+        if(!evidence_->cell_mode()) {
+            registered_.reset();sdk_addscan_entered_=false;fixed_status_=4;
+            const auto sampled=std::chrono::duration_cast<std::chrono::nanoseconds>(Steady::now().time_since_epoch()).count();
+            try {
+                sdk_callback_seen_=true;AsynchronousSlamToolbox::laserCallback(scan);
+                if(registered_) basis_=registered_;
+                if(!legacy_) {
+                    PreparedObservation input;
+                    input.laser_tf=tf_->lookupTransform(odom_frame_,scan->header.frame_id,rclcpp::Time(scan->header.stamp,get_clock()->get_clock_type()));
+                    processing_=std::move(input);consume_scan(*scan,static_cast<std::uint64_t>(sampled));processing_.reset();
+                }
+                if(refresh_graph()) publish_observation("historical_scan",rclcpp::Time(scan->header.stamp).nanoseconds(),
+                    registered_.has_value(),scan->ranges.size(),0,nullptr);
+            } catch(const std::exception& error) {
+                processing_.reset();RCLCPP_WARN(get_logger(),"Historical scan: %s",error.what());
+            }
+            return;
+        }
+        if (journal_.poisoned() || mode_ != "live") return;
+        const auto sampled = std::chrono::duration_cast<std::chrono::nanoseconds>(Steady::now().time_since_epoch()).count();
+        ObservationLedger::Entry* entry = nullptr;
+        try {
+            processing_ = prepare_observation(*scan, static_cast<std::uint64_t>(sampled));
+            const auto& input = *processing_;
+            if(managed_restore_ && last_context_!="{}") {
+                const auto previous=parse_json(last_context_);
+                if (bridge_ && input.stamp <= bridge_->stamp) { processing_.reset(); return; }
+                if(input.stamp<=json_u64(previous,"source_stamp_ns") || input.sampled<json_u64(previous,"sampled_steady_ns")) {
+                    journal_.poison();mode_="failed";
+                    throw std::runtime_error("live source clock/steady epoch not confirmed");
+                }
+            }
+            entry = &journal_.begin(input.scan.size() + input.odom.size() + input.laser.size() + 8192);
+        } catch (const std::exception& error) {
+            processing_.reset();
+            RCLCPP_WARN(get_logger(), "Observation rejected before SDK: %s", error.what());
+            return;
+        }
+        registered_.reset(); sdk_addscan_entered_ = false;
+        sdk_raw_ = processing_->raw;
+        fixed_status_ = 4;
+        bool clean = false;
+        std::string error_text;
+        try {
+            sdk_callback_seen_=true;++sdk_gate_calls_;AsynchronousSlamToolbox::laserCallback(scan);
+            if (registered_) basis_ = registered_;
+            consume_scan(*scan, static_cast<std::uint64_t>(sampled));
+            clean = fixed_status_ == 0 || legacy_;
+            if (!clean) journal_.poison();
+        } catch (const std::exception& error) {
+            journal_.poison();
+            error_text = error.what();
+            RCLCPP_WARN(get_logger(), "Observation owner poisoned after SDK entry: %s", error.what());
+        } catch (...) {
+            journal_.poison(); error_text = "unknown exception after SDK entry";
         }
         try {
-            consume_scan(*scan, static_cast<std::uint64_t>(sampled));
-        } catch (const tf2::TransformException& error) {
-            RCLCPP_DEBUG(get_logger(), "Stable scan requires exact odom TF: %s", error.what());
+            last_continuation_ = continuation();
+            const auto metadata = outcome_metadata(error_text);
+            last_context_ = metadata;
+            encode_observation(entry->payload, entry->sequence, metadata, processing_->scan, processing_->odom, processing_->laser,bridge_?2:1);
+            terminal_digest_=observation_digest(entry->payload);
+            journal_.finish(clean);
+            if (graph_) publish_observation(clean ? "journal_processed" : "journal_failed", processing_->stamp,
+                registered_.has_value(), scan->ranges.size(), 0, nullptr);
         } catch (const std::exception& error) {
-            RCLCPP_WARN(get_logger(), "Stable scan: %s", error.what());
+            journal_.poison();
+            RCLCPP_ERROR(get_logger(), "Could not encode observation outcome: %s", error.what());
         }
+        processing_.reset();
     }
 
     void consume_scan(const Scan& scan, std::uint64_t sampled) {
@@ -403,16 +1230,23 @@ private:
             return;
         }
         karto::Pose2 sample_odom;
-        if (!pose_helper_->getOdomPose(sample_odom, scan.header.stamp)) {
+        // Keep the original logical-pose preflight, but historical input never
+        // queries a buffer whose listener is receiving newer physical TF.
+        auto* helper = processing_replay_ ? historical_pose_.get() : pose_helper_.get();
+        if (!helper || !helper->getOdomPose(sample_odom, scan.header.stamp)) {
             return;
         }
-        const auto laser = tf_->lookupTransform(odom_frame_, scan.header.frame_id, stamp).transform;
+        auto laser = processing_->laser_tf.transform;
+        if(bridge_) {
+            tf2::Transform physical;tf2::fromMsg(laser,physical);
+            laser=tf2::toMsg(rigid(bridge_->pose)*physical);
+        }
         const tf2::Quaternion rotation(laser.rotation.x, laser.rotation.y, laser.rotation.z, laser.rotation.w);
         const Point origin{laser.translation.x, laser.translation.y};
         GeometryScan frame{
-            {{boot_, reference_, 0, 0}, evidence_->evidence_revision() + 1,
+            {{evidence_epoch_, reference_, 0, 0}, evidence_->evidence_revision() + 1,
              static_cast<std::uint64_t>(stamp.nanoseconds()), reference_, {}, {}},
-            sampled, sampled, 0, boot_, scan.header.frame_id, {}};
+            sampled, sampled, 0, evidence_epoch_, scan.header.frame_id, {}};
         frame.beams.reserve(scan.ranges.size());
         std::size_t hits = 0;
         for (std::size_t i = 0; i < scan.ranges.size(); ++i) {
@@ -434,6 +1268,7 @@ private:
         const StableBasis basis{graph_->sequence, id, basis_->raw_odom};
         const auto result = evidence_->consume(
             evidence_->revision(), basis, frame, &n10plus_geometry_profile, sampled, false);
+        fixed_status_ = static_cast<int>(result.status);
         if (result.status == StableFrameStatus::applied) {
             if (!fixed_) {
                 const auto& pixels = evidence_->raster().grid->pixels;
@@ -448,14 +1283,23 @@ private:
     }
 
     void publish_raster(const rclcpp::Time& stamp) {
-        const auto& grid = *evidence_->raster().grid;
-        if (published_version_ == grid.version) {
+        const auto& grid = *evidence_->preview_grid();
+        if (published_version_ == grid.version && published_graph_ == graph_->sequence) {
+            return;
+        }
+        if (evidence_->cell_mode()) {
+            std_msgs::msg::UInt8MultiArray message;
+            message.data = encode_cell_display(grid, .03, graph_->sequence);
+            cell_pub_->publish(message);
+            published_version_ = grid.version;
+            published_graph_ = graph_->sequence;
+            published_stamp_ns_ = stamp.nanoseconds();
             return;
         }
         nav_msgs::msg::OccupancyGrid message;
         message.header.stamp = stamp;
         message.header.frame_id = map_frame_;
-        message.info.resolution = static_cast<float>(free_cell_size_m);
+        message.info.resolution = static_cast<float>(evidence_->resolution());
         message.info.width = static_cast<std::uint32_t>(grid.extent.upper.x - grid.extent.lower.x);
         message.info.height = static_cast<std::uint32_t>(grid.extent.upper.y - grid.extent.lower.y);
         message.info.origin.position.x = grid.origin.x;
@@ -468,6 +1312,7 @@ private:
         }
         raster_pub_->publish(message);
         published_version_ = grid.version;
+        published_graph_ = graph_->sequence;
         published_stamp_ns_ = stamp.nanoseconds();
     }
 
@@ -481,13 +1326,25 @@ private:
              << ",\"anchor_id\":" << (basis_ ? basis_->anchor_id : -1)
              << ",\"registered\":" << (registered ? "true" : "false")
              << ",\"fixed\":" << (fixed_ ? "true" : "false")
+             << ",\"cell_owner\":" << (evidence_->cell_mode() ? "true" : "false")
+             << ",\"display_revision\":" << evidence_->preview_grid()->version
              << ",\"beam_count\":" << beams << ",\"hit_count\":" << hits
              << ",\"evidence_revision\":" << evidence_->evidence_revision()
+             << ",\"persistent_revision\":" << evidence_->persistent_revision()
              << ",\"raster_stamp_ns\":" << published_stamp_ns_
              << ",\"geometry\":\"" << (result && result->geometry == GeometryStatus::profile_missing
                                         ? "profile_missing" : "none") << "\"}";
         std_msgs::msg::String message;
         message.data = json.str();
+        auto text = json.str();
+        text.pop_back();
+        std::ostringstream journal_fields;
+        journal_fields << ",\"journal_owner_id\":" << observation_text(journal_.owner())
+            << ",\"journal_assigned\":" << journal_.assigned()
+            << ",\"journal_completed\":" << journal_.completed()
+            << ",\"journal_acked\":" << journal_.acked()
+            << ",\"journal_poisoned\":" << (journal_.poisoned() ? "true" : "false") << '}';
+        message.data = text + journal_fields.str();
         observation_pub_->publish(message);
     }
 };

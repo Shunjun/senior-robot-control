@@ -57,6 +57,8 @@ struct Record {
 struct Contributors {
     std::set<std::string> support_ids;
     std::size_t free = 0;
+    std::size_t measured = 0;
+    std::size_t inferred = 0;
 
     bool empty() const noexcept { return support_ids.empty() && !free; }
     std::uint8_t pixel() const noexcept {
@@ -158,8 +160,8 @@ auto& stage_value(Map& stage, const Map& resident, const typename Map::key_type&
 }  // namespace
 
 struct FixedRaster::State {
-    State(double size, Point origin, RasterExtent bounds)
-        : projection(size, origin), resolution(size), lattice_origin(origin), initial_extent(bounds) {
+    State(double size, Point origin, RasterExtent bounds, Mode evidence_mode)
+        : projection(size, origin), resolution(size), lattice_origin(origin), initial_extent(bounds), mode(evidence_mode) {
         check_extent(bounds);
     }
 
@@ -224,7 +226,9 @@ struct FixedRaster::State {
         for (const auto& edit : batch.free_tiles) {
             const MemberKey key{edit.anchor_id, edit.tile_index, edit.layer, edit.source};
             check_key(key);
-            if (edit.layer > FreeLayer::inferred || (edit.layer == FreeLayer::inferred) != !edit.source.empty()) {
+            if (edit.layer > FreeLayer::inferred
+                || (mode == Mode::cells ? !edit.source.empty()
+                    : (edit.layer == FreeLayer::inferred) != !edit.source.empty())) {
                 throw std::invalid_argument("invalid free contribution source");
             }
             if (!edit.replacement || empty(*edit.replacement)) {
@@ -267,7 +271,10 @@ struct FixedRaster::State {
             }
             if (include_free) {
                 for (const auto cell : value.free.free) {
-                    change_count(stage_value(changed, reverse, cell).free, add);
+                    auto& counts = stage_value(changed, reverse, cell);
+                    change_count(counts.free, add);
+                    if (key.layer == FreeLayer::measured) change_count(counts.measured, add);
+                    if (key.layer == FreeLayer::inferred) change_count(counts.inferred, add);
                 }
             }
         };
@@ -306,6 +313,7 @@ struct FixedRaster::State {
             if (const auto prior = bit_reverse.find(cell); prior != bit_reverse.end()) {
                 for (const auto& [identity, bit] : prior->second) {
                     const auto& key = *identity;
+                    if (mode == Mode::cells && key.layer != FreeLayer::inferred) continue;
                     if (edits.find(key) == edits.end()) {
                         clear[key].insert(bit);
                     }
@@ -313,7 +321,7 @@ struct FixedRaster::State {
             }
         }
         for (const auto& [key, record] : edits) {
-            if (record && key.tile) {
+            if (record && key.tile && (mode != Mode::cells || key.layer == FreeLayer::inferred)) {
                 for (const auto& [target, local] : record->free.overlaps) {
                     if (occupied.find(target) != occupied.end()) {
                         clear[key].insert(local_bit(*key.tile, local));
@@ -373,6 +381,37 @@ struct FixedRaster::State {
             }
         }
         return changed;
+    }
+
+    void revoke_cell_inferred(Members& edits, const Anchors& poses, const std::vector<Cell>& cells) const {
+        std::set<Cell, CellOrder> targets(cells.begin(), cells.end());
+        std::map<MemberKey, std::set<std::size_t>> cleared;
+        for (const auto cell : targets) {
+            if (const auto old = bit_reverse.find(cell); old != bit_reverse.end()) {
+                for (const auto& [key, bit] : old->second)
+                    if (key->layer == FreeLayer::inferred && edits.find(*key) == edits.end())
+                        cleared[*key].insert(bit);
+            }
+        }
+        for (const auto& [key, record] : edits) {
+            if (record && key.tile && key.layer == FreeLayer::inferred) {
+                for (const auto& [world, local] : record->free.overlaps)
+                    if (targets.count(world)) cleared[key].insert(local_bit(*key.tile, local));
+            }
+        }
+        for (const auto& [key, bits] : cleared) {
+            auto& record = edits[key];
+            if (!record) {
+                const auto& old = *members.at(key);
+                record = std::make_unique<Record>(Record{old.anchor, old.geometry, {}, {}});
+            }
+            auto& mask = std::get<FreeTileGeometry>(record->geometry).active_mask;
+            for (const auto bit : bits) mask[bit / 8] &= static_cast<std::uint8_t>(~(1u << (bit % 8)));
+            if (empty(mask)) {
+                if (members.count(key)) record.reset();
+                else edits.erase(key);
+            } else project(*record, pose_for(poses, record->anchor));
+        }
     }
 
     void revoke_inferred(Members& edits, const Anchors& poses, const RasterBatch& batch) const {
@@ -547,6 +586,7 @@ struct FixedRaster::State {
     double resolution;
     Point lattice_origin;
     RasterExtent initial_extent;
+    Mode mode;
     RasterCommit current;
     Members members;
     Anchors anchors;
@@ -557,8 +597,8 @@ struct FixedRaster::State {
     std::map<std::string, std::set<MemberKey>> inferred_members;
 };
 
-FixedRaster::FixedRaster(double resolution, Point lattice_origin, RasterExtent initial_extent)
-    : state_(std::make_unique<State>(resolution, lattice_origin, initial_extent)) {}
+FixedRaster::FixedRaster(double resolution, Point lattice_origin, RasterExtent initial_extent, Mode mode)
+    : state_(std::make_unique<State>(resolution, lattice_origin, initial_extent, mode)) {}
 
 FixedRaster::~FixedRaster() = default;
 
@@ -580,6 +620,10 @@ bool FixedRaster::commit_impl(const RasterBatch& batch, bool defer_new_inferred)
     }
     Anchors poses;
     auto edits = state.stage_members(batch, poses);
+    if (state.mode == Mode::cells) {
+        if (!batch.inferred_rays.empty()) throw std::invalid_argument("cell evidence cannot retain ray sources");
+        state.revoke_cell_inferred(edits, poses, batch.inferred_invalidations);
+    }
     state.revoke_inferred(edits, poses, batch);
     state.invalidate_free(edits, poses, batch.transient_hits);
     std::map<std::string, InferredRay> inferred;
@@ -602,7 +646,7 @@ bool FixedRaster::commit_impl(const RasterBatch& batch, bool defer_new_inferred)
     }
     std::vector<std::string> retired;
     for (const auto& [key, record] : edits) {
-        if (key.layer == FreeLayer::inferred) {
+        if (key.layer == FreeLayer::inferred && state.mode == Mode::legacy_rays) {
             if (!state.inferred.count(key.source) && !inferred.count(key.source)) {
                 throw std::invalid_argument("missing inferred ray");
             }
@@ -648,6 +692,13 @@ bool FixedRaster::commit_impl(const RasterBatch& batch, bool defer_new_inferred)
     }
     auto reverse = state.stage_reverse(edits);
     auto next = state.stage_grid(reverse, batch);
+    // Staged edits already omit equal free masks and deferred source additions.
+    // Inspect only this transaction, never serialize/hash the resident graph.
+    next.content_changed = !poses.empty() || !inferred.empty() || !retired.empty()
+        || !state.current.grid || !(next.grid->extent == state.current.grid->extent)
+        || std::any_of(edits.begin(), edits.end(), [&](const auto& entry) {
+            return entry.second || state.members.count(entry.first);
+        });
     auto bits = state.stage_bits(edits);
     auto occupied = state.stage_occupied(reverse);
 
@@ -704,6 +755,21 @@ std::vector<RasterFreeTile> FixedRaster::classified_free_tiles() const {
 std::vector<InferredRay> FixedRaster::inferred_rays() const {
     std::vector<InferredRay> result;
     for (const auto& [id, ray] : state_->inferred) result.push_back(ray);
+    return result;
+}
+
+RasterCellEvidence FixedRaster::cell_evidence(Cell cell) const noexcept {
+    const auto found = state_->reverse.find(cell);
+    if (found == state_->reverse.end()) return {};
+    const auto& c = found->second;
+    return {c.measured != 0, c.inferred != 0, !c.support_ids.empty()};
+}
+
+std::vector<std::uint8_t> FixedRaster::classified_pixels() const {
+    const auto& grid = *state_->current.grid;
+    std::vector<std::uint8_t> result(grid.pixels.size(), 0);
+    for (const auto& [cell, c] : state_->reverse)
+        result[offset(grid.extent, cell)] = !c.support_ids.empty() ? 4 : c.measured ? 1 : c.inferred ? 2 : 0;
     return result;
 }
 

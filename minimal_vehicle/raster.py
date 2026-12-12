@@ -3,7 +3,8 @@
 from base64 import b64encode
 from dataclasses import dataclass
 from hashlib import sha256
-from struct import pack
+from struct import Struct, pack
+from typing import Literal
 from uuid import uuid4
 
 from senior_contracts.errors import ErrorCode
@@ -22,6 +23,44 @@ PAGE_SIZE = 128
 CELL_VALUES = bytes(range(101)) + b"\xff"
 RasterRequest = MapManifestRequest | MapTileRequest
 RasterReply = tuple[MapManifestData | MapTileData | None, ErrorCode | None]
+_CELL_DISPLAY = Struct("<8sIQQIIdddd")
+
+
+@dataclass(frozen=True)
+class CellDisplay:
+    graph_sequence: int
+    revision: int
+    geometry: "Geometry"
+    cells: bytes
+
+
+def decode_cell_display(payload: bytes) -> CellDisplay:
+    """Decode only the private stable_cells_v1 byte channel, never OccupancyGrid."""
+    if len(payload) < _CELL_DISPLAY.size:
+        raise ValueError("truncated private cell display")
+    magic, version, graph, revision, width, height, resolution, x, y, yaw = (
+        _CELL_DISPLAY.unpack_from(payload)
+    )
+    cells = payload[_CELL_DISPLAY.size :]
+    if (
+        magic != b"MVCELLS\0"
+        or version != 1
+        or not graph
+        or not revision
+        or resolution != 0.03
+        or not 0 < width <= 65536
+        or not 0 < height <= 65536
+        or width * height > 1_048_576
+        or len(cells) != width * height
+        or cells.translate(None, bytes(range(5)))
+    ):
+        raise ValueError("invalid private cell display")
+    MapOrigin(x=x, y=y, yaw=yaw)
+    return CellDisplay(graph, revision, Geometry(width, height, resolution, x, y, yaw), cells)
+
+
+def cell_raster(display: CellDisplay, previous: "Raster | None" = None) -> "Raster":
+    return Raster.build(display.geometry, display.cells, previous, version=2)
 
 
 @dataclass(frozen=True)
@@ -41,9 +80,17 @@ class Raster:
     columns: int
     tiles: tuple[bytes, ...]
     hashes: bytes
+    version: Literal[1, 2] = 1
 
     @classmethod
-    def build(cls, geometry: Geometry, cells: bytes, previous: "Raster | None" = None) -> "Raster":
+    def build(
+        cls,
+        geometry: Geometry,
+        cells: bytes,
+        previous: "Raster | None" = None,
+        *,
+        version: Literal[1, 2] = 1,
+    ) -> "Raster":
         """Cut ROS row-major int8 bytes into compact tiles, including edge tiles."""
         width, height = geometry.width, geometry.height
         if not (0 < width <= 65536 and 0 < height <= 65536 and len(cells) == width * height):
@@ -54,13 +101,18 @@ class Raster:
         header = pack(
             ">IIdddd", width, height, geometry.resolution, geometry.x, geometry.y, geometry.yaw
         )
-        version = sha256(header)
-        version.update(cells)
-        grid_id = version.hexdigest()
+        # //Compatible: keep the v1 hash byte-for-byte; new class semantics get their own domain.
+        digest = sha256(header)
+        if version == 2:
+            digest.update(b"mv-five-state-v1\0")
+        elif version != 1:
+            raise ValueError("unsupported raster version")
+        digest.update(cells)
+        grid_id = digest.hexdigest()
         if previous is not None and previous.grid_id == grid_id:
             return previous
         # ROS uses -1 for unknown and 0..100 for occupancy probability.
-        if cells.translate(None, CELL_VALUES):
+        if cells.translate(None, bytes(range(5)) if version == 2 else CELL_VALUES):
             raise ValueError("invalid occupancy grid cell")
         tiles = []
         for top in range(0, height, TILE_SIZE):
@@ -74,7 +126,9 @@ class Raster:
                     )
                 )
         hashes = b"".join(sha256(tile).digest() for tile in tiles)
-        return cls(geometry, grid_id, (width + TILE_SIZE - 1) // TILE_SIZE, tuple(tiles), hashes)
+        return cls(
+            geometry, grid_id, (width + TILE_SIZE - 1) // TILE_SIZE, tuple(tiles), hashes, version
+        )
 
     def manifest(
         self, robot_id: str, ref: MapRefPayload, page: RasterPage | None = None
@@ -90,7 +144,7 @@ class Raster:
             resolution=geometry.resolution,
             origin=MapOrigin(x=geometry.x, y=geometry.y, yaw=geometry.yaw),
             # //Compatible: advertise fixed reads on the initial manifest without attaching a page.
-            raster_version=1,
+            raster_version=self.version,
             raster_page=page,
         )
 

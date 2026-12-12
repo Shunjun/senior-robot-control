@@ -251,6 +251,31 @@ struct FreeEpisode {
 void check_free_provenance_lifecycle() {
     const GeometryBeam clear{0, BeamKind::clear, {.025, .025}, Point{5.025, .025}};
     const GeometryBeam hit{0, BeamKind::hit, {.025, .025}, Point{2.025, .025}};
+    // Two opposite sources cover the same cells; a wall covers the hit cell.
+    // Revoking their occluded suffixes changes provenance while pixels stay put.
+    FixedRaster masked(.05, {0, 0}, {{0, 0}, {110, 2}});
+    RasterBatch seed;
+    seed.anchor_poses.emplace("a", AnchorPose2D{{0, 0}, 0});
+    seed.supports.push_back({"wall", AnchoredSupport{"a", {.05, {{40, 0}}, {{2.025, .025}}}}});
+    for (int tile = 0; tile < 4; ++tile) {
+        FreeMask row{};
+        for (int bit = 0; bit < 32 && tile * 32 + bit <= 100; ++bit)
+            row[bit / 8] |= 1 << (bit % 8);
+        for (const auto* id : {"forward", "reverse"})
+            seed.free_tiles.push_back({"a", {tile, 0}, row, FreeLayer::inferred, id});
+    }
+    seed.inferred_rays = {{"forward", "a", {{.025, .025}, {5.025, .025}}},
+                          {"reverse", "a", {{5.025, .025}, {.025, .025}}}};
+    require(masked.commit(seed), "same-pixel revocation seed failed");
+    const auto masked_pixels = masked.current().grid->pixels;
+    RasterBatch revoke;
+    revoke.expected_revision = masked.current().revision;
+    revoke.world_hits.push_back({{.025, .025}, {2.025, .025}});
+    revoke.transient_hits.push_back({40, 0});
+    require(masked.commit(revoke) && masked.current().content_changed,
+            "same-pixel revocation was not marked persistent");
+    require(masked.current().grid->pixels == masked_pixels,
+            "masked revocation unexpectedly changed pixels");
     FreeEpisode overlap;
     for (int i = 0; i < 3; ++i) require(overlap.send({{0, BeamKind::hit, {.025, .025}, Point{6.025, .025}}})
         == StableFrameStatus::applied, "measured overlap rejected");
@@ -262,7 +287,10 @@ void check_free_provenance_lifecycle() {
     FreeEpisode independent;
     // Oppositely directed observation of the same row is an independent source.
     for (int i = 0; i < 3; ++i) independent.send({clear, {1, BeamKind::clear, {5.025, .025}, Point{.025, .025}}});
+    const auto before_revoke = independent.evidence->persistent_revision();
     independent.send({hit});
+    require(independent.evidence->persistent_revision() > before_revoke,
+            "source revocation did not dirty the persistent cut");
     require(independent.pixel(80) == 0, "hit erased opposite valid inference");
 
     FreeEpisode corrected;
@@ -365,9 +393,27 @@ void check_free_provenance_lifecycle() {
     require(subcell.pixel(80) == 255, "sub-cell SDK alignment change prevented tail revocation");
 
     FreeEpisode repeated;
-    for (int i = 0; i < 100; ++i) repeated.send({clear});
+    for (int i = 0; i < 3; ++i) repeated.send({clear});
+    const auto first_content = repeated.evidence->persistent_revision();
+    for (int i = 3; i < 100; ++i) repeated.send({clear});
+    require(repeated.evidence->persistent_revision() == first_content,
+            "unchanged clear triggered another persistent checkpoint");
+    require(repeated.evidence->evidence_revision() == 100,
+            "save suppression stopped the runtime evidence watermark");
     require(repeated.evidence->capture_checkpoint().inferred_rays.size() == 1,
             "repeated ray observations accumulated persistent sources");
+    const auto unchanged_pixels = repeated.evidence->raster().grid->pixels;
+    for (int i = 0; i < 3; ++i) repeated.send({clear,
+        {1, BeamKind::clear, {5.025, .025}, Point{.025, .025}}});
+    require(repeated.evidence->persistent_revision() > first_content,
+            "same-pixel independent source did not dirty the persistent cut");
+    require(repeated.evidence->raster().grid->pixels == unchanged_pixels,
+            "independent source fixture changed pixels");
+    const auto latest = repeated.evidence->capture_checkpoint();
+    require(latest.evidence_revision == 103, "real checkpoint omitted latest runtime watermark");
+    repeated.restart();
+    require(repeated.evidence->persistent_revision() == latest.evidence_revision,
+            "restored owner did not start at its committed watermark");
 
     FreeEpisode translated;
     for (int i = 0; i < 3; ++i) translated.send({{0, BeamKind::clear,
@@ -711,11 +757,13 @@ void replay(std::istream& input, bool report, const char* checkpoint = nullptr) 
             invalidation_episode = scenario == "unprofiled_free_and_graph_invalidation";
             if (report) std::cout << "I " << scenario << '\n';
         } else if (tag == 'P') {
+            //Compatible: frozen legacy traces still carry the removed gap field.
+            double legacy_gap;
             read(input, profile.profile_id, profile.evidence_digest, profile.range_sigma_m,
                  profile.odom_translation_error_m, profile.odom_yaw_error_rad, profile.max_scan_distortion_m,
                  profile.cluster_gap_m, profile.cluster_gap_per_m, profile.stable_residual_m,
                  profile.motion_residual_m, profile.min_common_fraction, profile.min_independent_frames,
-                 profile.min_span_s, profile.max_gap_s);
+                 profile.min_span_s, legacy_gap);
         } else if (evidence && tag == 'G') {
             StableGraphCut graph;
             std::size_t count;
