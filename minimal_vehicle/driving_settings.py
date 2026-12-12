@@ -35,6 +35,7 @@ class SavedDriving(StrictModel):
     driving: DrivingValues
 
 
+# 将车辆、版本、各项驾驶参数及保存时间写入同一条记录。
 def insert_driving(
     db: sqlite3.Connection,
     robot_id: str,
@@ -49,6 +50,7 @@ def insert_driving(
     )
 
 
+# 提取共享设置中的五项速度上限供驾驶模块使用。
 def drive_config(values: DrivingValues) -> DriveConfig:
     """Project shared settings into the local drive configuration."""
     # //Compatible: degraded_linear_mps is retained on the wire and on disk only.
@@ -64,6 +66,7 @@ def drive_config(values: DrivingValues) -> DriveConfig:
 class DrivingSettings:
     """Accept and serialize driving updates for the lifetime of the vehicle process."""
 
+    # 核验默认值和已保存值是否在能力范围内，并将当前参数应用到驾驶模块。
     def __init__(
         self,
         path: Path,
@@ -102,6 +105,7 @@ class DrivingSettings:
             raise ValueError("saved driving settings exceed configured limits")
         self._drive.update_config(drive_config(self._state.driving))
 
+    # 逐项比对能力声明中的最小值和最大值。
     def _within_limits(self, values: DrivingValues) -> bool:
         minimum = self.capabilities.driving_minimum.model_dump()
         maximum = self.capabilities.driving_maximum.model_dump()
@@ -109,6 +113,7 @@ class DrivingSettings:
             minimum[key] <= value <= maximum[key] for key, value in values.model_dump().items()
         )
 
+    # 组合当前驾驶参数、版本和默认日志设置生成快照。
     def _snapshot(self) -> SettingsSnapshot:
         return SettingsSnapshot(
             driving=self._state.driving,
@@ -116,6 +121,7 @@ class DrivingSettings:
             logging=self.capabilities.logging_defaults,
         )
 
+    # 按请求类型处理查询和修改，复用重复请求的结果并拒绝同一标识下不同的内容。
     async def handle(self, request: SettingsRequest) -> SettingsReply:
         """Return a typed reply for a settings request from one controller."""
         if isinstance(request, SettingsGetEnvelope):
@@ -151,6 +157,7 @@ class DrivingSettings:
             self._results[key] = (request, result, error)
             return (result if error is None else None), error
 
+    # 核对预期版本和参数范围，保存成功后更新内存状态和驾驶限速。
     async def _apply(self, request: SettingsApplyRequest) -> tuple[ErrorCode | None, str]:
         payload = request.payload
         if (
@@ -185,6 +192,7 @@ class DrivingSettings:
         self._drive.update_config(drive_config(values))
         return None, "applied"
 
+    # 在写事务中核对数据库最新版本，避免并发修改覆盖彼此。
     def _write(self, state: SavedDriving) -> None:
         with self._database.connect(write=True) as db:
             latest = db.execute(
@@ -194,6 +202,7 @@ class DrivingSettings:
                 raise VersionConflict
             insert_driving(db, self._robot_id, state, now_us())
 
+    # 按车辆读取已保存版本和驾驶字段，无记录时走默认值分支。
     def _read(self) -> SavedDriving | None:
         with self._database.connect() as db:
             db.row_factory = sqlite3.Row

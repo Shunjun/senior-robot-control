@@ -19,12 +19,14 @@ static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
 struct Writer {
     std::vector<std::uint8_t> bytes;
 
+    // 按指定宽度从低字节到高字节追加整数。
     void integer(std::uint64_t value, unsigned width = 8) {
         for (unsigned i = 0; i < width; ++i) {
             bytes.push_back(static_cast<std::uint8_t>(value >> (i * 8)));
         }
     }
 
+    // 检查数量能用四字节表示后写入。
     void count(std::size_t size) {
         if (size > std::numeric_limits<std::uint32_t>::max()) {
             throw std::length_error("checkpoint list exceeds its encoded width");
@@ -32,11 +34,13 @@ struct Writer {
         integer(size, 4);
     }
 
+    // 在字符串原文前写入字节数。
     void text(const std::string& value) {
         count(value.size());
         bytes.insert(bytes.end(), value.begin(), value.end());
     }
 
+    // 检查浮点数有限后写入其双精度位模式。
     void real(double value) {
         if (!std::isfinite(value)) {
             throw std::invalid_argument("checkpoint coordinate is not finite");
@@ -46,12 +50,15 @@ struct Writer {
         integer(bits);
     }
 
+    // 依次写入平面点的横纵坐标。
     void point(Point value) { real(value.x); real(value.y); }
+    // 将两个有符号单元索引按无符号位模式保存。
     void cell(Cell value) {
         integer(static_cast<std::uint64_t>(value.x));
         integer(static_cast<std::uint64_t>(value.y));
     }
 
+    // 先写点数再按顺序编码各点。
     void points(const std::vector<Point>& values) {
         count(values.size());
         for (const auto value : values) {
@@ -59,6 +66,7 @@ struct Writer {
         }
     }
 
+    // 编码扫描的来源、时序和发布者身份。
     void key(const GeometryScanKey& value) {
         text(value.source.backend_boot);
         text(value.source.bridge_boot_id);
@@ -76,12 +84,14 @@ struct Reader {
     const std::vector<std::uint8_t>& bytes;
     std::size_t offset = 0;
 
+    // 读取前确认剩余字节足够，截断时立即报错。
     void need(std::size_t count) const {
         if (count > bytes.size() - offset) {
             throw std::invalid_argument("truncated stable checkpoint");
         }
     }
 
+    // 逐字节拼出小端整数并移动读取位置。
     std::uint64_t integer(unsigned width = 8) {
         need(width);
         std::uint64_t value = 0;
@@ -91,6 +101,7 @@ struct Reader {
         return value;
     }
 
+    // 结合元素最小宽度检查声明数量能否装入剩余数据。
     std::size_t count(std::size_t minimum_size) {
         const auto size = integer(4);
         if (size > (bytes.size() - offset) / minimum_size) {
@@ -99,6 +110,7 @@ struct Reader {
         return static_cast<std::size_t>(size);
     }
 
+    // 按长度提取字符串并跳过已消费字节。
     std::string text() {
         const auto size = count(1);
         const std::string result(bytes.begin() + offset, bytes.begin() + offset + size);
@@ -106,6 +118,7 @@ struct Reader {
         return result;
     }
 
+    // 按位还原双精度数并拒绝非有限值。
     double real() {
         const auto bits = integer();
         double result;
@@ -116,6 +129,7 @@ struct Reader {
         return result;
     }
 
+    // 从无符号位模式还原带符号的晶格坐标。
     std::int64_t coordinate() {
         const auto raw = integer();
         if (raw <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
@@ -124,9 +138,12 @@ struct Reader {
         return -1 - static_cast<std::int64_t>(~raw);
     }
 
+    // 连续读取两个实数还原平面点。
     Point point() { return {real(), real()}; }
+    // 读取两轴整数坐标组成单元索引。
     Cell cell() { return {coordinate(), coordinate()}; }
 
+    // 按每点十六字节核对数量再解码点集。
     std::vector<Point> points() {
         std::vector<Point> result;
         const auto size = count(16);
@@ -137,6 +154,7 @@ struct Reader {
         return result;
     }
 
+    // 按写入顺序重建扫描来源、序号和时间等键字段。
     GeometryScanKey key() {
         return {{text(), text(), integer(), integer()}, integer(), integer(), text(), text(), text()};
     }
@@ -144,6 +162,7 @@ struct Reader {
 
 }  // namespace
 
+// 按版本写入图、网格、支撑和空闲证据，保留各版本特有字段。
 std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) {
     Writer out;
     out.bytes.insert(out.bytes.end(), magic.begin(), magic.end());
@@ -231,6 +250,7 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
     return std::move(out.bytes);
 }
 
+// 校验格式标识和版本，按数量恢复锚点与证据并拒绝多余数据。
 StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
     Reader in{bytes};
     in.need(magic.size());
@@ -327,12 +347,14 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
     return checkpoint;
 }
 
+// 核对三厘米分辨率、版本、尺寸及像素范围后编码私有显示帧。
 std::vector<std::uint8_t> encode_cell_display(const FixedGrid& grid, double resolution, std::uint64_t graph_sequence) {
     const auto width = grid.extent.upper.x - grid.extent.lower.x;
     const auto height = grid.extent.upper.y - grid.extent.lower.y;
     if (resolution != .03 || !graph_sequence || !grid.version || width <= 0 || height <= 0
         || width > 65536 || height > 65536 || width > 1'048'576 / height
         || grid.pixels.size() != static_cast<std::size_t>(width * height)
+        // 识别超出五态范围的显示值。
         || std::any_of(grid.pixels.begin(), grid.pixels.end(), [](auto value) { return value > 4; }))
         throw std::invalid_argument("invalid private cell display");
     Writer out;

@@ -51,6 +51,7 @@ class SealedObservations:
     poisoned: bool
     content_identity: tuple[str, int] | None = None
 
+    # 限制日志响应大小，核验批次身份、序号和记录元数据，保留异常标志。
     @classmethod
     def decode(cls, message: str) -> SealedObservations:
         if len(message) > 2 * MAX_RECORD + 32768:
@@ -123,6 +124,7 @@ class MappedScan:
     hit_count: int
     points: list[ScanPointPayload]
 
+    # 按采样时刻计算雷达显示期限，向下修正浮点舍入导致的超时。
     @property
     def expires_at(self) -> float:
         deadline = self.sampled_at + LIDAR_DISPLAY_SECONDS
@@ -161,6 +163,7 @@ class SlamConfig:
     tf_static_topic: str = "/tf_static"
     native_executable: str | None = None
 
+    # 校验坐标系、更新周期和服务超时，保证能等待两轮地图更新。
     def __post_init__(self) -> None:
         frames = (self.map_frame, self.odom_frame, self.base_frame)
         if (
@@ -177,6 +180,7 @@ class SlamConfig:
             raise ValueError("SLAM service timeout must cover two map updates")
 
 
+# 拒绝零范数或非有限旋转，将四元数归一化。
 def _rotation(q: Quaternion) -> tuple[float, float, float, float]:
     norm = hypot(q.x, q.y, q.z, q.w)
     if not isfinite(norm) or norm == 0:
@@ -184,6 +188,7 @@ def _rotation(q: Quaternion) -> tuple[float, float, float, float]:
     return q.x / norm, q.y / norm, q.z / norm, q.w / norm
 
 
+# 从位置和单位四元数提取平面坐标与航向。
 def _pose(position: Point | Vector3, q: Quaternion) -> RobotPosePayload:
     x, y, z, w = _rotation(q)
     return RobotPosePayload(
@@ -193,6 +198,7 @@ def _pose(position: Point | Vector3, q: Quaternion) -> RobotPosePayload:
     )
 
 
+# 提取占据栅格的原点和分辨率，将原始字节切片供地图读取。
 def occupancy_raster(message: OccupancyGrid, previous: Raster | None = None) -> Raster:
     """Convert a real OccupancyGrid outside the control/heartbeat event loop."""
     info = message.info
@@ -201,6 +207,7 @@ def occupancy_raster(message: OccupancyGrid, previous: Raster | None = None) -> 
     return Raster.build(geometry, memoryview(message.data).tobytes(), previous)
 
 
+# 由同一车体在地图和里程计中的位姿反求两坐标系间的变换。
 def _map_from_odom(map_base: RobotPosePayload, odom_base: RobotPosePayload) -> RobotPosePayload:
     yaw = remainder(map_base.yaw - odom_base.yaw, tau)
     c, s = cos(yaw), sin(yaw)
@@ -211,6 +218,7 @@ def _map_from_odom(map_base: RobotPosePayload, odom_base: RobotPosePayload) -> R
     )
 
 
+# 将里程计位姿经锚点旋转和平移到地图坐标系并规范航向。
 def _map_pose(anchor: RobotPosePayload, base: Transform) -> RobotPosePayload:
     odom_base = _pose(base.translation, base.rotation)
     c, s = cos(anchor.yaw), sin(anchor.yaw)
@@ -221,6 +229,7 @@ def _map_pose(anchor: RobotPosePayload, base: Transform) -> RobotPosePayload:
     )
 
 
+# 组合雷达安装旋转、平移和车体位姿，将扫描点投影到目标平面。
 def _project_scan_points(
     points: list[ScanPointPayload], pose: RobotPosePayload, laser: Transform
 ) -> list[ScanPointPayload]:
@@ -239,10 +248,12 @@ def _project_scan_points(
     ]
 
 
+# 把 ROS 时间的秒与纳秒合成整数时间。
 def _stamp_ns(stamp) -> int:
     return stamp.sec * 1_000_000_000 + stamp.nanosec
 
 
+# 核对两帧扫描参数与回波差异，并要求有效回波覆盖足够扇区和距离跨度。
 def _same_lidar_view(saved, sample) -> bool:
     if (
         sample.header.frame_id != saved.header.frame_id
@@ -279,6 +290,7 @@ def _same_lidar_view(saved, sample) -> bool:
 class SlamIO:
     """Own the SDK child processes and spin the grid/services on a separate ROS executor."""
 
+    # 加载 ROS 接口和 SLAM 可执行文件，准备变换缓存并启动回调线程。
     def __init__(self, config: SlamConfig) -> None:
         import rclpy
         from ament_index_python.packages import get_package_prefix
@@ -344,15 +356,18 @@ class SlamIO:
         self._thread = Thread(target=self._executor.spin, name="minimal_vehicle_slam")
         self._thread.start()
 
+    # 按传感器时间查询指定帧到里程计的变换，拒绝空帧和零时间。
     def odom_transform(self, frame: str, stamp: TimeMessage) -> Transform | None:
         # A ROS zero time requests the latest TF, which cannot qualify a stamped scan.
         if not frame or (stamp.sec == 0 and stamp.nanosec == 0):
             return None
         return self._transform(self.config.odom_frame, frame, self._time_type.from_msg(stamp))
 
+    # 使用零查询时间获取两帧之间最新可用变换。
     def latest_transform(self, target: str, frame: str) -> Transform | None:
         return self._transform(target, frame, self._time_type())
 
+    # 检查保存时间属于本次开机，限时收集两帧新扫描及精确变换以核实静止交接。
     async def confirm_continuation(self, payload: bytes, sequence: int) -> int:
         """Qualify a stationary, same-host-clock handoff using passive scans and exact TF."""
         meta = observation_metadata(payload, sequence)
@@ -433,6 +448,7 @@ class SlamIO:
                         "clock, odometry, mounting or lidar scene cannot confirm stationary handoff"
                     )
 
+                # 补齐父子坐标系和时间戳，将变换序列化为十六进制见证数据。
                 def stamped_tf(parent, child, transform, stamp=scan.header.stamp):
                     message = self._transform_type()
                     message.header.frame_id, message.child_frame_id = parent, child
@@ -468,6 +484,7 @@ class SlamIO:
             await asyncio.sleep(0.02)
         raise SlamError("no two fresh stamped scans with exact TF to confirm stationary handoff")
 
+    # 查找雷达到车体的最新安装变换，将预览点投影到车体坐标系。
     def project_local_scan(
         self, frame: str, points: list[ScanPointPayload]
     ) -> tuple[str, list[ScanPointPayload]] | None:
@@ -478,17 +495,20 @@ class SlamIO:
         origin = RobotPosePayload(x=0, y=0, yaw=0)
         return base_frame, _project_scan_points(points, origin, mount)
 
+    # 查询指定时刻的坐标变换，不可用或参数无效时返回空值。
     def _transform(self, target: str, frame: str, stamp: Time) -> Transform | None:
         try:
             return self._tf.lookup_transform(target, frame, stamp).transform
         except (self._transform_error, ValueError):
             return None
 
+    # 仅通知仍存活的活动会话刷新观测。
     def _update_observation(self) -> None:
         session = self.active
         if session is not None and session.alive:
             session.update_observation()
 
+    # 创建并启动独立会话，启动异常时先释放会话资源。
     async def start(self, graph: Path | None, changed: Callable[[], None]) -> SlamSession:
         session = SlamSession(self, changed)
         try:
@@ -498,11 +518,13 @@ class SlamIO:
             raise
         return session
 
+    # 记录扫描和本地接收时刻供交接验证，并转发给活动会话。
     def forward_scan(self, message: LaserScan) -> None:
         self._passive_scans.append((time.monotonic_ns(), message))
         if self.active is not None:
             self.active.forward_scan(message)
 
+    # 关闭活动会话，等待回调线程结束后销毁节点。
     async def close(self) -> None:
         if self.active is not None:
             await self.active.close()
@@ -515,6 +537,7 @@ class SlamIO:
 class SlamSession:
     """One child, its own scan input and its own transient-local map publisher."""
 
+    # 初始化进程、恢复和显示状态，按后端配置创建会话专属 ROS 接口。
     def __init__(self, io: SlamIO, changed: Callable[[], None]) -> None:
         self._io = io
         self._changed = changed
@@ -595,10 +618,12 @@ class SlamSession:
                 10,
             )
 
+    # 检查会话尚未关闭且子进程已创建并仍在运行。
     @property
     def alive(self) -> bool:
         return not self._closed and self._process is not None and self._process.returncode is None
 
+    # 按后端及恢复文件准备启动参数，拉起进程并限时等待启动证据。
     async def start(self, graph: Path | None) -> None:
         # Until the first owner receipt, a fresh native child cannot be mistaken
         # for historical stock merely because its SDK /map arrives first.
@@ -635,11 +660,13 @@ class SlamSession:
         except asyncio.TimeoutError as exc:
             raise SlamError("slam_toolbox did not produce the required startup evidence") from exc
 
+    # 等待必要服务就绪，按可用接口选择反序列化或原生恢复。
     async def _startup(self, graph: Path | None) -> None:
         await self._wait_ready(graph is not None and self._deserialize is None)
         if graph is not None and self._deserialize is not None:
             await self._restore_native(graph)
 
+    # 在进程存活期间轮询服务就绪条件，提前退出时报告启动失败。
     async def _wait_ready(self, restoring: bool) -> None:
         while self.alive:
             if (
@@ -651,6 +678,7 @@ class SlamSession:
             await asyncio.sleep(0.05)
         raise SlamError("slam_toolbox exited during startup")
 
+    # 按固定文件是否存在核对恢复模式，检查对应证据及地图输出。
     async def _restore_native(self, prefix: Path) -> None:
         expected = "fixed" if prefix.with_suffix(".fixed").is_file() else "stock"
         request = self._io.deserialize_type.Request(filename=str(prefix))
@@ -671,6 +699,7 @@ class SlamSession:
         if not self.alive:
             raise SlamError("slam_toolbox exited during restore")
 
+    # 解析原生事件，区分日志状态、单元归属和扫描证据并转交事件循环。
     def _receive_fixed(self, message: String) -> None:
         try:
             event = json.loads(message.data)
@@ -713,6 +742,7 @@ class SlamSession:
             return
         self._io.loop.call_soon_threadsafe(self._store_fixed, identity)
 
+    # 从结果消息提取请求编号，仅为当前命令安排唤醒。
     def _receive_result(self, message: String) -> None:
         try:
             result = json.loads(message.data)
@@ -720,12 +750,14 @@ class SlamSession:
         except (ValueError, AttributeError):
             return
 
+        # 在事件循环中再次核对请求编号以排除迟到回执。
         def wake() -> None:
             if request_id == self._request_id:
                 self._result_event.set()
 
         self._io.loop.call_soon_threadsafe(wake)
 
+    # 为恢复命令选择协议版本和唯一编号，限时交换并在结束时清除请求标识。
     async def _journal_command(self, op: str, fields: dict) -> dict:
         request_id = uuid4().hex
         command = self._io.string_type(
@@ -745,6 +777,7 @@ class SlamSession:
         self._request_id = request_id
         self._result_event.clear()
 
+        # 等待订阅就绪后发布，轮询状态并按原编号重发，核对成功回执与当前状态。
         async def exchange():
             poll_timeout = min(1.0, self.service_timeout / 4)
             while self.alive:
@@ -791,6 +824,7 @@ class SlamSession:
         finally:
             self._request_id = None
 
+    # 暂停实时转发，验证恢复材料和尾部长度，分批回放并核实交接后恢复实时输入。
     async def resume_journal(
         self,
         map_id: str,
@@ -810,6 +844,7 @@ class SlamSession:
         if batches and batches[-1][-1].sequence - through > 4096:
             raise SlamError("native replay tail exceeds its bounded capacity")
 
+        # 逐项检查恢复阶段、地图代次、流身份和三个计数器是否到达预期位置。
         def verify(state, mode, frontier, stream, ref):
             counters = [state.get(k) for k in ("assigned", "completed", "acked")]
             actual_owner = state.get("owner_id")
@@ -899,6 +934,7 @@ class SlamSession:
             if last_record is None:
                 raise SlamError("missing terminal source for live continuation")
 
+            # 提交静止交接见证，保留核实后的显示位姿和交接编号。
             async def qualify(witnesses, stamp, physical_base):
                 nonlocal handoff_id, witnessed_display
                 state = await self._journal_command(
@@ -957,6 +993,7 @@ class SlamSession:
         self._recovering_pose = False
         self._forwarding = True
 
+    # 跟踪日志所有者并锁存异常状态，通知保存循环处理。
     def _journal_status(self, owner: str, poisoned: bool) -> None:
         if not self.alive:
             return
@@ -966,14 +1003,17 @@ class SlamSession:
             self.journal_poisoned = True
             self._changed()
 
+    # 从会话配置取得服务调用时限。
     @property
     def service_timeout(self) -> float:
         return self._io.config.service_timeout
 
+    # 日志已损坏或会话结束时阻止继续使用观测数据。
     def require_clean_journal(self) -> None:
         if self.journal_poisoned or not self.alive:
             raise SlamError("native observation stream is poisoned or closed")
 
+    # 调用原生批次读取服务，解码并核对当前日志所有者。
     async def drain_observations(self) -> SealedObservations:
         reply = await self._call(self._drain, self._io.trigger_type.Request())
         if not reply.success:
@@ -987,9 +1027,11 @@ class SlamSession:
             raise SlamError("sealed batch belongs to a different owner")
         return batch
 
+    # 向原生端发布已持久化批次的末序号。
     def acknowledge_observations(self, last: int) -> None:
         self._ack.publish(self._io.ack_type(data=last))
 
+    # 在会话存活时更新固定证据标识并按变化通知保存循环。
     def _store_fixed(self, identity: tuple[str, int, int]) -> None:
         if self.alive:
             previous = self.fixed_hint
@@ -1000,6 +1042,7 @@ class SlamSession:
             if previous is None or self.cell_owner is True:
                 self._changed()
 
+    # 更新单元归属，确认使用常规栅格且已有地图时唤醒保存。
     def _store_owner(self, cell_owner: bool) -> None:
         if self.alive:
             previous = self.cell_owner
@@ -1007,6 +1050,7 @@ class SlamSession:
             if previous is None and cell_owner is False and self.latest is not None:
                 self._changed()
 
+    # 等待子进程退出，通知未完成的冻结请求和地图等待者。
     async def _watch_exit(self) -> None:
         await self._process.wait()
         if self.pending_serialization is not None and not self.pending_serialization.done():
@@ -1014,6 +1058,7 @@ class SlamSession:
         self._map_seen.set()
         self._changed()
 
+    # 校验地图坐标系与栅格尺寸后将地图交给事件循环。
     def _receive(self, message: OccupancyGrid) -> None:
         if (
             message.header.frame_id == self._io.config.map_frame
@@ -1022,6 +1067,7 @@ class SlamSession:
         ):
             self._io.loop.call_soon_threadsafe(self._store_grid, message)
 
+    # 筛选符合地图坐标系及尺寸要求的稳定显示帧。
     def _receive_stable(self, message: OccupancyGrid) -> None:
         if (
             message.header.frame_id == self._io.config.map_frame
@@ -1030,12 +1076,14 @@ class SlamSession:
         ):
             self._io.loop.call_soon_threadsafe(self._store_stable, message)
 
+    # 保存活动会话的稳定栅格并通知显示刷新。
     def _store_stable(self, message: OccupancyGrid) -> None:
         if self.alive:
             self.stable_grid = message
             if self.display_changed is not None:
                 self.display_changed()
 
+    # 解码私有单元字节帧，丢弃无效数据并异步提交有效帧。
     def _receive_cells(self, message) -> None:
         try:
             display = decode_cell_display(memoryview(message.data).tobytes())
@@ -1043,6 +1091,7 @@ class SlamSession:
             return
         self._io.loop.call_soon_threadsafe(self._store_cells, display)
 
+    # 过滤失效会话和非单元后端，更新单元预览并通知显示端。
     def _store_cells(self, display: CellDisplay) -> None:
         if not self.alive or self.cell_owner is False:
             return
@@ -1057,6 +1106,7 @@ class SlamSession:
         if self.display_changed is not None:
             self.display_changed()
 
+    # 缓存最新地图并唤醒等待者，常规后端同时触发保存。
     def _store_grid(self, message: OccupancyGrid) -> None:
         if self.alive:
             self.latest = message
@@ -1064,6 +1114,7 @@ class SlamSession:
             if self.cell_owner is False:
                 self._changed()
 
+    # 按恢复时间边界筛选实时扫描，记录显示样本并在允许时转发。
     def forward_scan(self, message: LaserScan) -> None:
         if self.alive:
             if self._forwarding and self._live_after_ns is not None:
@@ -1074,6 +1125,7 @@ class SlamSession:
             if self._forwarding:
                 self._publisher.publish(message)
 
+    # 只接收存活会话中符合地图帧和恢复时间边界的实时位姿。
     def _receive_pose(self, message: PoseWithCovarianceStamped) -> None:
         if (
             self.alive
@@ -1085,6 +1137,7 @@ class SlamSession:
         ):
             self._sdk_pose = message
 
+    # 刷新定位锚点，用同一车体位姿生成地图标记和雷达叠加层。
     def update_observation(self) -> None:
         """Draw the latest scan from the same pose used for the map marker."""
         try:
@@ -1104,6 +1157,7 @@ class SlamSession:
             # Malformed geometry must not bring down the SDK executor.
             return
 
+    # 排除过期扫描并查询安装变换，将有效预览点投影到地图。
     def _display_scan(
         self, pose: RobotPosePayload, previous: MappedObservation
     ) -> MappedScan | None:
@@ -1123,6 +1177,7 @@ class SlamSession:
             sample.sequence, sample.sampled_at, hits, _project_scan_points(points, pose, laser)
         )
 
+    # 将 SDK 位姿与同时间的里程计变换配对更新锚点，必要时先提供初始位姿。
     def _update_anchor(self) -> None:
         message = self._sdk_pose
         if message is None:
@@ -1138,13 +1193,16 @@ class SlamSession:
         if self.observation is None:
             self.observation = MappedObservation(self._source_id, slam_pose)
 
+    # 检查服务可用性并发起 ROS 请求，将结果桥接到事件循环的 Future。
     def _service_result(self, client, request, *, require_response=False):
         if not self.alive or not client.service_is_ready():
             raise SlamError("slam_toolbox service is unavailable")
         result = self._io.loop.create_future()
         pending = client.call_async(request)
 
+        # 在 ROS 回调线程收到完成通知后调度线程安全的结果交付。
         def completed(future) -> None:
+            # 忽略已完成请求，按是否要求实际响应处理取消、结果和异常。
             def deliver() -> None:
                 if not result.done():
                     if require_response and future.cancelled():
@@ -1162,6 +1220,7 @@ class SlamSession:
         pending.add_done_callback(completed)
         return result, pending
 
+    # 限时等待服务回复，无论结果如何都移除待处理请求。
     async def _service_reply(self, client, request, timeout):
         result, pending = self._service_result(client, request)
         try:
@@ -1169,12 +1228,14 @@ class SlamSession:
         finally:
             client.remove_pending_request(pending)
 
+    # 使用配置时限调用服务，将超时转换为 SLAM 业务错误。
     async def _call(self, client, request):
         try:
             return await self._service_reply(client, request, self.service_timeout)
         except asyncio.TimeoutError as exc:
             raise SlamError("slam_toolbox service timed out") from exc
 
+    # 单元后端直接冻结，其余后端暂停输入后保存图和配套栅格，无法恢复时关闭会话。
     async def checkpoint(self, prefix: Path) -> OccupancyGrid | FixedCapture:
         """Capture the selected SDK graph and its paired raster."""
         if self._io.native and self.cell_owner is True:
@@ -1228,6 +1289,7 @@ class SlamSession:
                 await self.close()
         return captured
 
+    # 排除并发冻结，限时等待序列化并验证第三版证明和日志状态。
     async def _cell_checkpoint(self, prefix: Path) -> FixedCapture:
         # OwnerGate serializes both the TF scan callback and the complete v3 capture.
         if self.fixed_hint is None and self.restored_fixed is None:
@@ -1238,6 +1300,7 @@ class SlamSession:
         result, pending = self._service_result(self._serialize, request, require_response=True)
         self.pending_serialization = result
 
+        # 收到最终响应后释放序列化名额并唤醒保存循环，迟到响应不发布检查点。
         def settled(future):
             self._serialize.remove_pending_request(pending)
             self.pending_serialization = None
@@ -1261,6 +1324,7 @@ class SlamSession:
             raise SlamError("cell owner emitted a non-v3 cut")
         return captured
 
+    # 幂等关闭会话，停止并回收进程，释放服务客户端、订阅及发布器。
     async def close(self) -> None:
         if self._closed:
             return

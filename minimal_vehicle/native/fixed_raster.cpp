@@ -15,6 +15,7 @@ constexpr std::uint64_t max_grid_cells = 1'048'576;
 constexpr auto unknown = static_cast<std::uint8_t>(OccupancyValue::unknown);
 
 struct CellOrder {
+    // 按横纵索引稳定排序单元。
     bool operator()(Cell left, Cell right) const noexcept {
         return left.x < right.x || (left.x == right.x && left.y < right.y);
     }
@@ -26,6 +27,7 @@ struct MemberKey {
     FreeLayer layer = FreeLayer::legacy;
     std::string source{};
 
+    // 按成员身份字段排序以区分不同支撑和空闲来源。
     friend bool operator<(const MemberKey& left, const MemberKey& right) noexcept {
         if (left.tile.has_value() != right.tile.has_value()) {
             return !left.tile;
@@ -60,7 +62,9 @@ struct Contributors {
     std::size_t measured = 0;
     std::size_t inferred = 0;
 
+    // 判断该格是否已无支撑及空闲贡献。
     bool empty() const noexcept { return support_ids.empty() && !free; }
+    // 按支撑优先规则将贡献归约为占据像素。
     std::uint8_t pixel() const noexcept {
         return static_cast<std::uint8_t>(raster_value(!support_ids.empty(), free != 0));
     }
@@ -74,6 +78,7 @@ using Reverse = std::map<Cell, Contributors, CellOrder>;
 using OccupiedColumns = std::map<std::int64_t, std::set<std::int64_t>>;
 using Bit = std::pair<std::shared_ptr<const MemberKey>, std::size_t>;
 struct BitOrder {
+    // 先比较共享成员的所有权，再区分成员内的位。
     bool operator()(const Bit& left, const Bit& right) const noexcept {
         const std::owner_less<std::shared_ptr<const MemberKey>> order;
         if (order(left.first, right.first)) return true;
@@ -83,6 +88,7 @@ struct BitOrder {
 };
 using BitReverse = std::map<Cell, std::set<Bit, BitOrder>, CellOrder>;
 
+// 拒绝空区间并计算无符号轴跨度。
 std::uint64_t axis_size(std::int64_t lower, std::int64_t upper) {
     if (lower >= upper) {
         throw std::length_error("coverage_limit: fixed extent");
@@ -90,6 +96,7 @@ std::uint64_t axis_size(std::int64_t lower, std::int64_t upper) {
     return static_cast<std::uint64_t>(upper) - static_cast<std::uint64_t>(lower);
 }
 
+// 校验网格宽高和总覆盖规模。
 void check_extent(RasterExtent bounds) {
     const auto width = axis_size(bounds.lower.x, bounds.upper.x);
     const auto height = axis_size(bounds.lower.y, bounds.upper.y);
@@ -98,39 +105,48 @@ void check_extent(RasterExtent bounds) {
     }
 }
 
+// 逐轴合并边界得到覆盖两者的范围。
 void extend(RasterExtent& bounds, RasterExtent extra) {
     bounds.lower = {std::min(bounds.lower.x, extra.lower.x), std::min(bounds.lower.y, extra.lower.y)};
     bounds.upper = {std::max(bounds.upper.x, extra.upper.x), std::max(bounds.upper.y, extra.upper.y)};
 }
 
+// 由横向上下界之差取得行宽。
 std::size_t width(RasterExtent bounds) {
     return static_cast<std::size_t>(bounds.upper.x - bounds.lower.x);
 }
 
+// 把相对范围起点的行列换算成一维像素偏移。
 std::size_t offset(RasterExtent extent, Cell cell) {
     return static_cast<std::size_t>(cell.y - extent.lower.y) * width(extent)
         + static_cast<std::size_t>(cell.x - extent.lower.x);
 }
 
+// 对负坐标也按向下取整计算瓦片编号。
 std::int64_t tile_axis(std::int64_t cell) {
     return cell / free_tile_side - (cell % free_tile_side < 0);
 }
 
+// 将局部格相对瓦片起点的位置换算为位序号。
 std::size_t local_bit(Cell tile, Cell local) {
     const auto x = local.x - tile.x * free_tile_side;
     const auto y = local.y - tile.y * free_tile_side;
     return static_cast<std::size_t>(y * free_tile_side + x);
 }
 
+// 检查整块空闲掩码是否没有置位。
 bool empty(const FreeMask& mask) {
+    // 判断单个掩码字节是否全零。
     return std::all_of(mask.begin(), mask.end(), [](auto byte) { return byte == 0; });
 }
 
+// 精确比较两锚点的平移与旋转。
 bool same_pose(AnchorPose2D left, AnchorPose2D right) {
     return left.translation.x == right.translation.x && left.translation.y == right.translation.y
         && left.yaw == right.yaw;
 }
 
+// 从现有索引移除被修改项并合入非空暂存结果。
 template<class Map, class IsEmpty>
 void publish(Map& resident, Map& staged, IsEmpty is_empty) {
     // All allocating work has finished. Both maps use the same allocator;
@@ -146,6 +162,7 @@ void publish(Map& resident, Map& staged, IsEmpty is_empty) {
     resident.merge(staged);
 }
 
+// 首次编辑时从原索引复制值，后续修改共用暂存项。
 template<class Map>
 auto& stage_value(Map& stage, const Map& resident, const typename Map::key_type& key) {
     auto [entry, inserted] = stage.try_emplace(key);
@@ -160,11 +177,13 @@ auto& stage_value(Map& stage, const Map& resident, const typename Map::key_type&
 }  // namespace
 
 struct FixedRaster::State {
+    // 创建固定投影并核实初始覆盖范围。
     State(double size, Point origin, RasterExtent bounds, Mode evidence_mode)
         : projection(size, origin), resolution(size), lattice_origin(origin), initial_extent(bounds), mode(evidence_mode) {
         check_extent(bounds);
     }
 
+    // 按成员几何类型更新占用投影或空闲覆盖关系。
     void project(Record& record, AnchorPose2D pose) const {
         if (const auto* support = std::get_if<SupportGeometry>(&record.geometry)) {
             record.occupied = projection.support_projection(*support, pose);
@@ -173,6 +192,7 @@ struct FixedRaster::State {
         }
     }
 
+    // 优先使用本批更新的锚点位姿，找不到已知锚点时报错。
     AnchorPose2D pose_for(const Anchors& poses, const std::string& anchor) const {
         const auto updated = poses.find(anchor);
         if (updated != poses.end()) {
@@ -184,6 +204,7 @@ struct FixedRaster::State {
         throw std::invalid_argument("unknown raster anchor");
     }
 
+    // 重投影移动锚点关联的成员，再合并显式支撑和瓦片变更。
     Members stage_members(const RasterBatch& batch, Anchors& poses) const {
         Members edits;
         for (const auto& [anchor, pose] : batch.anchor_poses) {
@@ -204,6 +225,7 @@ struct FixedRaster::State {
             }
         }
         std::set<MemberKey> explicit_keys;
+        // 拒绝空标识或同批重复编辑的成员键。
         const auto check_key = [&](const MemberKey& key) {
             if (key.id.empty() || !explicit_keys.insert(key).second) {
                 throw std::invalid_argument("empty or repeated raster member");
@@ -251,8 +273,10 @@ struct FixedRaster::State {
         return edits;
     }
 
+    // 从旧贡献扣除删除项并加入新投影，生成反向索引增量。
     Reverse stage_reverse(const Members& edits, bool include_free = true) const {
         Reverse changed;
+        // 按新增或移除方向调整贡献计数。
         const auto change_count = [](std::size_t& count, bool add) {
             if (add) {
                 ++count;
@@ -260,6 +284,7 @@ struct FixedRaster::State {
                 --count;
             }
         };
+        // 逐格更新支撑编号集合和各空闲层计数。
         const auto adjust = [&](const MemberKey& key, const Record& value, bool add) {
             for (const auto cell : value.occupied) {
                 auto& ids = stage_value(changed, reverse, cell).support_ids;
@@ -289,6 +314,7 @@ struct FixedRaster::State {
         return changed;
     }
 
+    // 结合新旧占用及重叠索引撤销冲突空闲位，重投影受影响成员。
     void invalidate_free(Members& edits, const Anchors& poses, const std::vector<Cell>& hits) const {
         // This lookup asks only whether supports occupy a cell. Free-only
         // changes cannot affect that answer; count them once at final staging.
@@ -353,8 +379,10 @@ struct FixedRaster::State {
         }
     }
 
+    // 暂存世界格到局部空闲位的反向映射变化。
     BitReverse stage_bits(const Members& edits) const {
         BitReverse changed;
+        // 按重叠关系添加或移除成员的局部位索引。
         const auto adjust = [&](const MemberKey& key, const Record& record, bool add) {
             for (const auto& [target, local] : record.free.overlaps) {
                 auto& bits = stage_value(changed, bit_reverse, target);
@@ -383,6 +411,7 @@ struct FixedRaster::State {
         return changed;
     }
 
+    // 定位受影响目标格并清除相交的推断空闲位。
     void revoke_cell_inferred(Members& edits, const Anchors& poses, const std::vector<Cell>& cells) const {
         std::set<Cell, CellOrder> targets(cells.begin(), cells.end());
         std::map<MemberKey, std::set<std::size_t>> cleared;
@@ -414,6 +443,7 @@ struct FixedRaster::State {
         }
     }
 
+    // 用世界命中射线检查推断路径遮挡，更新受影响的成员掩码。
     void revoke_inferred(Members& edits, const Anchors& poses, const RasterBatch& batch) const {
         if (batch.world_hits.empty()) return;
         // Broad phase only: cells along the ray plus their neighbours cover
@@ -435,6 +465,7 @@ struct FixedRaster::State {
             if (added) {
                 const auto pose = pose_for(poses, ray.anchor_id);
                 const double c = std::cos(pose.yaw), s = std::sin(pose.yaw);
+                // 把世界射线端点转换到锚点局部坐标。
                 const auto inverse = [&](Point point) {
                     const auto x = point.x - pose.translation.x, y = point.y - pose.translation.y;
                     return Point{c * x + s * y, -s * x + c * y};
@@ -451,6 +482,7 @@ struct FixedRaster::State {
             }
             std::optional<double> stop;
             const auto& geometry = ray.ray;
+            // 比较同一路径上的遮挡距离，保留最近截断位置。
             const auto compare = [&](const RaySegment& hit) {
                 const auto distance = detail::occlusion_distance(geometry, hit);
                 if (distance && (!stop || *distance < *stop)) stop = distance;
@@ -509,6 +541,7 @@ struct FixedRaster::State {
         }
     }
 
+    // 按变化单元更新各列中仍有支撑的行号。
     OccupiedColumns stage_occupied(const Reverse& changed) const {
         OccupiedColumns columns;
         for (const auto& [cell, contributors] : changed) {
@@ -528,6 +561,7 @@ struct FixedRaster::State {
         return columns;
     }
 
+    // 根据新范围和贡献变化生成下一版网格，尽可能复用已有像素。
     RasterCommit stage_grid(const Reverse& changed, const RasterBatch& batch) const {
         const auto old = current.grid;
         auto extent = old ? old->extent : initial_extent;
@@ -597,19 +631,24 @@ struct FixedRaster::State {
     std::map<std::string, std::set<MemberKey>> inferred_members;
 };
 
+// 为给定模式、原点和范围分配栅格内部状态。
 FixedRaster::FixedRaster(double resolution, Point lattice_origin, RasterExtent initial_extent, Mode mode)
     : state_(std::make_unique<State>(resolution, lattice_origin, initial_extent, mode)) {}
 
+// 释放成员、反向索引和网格状态。
 FixedRaster::~FixedRaster() = default;
 
+// 按完整批次约束提交栅格变更。
 bool FixedRaster::commit(const RasterBatch& batch) {
     return commit_impl(batch, false);
 }
 
+// 实时提交时允许推迟超出容量的新推断来源。
 bool FixedRaster::commit_live(const RasterBatch& batch) {
     return commit_impl(batch, true);
 }
 
+// 核对版本后暂存投影、撤销和索引变更，构建新网格成功后统一发布。
 bool FixedRaster::commit_impl(const RasterBatch& batch, bool defer_new_inferred) {
     auto& state = *state_;
     if (batch.expected_revision != state.current.revision) {
@@ -661,6 +700,7 @@ bool FixedRaster::commit_impl(const RasterBatch& batch, bool defer_new_inferred)
     if (state.inferred.size() + inferred.size() - retired.size() > 100'000) {
         if (!defer_new_inferred) throw std::length_error("inferred source capacity");
         const auto old_retired = static_cast<std::size_t>(std::count_if(retired.begin(), retired.end(),
+            // 仅统计当前存在的待退役推断来源。
             [&](const auto& id) { return state.inferred.count(id) != 0; }));
         auto slots = 100'000 - (state.inferred.size() - old_retired);
         // All input records have been validated and mandatory revocations are
@@ -696,18 +736,25 @@ bool FixedRaster::commit_impl(const RasterBatch& batch, bool defer_new_inferred)
     // Inspect only this transaction, never serialize/hash the resident graph.
     next.content_changed = !poses.empty() || !inferred.empty() || !retired.empty()
         || !state.current.grid || !(next.grid->extent == state.current.grid->extent)
+        // 判断编辑是否新增有效记录或触及已有成员。
         || std::any_of(edits.begin(), edits.end(), [&](const auto& entry) {
             return entry.second || state.members.count(entry.first);
         });
     auto bits = state.stage_bits(edits);
     auto occupied = state.stage_occupied(reverse);
 
+    // 保留暂存锚点，即使当前没有关联成员。
     publish(state.anchors, poses, [](const Anchor&) { return false; });
+    // 过滤表示删除的空成员记录。
     publish(state.members, edits, [](const auto& record) { return !record; });
+    // 清除已经没有贡献的反向索引项。
     publish(state.reverse, reverse, [](const auto& counts) { return counts.empty(); });
+    // 清除不再关联局部位的目标格。
     publish(state.bit_reverse, bits, [](const auto& indexed) { return indexed.empty(); });
+    // 移除没有占用行的列。
     publish(state.occupied_columns, occupied, [](const auto& rows) { return rows.empty(); });
     state.inferred.merge(inferred);
+    // 保留此次发布的全部对应关系。
     publish(state.inferred_members, inferred_members, [](const auto&) { return false; });
     for (const auto& id : retired) {
         state.inferred.erase(id);
@@ -717,10 +764,12 @@ bool FixedRaster::commit_impl(const RasterBatch& batch, bool defer_new_inferred)
     return true;
 }
 
+// 借用当前已提交的网格及其版本信息。
 const RasterCommit& FixedRaster::current() const noexcept {
     return state_->current;
 }
 
+// 按锚点、瓦片和来源查找有效掩码，缺失时返回空值。
 std::optional<FreeMask> FixedRaster::free_mask(const std::string& anchor_id, Cell tile_index,
                                             FreeLayer layer, const std::string& source) const {
     const auto found = state_->members.find({anchor_id, tile_index, layer, source});
@@ -730,6 +779,7 @@ std::optional<FreeMask> FixedRaster::free_mask(const std::string& anchor_id, Cel
     return std::get<FreeTileGeometry>(found->second->geometry).active_mask;
 }
 
+// 合并同一锚点瓦片的空闲位并导出。
 std::vector<RasterFreeTile> FixedRaster::free_tiles() const {
     std::map<MemberKey, FreeMask> masks;
     for (const auto& tile : classified_free_tiles()) {
@@ -741,6 +791,7 @@ std::vector<RasterFreeTile> FixedRaster::free_tiles() const {
     return result;
 }
 
+// 按层及来源保留各空闲瓦片的独立掩码。
 std::vector<RasterFreeTile> FixedRaster::classified_free_tiles() const {
     std::vector<RasterFreeTile> result;
     for (const auto& [key, record] : state_->members) {
@@ -752,12 +803,14 @@ std::vector<RasterFreeTile> FixedRaster::classified_free_tiles() const {
     return result;
 }
 
+// 复制当前仍有效的推断射线。
 std::vector<InferredRay> FixedRaster::inferred_rays() const {
     std::vector<InferredRay> result;
     for (const auto& [id, ray] : state_->inferred) result.push_back(ray);
     return result;
 }
 
+// 从反向贡献计数还原实测、推断和稳定支撑状态。
 RasterCellEvidence FixedRaster::cell_evidence(Cell cell) const noexcept {
     const auto found = state_->reverse.find(cell);
     if (found == state_->reverse.end()) return {};
@@ -765,6 +818,7 @@ RasterCellEvidence FixedRaster::cell_evidence(Cell cell) const noexcept {
     return {c.measured != 0, c.inferred != 0, !c.support_ids.empty()};
 }
 
+// 按支撑、实测、推断的优先顺序生成持久像素。
 std::vector<std::uint8_t> FixedRaster::classified_pixels() const {
     const auto& grid = *state_->current.grid;
     std::vector<std::uint8_t> result(grid.pixels.size(), 0);
@@ -773,6 +827,7 @@ std::vector<std::uint8_t> FixedRaster::classified_pixels() const {
     return result;
 }
 
+// 按列索引收集范围内的支撑编号，超过查询预算时返回空值。
 std::optional<std::vector<std::string>> FixedRaster::nearby_supports(RasterExtent bounds,
                                                                     std::size_t limit) const {
     axis_size(bounds.lower.x, bounds.upper.x);

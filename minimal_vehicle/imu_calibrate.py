@@ -23,6 +23,7 @@ class CaptureConfig:
     expected_frame_id: str | None
     legacy_profile: Path | None
 
+    # 从车辆配置解析话题和存储路径，区分实车数据库与旧标定文件。
     @classmethod
     def read(cls, path: Path) -> "CaptureConfig":
         """Resolve optional calibration settings relative to the existing vehicle JSON."""
@@ -58,6 +59,7 @@ class CaptureConfig:
             None if config.get("kind") == "real" else output,
         )
 
+    # 打开数据库并在存在旧配置时导入标定及任务历史。
     def prepare_database(self) -> Database:
         """Import at a persistence boundary; parsing config remains read-only."""
         from minimal_vehicle.data_import import import_legacy
@@ -75,6 +77,7 @@ class CaptureConfig:
         return database
 
 
+# 校验秒和纳秒字段后合并为 ROS 纳秒时间戳。
 def _stamp_ns(message) -> int:
     stamp = message.header.stamp
     if stamp.sec < 0 or not 0 <= stamp.nanosec < 1_000_000_000:
@@ -82,6 +85,7 @@ def _stamp_ns(message) -> int:
     return stamp.sec * 1_000_000_000 + stamp.nanosec
 
 
+# 在限时窗口内订阅里程计与 IMU，结束时销毁节点并关闭 ROS 上下文。
 def capture(config: CaptureConfig, duration: float) -> Calibration:
     """Subscribe in the current ROS domain; imports occur only for an actual capture."""
     import rclpy
@@ -102,6 +106,7 @@ def capture(config: CaptureConfig, duration: float) -> Calibration:
             expected_frame_id=config.expected_frame_id,
         )
 
+        # 将轮速、转速及消息时间和本地接收时间交给静止检查。
         def odometry(message):
             twist = message.twist.twist
             measurement.observe_odometry(
@@ -111,6 +116,7 @@ def capture(config: CaptureConfig, duration: float) -> Calibration:
                 received=time.monotonic(),
             )
 
+        # 提交 IMU 坐标系、时间和 Z 轴角速度样本。
         def imu(message):
             measurement.observe_imu(
                 stamp_ns=_stamp_ns(message),
@@ -134,6 +140,7 @@ def capture(config: CaptureConfig, duration: float) -> Calibration:
         rclpy.try_shutdown()
 
 
+# 执行一次测量并保存合格结果，输出尚未应用到运行中车辆的标定信息。
 def main() -> None:
     """Measure once and store; the saved result is not applied to the running vehicle."""
     parser = argparse.ArgumentParser(description=__doc__)

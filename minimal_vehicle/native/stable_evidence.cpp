@@ -14,6 +14,7 @@ namespace {
 constexpr auto resolution = free_cell_size_m;
 
 struct CellOrder {
+    // 按横坐标再按纵坐标排列世界单元。
     bool operator()(Cell a, Cell b) const noexcept {
         return a.x < b.x || (a.x == b.x && a.y < b.y);
     }
@@ -25,13 +26,16 @@ using Supports = std::map<std::string, StableSupport>;
 using Bindings = std::vector<std::pair<std::uint64_t, std::string>>;
 
 struct Transform {
+    // 从锚点位姿缓存平移和旋转系数。
     explicit Transform(AnchorPose2D pose)
         : translation(pose.translation), c(std::cos(pose.yaw)), s(std::sin(pose.yaw)) {}
 
+    // 将局部点转换到外部平面坐标系。
     Point apply(Point p) const {
         return {translation.x + c * p.x - s * p.y, translation.y + s * p.x + c * p.y};
     }
 
+    // 将外部点逆变换到锚点局部坐标系。
     Point inverse(Point p) const {
         const auto x = p.x - translation.x;
         const auto y = p.y - translation.y;
@@ -43,6 +47,7 @@ struct Transform {
     double s;
 };
 
+// 根据同一基准在里程计和地图中的位姿求对齐变换。
 AnchorPose2D alignment(AnchorPose2D odom, AnchorPose2D map) {
     if (odom.translation.x == map.translation.x && odom.translation.y == map.translation.y
         && odom.yaw == map.yaw) {
@@ -54,6 +59,7 @@ AnchorPose2D alignment(AnchorPose2D odom, AnchorPose2D map) {
             std::remainder(0.0 + map.yaw - odom.yaw, tau)};
 }
 
+// 限制浮点索引在可精确表示范围内再向下取整。
 std::int64_t floor_index(double value) {
     if (!(std::abs(value) < 0x1p52)) {
         throw std::out_of_range("stable evidence coordinate exceeds supported range");
@@ -61,10 +67,12 @@ std::int64_t floor_index(double value) {
     return static_cast<std::int64_t>(std::floor(value));
 }
 
+// 按分辨率量化局部坐标得到所属单元。
 Cell local_cell(Point p) {
     return {floor_index(p.x / resolution), floor_index(p.y / resolution)};
 }
 
+// 对负坐标也向下取整得到瓦片索引。
 std::int64_t tile_axis(std::int64_t cell) {
     return cell / free_tile_side - (cell % free_tile_side < 0);
 }
@@ -73,16 +81,19 @@ struct Bounds {
     Point lower;
     Point upper;
 
+    // 逐轴扩展边界以包含新点。
     void add(Point p) {
         lower = {std::min(lower.x, p.x), std::min(lower.y, p.y)};
         upper = {std::max(upper.x, p.x), std::max(upper.y, p.y)};
     }
 
+    // 取边界两端中点作为包围盒中心。
     Point center() const {
         return {(lower.x + upper.x) / 2, (lower.y + upper.y) / 2};
     }
 };
 
+// 遍历点集计算最小轴对齐包围盒。
 Bounds bounds_of(const std::vector<Point>& points) {
     Bounds bounds{points.front(), points.front()};
     for (auto point : points) {
@@ -91,32 +102,39 @@ Bounds bounds_of(const std::vector<Point>& points) {
     return bounds;
 }
 
+// 将坐标边界映射为上界不含端点的晶格范围。
 RasterExtent covered_extent(const FixedProjection& projection, Bounds bounds) {
     auto high = projection.cell_at(bounds.upper);
     return {projection.cell_at(bounds.lower), {high.x + 1, high.y + 1}};
 }
 
+// 选择采样步长，将摘要规模控制在三十二点以内。
 std::size_t summary_stride(std::size_t size) {
     return std::max<std::size_t>(1, size / 32 + (size % 32 != 0));
 }
 
+// 判断参考点集中是否存在容差内的邻点。
 bool within(Point a, const std::vector<Point>& others, double tolerance) {
+    // 用欧氏距离检验一对点是否足够接近。
     return std::any_of(others.begin(), others.end(), [&](Point b) {
         return std::hypot(a.x - b.x, a.y - b.y) <= tolerance;
     });
 }
 
+// 双向检查抽样轮廓与已存摘要能否在容差内相互覆盖。
 bool same_surface(const std::vector<Point>& world, const std::vector<Point>& summary, double tolerance) {
     for (std::size_t i = 0; i < world.size(); i += summary_stride(world.size())) {
         if (!within(world[i], summary, tolerance)) {
             return false;
         }
     }
+    // 核实每个摘要点都能匹配当前轮廓。
     return std::all_of(summary.begin(), summary.end(), [&](Point p) {
         return within(p, world, tolerance);
     });
 }
 
+// 批量应用同一位姿变换并保持点序。
 std::vector<Point> transformed(const std::vector<Point>& points, const Transform& pose) {
     std::vector<Point> result;
     result.reserve(points.size());
@@ -131,6 +149,7 @@ struct Association {
     bool ambiguous = false;
 };
 
+// 按轮廓范围查找邻近支撑并核对表面相似度，区分匹配和无法确定的情况。
 Association associate(const std::vector<Point>& world, const GeometryProfile& profile,
                       const FixedRaster& raster, const FixedProjection& projection,
                       const Supports& supports, const StableGraphCut& graph) {
@@ -169,6 +188,7 @@ Association associate(const std::vector<Point>& world, const GeometryProfile& pr
     return result;
 }
 
+// 把新稳定轮廓转换为锚点局部支撑并保留确认依据。
 StableSupport new_support(const GeometryContour& contour, const std::vector<Point>& world,
                           const GeometryProfile& profile, const StableBasis& basis,
                           const Transform& map, std::uint64_t revision) {
@@ -195,6 +215,7 @@ struct SupportPlan {
     bool unresolved = false;
 };
 
+// 安排移动支撑的移除并为稳定轮廓规划复用或新增支撑。
 SupportPlan prepare_supports(const GeometryEvidence& evidence, const GeometryProfile* profile,
                              const StableBasis& basis, const StableGraphCut& graph,
                              const Transform& map, const Transform& align, const FixedRaster& raster,
@@ -228,12 +249,14 @@ SupportPlan prepare_supports(const GeometryEvidence& evidence, const GeometryPro
     return plan;
 }
 
+// 将波束换到锚点局部坐标，按回波类型构造命中和清空路径。
 FreeFrame prepare_rays(const GeometryScan& scan, const StableBasis& basis, const StableGraphCut& graph,
                        const Transform& map, const Transform& align, const FixedProjection& projection,
                        RasterBatch& batch) {
     const Transform odom(basis.odom_basis);
     FreeFrame frame{scan.key.ros_stamp_ns, scan.sample_steady_ns,
                     {scan.key.source, graph.reference_generation, graph.anchor_digest, basis.anchor_id}, {}};
+    // 用长度前缀隔开几何身份中的可变长字段。
     const auto field = [](const std::string& value) { return std::to_string(value.size()) + ":" + value; };
     frame.geometry_id = field(scan.geometry_id) + field(scan.key.source_epoch)
         + field(scan.key.raw_gid) + field(scan.key.bridge_gid);
@@ -265,6 +288,7 @@ FreeFrame prepare_rays(const GeometryScan& scan, const StableBasis& basis, const
     return frame;
 }
 
+// 把局部格中心映射到当前网格，按占据值选取初始置信度。
 double initial_belief(Cell cell, const FixedGrid& grid, const Transform& anchor) {
     const auto point = anchor.apply({(static_cast<double>(cell.x) + .5) * resolution,
                                      (static_cast<double>(cell.y) + .5) * resolution});
@@ -279,6 +303,7 @@ double initial_belief(Cell cell, const FixedGrid& grid, const Transform& anchor)
         == static_cast<std::uint8_t>(OccupancyValue::occupied) ? 5 : 0;
 }
 
+// 按瓦片归组合格空闲格并设置对应位。
 Masks observed_masks(const std::vector<Cell>& qualified) {
     Masks masks;
     for (const auto p : qualified) {
@@ -291,6 +316,7 @@ Masks observed_masks(const std::vector<Cell>& qualified) {
     return masks;
 }
 
+// 将空闲掩码合入批次，收集在世界网格中完整覆盖的单元。
 Cells prepare_free_tiles(const Masks& masks, const StableBasis& basis, const StableGraphCut& graph,
                          const FixedRaster& raster, const FixedProjection& cut_projection,
                          bool have_supports, RasterBatch& batch) {
@@ -310,6 +336,7 @@ Cells prepare_free_tiles(const Masks& masks, const StableBasis& basis, const Sta
     return free_world;
 }
 
+// 检查空闲覆盖并裁去被清除的支撑单元，同步更新端点。
 void remove_covered_supports(const Cells& free_world, const Supports& supports, const StableGraphCut& graph,
                              const FixedProjection& cut_projection, std::uint64_t revision,
                              SupportPlan& plan) {
@@ -329,6 +356,7 @@ void remove_covered_supports(const Cells& free_world, const Supports& supports, 
         Cells removed;
         for (const auto cell : geometry.local_cells) {
             auto projection = cut_projection.support_projection({resolution, {cell}, endpoints[cell]}, pose);
+            // 判断投影格是否落在本次空闲集合中。
             if (std::all_of(projection.begin(), projection.end(), [&](Cell world) {
                     return free_world.find(world) != free_world.end();
                 })) {
@@ -346,8 +374,10 @@ void remove_covered_supports(const Cells& free_world, const Supports& supports, 
         retained.updated_revision = revision;
         auto& member = retained.member.geometry;
         member.local_cells.erase(std::remove_if(member.local_cells.begin(), member.local_cells.end(),
+            // 剔除已撤销的局部支撑单元。
             [&](Cell c) { return removed.find(c) != removed.end(); }), member.local_cells.end());
         member.local_endpoints.erase(std::remove_if(member.local_endpoints.begin(), member.local_endpoints.end(),
+            // 剔除落在已撤销格中的端点。
             [&](Point p) { return removed.find(local_cell(p)) != removed.end(); }), member.local_endpoints.end());
         const auto summary = std::min<std::size_t>(32, member.local_endpoints.size());
         retained.local_summary.assign(member.local_endpoints.begin(), member.local_endpoints.begin() + summary);
@@ -355,6 +385,7 @@ void remove_covered_supports(const Cells& free_world, const Supports& supports, 
     }
 }
 
+// 结合已有占用关系和移除计划，为稳定轨迹准备支撑绑定。
 void prepare_bindings(SupportPlan& plan, GeometryTracker& tracker, const GeometryEvidence& evidence) {
     const auto reserved = tracker.bound_support_ids();
     std::map<std::string, std::size_t> counts;
@@ -372,6 +403,7 @@ void prepare_bindings(SupportPlan& plan, GeometryTracker& tracker, const Geometr
     }
     for (const auto& contour : evidence.stable) {
         auto retained = contour.support_ids;
+        // 排除本批将要移除的支撑编号。
         retained.erase(std::remove_if(retained.begin(), retained.end(), [&](const auto& id) {
             return plan.removals.find(id) != plan.removals.end();
         }), retained.end());
@@ -381,9 +413,11 @@ void prepare_bindings(SupportPlan& plan, GeometryTracker& tracker, const Geometr
     }
 }
 
+// 核对锚点摘要、表大小及每个键值对。
 bool same_anchors(const StableGraphCut& saved, const StableGraphCut& loaded) {
     return saved.anchor_digest == loaded.anchor_digest && saved.anchors.size() == loaded.anchors.size()
         && std::equal(saved.anchors.begin(), saved.anchors.end(), loaded.anchors.begin(),
+            // 逐项比较锚点编号和平面位姿。
             [](const auto& a, const auto& b) {
                 const auto& left = a.second;
                 const auto& right = b.second;
@@ -392,6 +426,7 @@ bool same_anchors(const StableGraphCut& saved, const StableGraphCut& loaded) {
             });
 }
 
+// 逐字节计算栅格内容校验值。
 std::uint64_t checksum(const FixedGrid& grid) {
     std::uint64_t value = 14695981039346656037ull;
     for (const auto byte : grid.pixels) {
@@ -400,14 +435,17 @@ std::uint64_t checksum(const FixedGrid& grid) {
     return value;
 }
 
+// 比较两组空闲瓦片的数量和逐项内容。
 bool same_tiles(const std::vector<RasterFreeTile>& a, const std::vector<RasterFreeTile>& b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+        // 核对锚点、瓦片索引、掩码、层和来源。
         [](const auto& left, const auto& right) {
             return left.anchor_id == right.anchor_id && left.tile_index == right.tile_index
                 && left.mask == right.mask && left.layer == right.layer && left.source == right.source;
         });
 }
 
+// 检查支撑编号、所属锚点及几何记录，拒绝与检查点不一致的数据。
 void validate_support(const std::string& id, const StableSupport& support, const StableCheckpoint& checkpoint) {
     std::uint64_t number = 0;
     if (id.size() < 2 || id[0] != 's') {
@@ -436,6 +474,7 @@ void validate_support(const std::string& id, const StableSupport& support, const
     }
     for (const auto point : support.local_summary) {
         if (std::none_of(geometry.local_endpoints.begin(), geometry.local_endpoints.end(),
+                // 检查端点集合中是否存在坐标完全相同的点。
                 [&](Point p) { return p.x == point.x && p.y == point.y; })) {
             throw std::invalid_argument("checkpoint summary is not part of the support");
         }
@@ -445,6 +484,7 @@ void validate_support(const std::string& id, const StableSupport& support, const
 }  // namespace
 
 struct StableEvidence::State {
+    // 以固定原点和初始范围创建历史栅格与投影。
     State(Point origin, RasterExtent extent)
         : lattice_origin(origin), projection(resolution, origin), raster(resolution, origin, extent) {}
 
@@ -461,10 +501,13 @@ struct StableEvidence::State {
     std::uint64_t support_identity = 0;
 };
 
+// 分配独立的历史稳定证据状态。
 StableEvidence::StableEvidence(Point lattice_origin, RasterExtent initial_extent)
     : state_(std::make_unique<State>(lattice_origin, initial_extent)) {}
+// 释放栅格及其跟踪和支撑记录。
 StableEvidence::~StableEvidence() = default;
 
+// 在图已就绪时冻结修订、锚点、支撑及空闲瓦片。
 StableCheckpoint StableEvidence::capture_checkpoint() const {
     const auto& state = *state_;
     if (!state.graph || !state.raster.current().grid) {
@@ -478,6 +521,7 @@ StableCheckpoint StableEvidence::capture_checkpoint() const {
             state.raster.inferred_rays()};
 }
 
+// 核对已加载锚点，重建支撑、空闲和推断来源，验证投影结果后接管状态。
 std::unique_ptr<StableEvidence> StableEvidence::restore_checkpoint(const StableCheckpoint& checkpoint,
                                                                    const StableGraphCut& loaded) {
     if (checkpoint.format_version > 2 || checkpoint.resolution_m != free_cell_size_m)
@@ -530,6 +574,7 @@ std::unique_ptr<StableEvidence> StableEvidence::restore_checkpoint(const StableC
         throw std::logic_error("new checkpoint owner rejected its initial batch");
     }
     auto tiles = checkpoint.free_tiles;
+    // 按锚点及瓦片身份排序以便与存档逐项比对。
     std::sort(tiles.begin(), tiles.end(), [](const auto& a, const auto& b) {
         if (a.anchor_id != b.anchor_id) return a.anchor_id < b.anchor_id;
         if (a.layer != b.layer) return a.layer < b.layer;
@@ -549,11 +594,13 @@ std::unique_ptr<StableEvidence> StableEvidence::restore_checkpoint(const StableC
     return candidate;
 }
 
+// 核对版本和锚点完整性后更新投影，参考变化时重置临时观测。
 bool StableEvidence::apply_graph(std::uint64_t expected_revision, const StableGraphCut& graph) {
     auto& state = *state_;
     if (expected_revision != revision() || (state.graph && graph.sequence <= state.graph->sequence)) {
         return false;
     }
+    // 检查新图是否仍包含已有锚点。
     if (state.graph && !std::all_of(state.graph->anchors.begin(), state.graph->anchors.end(), [&](const auto& anchor) {
             return graph.anchors.find(anchor.first) != graph.anchors.end();
         })) {
@@ -577,6 +624,7 @@ bool StableEvidence::apply_graph(std::uint64_t expected_revision, const StableGr
     return true;
 }
 
+// 验证帧与图的对应关系，暂存几何支撑和空闲变化，提交成功后更新跟踪状态。
 StableFrameResult StableEvidence::consume(std::uint64_t expected_revision, const StableBasis& basis,
                                           const GeometryScan& scan, const GeometryProfile* profile,
                                           std::uint64_t now, bool check_historical_deadline) {
@@ -606,6 +654,7 @@ StableFrameResult StableEvidence::consume(std::uint64_t expected_revision, const
     RasterBatch batch;
     batch.expected_revision = state.raster.current().revision;
     const auto frame = prepare_rays(scan, basis, graph, map, align, state.projection, batch);
+    // 从当前网格读取待更新局部格的初始置信度。
     const auto qualified = free.update(frame, [&](const AnchorScope&, Cell cell) {
         return initial_belief(cell, grid, map);
     });
@@ -617,6 +666,7 @@ StableFrameResult StableEvidence::consume(std::uint64_t expected_revision, const
     try {
         const auto free_world = prepare_free_tiles(observed_masks(qualified.measured), basis, graph,
             state.raster, cut_projection, !state.supports.empty(), batch);
+        // 为推断来源的字符串分量加长度前缀防止拼接歧义。
         const auto field = [](const std::string& value) { return std::to_string(value.size()) + ":" + value; };
         const auto& source = scan.key.source;
         const auto inferred_prefix = field(basis.anchor_id) + field(source.backend_boot) + field(source.bridge_boot_id)
@@ -676,15 +726,22 @@ StableFrameResult StableEvidence::consume(std::uint64_t expected_revision, const
     return {StableFrameStatus::applied, geometry.status, plan.unresolved};
 }
 
+// 已装载图时读取栅格修订，否则返回初始版本。
 std::uint64_t StableEvidence::revision() const noexcept {
     return state_->graph ? state_->raster.current().revision - 1 : 0;
 }
 
+// 读取最近应用的证据修订号。
 std::uint64_t StableEvidence::evidence_revision() const noexcept { return state_->evidence_revision; }
+// 读取最后改变持久内容的修订号。
 std::uint64_t StableEvidence::persistent_revision() const noexcept { return state_->persistent_revision; }
+// 借用当前栅格提交结果。
 const RasterCommit& StableEvidence::raster() const noexcept { return state_->raster.current(); }
+// 提供按编号组织的稳定支撑只读表。
 const Supports& StableEvidence::supports() const noexcept { return state_->supports; }
+// 从栅格汇总当前空闲瓦片。
 std::vector<RasterFreeTile> StableEvidence::free_tiles() const { return state_->raster.free_tiles(); }
+// 列出跟踪器仍保留绑定的支撑编号。
 std::vector<std::string> StableEvidence::bound_support_ids() const { return state_->tracker.bound_support_ids(); }
 
 }  // namespace minimal_vehicle::native

@@ -16,6 +16,7 @@ class CalibrationBusy(ValueError):
     """Another CLI or job worker owns the profile transaction."""
 
 
+# 获取可由子进程继承的文件锁，离开时关闭本进程的描述符。
 @contextmanager
 def profile_lock(profile: Path):
     """Hold a stable inode; closing the last inherited descriptor releases the lock."""
@@ -32,6 +33,7 @@ def profile_lock(profile: Path):
         os.close(descriptor)
 
 
+# 核验历史版本、车辆话题及任务编号，写入状态、摘要和最新任务标记。
 def write_jobs(
     db: sqlite3.Connection,
     value: dict,
@@ -107,11 +109,13 @@ def write_jobs(
 class JobHistory:
     """Device-bound jobs; sampling uses the file lock, completion one short SQL commit."""
 
+    # 绑定标定数据库、车辆和原始 IMU 话题。
     def __init__(self, profile: Path, robot_id: str, source_topic: str) -> None:
         self.profile = profile.resolve()
         self.database = Database(self.profile)
         self.robot_id, self.source_topic = robot_id, source_topic
 
+    # 从数据库行重建任务字典及最新编号，检查话题一致性。
     def read(self) -> dict:
         state = {
             "version": 1,
@@ -149,10 +153,12 @@ class JobHistory:
                     state["latest"] = key
         return state
 
+    # 在单个写事务中保存任务历史。
     def write(self, value: dict) -> None:
         with self.database.connect(write=True) as db:
             write_jobs(db, value, self.robot_id, self.source_topic)
 
+    # 核对设备身份，将标定记录和关联任务状态一并提交。
     def complete(self, value: dict, job_id: str, record: Calibration) -> None:
         if (record.robot_id, record.source_topic) != (self.robot_id, self.source_topic):
             raise ValueError("IMU calibration identity mismatch")

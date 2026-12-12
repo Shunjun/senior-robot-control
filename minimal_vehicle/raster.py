@@ -34,6 +34,7 @@ class CellDisplay:
     cells: bytes
 
 
+# 解析私有单元显示帧，校验头部和像素数据并还原栅格几何。
 def decode_cell_display(payload: bytes) -> CellDisplay:
     """Decode only the private stable_cells_v1 byte channel, never OccupancyGrid."""
     if len(payload) < _CELL_DISPLAY.size:
@@ -59,6 +60,7 @@ def decode_cell_display(payload: bytes) -> CellDisplay:
     return CellDisplay(graph, revision, Geometry(width, height, resolution, x, y, yaw), cells)
 
 
+# 以第二版像素编码构建显示栅格，传入上一帧供复用。
 def cell_raster(display: CellDisplay, previous: "Raster | None" = None) -> "Raster":
     return Raster.build(display.geometry, display.cells, previous, version=2)
 
@@ -82,6 +84,7 @@ class Raster:
     hashes: bytes
     version: Literal[1, 2] = 1
 
+    # 按版本验证几何和像素值，将行优先数据切成含边缘小块的瓦片并计算摘要。
     @classmethod
     def build(
         cls,
@@ -130,6 +133,7 @@ class Raster:
             geometry, grid_id, (width + TILE_SIZE - 1) // TILE_SIZE, tuple(tiles), hashes, version
         )
 
+    # 将几何、地图引用、版本和分页信息组装为清单。
     def manifest(
         self, robot_id: str, ref: MapRefPayload, page: RasterPage | None = None
     ) -> MapManifestData:
@@ -148,6 +152,7 @@ class Raster:
             raster_page=page,
         )
 
+    # 检查瓦片坐标及边缘尺寸，将像素按有符号字节返回。
     def tile(self, robot_id: str, request: MapTileRequest) -> MapTileData | None:
         payload = request.payload
         x, y = payload.tile_x, payload.tile_y
@@ -177,25 +182,30 @@ class PinnedRaster:
 class RasterReads:
     """Pin a version until release, source removal, selection change or socket closure."""
 
+    # 为连接代次初始化读取序号和固定栅格缓存。
     def __init__(self, epoch: int) -> None:
         self._epoch = epoch
         self._sequence = 0
         self._generation: str | None = None
         self._reads: dict[str, PinnedRaster] = {}
 
+    # 释放所有读取会话持有的栅格。
     def clear(self) -> None:
         self._reads.clear()
 
+    # 移除指定控制者持有的读取记录。
     def disconnect(self, controller: int) -> None:
         self._reads = {
             key: read for key, read in self._reads.items() if read.source[0] != controller
         }
 
+    # 地图选择代次变化时废弃旧读取缓存。
     def select(self, generation: str | None) -> None:
         if generation != self._generation:
             self.clear()
             self._generation = generation
 
+    # 校验控制者和地图引用，按游标固定或释放栅格，返回清单分页或指定瓦片。
     def read(
         self, request: RasterRequest, ref: MapRefPayload | None, live: Raster | None
     ) -> RasterReply:
@@ -270,6 +280,7 @@ class RasterReads:
         )
         return raster.manifest(request.robot_id, ref, page), None
 
+    # 仅当读取编号与来源同时匹配时返回固定栅格。
     def _pinned(self, read_id: str, source: tuple[int, str] | None) -> Raster | None:
         read = self._reads.get(read_id)
         return read.raster if read is not None and read.source == source else None

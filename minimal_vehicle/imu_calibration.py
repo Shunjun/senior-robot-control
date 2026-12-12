@@ -13,6 +13,7 @@ WHEEL_TOLERANCE = 0.005
 ODOM_MAX_GAP = 0.5
 
 
+# 检查标定身份字段是否为非空白字符串。
 def _text(value: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("calibration identity fields must be nonempty strings")
@@ -35,6 +36,7 @@ class Calibration:
     stddev_rad_s: float
     version: int = 1
 
+    # 核验设备身份和采样统计量，确保偏置落在实测范围内。
     def __post_init__(self) -> None:
         for value in (self.robot_id, self.source_topic, self.frame_id):
             _text(value)
@@ -63,6 +65,7 @@ class Calibration:
             raise ValueError("bias outside recorded sample range")
 
 
+# 按车辆、话题和实际 IMU 坐标系核验标定，身份不符时要求重新测量。
 def load_calibration(
     path: Path,
     *,
@@ -91,6 +94,7 @@ CALIBRATION_COLUMNS = {
 }
 
 
+# 按字段与数据库列的映射还原标定记录。
 def calibration_from_row(row: sqlite3.Row) -> Calibration:
     return Calibration(
         **{
@@ -100,6 +104,7 @@ def calibration_from_row(row: sqlite3.Row) -> Calibration:
     )
 
 
+# 展开标定字段并插入数据库，返回新记录编号。
 def insert_calibration(
     db: sqlite3.Connection, record: Calibration, saved_at_us: int | None = None
 ) -> int:
@@ -114,12 +119,14 @@ def insert_calibration(
     return row_id
 
 
+# 在独立事务中追加测量结果，写入失败时保留原记录。
 def save_calibration(path: Path, record: Calibration) -> None:
     """Append a successful measurement; failed transactions preserve the prior row."""
     with Database(path).connect(write=True) as db:
         insert_calibration(db, record, now_us())
 
 
+# 查找车辆最近的标定记录，无记录时报错。
 def latest_calibration(path: Path, *, robot_id: str) -> Calibration:
     with Database(path).connect() as db:
         db.row_factory = sqlite3.Row
@@ -131,6 +138,7 @@ def latest_calibration(path: Path, *, robot_id: str) -> Calibration:
     return calibration_from_row(row)
 
 
+# 按新到旧检查匹配设备的记录，跳过无法通过校验的行。
 def matching_calibration(
     path: Path, *, robot_id: str, source_topic: str, frame_id: str
 ) -> tuple[int, Calibration] | None:
@@ -153,6 +161,7 @@ def matching_calibration(
 class StationaryCapture:
     """Bounded manual measurement, using host receipt time and independent ROS stamps."""
 
+    # 校验测量身份和时长，初始化轮速时效、样本及失败状态。
     def __init__(
         self,
         *,
@@ -179,10 +188,12 @@ class StationaryCapture:
         self._samples: list[tuple[int, float, float]] = []
         self._failure: str | None = None
 
+    # 保存失败原因并立刻中断当前测量步骤。
     def _reject(self, reason: str) -> None:
         self._failure = reason
         raise ValueError(reason)
 
+    # 检测车轮运动和里程计断流，重复时间戳不能延长有效期。
     def observe_odometry(
         self, *, stamp_ns: int, linear: float, angular: float, received: float
     ) -> None:
@@ -200,6 +211,7 @@ class StationaryCapture:
         self._odom_stamp = stamp_ns
         self._last_odom = received
 
+    # 在静止里程计仍有效时收集时间戳不重复且数值有限的 Z 轴角速度。
     def observe_imu(self, *, stamp_ns: int, frame_id: str, gyro_z: float, received: float) -> None:
         """Collect distinct finite stamped Z rates while fresh stationary wheels arrive."""
         if self._last_odom is None:
@@ -218,6 +230,7 @@ class StationaryCapture:
         self._last_imu_stamp = stamp_ns
         self._samples.append((stamp_ns, received, gyro_z))
 
+    # 检查测量时长和样本质量，计算中位偏置、极值及总体标准差。
     def finish(self, *, received: float) -> Calibration:
         """Return a qualified median estimate or raise without writing any file."""
         if self._failure is not None:

@@ -33,6 +33,7 @@ Sample = TypeVar("Sample", bound=LocalSensorSample)
 class Telemetry:
     """Retain independent sensor samples and lazily build the latest scan preview."""
 
+    # 绑定扫描投影函数并为遥测来源和缓存初始化状态。
     def __init__(
         self,
         project_scan: Callable[
@@ -49,6 +50,7 @@ class Telemetry:
         self._lidar: LocalLidar | None = None
         self.vehicle_telemetry: VehicleTelemetry | None = None
 
+    # 校验原生遥测载荷，保留最近一次通过验证的原始业务数据。
     def observe_vehicle_telemetry(self, message: "String") -> None:
         """Bridge the native payload verbatim; no geometry, timing or sequence policy."""
         try:
@@ -57,6 +59,7 @@ class Telemetry:
             return
         self.vehicle_telemetry = sample
 
+    # 从里程计提取实测前向速度与平面位姿，附带来源和时效信息。
     def observe_odometry(self, message: "Odometry") -> None:
         """Capture measured forward speed and pose from the source odometry."""
         linear_x = message.twist.twist.linear.x
@@ -81,6 +84,7 @@ class Telemetry:
                 pose=RobotPosePayload(x=position.x, y=position.y, yaw=yaw),
             )
 
+    # 缓存有效扫描并清除上一帧投影，延迟到生成快照时计算。
     def observe_scan(self, message: "LaserScan") -> None:
         """Retain the latest scan without projecting its preview points yet."""
         sequence = self._scan[0].sequence + 1 if self._scan else 1
@@ -89,9 +93,11 @@ class Telemetry:
             self._scan = (sample, message)
             self._lidar = None
 
+    # 按本地单调时钟检查缓存扫描是否仍有效。
     def has_recent_scan(self) -> bool:
         return self._scan is not None and self._scan[0].expires_at > monotonic()
 
+    # 按需投影或复用雷达预览，按原始期限更新各样本剩余时间。
     def snapshot(self) -> LocalObservations | None:
         """Build or reuse the preview, retaining the deadlines of both samples."""
         if self._scan is not None and self._lidar is None:
@@ -112,6 +118,7 @@ class Telemetry:
         )
 
 
+# 将回波按两度分箱，每箱选取最接近中心角的点并转为平面坐标。
 def scan_preview(message: "LaserScan") -> tuple[int, list[ScanPointPayload]]:
     """Select the return nearest the center of each 2° bin in the laser frame."""
     bin_width = tau / MAX_LIDAR_PREVIEW_POINTS
@@ -131,6 +138,7 @@ def scan_preview(message: "LaserScan") -> tuple[int, list[ScanPointPayload]]:
     ]
 
 
+# 按当前时刻缩减剩余时长，并为存在的样本保留正数下界。
 def _with_remaining(sample: Sample | None, now: float) -> Sample | None:
     if sample is None:
         return None
@@ -140,6 +148,7 @@ def _with_remaining(sample: Sample | None, now: float) -> Sample | None:
     return sample.model_copy(update={"remaining_s": remaining})
 
 
+# 校验源时间戳和坐标系，生成带序号、来源和本地截止时间的样本信息。
 def _metadata(
     header: "Header", source_id: str, sequence: int, duration: float = DISPLAY_SECONDS
 ) -> LocalSensorSample | None:

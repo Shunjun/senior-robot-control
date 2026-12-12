@@ -3,6 +3,7 @@
 from math import copysign
 
 
+# 按行驶方向选取距离并预留十厘米，从高档向下寻找可用限速，缺测时只限制最高速度。
 def limit_linear(
     request_mps: float,
     max_mps: float,

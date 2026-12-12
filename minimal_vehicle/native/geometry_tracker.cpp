@@ -19,10 +19,12 @@ namespace {
 constexpr auto max_association_candidates = 8;
 using TrackId = std::uint64_t;
 
+// 判断字符串是否含有非空白字符。
 bool nonblank(const std::string& value) {
     return value.find_first_not_of(" \t\r\n\v\f") != std::string::npos;
 }
 
+// 检查传感器配置身份、误差和判定阈值，将最小时间跨度换为纳秒。
 std::uint64_t validate_profile(const GeometryProfile& profile) {
     const std::array values{
         profile.range_sigma_m, profile.odom_translation_error_m, profile.odom_yaw_error_rad,
@@ -34,6 +36,7 @@ std::uint64_t validate_profile(const GeometryProfile& profile) {
     if (!nonblank(profile.profile_id) || profile.profile_id.size() > 128
         || profile.evidence_digest.size() != 64
         || profile.evidence_digest.find_first_not_of("0123456789abcdef") != std::string::npos
+        // 排除非有限或负的配置参数。
         || !std::all_of(values.begin(), values.end(), [](double v) {
                return std::isfinite(v) && v >= 0.0;
            })
@@ -46,7 +49,9 @@ std::uint64_t validate_profile(const GeometryProfile& profile) {
     return static_cast<std::uint64_t>(span);
 }
 
+// 比较两份配置是否可沿用同一跟踪历史。
 bool same_profile(const GeometryProfile& left, const GeometryProfile& right) {
+    // 把身份、误差、聚类和确认参数组成比较元组。
     const auto parameters = [](const GeometryProfile& p) {
         return std::tie(p.profile_id, p.evidence_digest, p.range_sigma_m, p.odom_translation_error_m,
                         p.odom_yaw_error_rad, p.max_scan_distortion_m, p.cluster_gap_m,
@@ -56,6 +61,7 @@ bool same_profile(const GeometryProfile& left, const GeometryProfile& right) {
     return parameters(left) == parameters(right);
 }
 
+// 比对后端、桥接进程及采集和时钟代次。
 bool same_source(const ScanSource& left, const ScanSource& right) {
     //Compatible: ScanKey.source excludes source epoch and publisher GIDs.
     return std::tie(left.backend_boot, left.bridge_boot_id, left.capture_generation,
@@ -64,10 +70,12 @@ bool same_source(const ScanSource& left, const ScanSource& right) {
                     right.clock_generation);
 }
 
+// 计算两轮廓点之间的欧氏距离。
 double distance(Point a, Point b) {
     return std::hypot(a.x - b.x, a.y - b.y);
 }
 
+// 要求平面坐标的两个分量均有限。
 bool finite(Point point) {
     return std::isfinite(point.x) && std::isfinite(point.y);
 }
@@ -78,6 +86,7 @@ struct Surface {
     Point center;
     double diameter;
     double error;
+    // 保存表面采样点、数量、中心、直径和误差界。
     template<class A> void runtime_fields(A& a) { a(samples,count,center,diameter,error); }
 };
 
@@ -88,6 +97,7 @@ struct Cluster {
     Point upper{};
     double radius = 0.0;
 
+    // 追加波束索引和端点，同时扩展轮廓边界和半径。
     void append(const GeometryBeam& beam, Point endpoint, double range) {
         if (points.empty()) {
             lower = upper = endpoint;
@@ -99,6 +109,7 @@ struct Cluster {
         points.push_back(endpoint);
     }
 
+    // 根据轮廓范围与误差模型生成数量受限的表面摘要。
     Surface summarize(const GeometryProfile& profile, std::size_t sample_limit) const {
         constexpr double pi = 3.14159265358979323846;
         const double error = profile.range_sigma_m + profile.odom_translation_error_m
@@ -114,9 +125,11 @@ struct Cluster {
         }
         return surface;
     }
+    // 归档波束索引、轮廓点、边界和半径。
     template<class A> void runtime_fields(A& a) { a(indices,points,lower,upper,radius); }
 };
 
+// 按命中连续性和随量程变化的间距聚类，超出预算时放弃。
 std::optional<std::vector<Cluster>> collect_clusters(const GeometryScan& scan,
                                                      const GeometryProfile& profile,
                                                      std::size_t limit) {
@@ -145,6 +158,7 @@ std::optional<std::vector<Cluster>> collect_clusters(const GeometryScan& scan,
     return clusters;
 }
 
+// 求指定点到参考采样集的最近距离。
 double nearest(Point point, const std::vector<Point>& surface) {
     double best = std::numeric_limits<double>::infinity();
     for (const Point candidate : surface) {
@@ -153,7 +167,9 @@ double nearest(Point point, const std::vector<Point>& surface) {
     return best;
 }
 
+// 计算被另一组样本在容差内覆盖的点数比例。
 double coverage(const std::vector<Point>& a, const std::vector<Point>& b, double tolerance) {
+    // 判断当前点是否存在足够近的参考点。
     const auto count = std::count_if(a.begin(), a.end(), [&](Point point) {
         return nearest(point, b) <= tolerance;
     });
@@ -165,6 +181,7 @@ struct DirectedDistance {
     double mean;
 };
 
+// 汇总单向最近距离的最大值与补偿求和均值。
 DirectedDistance directed_distance(const std::vector<Point>& a, const std::vector<Point>& b) {
     double maximum = 0.0;
     double sum = 0.0;
@@ -186,6 +203,7 @@ struct Residual {
     double lower;
 };
 
+// 结合双向距离、覆盖比例与测量误差估算残差上下界。
 Residual residual(const Surface& a, const Surface& b, double tolerance) {
     if (std::min(a.samples.size(), b.samples.size()) < 2 || std::min(a.diameter, b.diameter) <= 0.0) {
         return {0.0, std::numeric_limits<double>::infinity(), 0.0};
@@ -216,6 +234,7 @@ struct Observation {
     std::shared_ptr<const Cluster> contour{};
     std::shared_ptr<const std::vector<GeometryBeam>> beams{};
     std::shared_ptr<const Cluster> untrimmed{};
+    // 保存扫描身份、表面摘要及原始和裁剪后的轮廓信息。
     template<class A> void runtime_fields(A& a) { a(key,surface,contour,beams,untrimmed); }
 };
 
@@ -232,6 +251,7 @@ struct Track {
     Window visible{};
     std::shared_ptr<const Observation> partial_confirmation{};
     std::shared_ptr<const Observation> partial_baseline{};
+    // 保存轨迹身份、稳定与运动窗口、支撑和局部确认基线。
     template<class A> void runtime_fields(A& a) { a(identity,last,stable,motion,supports,confirmed,baseline,visible,partial_confirmation,partial_baseline); }
 };
 
@@ -247,6 +267,7 @@ struct Associations {
     std::map<TrackId, std::size_t> reverse;
 };
 
+// 将坐标向下量化为空间桶索引并检查溢出。
 std::int64_t bin_coordinate(double value, double width) {
     const double scaled = std::floor(value / width);
     if (!(std::abs(scaled) < 0x1p62)) {
@@ -255,6 +276,7 @@ std::int64_t bin_coordinate(double value, double width) {
     return static_cast<std::int64_t>(scaled);
 }
 
+// 按空间桶缩小匹配范围，在候选预算内核对残差并统计双向关联。
 std::optional<Associations> associate(const std::vector<Observation>& contours, const Tracks& tracks,
                                       const GeometryProfile& profile, std::size_t max_candidates) {
     double width = 0.0;
@@ -265,6 +287,7 @@ std::optional<Associations> associate(const std::vector<Observation>& contours, 
         width = std::max(width, entry.second.last.surface->diameter);
     }
     width += profile.motion_residual_m;
+    // 将轮廓中心映射到二维桶坐标。
     const auto bin = [width](Point p) {
         return Cell{bin_coordinate(p.x, width), bin_coordinate(p.y, width)};
     };
@@ -324,6 +347,7 @@ std::optional<Associations> associate(const std::vector<Observation>& contours, 
 
 // A point is covered only inside an observed ordered segment, never by
 // extrapolating its ends. Parameter order prevents a folded/reversed match.
+// 在轮廓折线上寻找距目标足够近的位置并返回连续参数。
 std::optional<double> path_parameter(Point p, const Cluster& path, double tolerance) {
     std::optional<double> position;
     double best = std::numeric_limits<double>::infinity();
@@ -345,8 +369,10 @@ std::optional<double> path_parameter(Point p, const Cluster& path, double tolera
     return position;
 }
 
+// 计算平面向量叉积以判断相交方向。
 double cross(Point a, Point b) { return a.x * b.y - a.y * b.x; }
 
+// 检查前景波束与轮廓位置，判定缺失部分是否被遮挡。
 bool foreground_covers(Point point, const Observation& observation,
                        const GeometryProfile& profile, double depth_error) {
     if (!observation.beams || !observation.contour) return false;
@@ -383,6 +409,7 @@ bool foreground_covers(Point point, const Observation& observation,
 
 struct PathInterval { std::size_t first, last; };
 
+// 沿路径寻找满足覆盖和顺序约束的连续区间。
 std::optional<PathInterval> covered_interval(const Cluster& current, const Observation& prior,
                                             double tolerance, const GeometryProfile& profile,
                                             bool explain_ends = true) {
@@ -405,6 +432,7 @@ std::optional<PathInterval> covered_interval(const Cluster& current, const Obser
     return interval;
 }
 
+// 截取指定区间的波束与端点并重建局部轮廓。
 Cluster slice(const Cluster& cluster, PathInterval interval) {
     Cluster result;
     for (auto i = interval.first; i <= interval.last; ++i) {
@@ -421,6 +449,7 @@ Cluster slice(const Cluster& cluster, PathInterval interval) {
 // balls. Two vertex-disjoint certificates prevent one outlier supplying the
 // entire anchor. Farthest-pair selection is conservative, not a fitted angle
 // threshold: failure simply leaves the ordinary contour path in charge.
+// 检查轮廓是否有足以辨认形状的分离点和非共线结构。
 bool identifiable_shape(const Cluster& contour, double error) {
     std::vector<bool> used(contour.points.size(), false);
     for (unsigned certificate = 0; certificate < 2; ++certificate) {
@@ -460,6 +489,7 @@ struct VisibleEvidence {
     double upper = 0;
 };
 
+// 在多帧共同可见区间检查形状、遮挡和残差，提取可确认的局部轮廓。
 std::optional<VisibleEvidence> visible_evidence(const Window& history,
         const std::shared_ptr<const Observation>& baseline, const GeometryProfile& profile,
         std::uint64_t span, std::size_t sample_limit) {
@@ -537,11 +567,13 @@ std::optional<VisibleEvidence> visible_evidence(const Window& history,
     return result;
 }
 
+// 同时检查独立帧数和首尾时间跨度。
 bool window_complete(const Window& window, const GeometryProfile& profile, std::uint64_t span) {
     return window.size() >= profile.min_independent_frames
         && window.back().key->ros_stamp_ns - window.front().key->ros_stamp_ns >= span;
 }
 
+// 追加观测并淘汰超出窗口上限的最早帧。
 void append(Window& window, const Observation& frame, std::size_t limit) {
     window.push_back(frame);
     if (window.size() > limit) {
@@ -549,6 +581,7 @@ void append(Window& window, const Observation& frame, std::size_t limit) {
     }
 }
 
+// 检查计数器未耗尽后递增并返回新值。
 std::uint64_t increment(std::uint64_t& value) {
     if (value == std::numeric_limits<std::uint64_t>::max()) {
         throw std::overflow_error("geometry identity exhausted");
@@ -562,12 +595,14 @@ struct Previous {
     std::string geometry_id;
     std::uint64_t sample_steady_ns;
     std::uint64_t received_steady_ns;
+    // 归档前帧身份、主机启动标识、几何及采样接收时间。
     template<class A> void runtime_fields(A& a) { a(key,host_boot_id,geometry_id,sample_steady_ns,received_steady_ns); }
 };
 
 }  // namespace
 
 struct GeometryTracker::State {
+    // 检查窗口、聚类、轨迹及候选容量是否在支持范围内。
     explicit State(GeometryLimits value) : limits(value) {
         if (limits.max_frames < 1 || limits.max_frames > 8
             || limits.max_clusters < 1 || limits.max_clusters > 256
@@ -578,6 +613,7 @@ struct GeometryTracker::State {
         }
     }
 
+    // 比较当前与历史表面，更新稳定和运动窗口，确认移动时撤销支撑并更换轨迹身份。
     bool advance(Track& track, const Observation& frame, Cluster& cluster,
                  const GeometryProfile& active_profile, std::uint64_t span,
                  GeometryEvidence& result) {
@@ -587,6 +623,7 @@ struct GeometryTracker::State {
         double common = 1.0;
         double upper = 0.0;
         bool stable = true;
+        // 累计最小共同覆盖率和最大残差上界，更新稳定性判断。
         const auto compare = [&](const Surface& reference) {
             const auto metric = residual(reference, *frame.surface, active_profile.stable_residual_m);
             common = std::min(common, metric.common);
@@ -666,15 +703,20 @@ struct GeometryTracker::State {
     std::uint64_t revision = 0;
 };
 
+// 用经过校验的资源限制创建跟踪状态。
 GeometryTracker::GeometryTracker(GeometryLimits limits) : state_(std::make_unique<State>(limits)) {}
+// 复制现有跟踪状态，供后续帧独立暂存更新。
 GeometryTracker::GeometryTracker(const GeometryTracker& other)
     : state_(std::make_unique<State>(*other.state_)) {}
+// 释放轨迹和观测历史。
 GeometryTracker::~GeometryTracker() = default;
 
+// 交换内部状态指针以接管暂存结果。
 void GeometryTracker::swap(GeometryTracker& other) noexcept {
     state_.swap(other.state_);
 }
 
+// 清空轨迹和前帧等关联上下文。
 void GeometryTracker::reset() noexcept {
     state_->tracks.clear();
     state_->previous.reset();
@@ -682,6 +724,7 @@ void GeometryTracker::reset() noexcept {
     // A delayed support bind cannot attach to a reused track ID.
 }
 
+// 汇总并去重当前轨迹绑定的支撑标识。
 std::vector<std::string> GeometryTracker::bound_support_ids() const {
     std::set<std::string> ids;
     for (const auto& entry : state_->tracks) {
@@ -690,6 +733,7 @@ std::vector<std::string> GeometryTracker::bound_support_ids() const {
     return {ids.begin(), ids.end()};
 }
 
+// 列出仍在跟踪的局部轨迹编号。
 std::vector<std::uint64_t> GeometryTracker::active_track_ids() const {
     std::vector<std::uint64_t> ids;
     ids.reserve(state_->tracks.size());
@@ -697,9 +741,11 @@ std::vector<std::uint64_t> GeometryTracker::active_track_ids() const {
     return ids;
 }
 
+// 校验支撑列表唯一性和归属，绑定到指定轨迹并维护参考表面。
 void GeometryTracker::bind_support(TrackId local_track_id, const std::vector<std::string>& support_ids,
                                    bool cell_segment_proven) {
     if (support_ids.size() > 2048 || !std::all_of(support_ids.begin(), support_ids.end(),
+        // 要求支撑编号长度合规且包含非空白字符。
         [](const std::string& id) { return id.size() <= 128 && nonblank(id); })) {
         throw std::invalid_argument("invalid support binding");
     }
@@ -714,6 +760,7 @@ void GeometryTracker::bind_support(TrackId local_track_id, const std::vector<std
     }
     for (const auto& [identity, track] : tracks) {
         if (identity != local_track_id && std::any_of(track.supports.begin(), track.supports.end(),
+            // 检查其他轨迹是否占用本次请求的支撑。
             [&](const std::string& id) { return requested.find(id) != requested.end(); })) {
             throw std::invalid_argument("support cannot belong to ambiguous local tracks");
         }
@@ -736,11 +783,13 @@ void GeometryTracker::bind_support(TrackId local_track_id, const std::vector<std
     }
 }
 
+// 核对扫描来源与时效，聚类后关联历史轨迹并推进确认窗口，提交可接受帧。
 GeometryEvidence GeometryTracker::update(const GeometryScan& scan, const GeometryProfile* profile,
                                          std::uint64_t now_steady_ns, bool check_historical_deadline,
                                          CellTrackFrame* cell_tracks) {
     auto& current = *state_;
     if (cell_tracks) *cell_tracks = {};
+    // 为未推进版本的处理结果附上当前帧键和修订号。
     const auto evidence = [&](GeometryStatus status) {
         return GeometryEvidence{scan.key, current.revision, status, {}, {}};
     };
@@ -780,9 +829,11 @@ GeometryEvidence GeometryTracker::update(const GeometryScan& scan, const Geometr
     }
     auto next_revision = current.revision;
     increment(next_revision);
+    // 为已接纳帧构造使用下一修订号的结果。
     const auto accepted = [&](GeometryStatus status) {
         return GeometryEvidence{scan.key, next_revision, status, {}, {}};
     };
+    // 一起替换轨迹集合、前帧上下文和修订进度。
     const auto publish = [&](GeometryEvidence result, Tracks next) {
         current.tracks = std::move(next);
         current.previous.emplace(std::move(next_previous));
@@ -844,15 +895,19 @@ GeometryEvidence GeometryTracker::update(const GeometryScan& scan, const Geometr
     return publish(std::move(result), std::move(next));
 }
 
+// 限量冻结跟踪窗口、配置及编号进度。
 std::vector<std::uint8_t> GeometryTracker::encode_runtime(std::size_t max_bytes) const {
     const auto& s=*state_;
+    // 按固定顺序写入资源限制、轨迹和前帧等状态。
     return runtime::encode("MVGEORT1",max_bytes,[&](auto& a) {
         a(s.limits,s.tracks,s.previous,s.profile,s.next_id,s.revision);
     });
 }
+// 解码后核验参数、轨迹、共享表面及观测的一致性。
 GeometryTracker GeometryTracker::restore_runtime(const std::vector<std::uint8_t>& bytes,std::size_t max_bytes) {
     GeometryTracker result;
     auto& s=*result.state_;
+    // 先读取并检查资源上限，再恢复轨迹和计数器。
     runtime::decode(bytes,"MVGEORT1",max_bytes,[&](auto& a) {
         a(s.limits);
         const State validate_limits(s.limits);
@@ -868,16 +923,19 @@ GeometryTracker GeometryTracker::restore_runtime(const std::vector<std::uint8_t>
     std::set<const Surface*> surfaces;
     std::set<const Cluster*> contours;
     std::set<const std::vector<GeometryBeam>*> frames;
+    // 检查共享表面存在且采样数量和几何数据合法。
     const auto surface=[&](const std::shared_ptr<const Surface>& p) {
         if(!p) throw std::invalid_argument("missing runtime surface");
         if(surfaces.insert(p.get()).second && (p->samples.empty() || p->samples.size()>s.limits.samples_per_contour
             || p->count<p->samples.size() || p->diameter<0 || p->error<0))
             throw std::invalid_argument("invalid runtime surface");
     };
+    // 检查轮廓点与索引对应关系，同一共享对象只核验一次。
     const auto contour=[&](const std::shared_ptr<const Cluster>& p) {
         if(p && contours.insert(p.get()).second && (p->indices.empty() || p->indices.size()!=p->points.size() || p->radius<0))
             throw std::invalid_argument("invalid runtime contour");
     };
+    // 核对历史观测键与前帧的关系并校验关联表面及轮廓。
     const auto observation=[&](const Observation& value) {
         if(!value.key || !s.previous || !s.previous->key || value.key->ros_stamp_ns>s.previous->key->ros_stamp_ns)
             throw std::invalid_argument("invalid runtime observation key");

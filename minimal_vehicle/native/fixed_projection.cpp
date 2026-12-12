@@ -14,17 +14,20 @@ constexpr std::int64_t max_projected_cells = 1'048'576;
 constexpr double coverage_tolerance = 1e-12;
 
 struct CellOrder {
+    // 按横坐标优先的顺序去重投影单元。
     bool operator()(Cell left, Cell right) const noexcept {
         return left.x < right.x || (left.x == right.x && left.y < right.y);
     }
 };
 
+// 排除非有限或非正的单元边长。
 void validate_resolution(double resolution) {
     if (!(std::isfinite(resolution) && resolution > 0.0)) {
         throw std::invalid_argument("projection resolution must be positive and finite");
     }
 }
 
+// 先限制可精确表示的坐标范围，再向下取整。
 std::int64_t floor_coordinate(double value) {
     constexpr double limit = 0x1p52;
     if (!(std::abs(value) < limit)) {
@@ -33,6 +36,7 @@ std::int64_t floor_coordinate(double value) {
     return static_cast<std::int64_t>(std::floor(value));
 }
 
+// 分离原点的整数格与小数偏移，计算相对晶格索引。
 std::int64_t lattice_axis(double value, double origin, double resolution) {
     const double scaled_origin = origin / resolution;
     const auto lower = floor_coordinate(scaled_origin);
@@ -44,6 +48,7 @@ std::int64_t lattice_axis(double value, double origin, double resolution) {
 }
 
 struct Transform {
+    // 校验有限位姿并预计算正余弦。
     explicit Transform(AnchorPose2D pose)
         : translation(pose.translation), cosine(std::cos(pose.yaw)), sine(std::sin(pose.yaw)) {
         if (!std::isfinite(translation.x) || !std::isfinite(translation.y)
@@ -52,11 +57,13 @@ struct Transform {
         }
     }
 
+    // 把锚点局部点旋转平移至世界坐标。
     Point apply(Point point) const {
         return {translation.x + cosine * point.x - sine * point.y,
                 translation.y + sine * point.x + cosine * point.y};
     }
 
+    // 消去位姿的平移与旋转以恢复局部坐标。
     Point inverse(Point point) const {
         const double x = point.x - translation.x;
         const double y = point.y - translation.y;
@@ -70,11 +77,13 @@ struct Transform {
 
 using Quad = std::array<Point, 4>;
 
+// 由左下角和边长依次生成正方形四角。
 Quad corners(Point lower, double size) {
     const auto [x, y] = lower;
     return {{{x, y}, {x + size, y}, {x + size, y + size}, {x, y + size}}};
 }
 
+// 把局部单元的四个顶点变换到目标平面。
 Quad quad(Cell cell, double size, const Transform& pose) {
     auto points = corners({static_cast<double>(cell.x) * size,
                            static_cast<double>(cell.y) * size}, size);
@@ -91,12 +100,15 @@ struct ClipPolygon {
     std::size_t size = 0;
 };
 
+// 沿指定轴的半平面裁剪多边形，跨界时插入交点。
 void clip(const ClipPolygon& polygon, ClipPolygon& result, bool x_axis, double edge, bool lower) {
     result.size = 0;
     if (polygon.size == 0) {
         return;
     }
+    // 选取本次裁剪使用的坐标分量。
     const auto axis = [=](Point point) { return x_axis ? point.x : point.y; };
+    // 按上界或下界判断顶点是否保留。
     const auto inside = [=](Point point) {
         return lower ? axis(point) >= edge : axis(point) <= edge;
     };
@@ -118,6 +130,7 @@ void clip(const ClipPolygon& polygon, ClipPolygon& result, bool x_axis, double e
     }
 }
 
+// 沿目标格四边裁剪后用补偿求和计算相交面积。
 double area_in(const Quad& points, Point lower, double size) {
     ClipPolygon polygon;
     ClipPolygon scratch;
@@ -149,11 +162,13 @@ double area_in(const Quad& points, Point lower, double size) {
     return std::abs(sum + correction) * 0.5;
 }
 
+// 从目标格索引反算世界坐标下的起始角点。
 Point target_corner(Point origin, double size, Cell cell) {
     return {origin.x + static_cast<double>(cell.x) * size,
             origin.y + static_cast<double>(cell.y) * size};
 }
 
+// 扫描四边形包围盒，仅对相交面积超过容差的单元调用访问器。
 template<class Observe>
 void visit_candidates(const FixedProjection& raster, Point origin, double size,
                       const Quad& points, Observe observe) {
@@ -184,6 +199,7 @@ void visit_candidates(const FixedProjection& raster, Point origin, double size,
     }
 }
 
+// 核对瓦片索引范围后换算起始局部单元。
 Cell tile_base(Cell index) {
     constexpr auto min = std::numeric_limits<std::int32_t>::min();
     constexpr auto max = std::numeric_limits<std::int32_t>::max();
@@ -193,10 +209,12 @@ Cell tile_base(Cell index) {
     return {index.x * free_tile_side, index.y * free_tile_side};
 }
 
+// 从压缩掩码取出指定单元的激活位。
 bool active_bit(const FreeTileGeometry& tile, std::size_t bit) {
     return (tile.active_mask[bit / 8] & (1u << (bit % 8))) != 0;
 }
 
+// 将目标格角点反投影并检查源瓦片覆盖情况。
 bool covers_corners(const FreeTileGeometry& tile, Cell base, const Transform& pose,
                     Point lower, double size) {
     const auto center = Point{lower.x + size * 0.5, lower.y + size * 0.5};
@@ -215,6 +233,7 @@ bool covers_corners(const FreeTileGeometry& tile, Cell base, const Transform& po
 
 }  // namespace
 
+// 校验分辨率、原点及晶格坐标的可表示性。
 FixedProjection::FixedProjection(double resolution_m, Point lattice_origin)
     : resolution_(resolution_m), origin_(lattice_origin) {
     validate_resolution(resolution_);
@@ -224,16 +243,19 @@ FixedProjection::FixedProjection(double resolution_m, Point lattice_origin)
     cell_at(origin_);
 }
 
+// 逐轴将世界点映射到固定晶格。
 Cell FixedProjection::cell_at(Point world) const {
     return {lattice_axis(world.x, origin_.x, resolution_),
             lattice_axis(world.y, origin_.y, resolution_)};
 }
 
+// 汇总支撑面重叠格和端点所在格，去重并限制投影规模。
 std::vector<Cell> FixedProjection::support_projection(
     const SupportGeometry& support, AnchorPose2D pose) const {
     validate_resolution(support.resolution_m);
     const Transform transform(pose);
     std::set<Cell, CellOrder> occupied;
+    // 插入目标格并检查唯一单元数上限。
     const auto add = [&](Cell cell) {
         occupied.insert(cell);
         if (occupied.size() > max_projected_cells) {
@@ -242,6 +264,7 @@ std::vector<Cell> FixedProjection::support_projection(
     };
     for (const Cell local : support.local_cells) {
         visit_candidates(*this, origin_, resolution_, quad(local, support.resolution_m, transform),
+                         // 把满足面积要求的相交格加入支撑集合。
                          [&](Cell cell, double) { add(cell); });
     }
     for (const Point endpoint : support.local_endpoints) {
@@ -250,6 +273,7 @@ std::vector<Cell> FixedProjection::support_projection(
     return {occupied.begin(), occupied.end()};
 }
 
+// 逐位投影活动格，记录局部重叠关系，仅接受面积和角点均满足覆盖要求的空闲格。
 FreeTileProjection FixedProjection::free_projection(const FreeTileGeometry& tile,
                                                      AnchorPose2D pose) const {
     validate_resolution(tile.resolution_m);
@@ -263,6 +287,7 @@ FreeTileProjection FixedProjection::free_projection(const FreeTileGeometry& tile
         }
         const Cell local{base.x + bit % free_tile_side, base.y + bit / free_tile_side};
         visit_candidates(*this, origin_, resolution_, quad(local, tile.resolution_m, transform),
+                         // 累计目标格覆盖面积并记录来源格。
                          [&](Cell cell, double area) {
                              areas[cell] += area;
                              result.overlaps.push_back({cell, local});

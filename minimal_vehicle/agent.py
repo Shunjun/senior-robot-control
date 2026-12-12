@@ -50,6 +50,7 @@ class AuthenticationError(Exception):
 class Agent:
     """Connect to the existing agent endpoint and retry transient network failures."""
 
+    # 校验车辆身份和令牌，保存各业务接口及待回复任务。
     def __init__(
         self,
         url: str,
@@ -78,6 +79,7 @@ class Agent:
         self._vehicle_dimensions = vehicle_dimensions
         self._reply_tasks: set[asyncio.Task[None]] = set()
 
+    # 维持单个会话，退出时等待尚未结束的异步回复。
     async def run(self) -> None:
         """Keep one agent connection active until cancelled or authentication fails."""
         try:
@@ -86,6 +88,7 @@ class Agent:
             # An admitted update can already be committing when the transport closes.
             await asyncio.gather(*self._reply_tasks, return_exceptions=True)
 
+    # 连接失败后按上限退避，配对成功后重置间隔，认证被拒时终止。
     async def _reconnect(self) -> None:
         delay = INITIAL_RETRY_SECONDS
         while True:
@@ -115,6 +118,7 @@ class Agent:
             await asyncio.sleep(delay)
             delay = min(delay * 2, MAX_RETRY_SECONDS)
 
+    # 校验握手中的会话代次，并行收发消息和监测超时，任一任务退出后清理其余任务。
     async def _connected(self, socket: ClientConnection, paired: asyncio.Event) -> None:
         # //Compatible: the epoch lives in the upgrade response header.
         if socket.response is None:
@@ -145,6 +149,7 @@ class Agent:
         deadline = loop.time() + HEARTBEAT_WINDOW_SECONDS
         pending: dict[str, tuple[float, float]] = {}
 
+        # 等待业务结果并逐条发送，连接已关闭时放弃回复。
         async def send_deferred(reply: DeferredReply) -> None:
             try:
                 for message in await reply:
@@ -152,11 +157,13 @@ class Agent:
             except ConnectionClosed:
                 pass
 
+        # 移除已完成的回复任务，记录未取消任务的异常。
         def reply_finished(task: asyncio.Task[None]) -> None:
             self._reply_tasks.discard(task)
             if not task.cancelled() and (error := task.exception()) is not None:
                 LOGGER.error("Deferred request failed", exc_info=error)
 
+        # 按心跳周期上报状态，另行轮询地图快照并跟踪扫描有无变化。
         async def send_reports() -> None:
             next_report = loop.time()
             next_snapshot_poll = next_report
@@ -194,6 +201,7 @@ class Agent:
                     previous_scan = has_scan
                     next_snapshot_poll = now + MAP_SNAPSHOT_INTERVAL_SECONDS
 
+        # 仅处理文本帧，区分即时和异步回复，按有效心跳更新配对状态和期限。
         async def receive() -> None:
             nonlocal deadline
             async for raw in socket:
@@ -232,6 +240,7 @@ class Agent:
                     deadline = now + HEARTBEAT_WINDOW_SECONDS
                     paired.set()
 
+        # 每次醒来重新检查续期后的截止时间，到期关闭连接。
         async def watch_deadline() -> None:
             while (remaining := deadline - loop.time()) > 0:
                 await asyncio.sleep(remaining)
@@ -259,6 +268,7 @@ class Agent:
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
+# 为实车组装 ROS、驾驶、标定及可选建图任务，退出时按资源创建情况清理。
 async def run_vehicle(
     config: dict,
     url: str,
@@ -376,6 +386,7 @@ async def run_vehicle(
         ros.close()
 
 
+# 解析配置并防止设置文件覆盖主配置，将启动错误转为退出信息。
 def main() -> None:
     """Load local configuration and start the ROS vehicle agent."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -396,6 +407,7 @@ def main() -> None:
     except (OSError, KeyError, ValueError, TypeError) as exc:
         parser.error(str(exc))
 
+    # 将终止信号转为主任务取消，结束时移除信号处理器。
     async def run() -> None:
         loop = asyncio.get_running_loop()
         task = asyncio.current_task()

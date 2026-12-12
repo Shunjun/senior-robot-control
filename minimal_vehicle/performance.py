@@ -10,18 +10,21 @@ from senior_contracts.snapshot import PerformancePayload
 class Performance:
     """Keep the latest host CPU delta and available-memory measurement."""
 
+    # 记录统计目录并初始化采样序号及 CPU 差分基线。
     def __init__(self, proc: Path = Path("/proc")) -> None:
         self._proc = proc
         self._sequence = 0
         self._previous: tuple[int, int, float] | None = None
         self.latest: PerformancePayload | None = None
 
+    # 每秒在线程中采集一次系统指标，独立于连接上报。
     async def run(self) -> None:
         """Refresh counters independently of socket reports and control."""
         while True:
             self.latest = await asyncio.to_thread(self.sample)
             await asyncio.sleep(1.0)
 
+    # 用相邻计数差计算 CPU 利用率，结合内存总量和可用量生成样本。
     def sample(self) -> PerformancePayload | None:
         """Read the two aggregate files once, with no process enumeration."""
         now = monotonic()
@@ -53,6 +56,7 @@ class Performance:
             else None,
         )
 
+    # 解析系统 CPU 汇总计数和核心数，将空闲及等待时间合计。
     def _cpu(self) -> tuple[int, tuple[int, int] | None]:
         try:
             with (self._proc / "stat").open(encoding="ascii") as source:
@@ -70,6 +74,7 @@ class Performance:
             return count, None
         return count, (sum(counters), sum(counters[3:5]))
 
+    # 从内存统计中提取总量和可用量，缺项时保留空值。
     def _memory(self) -> tuple[int | None, int | None]:
         values: dict[str, int] = {}
         try:

@@ -29,12 +29,14 @@ class CalibrationAck(Protocol):
 class CalibrationApplication:
     """Publish only at startup or a successful commit; queries never send requests."""
 
+    # 保存标定配置和发送接口，分别跟踪目标请求与已确认请求。
     def __init__(self, config: CaptureConfig, send: Callable[[CalibrationRequest], None]) -> None:
         self.config = config
         self.send = send
         self.desired: CalibrationRequest | None = None
         self.confirmed: tuple[str, str] | None = None
 
+    # 选择最新匹配记录，跳过编号不符或已发送的结果，换用新令牌并清除旧确认。
     def select(self, calibration_id: int | None = None) -> None:
         selected = matching_calibration(
             self.config.output_path,
@@ -58,12 +60,14 @@ class CalibrationApplication:
         self.confirmed = None
         self.send(self.desired)
 
+    # 只有回执逐字段匹配当前请求时才记下标定编号和令牌。
     def receive(self, message: CalibrationAck) -> None:
         if self.desired is not None and all(
             getattr(message, key, None) == value for key, value in self.desired.items()
         ):
             self.confirmed = (message.calibration_id, message.request_token)
 
+    # 同时核对目标编号和本次令牌，防止旧回执被当作当前确认。
     def applied(self, calibration_id: int | None) -> bool:
         return (
             self.desired is not None
