@@ -1,18 +1,44 @@
 # 独立车端
 
-连接现有云端的 `/ws/agent`，支持网页遥控、前后距离限速和显式软件急停与复位。通过配置的 ROS 2 话题读 `sensor_msgs/msg/LaserScan`，写 `geometry_msgs/msg/Twist` 的 `linear.x` 与 `angular.z`。车端在输出侧保持最后一条有效意图，发布周期为 20 Hz。零输入、停止、释放和 Agent 连接关闭会立即发布零速度并切断相应旧手势。
+连接现有云端的 `/ws/agent`，支持网页遥控、前后距离限速和显式软件急停与复位。通过配置的 ROS 2 话题读 `sensor_msgs/msg/LaserScan`，写 `geometry_msgs/msg/Twist` 的 `linear.x` 与 `angular.z`。手动与 Nav2 私有速度统一经过唯一底盘出口，发布周期为 20 Hz。有效新命令按车端单调时钟计时，满 250 ms 无新命令即归零；输出周期、配置修改、测距、心跳、重复序号和已撤销来源不会续期。同一有效来源的新命令可在超时后恢复运动。零输入、停止和急停立即生效；手动释放或连接关闭立即停车并撤销该手动权限。已接受的导航任务独立于网页和云端连接运行，断线后继续执行，重连只查询原任务。
 
 ## 运行
 
 WHEELTEC 现有车端的通过原 senior-robot deploy/start 正式启动、停机与已安装 systemd 单元迁移见
 [部署入口说明](../deploy/vehicle-deploy.md)。该入口复用现有配置、配对与雷达 overlay。
 
-在 ROS 2 Humble 的 Python 3.10 环境里操作。环境需能导入 `rclpy`、`sensor_msgs`、`nav_msgs` 和 `geometry_msgs`。启用建图还需安装 Humble 的 `ros-humble-slam-toolbox`（验证版本为 2.6.10）及 ROS 的 `ament_index_python` 和 `tf2_ros`。从仓库根目录安装本项目及同一基线的共享契约到已有 Python 环境。
+在 ROS 2 Humble 的 Python 3.10 环境里操作。环境需能导入 `rclpy`、`sensor_msgs`、`nav_msgs` 和 `geometry_msgs`。启用建图还需安装 Humble 的 `ros-humble-slam-toolbox`（验证版本为 2.6.10）及 ROS 的 `ament_index_python` 和 `tf2_ros`。从仓库根目录将以下四个同版本本地包一起安装到已有 Python 环境。`senior-control` 提供 `vehicle_core` 与 `sensor_defaults.json`，`vehicle-manager` 提供任务生命周期模块。
 
 ```sh
 source /opt/ros/humble/setup.bash
-python3 -m pip install ./contracts ./minimal_vehicle
+python3 -m pip install . ./contracts ./senior_control ./minimal_vehicle
 ```
+
+独立 wheel 部署也须一并提供这四个包及各自运行依赖；离线安装时使用事先准备好的同版本 wheel 和完整依赖目录，例如 `python3 -m pip install --no-index --find-links /absolute/wheelhouse senior-vehicle==0.1.0`。仅有 `senior-vehicle` wheel 无法提供 `vehicle_core` 或任务模块。Python wheel 不包含 ROS 包索引、launch/share 资源或 Nav2 C++ 插件。
+
+导航需要目标 Humble 中的同版本 `senior_navigation` colcon 安装，包括 Python 模块、ament 包索引、launch、config、BT 和 lattice 资源；Python wheel 不能代替该安装。正式运行按 ROS → 厂商 underlay → `lidar_overlay/local_setup.bash` 加载环境，导航包和 Python 模块必须来自当前选定 overlay，避免命中旧包。以下是安装阶段的构建步骤，须由负责人在目标 Linux/Humble、已停止的独立发布目录执行；本机离线文档核查没有执行这些命令。
+
+```sh
+source /opt/ros/humble/setup.bash
+source /absolute/vendor/install/setup.bash
+vehicle_build=/absolute/versioned-build
+selected_overlay=/absolute/versioned-driver-nav-overlay
+rosdep install --from-paths driver/lidar driver/chassis \
+  ros2/src/senior_interfaces ros2/src/senior_sensor_ingress ros2/src/senior_navigation \
+  --ignore-src --rosdistro humble -r -y
+colcon --log-base "$vehicle_build/log" build \
+  --base-paths driver/lidar driver/chassis ros2/src/senior_interfaces \
+    ros2/src/senior_sensor_ingress ros2/src/senior_navigation \
+  --packages-up-to lslidar_driver turn_on_wheeltec_robot senior_navigation \
+  --allow-overriding lslidar_driver lslidar_msgs turn_on_wheeltec_robot \
+  --build-base "$vehicle_build/build" --install-base "$selected_overlay" \
+  --merge-install --cmake-args -DBUILD_TESTING=OFF
+install -m 0644 /absolute/verified-live-n10plus.yaml "$selected_overlay/live-n10plus.yaml"
+source "$selected_overlay/local_setup.bash"
+ros2 pkg prefix senior_navigation
+```
+
+将正式配置 `lidar_overlay` 指向此选定安装前缀，并按雷达说明保留该前缀的 `live-n10plus.yaml`。`senior_navigation/package.xml` 声明 Smac、MPPI、Nav2 planner/controller/BT/lifecycle 等依赖，CMake 还需 `senior_interfaces`、`senior_sensor_ingress` 和 nlohmann_json；rosdep 需要目标环境能够取得这些依赖。`senior-robot deploy` 不下载或构建资产。部署检查与 Agent 运行时会核对所选导航包与 Python 来源、launch/config/BT/lattice 文件、可执行文件、插件导出和共享库加载；缺少尺寸、融合帧不匹配或预检失败会令 `navigation_ready=false`，快照 `navigation_block_reason` 说明原因，任务不被接收，手动和建图仍可用。运行时预检在后台执行，不阻塞速度周期。此预检不代表真实 action 和车辆运动验收。
 
 N10Plus UART 雷达可按 [独立雷达驱动说明](../driver/lidar/README.md) 构建并单独启动。
 先加载 Humble/随车 underlay，最后加载本仓雷达 overlay，确认只有一个驱动使用
@@ -48,9 +74,9 @@ N10Plus UART 雷达可按 [独立雷达驱动说明](../driver/lidar/README.md) 
 senior-robot start --control-dir /path/to/senior-control
 ```
 
-雷达的每束角度加上 `yaw_offset_rad` 后进入车身坐标，车头为 0，车尾为 π。前后扇区半宽以弧度配置。每次扫描按 `range_min` 与 `range_max` 取有效的扇区最短距离，并更新两个方向。有采样则持续按最后一帧处理，新帧方向为空时该方向恢复配置速度上限。五档曲线使用 `high_linear_mps` 作为 V。手柄转向直接乘所选档位角速度上限。手柄倒车按所选档位换算后再受 `reverse_linear_mps` 约束。
+雷达的每束角度加上 `yaw_offset_rad` 后进入车身坐标，车头为 0，车尾为 π。前后扇区半宽以弧度配置。每次扫描按 `range_min` 与 `range_max` 取有效的扇区最短距离，并更新两个方向。测距使用传感器自身时效和有效性保护，断流后不能无限沿用旧测距；不再设置独立的雷达 250 ms 截止。250 ms 是手动与导航共用的命令期限。五档曲线使用 `high_linear_mps` 作为 V。手柄转向直接乘所选档位角速度上限。手柄倒车按所选档位换算后再受 `reverse_linear_mps` 约束。
 
-连接携带 Bearer 令牌，使用响应头的 epoch。心跳每秒发一次。状态快照通常每秒发一次，主地图有有效的扫描预览时约每秒发四次，软件急停状态变化时立即发送。5 秒内无配对的心跳回复时关闭连接，并按 1、2、4、8、16 秒退避重连，首次配对成功后恢复初始退避。认证失败或令牌被撤销会结束进程。重连后需要取得当次连线的 authority 和新输入。急停锁存在进程内保留，使用当前 revision 可立即复位，复位后须重新获取 authority 并开始新手势。
+连接携带 Bearer 令牌，使用响应头的 epoch。心跳每秒发一次。状态快照通常每秒发一次，有有效扫描预览时约每 100 ms 推送，软件急停状态变化时立即发送。5 秒内无配对的心跳回复时关闭连接，并按 1、2、4、8、16 秒退避重连，首次配对成功后恢复初始退避。认证失败或令牌被撤销会结束进程。手动重连后需要取得当次连线的 authority 和新输入。已接受的导航跨连接保留，重连使用 `operation.query` 与状态快照，不重新派发。手动授权立即撤销导航输出并暂停任务；释放手动权限不会自动续走，须显式继续，以新运行身份重新规划。进程重启不自动恢复旧目标。急停锁存在进程内保留，使用当前 revision 可立即复位，复位后须重新获取 authority 并开始新手势。
 
 ## 独立遥测与驾驶设置
 
@@ -58,7 +84,11 @@ senior-robot start --control-dir /path/to/senior-control
 
 实车可在 `senior-control/config.json` 配置 `vehicle_dimensions`，其中 `length_m` 和 `width_m` 分别为含车轮的实测车长和车宽，单位均为米。车端把尺寸放在车辆状态快照中，地图存在与否均可上报。网页按地图比例绘制车身范围，缺少尺寸时显示示意图。旧云端会拒绝含新字段的消息，车端启用尺寸上报前需先发布支持该字段的云端版本。
 
-`driving` 是初值和恢复默认值，首次启动版本为 0。可选 `driving_maximum` 使用同一组速度字段提供网页可选上限，缺省以初始配置的速度为上限。成功保存会递增版本并按最近仍有效的归一化手柄输入重算输出。版本不符或保存失败会保留当前值。兼容字段 `degraded_linear_mps` 只存储和回传。保存值以类型化版本写入控制目录的 database（默认 vehicle.db），重启继续读取。旧驾驶 JSON 只在停止实例的部署迁移中只读导入，正式配置不再包含 driving_settings_path。
+导航和网页统一使用 `vehicle_dimensions.length_m/width_m` 作为车身尺寸来源，导航在长宽各加 10% 余量生成 footprint。尺寸缺失时仅禁用导航。配置示例的 0.55 m 是待现场核实的示例，不能当作新增测量证据；请填写该车含轮及附件的确认尺寸。本入口不再读取额外硬件尺寸文件。
+
+`odom_topic` 保留原始轮速 `/odom`，供遥测和 IMU 静止测量使用。导航独立固定订阅 EKF 的 `/odom_combined`，`mapping.odom_frame` 必须为 `odom_combined`，与项目 EKF 的 TF 父帧一致。SLAM 使用该同源 odom→base 变换，导航使用同一 SLAM 会话发布的 map→odom 变换；不增加第二个 EKF 或 TF 发布者。预检核对配置帧，实际运行还须在现场核查消息 frame、TF 唯一来源及真实定位。
+
+`driving` 是初值和恢复默认值，首次启动版本为 0。可选 `driving_maximum` 使用同一组速度字段提供网页可选上限，缺省以初始配置的速度为上限。成功保存会递增版本并按最近仍有效的归一化手柄输入重算输出，但不会延长原命令期限。版本不符或保存失败会保留当前值。兼容字段 `degraded_linear_mps` 只存储和回传。保存值以类型化版本写入控制目录的 database（默认 vehicle.db），重启继续读取。旧驾驶 JSON 只在停止实例的部署迁移中只读导入，正式配置不再包含 driving_settings_path。
 
 状态快照包含车端软件急停与手动控制状态。网页轮速显示使用配置里程计消息的实测有符号线速度，单位为 m/s。尚未收到实测值时显示不可用。俯仰、横滚和独立车身速度估计仍需要各自确定数据接口。
 
@@ -177,22 +207,24 @@ cmake --build "$build" --target minimal_vehicle_humble --parallel 2
 
 保存时短暂停止该 SLAM 会话接收扫描，用同一份冻结的位姿图生成栅格并写出 SDK 的 `.posegraph` 和 `.data`。三项数据在同一事务提交，成功后更新目录版本和快照栅格。遥控、心跳和两路本地遥测在此期间继续运行。SDK 或存储失败时可用 `map.catalog` 检查 phase，已有提交可用新的操作 ID 再次激活。新建但还没收到有效栅格的地图出现在目录，快照在首个提交后发布地图引用和栅格版本。
 
-支持 `map.catalog`、`map.create`、`map.activate`、`map.delete`、地图操作的 `operation.query`，以及 `map.manifest` 和 32×32 的 `map.tile`。Raster v1 使用 relay 提供的来源信息固定读版本，按行优先顺序提供每页最多 128 个 SHA-256 摘要。仅发生栅格内容或几何变化时更新 grid ID，Web 可以取回摘要发生变化的图块。独立 odom 保留原始坐标系。地图 home、清空、校准、地图包导入导出、自动导航、任务、视频、日志设置和故障恢复返回 `unavailable`。
+支持 `map.catalog`、`map.create`、`map.activate`、`map.delete`、地图操作的 `operation.query`，以及 `map.manifest` 和 32×32 的 `map.tile`。Raster v1 使用 relay 提供的来源信息固定读版本，按行优先顺序提供每页最多 128 个 SHA-256 摘要。仅发生栅格内容或几何变化时更新 grid ID，Web 可以取回摘要发生变化的图块。独立 odom 保留原始坐标系。同时支持当前地图 Home 的快照与编辑、`map.clear`、`navigation.goal`、`navigation.return_home` 和 `task.execution.command` 的暂停、取消、显式继续；沿用 operation ID 去重和 `operation.query`。返航在接纳时读取当前地图最新 Home。普通栅格增量不取消任务，地图无有效期（无 TTL）；切图或清空会撤销旧地图任务。任务能力与状态以车端快照为准，ROS action 或资源不可用会回报失败，不能据离线测试认定实车可导航。地图包导入导出、定时任务、视频、日志设置和故障恢复不在此入口本轮接线范围。
 
 ## 本地验证
 
-使用已有 `pydantic` 和 `websockets` 运行。测试使用纯 Python 消息和同进程回环 WebSocket 对端。
+在仓库根目录使用同版本四包及已有测试依赖运行。源码测试需同时提供仓库根、contracts、manager 和导航 Python 包的导入路径；以下命令不要求安装 ROS。部分测试使用同进程回环 WebSocket，需要允许本地端口，不能在禁止启动测试对端的环境中执行整套。
 
 ```sh
-PYTHONPATH=contracts/src python3 -B -m unittest discover -s minimal_vehicle/tests -v
+PYTHONPATH=".:contracts/src:senior_control/src:ros2/src/senior_navigation${PYTHONPATH:+:$PYTHONPATH}" \
+  python3 -B -m unittest discover -s minimal_vehicle/tests -v
 ```
 
-测试覆盖五档限速、心跳和重连、遥控与急停、传感器快照、驾驶设置、地图操作、存储失败和栅格增量。可在已隔离、只允许本机通信的 Humble 环境启用真实 SDK 测试。它通过独立的合成传感器话题和本地回环 WebSocket 驱动车端入口。
+测试覆盖五档限速、250 ms 命令超时及新输入恢复、心跳和重连、遥控与急停、传感器快照、驾驶设置、地图操作、存储失败、栅格增量和导航任务生命周期。离线 action double 只证明协议与状态隔离，不能代替真实 Nav2 接受、规划、取消和车辆运动验收。可在已隔离、只允许本机通信的 Humble 环境启用真实 SDK 测试。它通过独立的合成传感器话题和本地回环 WebSocket 驱动车端入口。
 
 ```sh
 source /opt/ros/humble/setup.bash
 ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=190 MINIMAL_VEHICLE_ROS_TEST=1 \
-  PYTHONPATH="contracts/src:${PYTHONPATH}" python3 -B -m unittest discover -s minimal_vehicle/tests -v
+  PYTHONPATH=".:contracts/src:senior_control/src:ros2/src/senior_navigation${PYTHONPATH:+:$PYTHONPATH}" \
+  python3 -B -m unittest discover -s minimal_vehicle/tests -v
 ```
 
 ### IMU 状态读方优先升级

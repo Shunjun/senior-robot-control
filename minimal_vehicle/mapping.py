@@ -20,10 +20,12 @@ from senior_contracts.mapping import (
     MapClearRequest,
     MapCreateRequest,
     MapDeleteRequest,
+    MapHomeRequest,
     MapPhase,
     MapRefPayload,
     MapSelectionPayload,
 )
+from senior_contracts.snapshot import RobotPosePayload
 
 from minimal_vehicle.database import Database
 from minimal_vehicle.map_storage import Catalog, MapStorage, Receipt, graph_files
@@ -44,9 +46,17 @@ from minimal_vehicle.stable_checkpoint import (
 )
 
 LOGGER = logging.getLogger(__name__)
-MapCommand = MapCreateRequest | MapActivateRequest | MapDeleteRequest | MapClearRequest
+MapCommand = (
+    MapCreateRequest | MapActivateRequest | MapDeleteRequest | MapClearRequest | MapHomeRequest
+)
 MapOperationStatus = Literal["running", "succeeded", "failed"]
-MAP_COMMANDS = (MapCreateRequest, MapActivateRequest, MapDeleteRequest, MapClearRequest)
+MAP_COMMANDS = (
+    MapCreateRequest,
+    MapActivateRequest,
+    MapDeleteRequest,
+    MapClearRequest,
+    MapHomeRequest,
+)
 MAP_FAILURES = (OSError, sqlite3.Error, ValueError, RuntimeError)
 FULL_SAVE_INTERVAL = 30.0
 
@@ -117,6 +127,11 @@ class Mapping:
         if self._catalog.active_id is None:
             return None
         return f"{self._catalog.active_id}:{self._catalog.generation}"
+
+    @property
+    def home(self) -> tuple[RobotPosePayload | None, int]:
+        active_id = self._catalog.active_id
+        return self._catalog.homes.get(active_id, (None, 0)) if active_id else (None, 0)
 
     @property
     def observation(self) -> MappedObservation | None:
@@ -340,6 +355,9 @@ class Mapping:
             previous.display_changed = None
         self._preview_owner = None
         self._catalog = catalog
+        navigation = getattr(self, "navigation", None)
+        if navigation is not None:
+            navigation.map_changed()
         self._slam.active = session
         self._journal = writer
         if session is not None:
@@ -566,6 +584,10 @@ class Mapping:
                 self._cancel_save_timer()
                 if session.pending_serialization is not None:
                     return  # Its terminal response or the owner's exit wakes the writer.
+            entry = self._catalog.entries[self._catalog.active_id]
+            initial_home = session.first_pose
+            if entry.checkpoint_id is None and self.home[0] is None and initial_home is None:
+                return
             self._phase = "saving"
             map_id = self._catalog.active_id
             if map_id is None:
@@ -605,6 +627,7 @@ class Mapping:
                         **journal_args,
                         expected_checkpoint_id=entry.checkpoint_id,
                         expected_generation=self._catalog.generation,
+                        initial_home=initial_home,
                     )
                     self._saved_fixed = frozen.fixed.identity
                     if cell_owner:
@@ -634,6 +657,7 @@ class Mapping:
                         raster,
                         prefix,
                         expected_generation=self._catalog.generation,
+                        initial_home=initial_home,
                     )
             # A frozen checkpoint owns its own pixels; it cannot roll back live display.
             if self._preview_owner != (session, self.generation):
@@ -722,6 +746,24 @@ class Mapping:
         expected = getattr(body, "expected_generation", None)
         if type(expected) is not int or expected != current.generation:
             return ErrorCode.CONFLICT
+        if isinstance(request, MapHomeRequest):
+            entry = current.entries.get(body.map_id)
+            if (
+                entry is None
+                or current.active_id != body.map_id
+                or entry.map_ref.reference_revision != body.reference_revision
+                or self.home[1] != body.expected_home_revision
+            ):
+                return ErrorCode.CONFLICT
+            self._catalog = await asyncio.to_thread(
+                self._storage.set_home,
+                body.map_id,
+                RobotPosePayload(x=body.x, y=body.y, yaw=body.yaw),
+                Receipt(payload.operation_id, fingerprint, current.generation),
+                expected_revision=body.expected_home_revision,
+            )
+            self._changed.set()
+            return None
         if isinstance(request, MapClearRequest):
             return await self._clear(request, fingerprint)
         previous = self._slam.active

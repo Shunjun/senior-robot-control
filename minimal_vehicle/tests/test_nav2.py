@@ -1,0 +1,390 @@
+"""Installed Humble only. No robot, simulator process, or chassis output."""
+
+import math
+import os
+import time
+from types import SimpleNamespace
+
+import pytest
+
+installed_only = pytest.mark.skipif(
+    os.getenv("NAV2_TEST_INSTALLED_LAUNCH") != "1", reason="requires isolated installed Nav2"
+)
+
+
+@installed_only
+@pytest.mark.parametrize("barrier", ["map_detour", "scan_block"])
+def test_navigate_unknown_channel(barrier):
+    assert os.environ.get("ROS_LOCALHOST_ONLY") == "1"
+    assert int(os.environ["ROS_DOMAIN_ID"]) > 0
+
+    import rclpy
+    from action_msgs.msg import GoalStatus
+    from geometry_msgs.msg import TransformStamped, Twist
+    from lifecycle_msgs.msg import State
+    from lifecycle_msgs.srv import GetState
+    from nav2_msgs.action import NavigateToPose
+    from nav_msgs.msg import OccupancyGrid, Odometry
+    from nav_msgs.msg import Path as Plan
+    from rclpy.action import ActionClient
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+    from senior_contracts.snapshot import RobotPosePayload, VehicleDimensions
+    from senior_motion_estimation.kinematics import compose, exponential
+    from sensor_msgs.msg import LaserScan
+    from tf2_msgs.msg import TFMessage
+    from tf2_ros import TransformBroadcaster
+
+    from minimal_vehicle.nav2 import navigation_session
+    from minimal_vehicle.nav2_map import MAP_TOPIC, NavigationMap
+    from minimal_vehicle.raster import CellDisplay, Geometry
+    from minimal_vehicle.slam_io import SlamConfig
+    from vehicle_core.values import Pose2D
+
+    rclpy.init()
+    node = rclpy.create_node("vehicle_nav2_probe")
+    config = SlamConfig("map", "odom_combined", "base_link")
+    qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    source = NavigationMap(
+        SimpleNamespace(
+            config=config,
+            node=node,
+            grid_type=OccupancyGrid,
+            grid_qos=qos,
+            tf_message_type=TFMessage,
+            _transform_type=TransformStamped,
+        )
+    )
+    geometry = Geometry(120, 100, 0.05, -1.0, -2.5, 0.0)
+    narrow = barrier == "scan_block"
+    cells = bytearray(
+        4 if abs(row - 50) >= (14 if narrow else 40) or col < 3 or col >= 117 else int(col < 30)
+        for row in range(100)
+        for col in range(120)
+    )
+    # The only initial full grid precedes both StaticLayer subscriptions.
+    source.publish_cells(CellDisplay(1, 1, geometry, bytes(cells)))
+    pose = Pose2D(0, 0, 0)
+    origin = RobotPosePayload(x=0.0, y=0.0, yaw=0.0)
+    tf = TransformBroadcaster(node)
+    odometry = node.create_publisher(Odometry, "/odom_combined", 10)
+    lidar = node.create_publisher(LaserScan, "/scan", qos_profile_sensor_data)
+    blocked = False
+    commands, plans, trajectory = [], [], []
+    maps = {}
+    previous = time.monotonic()
+
+    def tick():
+        nonlocal pose, previous
+        now = time.monotonic()
+        vx = wz = 0.0
+        if commands and now - commands[-1][0] < 0.3:
+            _, vx, wz = commands[-1]
+        pose = compose(pose, exponential(vx, 0, wz, min(now - previous, 0.1)))
+        previous = now
+        trajectory.append(pose)
+        body = TransformStamped()
+        body.header.stamp = node.get_clock().now().to_msg()
+        body.header.frame_id, body.child_frame_id = "odom_combined", "base_link"
+        body.transform.translation.x, body.transform.translation.y = pose.x, pose.y
+        body.transform.rotation.z = math.sin(pose.yaw / 2)
+        body.transform.rotation.w = math.cos(pose.yaw / 2)
+        source.publish_anchor(body.header.stamp, origin)
+        tf.sendTransform(body)
+        odom = Odometry()
+        odom.header, odom.child_frame_id = body.header, body.child_frame_id
+        odom.pose.pose.position.x, odom.pose.pose.position.y = pose.x, pose.y
+        odom.pose.pose.orientation = body.transform.rotation
+        odom.twist.twist.linear.x, odom.twist.twist.angular.z = vx, wz
+        odometry.publish(odom)
+        scan = LaserScan()
+        scan.header.frame_id, scan.header.stamp = "base_link", body.header.stamp
+        scan.angle_min, scan.angle_max, scan.angle_increment = -1.4, 1.4, 0.005
+        scan.range_min, scan.range_max = 0.02, 8.0
+        for i in range(561):
+            angle = pose.yaw + scan.angle_min + i * scan.angle_increment
+            distance = (1.1 - pose.x) / max(math.cos(angle), 1e-6)
+            hit = blocked and abs(pose.y + distance * math.sin(angle)) < 0.75
+            scan.ranges.append(distance if hit else float("inf"))
+        lidar.publish(scan)
+
+    def until(check, seconds=10):
+        deadline = time.monotonic() + seconds
+        while not check():
+            assert process.poll() is None
+            assert not node.count_publishers("/cmd_vel")
+            assert time.monotonic() < deadline, (pose, commands[-3:], len(plans))
+            rclpy.spin_once(node, timeout_sec=0.03)
+
+    def complete(future, seconds=10):
+        until(future.done, seconds)
+        return future.result()
+
+    def cost(role, x, y):
+        grid = maps[role]
+        info = grid.info
+        col = math.floor((x - info.origin.position.x) / info.resolution)
+        row = math.floor((y - info.origin.position.y) / info.resolution)
+        assert 0 <= col < info.width and 0 <= row < info.height
+        return grid.data[row * info.width + col]
+
+    node.create_timer(0.05, tick)
+    node.create_subscription(Plan, "/plan", plans.append, 10)
+    for role in ("global", "local"):
+        node.create_subscription(
+            OccupancyGrid,
+            f"/{role}_costmap/costmap",
+            lambda grid, key=role: maps.update({key: grid}),
+            qos,
+        )
+    client = ActionClient(node, NavigateToPose, "/navigate_to_pose")
+    state = node.create_client(GetState, "/bt_navigator/get_state")
+    try:
+        with navigation_session(
+            config,
+            scan_topic="/scan",
+            odom_topic="/odom_combined",
+            dimensions=VehicleDimensions(length_m=0.55, width_m=0.55),
+        ) as (process, topic):
+            node.create_subscription(
+                Twist,
+                topic,
+                lambda msg: commands.append((time.monotonic(), msg.linear.x, msg.angular.z)),
+                10,
+            )
+            until(lambda: len(maps) == 2 and state.service_is_ready(), 40)
+            until(
+                lambda: (
+                    complete(state.call_async(GetState.Request())).current_state.id
+                    == State.PRIMARY_STATE_ACTIVE
+                ),
+                30,
+            )
+            until(client.server_is_ready)
+            until(lambda: node.count_subscribers(MAP_TOPIC) == 2)
+            for endpoint in node.get_subscriptions_info_by_topic(MAP_TOPIC):
+                assert endpoint.qos_profile.reliability == ReliabilityPolicy.RELIABLE
+                assert endpoint.qos_profile.durability == DurabilityPolicy.TRANSIENT_LOCAL
+            until(
+                lambda: (
+                    cost("global", 3.8, 0) == -1
+                    and cost("local", -0.95, 0) == 100
+                    and cost("global", -0.95, 0) == 100
+                )
+            )
+            goal = NavigateToPose.Goal()
+            goal.pose.header.frame_id = "map"
+            goal.pose.pose.position.x = 3.8
+            goal.pose.pose.orientation.w = 1.0
+            handle = complete(client.send_goal_async(goal))
+            assert handle.accepted
+            result = handle.get_result_async()
+            until(lambda: plans and any(v > 0.01 for _, v, _ in commands))
+            assert plans[-1].poses[-1].pose.position.x > 3.5
+            assert all(abs(p.pose.position.y) < 0.4 for p in plans[-1].poses)
+            plans.clear()
+            if narrow:
+                blocked = True
+                until(lambda: any(cost("local", x, 0) == 100 for x in (1.07, 1.12)))
+                assert complete(result, 35).status == GoalStatus.STATUS_ABORTED
+                until(lambda: commands[-1][1:] == (0.0, 0.0))
+                assert max(p.x for p in trajectory) + 0.3025 < 1.1
+            else:
+                for row in range(39, 62):
+                    cells[row * 120 + 58 : row * 120 + 62] = bytes([4]) * 4
+                source.publish_cells(CellDisplay(2, 2, geometry, bytes(cells)))
+                until(lambda: cost("global", 2.0, 0) == 100)
+                until(
+                    lambda: any(
+                        1.9 < p.pose.position.x < 2.1 and abs(p.pose.position.y) > 0.8
+                        for plan in plans
+                        for p in plan.poses
+                    )
+                )
+                assert complete(result, 60).status == GoalStatus.STATUS_SUCCEEDED
+                assert math.hypot(pose.x - 3.8, pose.y) < 0.3
+                assert all(abs(p.y) > 0.8 for p in trajectory if 1.9 < p.x < 2.1)
+    finally:
+        client.destroy()
+        source.close()
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+def test_dimensions_and_fused_frame_gate_before_dependency_probe():
+    from unittest.mock import patch
+
+    from senior_contracts.snapshot import VehicleDimensions
+
+    from minimal_vehicle.nav2 import _footprint, navigation_preflight
+
+    config = SimpleNamespace(
+        odom_frame="odom_combined", tf_topic="/tf", tf_static_topic="/tf_static"
+    )
+    dimensions = VehicleDimensions(length_m=0.6, width_m=0.4)
+    import json
+
+    assert json.loads(_footprint(dimensions))[2] == pytest.approx([0.33, 0.22])
+    with patch("minimal_vehicle.nav2._installed_navigation") as inspect:
+        assert navigation_preflight(config, None, "/selected") == "vehicle_dimensions_missing"
+        config.odom_frame = "odom"
+        assert (
+            navigation_preflight(config, dimensions, "/selected")
+            == "navigation_requires_odom_combined_frame"
+        )
+        inspect.assert_not_called()
+        config.odom_frame = "odom_combined"
+        inspect.side_effect = ImportError("missing plugin")
+        assert "missing plugin" in navigation_preflight(config, dimensions, "/selected")
+
+
+def test_selected_overlay_resources_and_plugin_binaries(tmp_path):
+    import sys
+    from unittest.mock import patch
+
+    import yaml
+
+    from minimal_vehicle.nav2 import _installed_navigation
+
+    share = tmp_path / "share/senior_navigation"
+    for resource in (
+        "launch/navigation.launch.py",
+        "config/nav2.yaml",
+        "config/lattice_diff.json",
+        "behavior_trees/navigate.xml",
+        "behavior_trees/navigate_through_poses.xml",
+    ):
+        path = share / resource
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+    (share / "config/nav2.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "bt_navigator": {
+                    "ros__parameters": {"plugin_lib_names": ["nav2_follow_path_action_bt_node"]}
+                }
+            }
+        )
+    )
+    for name, executable in (
+        ("nav2_controller", "controller_server"),
+        ("nav2_planner", "planner_server"),
+        ("nav2_bt_navigator", "bt_navigator"),
+        ("nav2_lifecycle_manager", "lifecycle_manager"),
+    ):
+        path = tmp_path / "lib" / name / executable
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        path.chmod(0o700)
+    exports = {
+        "nav2_controller": (
+            "plugins.xml",
+            "nav2_core",
+            {
+                "simple_progress_checker": [
+                    ("nav2_controller::SimpleProgressChecker", None, "nav2_core::ProgressChecker")
+                ],
+                "simple_goal_checker": [
+                    ("nav2_controller::SimpleGoalChecker", None, "nav2_core::GoalChecker")
+                ],
+            },
+        ),
+        "nav2_mppi_controller": (
+            "mppic.xml",
+            "nav2_core",
+            {
+                "mppi_controller": [
+                    ("nav2_mppi_controller::MPPIController", None, "nav2_core::Controller")
+                ],
+            },
+        ),
+        "nav2_smac_planner": (
+            "smac_planner_plugin.xml",
+            "nav2_core",
+            {
+                "nav2_smac_planner": [
+                    (
+                        "nav2_smac_planner::SmacPlannerLattice",
+                        "nav2_smac_planner/SmacPlannerLattice",
+                        "nav2_core::GlobalPlanner",
+                    )
+                ],
+            },
+        ),
+        "nav2_costmap_2d": (
+            "costmap_plugins.xml",
+            "nav2_costmap_2d",
+            {
+                "nav2_costmap_2d_core": [
+                    ("nav2_costmap_2d::" + kind, None, "nav2_costmap_2d::Layer")
+                    for kind in ("StaticLayer", "ObstacleLayer", "InflationLayer")
+                ],
+            },
+        ),
+    }
+    import xml.etree.ElementTree as ET
+
+    binaries = []
+    for name, (filename, base, libraries) in exports.items():
+        index = (
+            tmp_path / ("share/ament_index/resource_index/" + base + "__pluginlib__plugin") / name
+        )
+        index.parent.mkdir(parents=True, exist_ok=True)
+        relative = "share/" + name + "/" + filename
+        index.write_text(relative + "\n")
+        xml = ET.Element("class_libraries")
+        for library, entries in libraries.items():
+            element = ET.SubElement(xml, "library", path=library)
+            for plugin_type, alias, base_type in entries:
+                attributes = dict(type=plugin_type, base_class_type=base_type)
+                if alias is not None:
+                    attributes["name"] = alias
+                ET.SubElement(element, "class", attributes)
+            binary = tmp_path / "lib" / ("lib" + library + ".so")
+            binary.touch()
+            binaries.append(str(binary))
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Humble exports use both a library root and a class_libraries wrapper.
+        ET.ElementTree(xml[0] if len(libraries) == 1 else xml).write(path)
+    (tmp_path / "lib/libnav2_follow_path_action_bt_node.so").touch()
+    modules = {
+        "ament_index_python.packages": SimpleNamespace(get_package_prefix=lambda _: str(tmp_path)),
+        "nav2_msgs.action": SimpleNamespace(),
+        "nav2_common.launch": SimpleNamespace(),
+        "rclpy.action": SimpleNamespace(),
+    }
+    import senior_navigation.parameters as parameters
+
+    with (
+        patch.dict(sys.modules, modules),
+        patch.object(parameters, "__file__", str(tmp_path / "parameters.py")),
+        patch("ctypes.CDLL") as load,
+    ):
+        _installed_navigation(tmp_path)
+        assert [call.args[0] for call in load.call_args_list] == binaries + [
+            str(tmp_path / "lib/libnav2_follow_path_action_bt_node.so")
+        ]
+        # An explicit alias wins over type, including when it hides a required class.
+        xml = tmp_path / "share/nav2_controller/plugins.xml"
+        tree = ET.parse(xml)
+        entry = next(tree.getroot().iter("class"))
+        entry.set("name", "other_alias")
+        tree.write(xml)
+        with pytest.raises(ValueError, match="missing plugin exports: nav2_controller"):
+            _installed_navigation(tmp_path)
+        entry.attrib.pop("name")
+        tree.write(xml)
+        binary = tmp_path / "lib/libsimple_goal_checker.so"
+        binary.unlink()
+        with pytest.raises(FileNotFoundError):
+            _installed_navigation(tmp_path)
+        binary.touch()
+        load.side_effect = OSError("plugin dependency unavailable")
+        with pytest.raises(OSError, match="plugin dependency unavailable"):
+            _installed_navigation(tmp_path)
+        load.side_effect = None
+        (share / "behavior_trees/navigate.xml").unlink()
+        with pytest.raises(ValueError, match="missing senior_navigation resource"):
+            _installed_navigation(tmp_path)
+        with pytest.raises(ValueError, match="outside selected overlay"):
+            _installed_navigation(tmp_path / "other")

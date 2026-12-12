@@ -75,6 +75,18 @@ if native.exists():
 if os.environ.get("SENIOR_VEHICLE_MAPPING") == "1" or "mapping" in json.loads(Path(sys.argv[1]).read_bytes()):
     import tf2_ros
     get_package_prefix("slam_toolbox")
+    from types import SimpleNamespace
+    from senior_contracts.snapshot import VehicleDimensions
+    from minimal_vehicle.nav2 import navigation_preflight
+    value = json.loads(Path(sys.argv[1]).read_bytes())
+    dimensions = value.get("vehicle_dimensions")
+    reason = navigation_preflight(SimpleNamespace(
+        odom_frame=value.get("mapping", {}).get("odom_frame"),
+        tf_topic=value.get("mapping", {}).get("tf_topic", "/tf"),
+        tf_static_topic=value.get("mapping", {}).get("tf_static_topic", "/tf_static")),
+        VehicleDimensions.model_validate(dimensions) if dimensions else None, overlay)
+    if reason:
+        print("navigation unavailable: " + reason, file=sys.stderr)
 ' "$config" "$overlay" "$project"
 fi
 exec "$python" -Bu "$script_dir/vehicle-supervise.py" run "${arguments[@]}"

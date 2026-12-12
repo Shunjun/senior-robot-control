@@ -63,6 +63,7 @@ class Agent:
         performance: Performance | None = None,
         imu_jobs: ImuJobs | None = None,
         vehicle_dimensions: VehicleDimensions | None = None,
+        navigation=None,
     ) -> None:
         if not robot_id or len(robot_id) > 128 or not token:
             raise ValueError("a valid robot ID and a device token are required")
@@ -70,6 +71,7 @@ class Agent:
         self.robot_id = robot_id
         self._token = token
         self.drive = drive
+        self._navigation = navigation
         self._telemetry = telemetry
         self._settings = settings
         self._mapping = mapping
@@ -134,6 +136,7 @@ class Agent:
             self.robot_id,
             epoch,
             self.drive,
+            navigation=self._navigation,
             telemetry=self._telemetry,
             settings=self._settings,
             mapping=self._mapping,
@@ -320,6 +323,7 @@ async def run_vehicle(
     slam = None
     mapping = None
     imu_jobs = None
+    navigation = None
     try:
         if "imu_calibration" in config and config_path is not None:
             imu_jobs = ImuJobs(config_path, ros.configure_imu(config_path))
@@ -333,6 +337,24 @@ async def run_vehicle(
             root.mkdir(mode=0o700, exist_ok=True)
             slam = SlamIO(SlamConfig(**parameters))
             mapping = await Mapping.open(root, slam, database=database, robot_id=robot_id)
+        if mapping is not None:
+            from minimal_vehicle.nav2 import Nav2Action
+            from minimal_vehicle.navigation import Navigation
+
+            navigation = Navigation(
+                mapping,
+                drive,
+                Nav2Action(
+                    ros,
+                    drive,
+                    slam.config,
+                    scan_topic=config["scan_topic"],
+                    dimensions=vehicle_dimensions,
+                    overlay=(root_dir / config["lidar_overlay"])
+                    if config.get("lidar_overlay")
+                    else None,
+                ),
+            )
         telemetry = Telemetry(slam.project_local_scan if slam is not None else None)
         performance = Performance()
         agent = Agent(
@@ -340,6 +362,7 @@ async def run_vehicle(
             robot_id,
             token,
             drive,
+            navigation=navigation,
             telemetry=telemetry,
             settings=settings,
             mapping=mapping,
@@ -365,6 +388,8 @@ async def run_vehicle(
             try:
                 await asyncio.gather(*tasks, return_exceptions=True)
             finally:
+                if navigation is not None:
+                    await navigation.close()
                 if mapping is not None:
                     await mapping.close()
                     await asyncio.gather(mapping_task, return_exceptions=True)

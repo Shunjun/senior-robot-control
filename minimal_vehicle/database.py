@@ -82,6 +82,16 @@ class Database:
                 )
             ):
                 raise ValueError("unsupported vehicle database schema")
+            # //Compatible: extend schema:2 in place; existing saved maps stay without Home.
+            columns = {row[1] for row in db.execute("PRAGMA table_info(maps)")}
+            for name, kind in (
+                ("home_x", "REAL"),
+                ("home_y", "REAL"),
+                ("home_yaw", "REAL"),
+                ("home_revision", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE maps ADD COLUMN {name} {kind}")
 
     @contextmanager
     def connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:

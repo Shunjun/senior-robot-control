@@ -383,6 +383,7 @@ export function ControlSurface({
   const currentRaster = activeMap && availability === "ready";
   const updatingRaster = activeMap && availability === "loading";
   const mappingEdits = snapshot.mapping_protocol_version === 2;
+  const homeEdits = mappingEdits && snapshot.vehicle_ui?.capabilities.includes("map.home.v1") === true;
   const pickMap = activeMap || mappingEdits ? map : { ...map, map_ref: null };
   const currentScan = useCurrentScan(snapshot);
   const liveMapTelemetry =
@@ -401,6 +402,10 @@ export function ControlSurface({
   const originPreview = occupancy === undefined && connected && snapshot.connected && !snapshot.stale &&
     (snapshot.map_ref === null || availability === "raster_unavailable");
   const displayedRobot = mappedRobot ?? (originPreview ? ORIGIN_POSE : null);
+  const displayedHome = activeMap && snapshot.home && snapshot.map_ref &&
+    snapshot.home.map_ref.map_id === snapshot.map_ref.map_id &&
+    snapshot.home.map_ref.reference_revision === snapshot.map_ref.reference_revision
+    ? snapshot.home.pose ?? null : null;
   const displayedScan = mappedRobot !== null ? currentScan : originPreview ? (localScan?.points ?? []) : [];
   const localOdometry = mappedRobot === null ? localObservations?.odometry : undefined;
 
@@ -492,7 +497,7 @@ export function ControlSurface({
     hint: MapGoal,
   ): Promise<void> {
     if (
-      !mappingEdits ||
+      !(kind === "map.home" ? homeEdits : mappingEdits) ||
       hint.pose === null ||
       snapshot.map_ref === null ||
       !connected ||
@@ -545,7 +550,8 @@ export function ControlSurface({
       }
       if (owner === navigationScope.current) {
         const result = operationFeedback(kind, label, id, status ?? null);
-        setFeedback({ refKey, ...result, note: result.title });
+        setFeedback({ refKey, ...result, note: kind === "map.home" && status === "succeeded"
+          ? "车端已保存 Home，坐标以新快照为准。" : result.title });
         if (status === "succeeded") setNavPick(null);
         setMapLoad((value) => value + 1);
       }
@@ -623,6 +629,7 @@ export function ControlSurface({
               toolbarTarget:
                 cameraOn && view === "video" ? null : toolbarTarget,
               robot: displayedRobot,
+              home: displayedHome,
               robotDimensions: snapshot.vehicle_dimensions,
               showDetails: false,
               scanPoints: displayedScan,
@@ -633,6 +640,7 @@ export function ControlSurface({
               mini: cameraOn && view === "video",
               map,
               robot: displayedRobot,
+              home: displayedHome,
               robotDimensions: snapshot.vehicle_dimensions,
               detailsTarget: mapDetailsTarget,
               showDetails: mode === "mapping",
@@ -793,7 +801,7 @@ export function ControlSurface({
                   key={`home:${refKey}`}
                   snapshot={snapshot}
                   link={link}
-                  homeMapAvailable={activeMap && waypointWrites === true}
+                  homeMapAvailable={activeMap && homeEdits}
                   goalAvailable={
                     currentRaster &&
                     snapshot.localized &&
@@ -813,7 +821,7 @@ export function ControlSurface({
                     setNavPick("hint");
                     onStatusClose?.();
                   }}
-                  {...(mappingEdits
+                  {...(homeEdits
                     ? {
                         onEditHome: () => {
                           setView("map");

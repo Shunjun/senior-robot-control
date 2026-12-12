@@ -162,6 +162,8 @@ class HomePayload(StrictModel):
     waypoint_id: ShortText
     map_ref: MapRefPayload
     status: ShortText
+    # //Compatible: old snapshots have no saved Home coordinates.
+    pose: "RobotPosePayload | None" = None
 
 
 class ScanPointPayload(StrictModel):

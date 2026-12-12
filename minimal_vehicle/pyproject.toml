@@ -8,7 +8,13 @@ version = "0.1.0"
 description = "Independent vehicle agent for manual driving and directional distance limiting"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["senior-contracts==0.1.0", "pydantic>=2.8,<3", "websockets>=15,<17"]
+dependencies = [
+    "senior-contracts==0.1.0",
+    "senior-control==0.1.0",
+    "vehicle-manager==0.1.0",
+    "pydantic>=2.8,<3",
+    "websockets>=15,<17",
+]
 
 [project.scripts]
 senior-vehicle = "minimal_vehicle.agent:main"

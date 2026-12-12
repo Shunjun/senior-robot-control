@@ -21,6 +21,7 @@ from uuid import UUID, uuid4
 
 from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload
 
+from minimal_vehicle.nav2_map import NavigationMap
 from minimal_vehicle.observation_journal import JournalRecord
 from minimal_vehicle.raster import CellDisplay, Geometry, Raster, decode_cell_display
 from minimal_vehicle.stable_checkpoint import (
@@ -292,6 +293,7 @@ class SlamIO:
         from slam_toolbox.srv import DeserializePoseGraph, Pause, SerializePoseGraph
         from std_msgs.msg import String, UInt8MultiArray, UInt64
         from std_srvs.srv import Trigger
+        from tf2_msgs.msg import TFMessage
         from tf2_ros import Buffer, TransformException, TransformListener
 
         self.config = config
@@ -304,6 +306,7 @@ class SlamIO:
         )
         if not self._executable.is_file():
             raise OSError(f"SLAM executable is missing: {self._executable}")
+        self.tf_message_type = TFMessage
         self.grid_type = OccupancyGrid
         self.grid_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._serialize_message = serialize_message
@@ -337,12 +340,26 @@ class SlamIO:
         self._transform_error = TransformException
         self._tf = Buffer()
         self._tf_listener = TransformListener(self._tf, self.node)
-        self.active: SlamSession | None = None
+        self._active: SlamSession | None = None
         self.node.create_timer(0.05, self._update_observation)
         self._executor = SingleThreadedExecutor()
         self._executor.add_node(self.node)
         self._thread = Thread(target=self._executor.spin, name="minimal_vehicle_slam")
         self._thread.start()
+
+    @property
+    def active(self) -> SlamSession | None:
+        return self._active
+
+    @active.setter
+    def active(self, session: SlamSession | None) -> None:
+        if self._active is session:
+            return
+        if self._active is not None:
+            self._active.stop_navigation_map()
+        self._active = session
+        if session is not None and isinstance(session.stable_grid, CellDisplay):
+            session._publish_cells(session.stable_grid)
 
     def odom_transform(self, frame: str, stamp: TimeMessage) -> Transform | None:
         # A ROS zero time requests the latest TF, which cannot qualify a stamped scan.
@@ -515,6 +532,8 @@ class SlamIO:
 class SlamSession:
     """One child, its own scan input and its own transient-local map publisher."""
 
+    _navigation: NavigationMap | None = None
+
     def __init__(self, io: SlamIO, changed: Callable[[], None]) -> None:
         self._io = io
         self._changed = changed
@@ -540,6 +559,7 @@ class SlamSession:
         self._map_from_odom: RobotPosePayload | None = None
         self._scan: ReceivedScan | None = None
         self.observation: MappedObservation | None = None
+        self.first_pose: RobotPosePayload | None = None
         self._namespace = f"/mv_slam_{uuid4().hex}"
         self._scan_topic = self._namespace + "/scan"
         self._map_topic = self._namespace + "/map"
@@ -1004,11 +1024,14 @@ class SlamSession:
         if self.alive:
             previous = self.cell_owner
             self.cell_owner = cell_owner
+            if not cell_owner:
+                self.stop_navigation_map()
             if previous is None and cell_owner is False and self.latest is not None:
                 self._changed()
 
     async def _watch_exit(self) -> None:
         await self._process.wait()
+        self.stop_navigation_map()
         if self.pending_serialization is not None and not self.pending_serialization.done():
             self.pending_serialization.set_exception(SlamError("SLAM exited during capture"))
         self._map_seen.set()
@@ -1031,7 +1054,7 @@ class SlamSession:
             self._io.loop.call_soon_threadsafe(self._store_stable, message)
 
     def _store_stable(self, message: OccupancyGrid) -> None:
-        if self.alive:
+        if self.alive and not isinstance(self.stable_grid, CellDisplay):
             self.stable_grid = message
             if self.display_changed is not None:
                 self.display_changed()
@@ -1054,8 +1077,21 @@ class SlamSession:
             return
         self.cell_owner = True
         self.stable_grid = display
+        self._publish_cells(display)
         if self.display_changed is not None:
             self.display_changed()
+
+    def _publish_cells(self, display: CellDisplay) -> None:
+        if not self.alive or self._io.active is not self or not self.cell_owner:
+            return
+        if self._navigation is None:
+            self._navigation = NavigationMap(self._io)
+        self._navigation.publish_cells(display)
+
+    def stop_navigation_map(self) -> None:
+        if self._navigation is not None:
+            self._navigation.close()
+            self._navigation = None
 
     def _store_grid(self, message: OccupancyGrid) -> None:
         if self.alive:
@@ -1084,6 +1120,9 @@ class SlamSession:
             )
         ):
             self._sdk_pose = message
+            if self.first_pose is None:
+                # Capture before the next SDK message can replace this first valid pose.
+                self.update_observation()
 
     def update_observation(self) -> None:
         """Draw the latest scan from the same pose used for the map marker."""
@@ -1134,6 +1173,15 @@ class SlamSession:
         slam_pose = _pose(message.pose.pose.position, message.pose.pose.orientation)
         odom_pose = _pose(base.translation, base.rotation)
         self._map_from_odom = _map_from_odom(slam_pose, odom_pose)
+        navigation = self._navigation
+        if navigation is not None and self.alive and not self._recovering_pose:
+            self._io.loop.call_soon_threadsafe(
+                navigation.publish_anchor, message.header.stamp, self._map_from_odom
+            )
+        if self.first_pose is None:
+            self.first_pose = slam_pose
+            self._io.loop.call_soon_threadsafe(self._changed)
+
         # Keep an existing scan's sampling identity and deadline during correction updates.
         if self.observation is None:
             self.observation = MappedObservation(self._source_id, slam_pose)
@@ -1265,6 +1313,7 @@ class SlamSession:
         if self._closed:
             return
         self._closed = True
+        self.stop_navigation_map()
         if self._process is not None and self._process.returncode is None:
             with suppress(ProcessLookupError):
                 self._process.terminate()

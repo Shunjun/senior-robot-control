@@ -86,6 +86,7 @@ class FixtureSession:
         self.stable_grid = None
         self.display_changed = None
         self.observation = None
+        self.first_pose = RobotPosePayload(x=0, y=0, yaw=0)
         self.alive = True
         self.fail_save = False
         self.pending_serialization = None
@@ -175,6 +176,48 @@ class CheckpointStorageTests(unittest.TestCase):
             sha256(payload).digest(),
         )
         return FixedCheckpoint(payload, proof)
+
+    def test_initial_home_is_atomic_and_never_backfills_a_saved_map(self):
+        p = RobotPosePayload(x=1, y=2, yaw=0.3)
+        p2 = RobotPosePayload(x=9, y=8, yaw=0.7)
+        fixed = self.fixed(1)
+        with self.assertRaisesRegex(RuntimeError, "rollback"):
+            self.storage.save_fixed(
+                "a",
+                self.raster,
+                self.prefix,
+                fixed,
+                expected_checkpoint_id=None,
+                expected_generation=1,
+                initial_home=p,
+                before_commit=lambda: (_ for _ in ()).throw(RuntimeError("rollback")),
+            )
+        catalog = self.storage.open()
+        self.assertIsNone(catalog.entries["a"].checkpoint_id)
+        self.assertEqual(catalog.homes["a"], (None, 0))
+        self.storage.save("a", self.raster, self.prefix, expected_generation=1, initial_home=p)
+        self.storage.save("a", self.raster, self.prefix, expected_generation=1, initial_home=p2)
+        self.assertEqual(MapStorage(self.root).open().homes["a"], (p, 1))
+        with self.storage.database.connect(write=True) as db:
+            db.execute("UPDATE maps SET home_x=NULL,home_y=NULL,home_yaw=NULL,home_revision=0")
+        self.storage.save("a", self.raster, self.prefix, expected_generation=1, initial_home=p2)
+        self.assertEqual(self.storage.open().homes["a"], (None, 0))
+
+    def test_home_edits_and_clear_are_fenced_and_isolate_maps(self):
+        p = RobotPosePayload(x=1, y=2, yaw=0.3)
+        self.storage.set_home("a", p, Receipt("home-a", "home", 1), expected_revision=0)
+        self.storage.change("b", Receipt("create-b", "create", 2), create=("b", "B"))
+        with self.assertRaisesRegex(ValueError, "selection"):
+            self.storage.set_home("a", p, Receipt("late-a", "home", 1), expected_revision=1)
+        self.assertEqual(self.storage.open().homes["b"], (None, 0))
+        self.storage.change("a", Receipt("select-a", "select", 3))
+        self.assertEqual(self.storage.open().homes["a"], (p, 1))
+        self.storage.clear("a", Receipt("clear-a", "clear", 4), expected_generation=3)
+        self.assertEqual(self.storage.open().homes["a"], (None, 2))
+        with self.assertRaisesRegex(ValueError, "revision"):
+            self.storage.set_home("a", p, Receipt("stale", "home", 4), expected_revision=1)
+        self.storage.save("a", self.raster, self.prefix, expected_generation=4, initial_home=p)
+        self.assertEqual(self.storage.open().homes["a"], (p, 3))
 
     def test_native_receipt_rejects_raster_from_another_cut(self):
         fixed = self.fixed(1)
@@ -955,6 +998,68 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
 
     async def catalog(self):
         return (await self.reply(frame("map.catalog", 1))).data
+
+    async def test_home_wire_edit_before_first_pose_retry_restart_and_conflicts(self):
+        self.assertTrue((await self.reply(operation("map.create", 1, "new", 0, name="A"))).ok)
+        ref = self.mapping.ref.model_dump()
+        request = operation(
+            "map.home", 2, "home", 1, **ref, expected_home_revision=0, x=2, y=3, yaw=0.4
+        )
+        self.assertTrue((await self.reply(request)).ok)
+        self.assertTrue((await self.reply(request)).ok)
+        self.assertEqual(self.mapping.home, (RobotPosePayload(x=2, y=3, yaw=0.4), 1))
+        self.slam.active.emit(sample(11))
+        await until(lambda: self.mapping.raster is not None)
+        snap = self.session.snapshot().payload
+        self.assertEqual(snap.home_revision, 1)
+        self.assertEqual(snap.home.map_ref, self.mapping.ref)
+        self.assertEqual(
+            (
+                await self.reply(
+                    operation(
+                        "map.home", 3, "home", 1, **ref, expected_home_revision=1, x=4, y=5, yaw=0
+                    )
+                )
+            ).error,
+            "conflict",
+        )
+        self.assertEqual(
+            (
+                await self.reply(
+                    operation(
+                        "map.home", 4, "stale", 1, **ref, expected_home_revision=0, x=4, y=5, yaw=0
+                    )
+                )
+            ).error,
+            "conflict",
+        )
+        self.assertEqual(
+            (
+                await self.reply(frame("operation.query", 5, {"operation_id": "home", "body": {}}))
+            ).status,
+            "succeeded",
+        )
+        await self.close_mapping()
+        await self.open_mapping()
+        self.assertTrue((await self.reply(request)).ok)
+        self.assertEqual(self.mapping.home[1], 1)
+
+    async def test_first_checkpoint_waits_for_first_pose_and_keeps_it(self):
+        await self.reply(operation("map.create", 1, "new", 0, name="A"))
+        session = self.slam.active
+        session.first_pose = None
+        session.emit(sample(11))
+        await self.mapping._save_latest()
+        self.assertIsNone(self.mapping._catalog.entries[self.mapping.ref.map_id].checkpoint_id)
+        p = RobotPosePayload(x=1, y=2, yaw=0.3)
+        session.first_pose = p
+        session.observation = MappedObservation("a" * 64, RobotPosePayload(x=8, y=9, yaw=0))
+        session.wake()
+        await until(lambda: self.mapping.home[0] is not None)
+        self.assertEqual(self.mapping.home, (p, 1))
+        session.emit(sample(12))
+        await self.mapping._save_latest()
+        self.assertEqual(self.mapping.home, (p, 1))
 
     async def test_native_content_hint_keeps_running_watermark_separate(self):
         session = SlamSession.__new__(SlamSession)
@@ -2010,6 +2115,39 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
             tuple((self.root / path).read_bytes() for path in durable[1:]),
             (saved.posegraph, saved.scan_data),
         )
+
+    def test_first_home_pose_requires_matching_odom_and_retains_first_slam_pose(self):
+        rotation = NS(x=0, y=0, z=0, w=1)
+        base = NS(translation=NS(x=0, y=0), rotation=rotation)
+        session = SlamSession.__new__(SlamSession)
+        session.first_pose = None
+        session.observation = None
+        session._source_id = "source"
+        session._changed = lambda: None
+        session._io = NS(
+            loop=NS(call_soon_threadsafe=lambda callback: callback()),
+            config=NS(base_frame="base"),
+            odom_transform=lambda *_: None,
+        )
+        message = NS(
+            header=NS(stamp=1),
+            pose=NS(
+                pose=NS(
+                    position=NS(x=1, y=2),
+                    orientation=rotation,
+                )
+            ),
+        )
+        session._sdk_pose = message
+        session._update_anchor()
+        self.assertIsNone(session.first_pose)
+        session._io.odom_transform = lambda *_: base
+        session._update_anchor()
+        self.assertEqual(session.first_pose, RobotPosePayload(x=1, y=2, yaw=0))
+        message.pose.pose.position.x = 9
+        session._sdk_pose = message
+        session._update_anchor()
+        self.assertEqual(session.first_pose, RobotPosePayload(x=1, y=2, yaw=0))
 
     def test_latest_pose_projects_valid_scan_without_a_matching_timestamp(self):
         rotation = NS(x=0, y=0, z=0, w=1)

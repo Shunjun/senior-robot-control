@@ -14,10 +14,12 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 from senior_contracts.mapping import MapRefPayload
+from senior_contracts.snapshot import RobotPosePayload
 
 from minimal_vehicle.map_storage import MapStorage, Receipt, graph_files
 from minimal_vehicle.mapping import Mapping
-from minimal_vehicle.raster import Raster, cell_raster, decode_cell_display
+from minimal_vehicle.nav2_map import MAP_TOPIC
+from minimal_vehicle.raster import CellDisplay, Geometry, Raster, cell_raster, decode_cell_display
 from minimal_vehicle.slam_io import SealedObservations, SlamError, SlamIO, SlamSession
 from minimal_vehicle.stable_checkpoint import RECORD_HEADER, FixedCapture, observation_metadata
 
@@ -65,12 +67,15 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         session.fixed_hint = None
         session.restored_fixed = None
         session._forwarding = True
+        session._map_from_odom = None
+        session.first_pose = None
         session._live_after_ns = None
         session.pending_serialization = None
         session.journal_owner = None
         session.journal_poisoned = False
         session._io = NS(
             native=True,
+            active=None,
             loop=asyncio.get_running_loop(),
             config=NS(service_timeout=0.1),
             pause_type=NS(Request=lambda: NS()),
@@ -81,6 +86,103 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         session.wakes = []
         session._changed = lambda: session.wakes.append(True)
         return session
+
+    def navigation_io(self):
+        io = SlamIO.__new__(SlamIO)
+        io._active = None
+        io.loop = asyncio.get_running_loop()
+        io.config = NS(map_frame="world", odom_frame="odom", base_frame="base")
+        io.grid_qos = object()
+        io.grid_type = lambda: NS(header=NS(), info=NS(origin=NS(position=NS(), orientation=NS())))
+        io._transform_type = lambda: NS(header=NS(), transform=NS(translation=NS(), rotation=NS()))
+        io.tf_message_type = NS
+        publishers = {}
+
+        def create_publisher(kind, topic, qos):
+            messages = []
+            publisher = NS(topic=topic, qos=qos, publish=messages.append, messages=messages)
+            publishers[topic] = publisher
+            return publisher
+
+        io.node = NS(
+            create_publisher=create_publisher,
+            destroy_publisher=lambda publisher: publishers.pop(publisher.topic),
+            get_clock=lambda: NS(now=lambda: NS(to_msg=lambda: io.now)),
+        )
+        io.now = 1
+        return io, publishers
+
+    async def test_live_cells_retain_new_wall_without_refresh(self):
+        io, publishers = self.navigation_io()
+        session = self.session(True)
+        session._io = io
+        geometry = Geometry(3, 2, 0.03, -4.0, 8.0, math.pi / 2)
+        first = CellDisplay(7, 1, geometry, bytes([0, 1, 2, 3, 4, 1]))
+        session._store_cells(first)
+        self.assertFalse(publishers)
+        io.active = session
+        writer = publishers[MAP_TOPIC]
+        self.assertIs(writer.qos, io.grid_qos)
+        self.assertEqual(list(writer.messages[0].data), [-1, 0, 0, 100, 100, 0])
+        session._store_cells(CellDisplay(7, 2, geometry, bytes([0, 1, 2, 3, 4, 3])))
+        io.now += 365 * 86400
+        session._store_cells(first)
+        self.assertEqual(len(writer.messages), 2)
+        grid = publishers[MAP_TOPIC].messages[-1]
+        self.assertEqual(list(grid.data), [-1, 0, 0, 100, 100, 100])
+        self.assertEqual(grid.header.frame_id, "world")
+        self.assertEqual((grid.info.width, grid.info.height, grid.info.resolution), (3, 2, 0.03))
+        origin = grid.info.origin
+        self.assertEqual((origin.position.x, origin.position.y), (-4, 8))
+        self.assertAlmostEqual(origin.orientation.z, math.sqrt(0.5))
+        self.assertAlmostEqual(origin.orientation.w, math.sqrt(0.5))
+
+    async def test_exact_pose_and_switch_discard_queued_source(self):
+        io, publishers = self.navigation_io()
+        session = self.session(True)
+        session._io = io
+        session._recovering_pose = False
+        session._source_id = "old"
+        session.observation = None
+        io.active = session
+        session._store_cells(decode_cell_display(display_packet([1])))
+        writer = publishers["/tf"]
+        stamp = NS(sec=5, nanosec=9)
+        identity = NS(x=0, y=0, z=0, w=1)
+        pose = NS(position=NS(x=3, y=4), orientation=NS(x=0, y=0, z=1, w=1))
+        message = NS(header=NS(frame_id="world", stamp=stamp), pose=NS(pose=pose))
+        io.odom_transform = lambda *_: None
+        session._receive_pose(message)
+        await asyncio.sleep(0)
+        self.assertFalse(writer.messages)
+
+        def odometry(frame, at):
+            self.assertEqual((frame, at), ("base", stamp))
+            return NS(translation=NS(x=1, y=0), rotation=identity)
+
+        io.odom_transform = odometry
+        session._update_anchor()
+        await asyncio.sleep(0)
+        transform = writer.messages[0].transforms[0]
+        self.assertEqual((transform.header.frame_id, transform.child_frame_id), ("world", "odom"))
+        self.assertIs(transform.header.stamp, stamp)
+        self.assertAlmostEqual(transform.transform.translation.x, 3)
+        self.assertAlmostEqual(transform.transform.translation.y, 3)
+        self.assertAlmostEqual(transform.transform.rotation.z, math.sqrt(0.5))
+        stamp = NS(sec=6, nanosec=0)
+        message.header.stamp = stamp
+        session._receive_pose(message)
+        session._update_anchor()
+        new = self.session(True)
+        new._io = io
+        io.active = new
+        self.assertFalse(publishers)
+        new._store_cells(decode_cell_display(display_packet([0])))
+        session._store_cells(decode_cell_display(display_packet([4], revision=2)))
+        await asyncio.sleep(0)
+        self.assertEqual(len(writer.messages), 1)
+        self.assertFalse(publishers["/tf"].messages)
+        self.assertEqual(list(publishers[MAP_TOPIC].messages[-1].data), [-1])
 
     @unittest.skipUnless(
         os.getenv("MV_NATIVE_RESTORE_FIXTURE"), "requires a recorded ROS scan and extrinsic"
@@ -329,6 +431,7 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_keeps_one_native_capture_until_actual_reply(self):
         session = self.session(True)
         session.fixed_hint = ("owner", 7, 4)
+        session.first_pose = RobotPosePayload(x=0, y=0, yaw=0)
         loop = asyncio.get_running_loop()
         calls = []
 
