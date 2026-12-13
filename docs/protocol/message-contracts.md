@@ -4,6 +4,12 @@ Python ≥3.10 / Pydantic 2 的 `contracts/src/senior_contracts` 是跨云车和
 
 固定字段由真实 producer 具名构造。请求 kind 与 payload、response.request_type 与成功 data 的配对由具体模型/判别联合约束；不能从调用者指定的泛型推断任意返回类型。数组长度、值范围、身份/代次/TTL、地图资格和权限仍由运行时 owner 检查。
 
+## 控制页相对转角
+
+`snapshot.payload.vehicle_ui.vehicle_telemetry.imu_yaw` 是可省略、可空的显示字段。对象中的 `rad` 是有符号累计弧度，`stamp_ns` 是最近接纳的陀螺仪采样时刻，以十进制正整数字符串保留纳秒精度。该时间戳独立于四元数姿态和扫描区间。重复上报同一来源与时间戳不会延长读数有效期。
+
+旧消息省略该键，转发时保持省略。新消息用 `null` 表示不可用，数值 0 表示真实零转角。新字段不改变 schema 版本和雷达样本序号。上线次序见[车辆部署](../operations/vehicle-deploy.md)。
+
 ## 生成与跨语言消费
 
 `tools/export_message_contracts.py` 仅从规范 registry 确定性生成 `web/src/api/generated/messages.ts`；不支持的 schema 明确失败，不退化成 any/unknown。`npm --prefix web run contracts:check` 检查漂移，`npm --prefix web run typecheck` 检查专用 TS 负例：map.home 漏 revision、task.get 错当 tile、settings.group/values 错配以及调用者 generic 扩宽。

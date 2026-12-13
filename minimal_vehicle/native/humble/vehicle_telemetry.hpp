@@ -2,6 +2,7 @@
 
 #include "senior_motion_estimation/scan_matcher.hpp"
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -14,6 +15,23 @@ struct Attitude {
     std::string frame;
     double pitch, roll;
 };
+struct ImuYaw {
+    std::int64_t stamp_ns;
+    double rad;
+};
+
+// Display-only integral of accepted body gyro rates, relative to this process's first sample.
+class DisplayYaw {
+    using Time = std::chrono::steady_clock::time_point;
+public:
+    void observe(std::int64_t stamp_ns, double wz, Time received);
+    void rewind_clock() { yaw_.stamp_ns = 0; }
+    std::optional<ImuYaw> read(std::int64_t now_ns, Time now) const;
+private:
+    ImuYaw yaw_{};
+    Time received_{};
+};
+
 struct Sample {
     std::string source_id;
     std::uint64_t sequence = 0;
@@ -24,6 +42,7 @@ struct Sample {
     std::string reason;
     std::optional<Rates> rates;
     std::optional<Attitude> attitude;
+    std::optional<ImuYaw> imu_yaw;
 };
 // Installation transforms are formula inputs, obtained from the existing TF tree.
 Rates body_rates(const Pose& sensor_delta, const Pose& body_from_sensor, double dt);

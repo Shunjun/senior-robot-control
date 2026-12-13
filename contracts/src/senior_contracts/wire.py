@@ -614,6 +614,7 @@ _SNAPSHOT_OMISSIONS: tuple[ConditionalOmission, ...] = (
     ConditionalOmission("payload.vehicle_ui.observation", "unset"),
     ConditionalOmission("payload.vehicle_ui.module_faults", "unset"),
     ConditionalOmission("payload.vehicle_ui.vehicle_telemetry", "unset"),
+    ConditionalOmission("payload.vehicle_ui.vehicle_telemetry.imu_yaw", "unset"),
     ConditionalOmission("payload.vehicle_ui.task.name", "unset"),
     ConditionalOmission("payload.vehicle_ui.task.definition_task_id", "unset"),
     ConditionalOmission("payload.vehicle_ui.module_faults.*.lost", "unset"),

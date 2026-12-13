@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from senior_contracts.snapshot import VehicleTelemetry, VehicleUI
 from senior_contracts.wire import serialize_envelope, validate_frame
@@ -74,9 +75,55 @@ class NativeTelemetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(samples[1].imu_stamp_ns, samples[1].interval_end_ns)
         self.assertEqual(samples[2].vx_mps, 0)
         self.assertIsNone(samples[3].vx_mps)
-        # No sequence or age admission policy is added by the bridge.
+        self.assertIsNone(samples[0].imu_yaw)
+        self.assertEqual(samples[1].imu_yaw.rad, 0)
+        self.assertEqual(samples[1].imu_yaw.stamp_ns, "1700000000111111113")
+        self.assertEqual(samples[2].imu_yaw.rad, -0.25)
+        # Gyro freshness never rejects a sweep or changes its identity.
         telemetry.observe_vehicle_telemetry(SimpleNamespace(data=self.rows[0]))
         self.assertEqual(telemetry.vehicle_telemetry.sequence, 1)
+
+    def test_legacy_native_sample_does_not_gain_a_yaw_key(self):
+        old = json.loads(self.rows[1])
+        del old["imu_yaw"]
+        telemetry = Telemetry()
+        telemetry.observe_vehicle_telemetry(SimpleNamespace(data=json.dumps(old)))
+        drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda _: None)
+        session = ControlSession("robot", 5, drive, telemetry=telemetry)
+        raw = serialize_envelope(session.snapshot())
+        self.assertEqual(json.loads(raw)["payload"]["vehicle_ui"]["vehicle_telemetry"], old)
+        restored = validate_frame(raw, "robot").payload.vehicle_ui.vehicle_telemetry
+        self.assertEqual(restored.model_dump(by_alias=True), old)
+
+    @patch("minimal_vehicle.telemetry.monotonic")
+    def test_heartbeats_and_repeated_sweeps_never_renew_yaw(self, clock):
+        telemetry = Telemetry()
+        drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda _: None)
+        session = ControlSession("robot", 5, drive, telemetry=telemetry)
+
+        def snapshot():
+            raw = serialize_envelope(session.snapshot())
+            return json.loads(raw)["payload"]["vehicle_ui"]["vehicle_telemetry"]
+
+        row = json.loads(self.rows[2])
+        clock.return_value = 10.0
+        telemetry.observe_vehicle_telemetry(SimpleNamespace(data=json.dumps(row)))
+        self.assertEqual(snapshot(), row)
+        clock.return_value = 10.9
+        row["sequence"] += 1
+        telemetry.observe_vehicle_telemetry(SimpleNamespace(data=json.dumps(row)))
+        telemetry.observe_vehicle_telemetry(SimpleNamespace(data="{}"))
+        self.assertEqual(snapshot(), row)
+        clock.return_value = 11.0
+        self.assertEqual(snapshot(), {**row, "imu_yaw": None})
+        telemetry.observe_vehicle_telemetry(SimpleNamespace(data=self.rows[1]))
+        self.assertIsNone(snapshot()["imu_yaw"])
+        row["imu_yaw"] = {"rad": 0, "stamp_ns": "1700000000111111115"}
+        telemetry.observe_vehicle_telemetry(SimpleNamespace(data=json.dumps(row)))
+        self.assertEqual(snapshot(), row)
+        row.update(source_id="restarted", imu_yaw={"rad": 0, "stamp_ns": "1"})
+        telemetry.observe_vehicle_telemetry(SimpleNamespace(data=json.dumps(row)))
+        self.assertEqual(snapshot(), row)
 
     def test_previous_ui_payload_stays_readable_and_omits_the_extension(self):
         drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda _: None)

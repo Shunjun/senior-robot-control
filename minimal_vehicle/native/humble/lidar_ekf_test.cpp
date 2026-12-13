@@ -42,6 +42,24 @@ void test_delayed_measurement() {
     check(filter.bias() == 0);
 }
 
+void test_display_yaw_ignores_scan_correction() {
+    LidarEkf filter;
+    DisplayYaw display;
+    const auto now = std::chrono::steady_clock::time_point{};
+    for (int64_t stamp : {100000000, 200000000, 300000000}) {
+        filter.wheel(stamp, 0, 0);
+        check(filter.gyro(stamp, .5));
+        display.observe(stamp, filter.rates.wz, now);
+    }
+    const auto prior = filter.pose.yaw;
+    check(filter.scan({100000000, 200000000, {0, 0, -.5}, {}}));
+    check(std::abs(filter.pose.yaw-prior) > .01);
+    check(std::abs(display.read(300000000, now).value().rad-.1) < 1e-12);
+    check(filter.gyro(400000000, -.25));
+    display.observe(400000000, filter.rates.wz, now);
+    check(std::abs(display.read(400000000, now).value().rad-.075) < 1e-12);
+}
+
 void test_stationary_and_reverse() {
     LidarEkf filter;
     double baseline = 0;
@@ -445,5 +463,6 @@ int main() {
     test_observation();
     test_deadband();
     test_delayed_measurement();
+    test_display_yaw_ignores_scan_correction();
     test_stationary_and_reverse();
 }

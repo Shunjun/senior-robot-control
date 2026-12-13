@@ -93,6 +93,13 @@ class UIManualAuthority(OpenBody):
     state: Literal["prepared", "active", "closed"]
 
 
+class ImuYaw(StrictModel):
+    """Signed body gyro integral since startup, timestamped independently of attitude."""
+
+    stamp_ns: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
+    rad: FiniteFloat
+
+
 class VehicleTelemetry(StrictModel):
     """Display-only native sample. Nanosecond identities stay exact in JavaScript."""
 
@@ -115,13 +122,17 @@ class VehicleTelemetry(StrictModel):
     imu_frame: str | None
     pitch_rad: float | None
     roll_rad: float | None
+    # //Compatible: previous native encoders omit this extension entirely.
+    imu_yaw: ImuYaw | None = None
 
     @model_serializer(mode="wrap")
     def serialize(self, handler: SerializerFunctionWrapHandler) -> JsonObject:
-        # This closed DTO serializes only explicitly typed JSON scalars.
         value: JsonObject = handler(self)
         if "schema_version" in value:
             value["schema"] = value.pop("schema_version")
+        # //Compatible: do not add a null key when forwarding an older sample.
+        if "imu_yaw" not in self.model_fields_set:
+            value.pop("imu_yaw", None)
         return value
 
 
