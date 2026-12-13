@@ -10,6 +10,7 @@ constexpr int64_t fresh = 300000000;
 constexpr int64_t second = 1000000000;
 constexpr size_t max_samples = 4096;  // Also bound the one-second queues under clock stalls.
 constexpr int64_t settling = 500000000;
+constexpr double gyro_variance = 1e-5;
 constexpr double stationary_speed = .003;
 constexpr double stationary_turn = .05*degree;
 
@@ -86,23 +87,62 @@ ScanMotion observation(int64_t start, int64_t end, Pose delta, Pose from, Pose t
     return {start, end, body_rates(delta, from, to, dt), transform(j, covariance)};
 }
 
+bool stationary(const Rates& rates) {
+    return std::hypot(rates.vx, rates.vy) < stationary_speed &&
+           std::abs(rates.wz) < stationary_turn;
+}
+
 bool Stillness::suppress(double residual, bool stationary) {
     if (!stationary || std::abs(residual) >= .5*degree) active_ = false;
     else if (std::abs(residual) <= .3*degree) active_ = true;
     return active_;
 }
 
+void StationaryBias::interrupt() {
+    quiet = false;
+    duration_ = 0;
+    sum_ = 0;
+}
+
+void StationaryBias::observe(int64_t duration, double mean, double low, double high) {
+    low_ = duration_ ? std::min(low_, low) : low;
+    high_ = duration_ ? std::max(high_, high) : high;
+    // Compare variation, never absolute offset. Use the existing gyro noise
+    // scale for the allowed spread within one settling window.
+    if (high_-low_ > std::sqrt(gyro_variance)) {
+        interrupt();
+        return;
+    }
+    sum_ += duration*mean;
+    duration_ += duration;
+    if (duration_ < settling) return;
+    // imu_tools-style stationary mean tracking. Seed directly, then smooth
+    // in confirmed stationary time only. Each window is consumed once.
+    const double gain = initialized_ ? -std::expm1(-double(duration_)/settling) : 1.;
+    value += gain*(sum_/duration_-value);
+    const double dt = duration_*1e-9;
+    variance = (1-gain)*(1-gain)*(variance+2e-9*dt)+gain*gain*1e-6/dt;
+    initialized_ = quiet = true;
+    duration_ = 0;
+    sum_ = 0;
+}
+
 void LidarEkf::missing() {
-    quiet_since_ = 0;
+    bias_.interrupt();
     gate_.suppress(0, false);
 }
 
-void LidarEkf::wheel(int64_t stamp, double vx, double vy) {
-    if (stamp <= wheel_stamp_ || !std::isfinite(vx) || !std::isfinite(vy)) return;
+void LidarEkf::wheel(int64_t stamp, double vx, double vy, double wz) {
+    if (stamp <= std::max(wheel_stamp_, wheel_veto_)) return;
+    wheels_still_ = std::hypot(vx, vy) <= stationary_speed && std::abs(wz) < stationary_turn;
+    if (!wheels_still_) {
+        wheel_veto_ = stamp;
+        missing();
+    }
+    if (!std::isfinite(vx) || !std::isfinite(vy)) return;
     wheel_stamp_ = stamp;
     vx_ = vx;
     vy_ = vy;
-    if (std::hypot(vx, vy) > stationary_speed) missing();
 }
 
 void LidarEkf::record_pose(double dt) {
@@ -196,16 +236,16 @@ bool LidarEkf::gyro(int64_t stamp, double raw) {
         history_.clear();
     }
     const bool aligned = wheel_stamp_ && std::abs(stamp-wheel_stamp_) <= fresh;
-    const bool stopped = stamp-previous <= fresh && aligned &&
-                         std::hypot(vx_, vy_) <= stationary_speed && std::abs(raw-bias_) < .5*degree;
+    const bool stopped = stamp-previous <= fresh && aligned && wheels_still_ &&
+                         previous >= wheel_veto_;
     if (!stopped || stamp-last_scan_ > fresh) missing();
-    const bool quiet = quiet_since_ && last_scan_-quiet_since_ >= settling;
-    const bool suppress = gate_.suppress(raw-bias_, quiet);
+    const double residual = raw-bias_.value;
+    const bool suppress = gate_.suppress(residual, bias_.quiet);
     const bool wheel_valid = wheel_stamp_ && std::abs(stamp-wheel_stamp_) <= second;
-    rates = {wheel_valid ? vx_ : 0, wheel_valid ? vy_ : 0, suppress ? 0 : raw-bias_};
+    rates = {wheel_valid ? vx_ : 0, wheel_valid ? vy_ : 0, suppress ? 0 : residual};
     // Initial noise values for offline evaluation. Missing wheels carry no precision.
     const double linear = aligned ? .0025 : (wheel_valid ? .04 : 1.);
-    twist_cov = {linear, 0, 0, 0, linear, 0, 0, 0, 1e-5+bias_variance_};
+    twist_cov = {linear, 0, 0, 0, linear, 0, 0, 0, gyro_variance+bias_.variance};
     // Never interpolate through a gap or the odometry-only fallback of zero wheel speed.
     if (!wheel_valid || !previous || stamp-previous > second) trajectory_.clear();
     if (!previous || stamp-previous > second) {
@@ -232,7 +272,7 @@ bool LidarEkf::gyro(int64_t stamp, double raw) {
     return true;
 }
 
-bool LidarEkf::scan(const ScanMotion& scan) {
+bool LidarEkf::scan(const ScanMotion& scan, std::optional<Pose> raw_delta) {
     if (scan.end <= last_scan_) return false;
     const auto prior = last_scan_;
     last_scan_ = scan.end;
@@ -248,8 +288,9 @@ bool LidarEkf::scan(const ScanMotion& scan) {
     const double dt = (scan.end-scan.start)*1e-9;
     Rates mean{};
     double raw = 0, later_x = 0, later_y = 0;
-    bool stopped = std::hypot(scan.rates.vx, scan.rates.vy) < stationary_speed &&
-                 std::abs(scan.rates.wz) < stationary_turn;
+    double low = INFINITY, high = -INFINITY;
+    bool stopped = raw_delta && scan.start >= wheel_veto_ && stationary(scan.rates) &&
+                   stationary({raw_delta->x/dt, raw_delta->y/dt, raw_delta->yaw/dt});
     Covariance cross{}, innovation = scan.cov;
     // Sum each independent input error once. Transport its Jacobian through
     // later motion to relate current pose to the delayed interval average.
@@ -263,6 +304,8 @@ bool LidarEkf::scan(const ScanMotion& scan) {
             mean.vy += fraction*p.rates.vy;
             mean.wz += fraction*p.rates.wz;
             raw += fraction*p.raw;
+            low = std::min(low, p.raw);
+            high = std::max(high, p.raw);
             stopped = stopped && p.stopped;
             auto g = rotation(p.heading);
             g[2] = -later_y-.5*p.dy;
@@ -277,26 +320,21 @@ bool LidarEkf::scan(const ScanMotion& scan) {
         later_x += p.dx;
         later_y += p.dy;
     }
-    if (!stopped) missing();
-    else if (!quiet_since_) quiet_since_ = scan.start;
-    // Consecutive pairs share a scan. Use every pair for motion veto only.
-    if (scan.start <= weighted_end_) return false;
-    const std::array<double, 3> residual{scan.rates.vx-mean.vx, scan.rates.vy-mean.vy,
-                                        scan.rates.wz-mean.wz};
-    if (!correct(pose, covariance, cross, innovation, residual)) {
-        missing();
-        return false;
+    // Shared endpoints prevent a second pose update. The adjacent gyro
+    // intervals are disjoint in time and both contribute to the bias.
+    const bool update_pose = scan.start > weighted_end_;
+    if (update_pose) {
+        const std::array<double, 3> residual{scan.rates.vx-mean.vx, scan.rates.vy-mean.vy,
+                                            scan.rates.wz-mean.wz};
+        if (!correct(pose, covariance, cross, innovation, residual)) {
+            missing();
+            return false;
+        }
+        record_pose();
+        weighted_end_ = scan.end;
     }
-    // Store the posterior at its actual gyro time. Already frozen copies stay unchanged.
-    record_pose();
-    weighted_end_ = scan.end;
-    if (stopped && scan.end-quiet_since_ >= settling && std::abs(raw-bias_) <= .3*degree) {
-        // Scalar random-walk bias block. No cross gain into bias during motion.
-        bias_variance_ += 2e-9*dt;
-        const double gain = bias_variance_/(bias_variance_+1e-6/dt);
-        bias_ += gain*(raw-bias_);
-        bias_variance_ *= 1-gain;
-    }
-    return true;
+    if (!stopped || scan.start < prior) missing();
+    else bias_.observe(scan.end-scan.start, raw, low, high);
+    return update_pose;
 }
 }
