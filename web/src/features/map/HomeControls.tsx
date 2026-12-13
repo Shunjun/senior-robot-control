@@ -66,6 +66,8 @@ export interface HomeControlsProps {
   homeMapAvailable?: boolean;
   onPickGoal?: () => void;
   onCalibrate?: () => void;
+  canCalibrate?: boolean;
+  localizationNotice?: string | null;
   onEditHome?: () => void;
   onRefresh?: () => void;
   goalAvailable?: boolean;
@@ -128,6 +130,8 @@ export function HomeControls({
   directNavigation,
   onPickGoal,
   onCalibrate,
+  canCalibrate = true,
+  localizationNotice,
   onEditHome,
   onRefresh,
   goalAvailable = false,
@@ -251,9 +255,9 @@ export function HomeControls({
           {snapshot?.localized ? "● 定位正常" : localization}
         </span>}
         {!aggregated && <br />}
-        {directNavigation?.pending
+        {localizationNotice ?? (directNavigation?.pending
           ? "导航操作进行中，请等待车辆确认。"
-          : "在地图上选位置，再点击设置朝向。"}
+          : "在地图上选位置，再点击设置朝向。")}
       </div>
       <Button
         variant="primary"
@@ -282,7 +286,7 @@ export function HomeControls({
         </Button>
         {canTask("resume") && (
           <Button
-            disabled={pending !== null}
+            disabled={pending !== null || !directNavigation}
             onClick={() => void runTask("resume")}
           >
             继续导航
@@ -293,7 +297,7 @@ export function HomeControls({
         <p className={ui.quiet}>车辆位置与 Home 独立编辑</p>
         <div className={ui.actions}>
           <Button
-            disabled={!live || directNavigation?.pending === true}
+            disabled={!live || !canCalibrate || directNavigation?.pending === true}
             onClick={onCalibrate}
           >
             校准车辆位置
