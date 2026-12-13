@@ -97,7 +97,7 @@ public:
             [this](Odometry::ConstSharedPtr msg) {
                 if (msg->child_frame_id != sample_.body_frame || !fresh(nanos(msg->header.stamp))) return;
                 const auto& v = msg->twist.twist.linear;
-                filter_.wheel(nanos(msg->header.stamp), v.x, v.y);
+                filter_.wheel(nanos(msg->header.stamp), v.x, v.y, msg->twist.twist.angular.z);
             });
         if (std::string(wheel_->get_topic_name()) == odom_->get_topic_name())
             throw std::invalid_argument("fused wheel input");

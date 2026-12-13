@@ -37,7 +37,7 @@ def room_range(yaw: float, angle: float) -> float:
     return distance
 
 
-def room_sweep(index: int, end_ns: int):
+def room_sweep(index: int, end_ns: int, *, stopped: bool = False):
     from lslidar_msgs.msg import TimedBeam, TimedSweep
 
     sweep = TimedSweep(
@@ -51,7 +51,7 @@ def room_sweep(index: int, end_ns: int):
         # Clockwise acquisition. Rotation is continuous over the entire sweep.
         age = (RAYS - 1 - i) * 0.125 / RAYS
         angle = -math.tau * i / RAYS
-        yaw = index * 0.008 - age * YAW_RATE
+        yaw = 12 * 0.008 if stopped else index * 0.008 - age * YAW_RATE
         distance = room_range(yaw, angle)
         packet, group = divmod(i, 16)
         received = sweep.end_time - (RAYS - 16 - 16 * packet) * 0.125 / RAYS
@@ -156,6 +156,7 @@ def main() -> None:
         wheel = Odometry()
         wheel.header.frame_id = "odom"
         wheel.child_frame_id = "base_footprint"  # No translation during pure body yaw.
+        wheel.twist.twist.angular.z = YAW_RATE
         imu = Imu()
         imu.header.frame_id = "fixture_imu"
         # world_from_body = pitch(.23) * roll(-.13), body_from_imu = roll(.6).
@@ -218,7 +219,21 @@ def main() -> None:
             assert abs(row["wz_rad_s"] - YAW_RATE) < 0.05, row
         assert rows[0]["reason"] == "initializing" and rows[0]["vx_mps"] is None
         assert rows[-1]["pitch_rad"] is None and rows[-1]["roll_rad"] is None
-        args.output.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        # Stop in the same room and inject a body-Z offset through the tilted IMU.
+        turning_rows = rows.copy()
+        wheel.twist.twist.angular.z = 0.0
+        for index in range(13, 37):
+            end = start + (index + 1) * PERIOD_NS
+            sweep = room_sweep(index, end, stopped=True)
+            bias = math.radians(0.493893 + (-1) ** index * 0.019889)
+            imu.angular_velocity.y = bias * math.sin(0.6)
+            imu.angular_velocity.z = bias * math.cos(0.6)
+            publish_motion(end + 1_000_000)
+            scans.publish(sweep)
+            wait_for(lambda i=index: len(rows) > i and len(frames) > i)
+        assert odom[-1].twist.twist.angular.z == 0.0
+        assert rows[-1]["imu_yaw"]["rad"] == rows[-5]["imu_yaw"]["rad"]
+        args.output.write_text("".join(json.dumps(row) + "\n" for row in turning_rows))
     finally:
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGINT)
