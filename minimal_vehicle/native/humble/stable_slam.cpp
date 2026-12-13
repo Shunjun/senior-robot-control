@@ -317,6 +317,7 @@ private:
         std::uint64_t graph_before=0, evidence_before=0, persistent_before=0;
         Sweep::ConstSharedPtr sweep;
         std::vector<GeometryBeam> rays;
+        std::optional<AnchorPose2D> local_anchor{};
     };
     std::optional<PreparedObservation> processing_;
     bool sdk_addscan_entered_ = false;
@@ -508,6 +509,9 @@ private:
     std::string attempt_, match_status_, match_source_, match_prediction_;
     Bytes match_proof_;
     TrackingConsistency tracking_;
+    std::string tracking_source_;
+    LocalConfirmation local_confirmation_;
+    Bytes local_proof_;
     std::int64_t last_hit_stamp_ = 0;
     std::uint64_t last_checked_stamp_ = 0;
 
@@ -647,13 +651,19 @@ private:
            std::abs(now().nanoseconds()-static_cast<std::int64_t>(qualified_->stamp))>=1'000'000'000)
             throw std::logic_error("stale localization confirmation");
         end_historical_tf();
-        install_bridge(*qualified_);
+        start_epoch(*qualified_);
+        qualified_.reset();
+        mode_="live";
+    }
+
+    void start_epoch(const Bridge& next) {
+        install_bridge(next);
         evidence_->begin_epoch();
         // Retiring transient candidates may change the display revision.
         // Publish that exact cut before the client enables Nav2 or live scans.
-        publish_raster(rclcpp::Time(static_cast<std::int64_t>(qualified_->stamp),get_clock()->get_clock_type()));
+        publish_raster(rclcpp::Time(static_cast<std::int64_t>(next.stamp),get_clock()->get_clock_type()));
         match_index_.reset();
-        evidence_epoch_=qualified_->id;
+        evidence_epoch_=next.id;
         // Let the SDK initialize its predicate with the first real sample of
         // this epoch, never by shifting the old clock or inventing a scan.
         first_measurement_=true;
@@ -661,8 +671,8 @@ private:
         tracking_ = {};
         last_hit_stamp_ = 0;
         last_checked_stamp_=0;
-        qualified_.reset();
-        mode_="live";
+        local_confirmation_ = {};
+        local_proof_.clear();
     }
 
     std::string journal_state(bool include_result=true) const {
@@ -1417,7 +1427,9 @@ private:
             // observation time and publish the corrected cut under OwnerGate.
             if (evidence_->cell_mode() && mode_ == "live" && basis_ &&
                 published_graph_ != graph_->sequence && last_context_ != "{}") {
-                const auto stamp = static_cast<std::int64_t>(
+                // A live local correction can be newer than the journal tail.
+                // Supersede it at its original hit time, never at save time.
+                const auto stamp = last_hit_stamp_ > 0 ? last_hit_stamp_ : static_cast<std::int64_t>(
                     json_u64(parse_json(last_context_), "source_stamp_ns"));
                 publish_raster(rclcpp::Time(stamp, get_clock()->get_clock_type()));
                 publish_observation("graph_correction", stamp, false, 0, 0, nullptr);
@@ -1572,6 +1584,47 @@ private:
         process_scan(scan, std::move(sweep));
     }
 
+    void publish_local_fit(const PreparedObservation& input, Point body, AnchorPose2D fit) {
+        const auto& sweep = *input.sweep;
+        const auto age = now().nanoseconds() - static_cast<std::int64_t>(input.stamp);
+        if (age < 0 || age >= 1'000'000'000) return;
+        const auto hits = std::count_if(input.rays.begin(), input.rays.end(),
+            [](const auto& ray) { return ray.kind == BeamKind::hit; });
+        const auto count = local_confirmation_.add(fit, body, input.stamp, sweep.raw.circle,
+                                                    input.graph_before, sweep.raw.source);
+        if (count == 1) local_proof_.clear();
+        for (const auto* bytes : {&input.scan, &input.odom, &input.laser}) {
+            const auto digest = hash_bytes(*bytes);
+            local_proof_.insert(local_proof_.end(), digest.begin(), digest.end());
+        }
+
+        // Never replay the rejected circles into the graph. After three
+        // independent fits, use the existing authenticated epoch transition
+        // so the next physical observation can resume mapping safely.
+        if (count == 3 && journal_.completed() && journal_.cut_ready()) {
+            const auto proof = observation_digest(local_proof_);
+            const auto physical = bridge_ ? compose(pose3(fit), bridge_->pose) : pose3(fit);
+            const auto anchor = map_from_logical();
+            const auto logical = compose(inverse(anchor), physical);
+            // A newly restored bridge may not yet have a durable successor.
+            // Chain to the authenticated journal tail, not the pending bridge.
+            const auto previous = saved_bridge(parse_json(last_context_));
+            const Bridge next{logical, proof.substr(0,32), terminal_digest_, previous ? previous->id : "",
+                              proof, journal_.completed(), input.stamp, true};
+            match_prediction_ = sweep.prediction_source;
+            try {
+                start_epoch(next);
+            } catch (...) {
+                journal_.poison();
+                mode_ = "failed";
+                publish_observation("journal_failed",input.stamp,false,0,0,nullptr);
+                throw;
+            }
+            fit = {{anchor.x, anchor.y}, anchor.yaw};
+        }
+        publish_observation("local_correction", input.stamp, false, input.rays.size(), hits, nullptr, fit);
+    }
+
     void process_scan(Scan::ConstSharedPtr scan, Sweep::ConstSharedPtr sweep) {
         //Compatible: historical stock/v1/v2 owners have no incremental consumer.
         // They must never reserve unacknowledged journal entries or hit its budget.
@@ -1613,17 +1666,26 @@ private:
                 if(input.stamp<=last_checked_stamp_) { processing_.reset(); return; }
                 last_checked_stamp_=input.stamp;
                 const auto anchor=map_from_logical();
-                const auto result = tracking_.observe(*evidence_->preview_grid(), evidence_->resolution(),
-                                                      {{anchor.x,anchor.y},anchor.yaw}, input.rays);
-                if (result == TrackingResult::lost) {
+                if (tracking_source_ != input.sweep->raw.source) {
+                    tracking_source_ = input.sweep->raw.source;
+                    tracking_ = {};
+                    local_confirmation_ = {};
+                }
+                const auto body = canonical(pose3(input.raw));
+                const auto step = tracking_.observe(*evidence_->preview_grid(), evidence_->resolution(),
+                    {{anchor.x,anchor.y},anchor.yaw}, {body.x,body.y}, input.rays,
+                    input.stamp,input.sweep->raw.circle);
+                if (step.result == TrackingResult::lost) {
                     mode_ = "lost";
                     publish_observation("localization_lost", input.stamp, false, 0, 0, nullptr);
                 }
-                // Only real hits or valid double-zero clears reach the SDK and journal.
-                if (result != TrackingResult::consistent && result != TrackingResult::clear_only) {
+                if (step.writable() || !step.anchor) local_confirmation_ = {};
+                if (!step.writable()) {
+                    if (step.anchor) publish_local_fit(input, {body.x,body.y}, *step.anchor);
                     processing_.reset();
                     return;
                 }
+                processing_->local_anchor = step.anchor;
             }
             entry = &journal_.begin(input.scan.size() + input.odom.size() + input.laser.size() + 8192 + 36 + SHA256_DIGEST_LENGTH);
         } catch (const std::exception& error) {
@@ -1733,8 +1795,12 @@ private:
                 });
             }
             publish_raster(stamp);
+            // The SDK's registered pose always supersedes a local fit. Never
+            // add a pre-SDK residual to a new graph or save it in the ledger.
+            const auto local = !registered_ && graph_->sequence == processing_->graph_before
+                ? processing_->local_anchor : std::nullopt;
             publish_observation("scan", stamp.nanoseconds(), registered_.has_value(),
-                                frame.beams.size(), hits, &result);
+                                frame.beams.size(), hits, &result, local);
         }
     }
 
@@ -1773,7 +1839,8 @@ private:
     }
 
     void publish_observation(const char* kind, std::int64_t stamp, bool registered,
-                             std::size_t beams, std::size_t hits, const StableFrameResult* result) {
+                             std::size_t beams, std::size_t hits, const StableFrameResult* result,
+                             std::optional<AnchorPose2D> local = std::nullopt) {
         std::ostringstream json;
         json.imbue(std::locale::classic());
         json.precision(17);
@@ -1782,10 +1849,10 @@ private:
         // A separate SDK pose topic cannot identify equal-time corrections.
         // A clear-only circle may update the grid, never the pose deadline.
         // Even a later graph correction must refer to a live hit-bearing scan.
-        if (result && mode_ == "live") last_hit_stamp_ = hits ? stamp : 0;
+        if ((result || local) && mode_ == "live") last_hit_stamp_ = hits ? stamp : 0;
         if (evidence_->cell_mode() && mode_ == "live" && basis_ && stamp > 0 &&
-            stamp == last_hit_stamp_ && (result || std::string(kind) == "graph_correction")) {
-            auto anchor = map_from_logical();
+            stamp == last_hit_stamp_ && (result || local || std::string(kind) == "graph_correction")) {
+            auto anchor = local ? pose3(*local) : map_from_logical();
             if (bridge_) anchor = compose(anchor, bridge_->pose);
             json << "\"map_from_odom\":[" << anchor.x << ',' << anchor.y << ',' << anchor.yaw << "],";
         }

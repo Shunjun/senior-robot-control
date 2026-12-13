@@ -835,13 +835,18 @@ class SlamSession:
                     if type(event.get("cell_owner")) is bool:
                         self._io.loop.call_soon_threadsafe(self._store_owner, event["cell_owner"])
                 return
-            if event.get("kind") not in ("scan", "graph_correction"):
+            local = event.get("kind") == "local_correction"
+            if not local and event.get("kind") not in ("scan", "graph_correction"):
                 return
             # //Compatible: pre-cell native owners omit this field and retain stock behaviour.
             owner = event.get("cell_owner", False)
             if type(owner) is not bool:
                 return
-            self._io.loop.call_soon_threadsafe(self._store_owner, owner)
+            if local:
+                if not self.journal_owner or event.get("journal_owner_id") != self.journal_owner:
+                    return
+            else:
+                self._io.loop.call_soon_threadsafe(self._store_owner, owner)
             # //Compatible Older owners can attach a transform even to an
             # empty scan. Preserve its grid receipt, never extend pose evidence.
             correction = event["kind"] == "graph_correction"
@@ -867,7 +872,7 @@ class SlamSession:
                     self._io.loop.call_soon_threadsafe(
                         self._queue_anchor, anchor, event.get("attempt", ""), correction
                     )
-            if event.get("fixed") is not True:
+            if local or event.get("fixed") is not True:
                 return
             identity = (
                 event["reference_generation"],
@@ -1432,6 +1437,12 @@ class SlamSession:
             or self._io.active is not self
             or self._recovering_pose
             or (self._live_after_ns is not None and anchor.stamp_ns <= self._live_after_ns)
+        ):
+            return
+        display = self.stable_grid
+        if isinstance(display, CellDisplay) and (anchor.graph, anchor.display) < (
+            display.graph_sequence,
+            display.revision,
         ):
             return
         previous = self._pending_anchor or self._accepted_anchor

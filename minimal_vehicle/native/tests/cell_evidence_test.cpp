@@ -23,30 +23,197 @@ std::vector<std::uint8_t> semantic_checkpoint(const CellEvidence& core) {
     return encode_checkpoint(cp);
 }
 
-void check_tracking_consistency() {
-    FixedGrid grid{{{0,0},{100,100}}, {-2,-1}, 1, std::vector<std::uint8_t>(10000,1)};
+struct TrackingRoom {
+    Point body{120, -85};
+    FixedGrid grid{{{0, 0}, {500, 500}}, {112.485, -92.515}, 1, std::vector<std::uint8_t>(250000, 1)};
     std::vector<GeometryBeam> rays;
-    for(int i=0; i<30; ++i) {
-        rays.push_back({static_cast<std::size_t>(i),BeamKind::hit,{},Point{1.0,i*.03}});
-        grid.pixels[(33+i)*100+33]=4;
+
+    TrackingRoom() {
+        for (int i = 0; i < 100; ++i) {
+            wall(410, 50 + i);
+            wall(350 + i, 440);
+        }
     }
+
+    void wall(int x, int y) {
+        grid.pixels[y * 500 + x] = 4;
+        rays.push_back({rays.size(), BeamKind::hit, body,
+                        Point{body.x + (x - 250) * .03, body.y + (y - 250) * .03}});
+    }
+
+    AnchorPose2D prediction(double dx, double dy, double angle) const {
+        return {{body.x + dx - std::cos(angle) * body.x + std::sin(angle) * body.y,
+                 body.y + dy - std::sin(angle) * body.x - std::cos(angle) * body.y}, angle};
+    }
+
+    double error(AnchorPose2D pose) const {
+        const auto exact = prediction(0, 0, pose.yaw);
+        return std::hypot(pose.translation.x - exact.translation.x,
+                          pose.translation.y - exact.translation.y);
+    }
+};
+
+void check_moving_offset() {
+    TrackingRoom room;
     TrackingConsistency tracking;
-    const auto conflict = [&] { return tracking.observe(grid,.03,{{-1,0},0},rays); };
-    require(conflict() == TrackingResult::conflict, "lost pose was admitted");
-    require(tracking.observe(grid,.03,{{-2,0},0},rays) == TrackingResult::consistent,
-            "exact stable wall disagrees");
-    const std::vector<GeometryBeam> hidden(30, {0,BeamKind::invalid,{},std::nullopt});
-    const std::vector<GeometryBeam> clear{{0,BeamKind::clear,{},Point{5,0}}};
-    require(conflict() == TrackingResult::conflict, "first conflict lost lock");
-    for (int i=0; i<10; ++i)
-        require(tracking.observe(grid,.03,{},hidden) == TrackingResult::unknown,
-                "occlusion confirmed or contradicted the pose");
-    require(conflict() == TrackingResult::conflict, "stable wall did not reset the streak");
-    require(tracking.observe(grid,.03,{},clear) == TrackingResult::clear_only,
-            "inferred free was used for tracking");
-    require(conflict() == TrackingResult::lost, "missing hits reset the conflict streak");
-    std::fill(grid.pixels.begin(),grid.pixels.end(),2);
-    require(conflict() == TrackingResult::consistent, "inferred free caused loss");
+    LocalConfirmation confirmation;
+    const auto prior = room.prediction(.06, -.05, .008);
+    const auto project = [](AnchorPose2D pose, Point p) {
+        const auto c = std::cos(pose.yaw), s = std::sin(pose.yaw);
+        return Point{pose.translation.x + c * p.x - s * p.y,
+                     pose.translation.y + s * p.x + c * p.y};
+    };
+    // Keep the graph basis fixed. A confirmed fit changes only the bridge:
+    // new logical coordinates = inverse(prior) * fit * old logical coordinates.
+    auto fit = prior;
+    const auto logical = [&](Point p) {
+        const auto mapped = project(fit, p);
+        return project({{}, -prior.yaw}, {mapped.x - prior.translation.x,
+                                          mapped.y - prior.translation.y});
+    };
+    unsigned updates = 0;
+    for (unsigned i = 1; i <= 7; ++i) {
+        room.body.x += .06;
+        const auto body = logical(room.body);
+        auto rays = room.rays;
+        for (auto& ray : rays) {
+            ray.origin_odom = body;
+            ray.endpoint_odom = logical(*ray.endpoint_odom);
+        }
+        const auto stamp = i * 100'000'000ULL;
+        const auto step = tracking.observe(room.grid, .03, prior, body, rays, stamp, i);
+        if (i <= 3) {
+            require(!step.writable(), "cross-cell offset reached the old graph basis");
+            require(step.anchor && room.error(*step.anchor) < .015 &&
+                    std::abs(step.anchor->yaw) < .002, "moving fit did not reduce pose error");
+            if (confirmation.add(*step.anchor, body, stamp, i, 7, "lidar") == 3) {
+                fit = *step.anchor;
+                ++updates;
+            }
+        } else {
+            require(step.writable() && !step.anchor, "corrected mapping stalled or refit");
+            for (const auto& ray : rays) {
+                const auto p = project(prior, *ray.endpoint_odom);
+                const auto expected = *room.rays[ray.index].endpoint_odom;
+                require(std::hypot(p.x - expected.x, p.y - expected.y) < .015,
+                        "confirmed wall would be redrawn outside the original cell");
+            }
+        }
+    }
+    require(updates == 1, "moving fit must advance the bridge exactly once");
+
+    // The first sample is below the fit floor. The second admits a useful
+    // sub-cell fit, but neither should request a new odometry epoch.
+    for (unsigned i = 8; i <= 13; ++i) {
+        const auto noise = i % 2 ? room.prediction(.018, -.016, 0)
+                                 : room.prediction(.008, -.006, .0005);
+        const auto step = tracking.observe(room.grid, .03, noise, room.body, room.rays,
+                                           i * 100'000'000ULL, i);
+        require(step.writable() && step.anchor.has_value() == (i % 2 != 0),
+                "sub-cell noise interrupted mapping or discarded the usable fit");
+    }
+}
+
+void check_stationary_yaw() {
+    TrackingRoom room;
+    TrackingConsistency tracking;
+    LocalConfirmation confirmation;
+    unsigned updates = 0;
+    const auto small_turn = room.prediction(0, 0, .012);
+    const auto turn = tracking.observe(room.grid, .03, small_turn, room.body, room.rays, 1, 1);
+    require(!turn.writable() && turn.anchor, "distant wall crossed cells below the loss threshold");
+    const std::vector<GeometryBeam> clear{{0, BeamKind::clear, {}, Point{5, 0}}};
+    require(!tracking.observe(room.grid, .03, small_turn, room.body, clear, 2, 2).writable(),
+            "unconfirmed yaw allowed a double-zero clear");
+    tracking = {};
+    auto prior = room.prediction(0, 0, .05);
+    for (unsigned i = 1; i <= 5; ++i) {
+        auto step = tracking.observe(room.grid, .03, prior, room.body, room.rays, i * 100000000, i);
+        if (i <= 3) {
+            require(!step.writable() && step.anchor && std::abs(step.anchor->yaw) < .003 &&
+                    room.error(*step.anchor)<.02, "remote wall yaw lost or admitted before correction");
+            if (confirmation.add(*step.anchor,room.body,i*100000000,i,7,"lidar")==3) {
+                prior = *step.anchor;
+                ++updates;
+            }
+        } else {
+            require(step.writable() && !step.anchor, "confirmed correction stalled mapping");
+        }
+    }
+    require(updates==1, "local confirmation did not commit exactly once");
+    confirmation = {};
+    auto pose = room.prediction(.02, .01, .01);
+    require(confirmation.add(pose,room.body,1,1,7,"lidar")==1 &&
+            confirmation.add(pose,room.body,2,1,7,"lidar")==1 &&
+            confirmation.add(pose,room.body,3,2,8,"lidar")==1 &&
+            confirmation.add(pose,room.body,4,3,8,"new")==1 &&
+            confirmation.add(room.prediction(.1,.08,.01),room.body,5,4,8,"new")==1,
+            "confirmation mixed duplicate, obsolete or inconsistent evidence");
+    auto aligned = tracking.observe(room.grid, .03, {{0, 0}, 0}, room.body, room.rays, 600000000, 6);
+    require(aligned.writable() && !aligned.anchor, "mapping did not resume after alignment");
+}
+
+void check_single_wall() {
+    TrackingRoom room;
+    room.rays.erase(std::remove_if(room.rays.begin(), room.rays.end(),
+        [&](const auto& ray){return ray.endpoint_odom->y > room.body.y;}), room.rays.end());
+    TrackingConsistency tracking;
+    auto step = tracking.observe(room.grid, .03, room.prediction(.07, .03, 0), room.body, room.rays, 1, 1);
+    require(!step.anchor, "unobservable motion along a single wall");
+
+    TrackingRoom ambiguous;
+    for (int i = 0; i < 100; ++i)
+        ambiguous.grid.pixels[(50 + i) * 500 + 416] = 4;
+    auto tie = tracking.observe(ambiguous.grid, .03, ambiguous.prediction(.09, .04, 0),
+                                ambiguous.body, ambiguous.rays, 2, 2);
+    require(!tie.anchor, "equidistant parallel walls supplied a false translation");
+}
+
+void check_tracking_consistency() {
+    TrackingRoom room;
+    TrackingConsistency tracking;
+    const auto bad = room.prediction(-1, -1, 0);
+    const std::vector<GeometryBeam> hidden(30, {0, BeamKind::invalid, {}, std::nullopt});
+    const std::vector<GeometryBeam> clear{{0, BeamKind::clear, {}, Point{5, 0}}};
+    const auto observe = [&](unsigned tick, const auto& rays) {
+        return tracking.observe(room.grid, .03, bad, room.body, rays, tick * 10000000ULL, tick);
+    };
+    require(!observe(1,room.rays).writable(), "conflict admitted");
+    for (unsigned i = 2; i <= 11; ++i)
+        require(observe(i,hidden).result == TrackingResult::unknown, "occlusion confirmed pose");
+    require(!observe(12,clear).writable(), "suspect clear could erase wall");
+    require(observe(15,room.rays).result == TrackingResult::conflict, "early loss");
+    require(observe(30,room.rays).result == TrackingResult::lost, "short occlusion reset streak");
+
+    tracking = {};
+    observe(40, room.rays);
+    observe(55, room.rays);
+    require(observe(200,room.rays).result == TrackingResult::conflict, "joined across gap");
+    require(tracking.observe(room.grid, .03, {{0, 0}, 0}, room.body, room.rays, 2100000000ULL, 210).writable(),
+            "stable wall did not recover");
+    require(observe(220,clear).writable(), "healthy double-zero blocked");
+    std::fill(room.grid.pixels.begin(), room.grid.pixels.end(), 2);
+    require(observe(230,room.rays).writable(), "inferred free caused loss");
+}
+
+void check_sustained_conflicts() {
+    TrackingRoom room;
+    TrackingConsistency tracking;
+    const auto bad = room.prediction(-1, -1, 0);
+    auto conflict = [&](unsigned tick, unsigned circle) {
+        return tracking.observe(room.grid, .03, bad, room.body, room.rays, tick * 100000000ULL, circle);
+    };
+    require(!conflict(1,1).writable(), "conflict written");
+    require(!conflict(2,1).writable(), "duplicate written");
+    require(conflict(3,2).result==TrackingResult::conflict, "duplicate voted twice");
+    require(conflict(4,3).result==TrackingResult::lost, "persistent contradictions ignored");
+    room.rays.clear();
+    for (int i = -50; i <= 50; ++i)
+        room.rays.push_back({room.rays.size(), BeamKind::hit, room.body,
+                             Point{room.body.x + 2, room.body.y + i * .05}});
+    tracking = {};
+    for (unsigned i = 1; i <= 6; ++i)
+        require(conflict(i,i).result!=TrackingResult::lost, "single direction triggered search");
 }
 
 void check_new_epoch_after_movement() {
@@ -602,7 +769,11 @@ void check_late_capacity_failure_keeps_staged_confirmation_out_of_archive() {
 int main() {
     using Test = std::pair<const char*,void(*)()>;
     const Test tests[] = {
+        {"moving",check_moving_offset},
+        {"stationary",check_stationary_yaw},
+        {"single_wall",check_single_wall},
         {"tracking",check_tracking_consistency},
+        {"sustained",check_sustained_conflicts},
         {"new_epoch", check_new_epoch_after_movement},
         {"check_runtime_cut_preserves_partial_view", check_runtime_cut_preserves_partial_view},
         {"check_candidate_visibility_and_finite_ray", check_candidate_visibility_and_finite_ray},
