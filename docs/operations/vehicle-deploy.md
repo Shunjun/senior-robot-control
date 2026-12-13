@@ -31,16 +31,15 @@ slam_toolbox、ament_index_python 和 tf2_ros。本 CLI 不下载或构建资产
 将 `CMAKE_INSTALL_PREFIX` 设为 `<project_dir>/native-install`；不安装旧 motion ingress 节点。
 安装、`ldd`、源码与二进制 SHA256 留证流程见
 [遥测验证记录](../testing/2026-12-10-lidar-motion-telemetry.md)。`deploy` 本身不构建此资产。
-运行时沿原配置的 `scan_topic` 与 `imu_calibration.raw_topic`（缺省 `/imu/data_raw`）订阅；
-只读取该 raw topic 的姿态，不调用校准实现，不改变其启动代码。
+运行时订阅 `/lidar/timed_sweep` 与 `imu_calibration.raw_topic`（缺省 `/imu/data_raw`）。
+控制页的相对转角独立积分现有零偏校正和死区处理后的车体角速度，不应用历史校准。
 车体原点固定为厂商安装树父帧 `base_footprint`，外参从扫描/IMU 各自源时刻的现有 TF 获取，
 不得把 `laser_link` 的 URDF 旋转冒充实际 `laser` 安装。安装树未提供时对应计算值留空。
 
-supervisor 在 lidar 后、Agent 前启动该独立进程，沿已有反向停止流程回收其进程组。
-该进程无 token，不加载 lidar overlay，不依赖开图；启动失败或退出不关闭已有控制进程，
-不自动重启。旧程序安装没有该资产时保留原进程集合，页面显示不可用并单列轮速。
-新 Agent 与同版本 contracts 一起安装；旧云端 `VehicleUI` 的开放扩展接缝可转发该对象，
-新浏览器同时接受省略该字段的旧 Agent，并保留旧速度/图表路径。
+supervisor 在首个完整原始 TimedSweep 到齐后启动必需的融合进程，详见[启动次序](../../deploy/vehicle-deploy.md)。
+上线 `imu_yaw` 前，先升级所有云端读方和网页，再升级 Agent 与配套 contracts，最后更新原生节点。
+旧 Agent 会丢弃带新键的整条遥测。已经严格解析 `VehicleTelemetry` 的旧云端会拒绝新快照并断开连接。
+新网页接收旧消息时保留原速度和图表，转角显示不可用。回滚时先恢复旧原生节点，确认新键已从上报和缓存中消失后再降级读方。
 只在完整离线 ROS/基准验证后把资产纳入受控发布；本次没有部署或启动实车。
 
 驾驶版本、IMU 成功测量/作业、地图/选择/操作回执统一保存在该 DB。

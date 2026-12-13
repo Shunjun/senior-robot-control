@@ -2006,7 +2006,15 @@ it.each([false, true])(
 it("uses a dragged pose only as a hint until the selected map reports a live vehicle pose", async ({ onTestFinished }) => {
   vi.stubGlobal("PointerEvent", MouseEvent);
   onTestFinished(() => { vi.unstubAllGlobals(); });
-  const link = new FakeLink();
+  const link = Object.assign(new FakeLink(), { vehicle: testPort() });
+  link.vehicle.update(runtime({ sequence: 2, vehicle_telemetry: {
+    schema: 1, source_id: "gyro-start", sequence: 1, body_frame: "base_footprint",
+    linear_unit: "m/s", angular_unit: "rad/s", attitude_unit: "rad",
+    interval_start_ns: null, interval_end_ns: "1700000000127000003",
+    valid: false, reason: "initializing", vx_mps: null, vy_mps: null, wz_rad_s: null,
+    imu_stamp_ns: null, imu_frame: null, pitch_rad: null, roll_rad: null,
+    imu_yaw: { stamp_ns: "1700000000127000004", rad: -Math.PI / 4 },
+  } }), true);
   const ref = { map_id: "map-1", reference_revision: 2 };
   const current = snapshot("robot-alpha", {
     mapping_protocol_version: 2, map_generation: "map-1:7", map_grid_id: "grid",
@@ -2032,11 +2040,12 @@ it("uses a dragged pose only as a hint until the selected map reports a live veh
     }
     throw new Error(type);
   };
-  const view = (value: RobotSnapshot) => <ControlSurface robotId={current.robot_id} link={link} snapshot={value} />;
+  const view = (value: RobotSnapshot) => <ControlSurface robotId={current.robot_id} link={link} snapshot={value} statusOpen />;
   const { container, rerender } = render(view(matching));
   const button = (name: string) => screen.getByRole("button", { name });
   const marker = () => container.querySelector('[data-marker="robot"]');
   const blocked = () => {
+    expect(screen.getByText("Yaw 相对转角").nextElementSibling?.textContent).toBe("-45.0°");
     expect(marker()).toBeNull();
     expect(button("在地图上设置目标")).toHaveProperty("disabled", true);
     expect(button("返回 Home")).toHaveProperty("disabled", true);
@@ -2085,6 +2094,7 @@ it("uses a dragged pose only as a hint until the selected map reports a live veh
   blocked();
   rerender(view(confirmed));
   expect(marker()?.getAttribute("transform")).toContain("rotate(-180)");
+  expect(screen.getByText("Yaw 相对转角").nextElementSibling?.textContent).toBe("-45.0°");
   expect(button("在地图上设置目标")).toHaveProperty("disabled", false);
   expect(button("返回 Home")).toHaveProperty("disabled", false);
   expect(container.textContent).not.toContain("定位提示已受理");
