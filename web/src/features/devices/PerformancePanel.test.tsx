@@ -68,7 +68,8 @@ it('uses null then a new CPU sample, leaves absent roll/pitch unavailable, and e
   const snapshot:RobotSnapshot={robot_id:'robot',connected:true,localized:true,map_ref:{map_id:'map',reference_revision:1},map_generation:'reference',map_grid_id:'raster',home:null,home_revision:0,task_revision:0,runnable_task_ids:[],execution_status:'idle',collected_at:1,last_synced_at:1,stale:false,robot_pose:{x:0,y:0,yaw:.5},performance:{sequence:1,sampled_at:1,interval_s:1,scope:'procfs_visible',cpu_count:4,cpu_percent:null,memory_used_bytes:null,memory_total_bytes:null,modules:[]}};
   const page=render(<ControlSurface robotId="robot" link={link} snapshot={snapshot} statusOpen />);
   await act(async()=>{await Promise.resolve();});
-  expect(screen.getByText('28.6°')).toBeTruthy();
+  expect(screen.getByText('Yaw 相对转角').nextElementSibling?.textContent).toBe('不可用');
+  expect(screen.queryByText('28.6°')).toBeNull();
   expect(screen.getByText('Roll 横滚').nextElementSibling?.textContent).toBe('不可用');
   expect(screen.getByText('Pitch 俯仰').nextElementSibling?.textContent).toBe('不可用');
   expect(screen.getByText('整机 CPU').nextElementSibling?.textContent).toBe('不可用');

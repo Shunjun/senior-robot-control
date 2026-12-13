@@ -818,7 +818,15 @@ class SlamSession:
             if type(owner) is not bool:
                 return
             self._io.loop.call_soon_threadsafe(self._store_owner, owner)
-            if owner and "map_from_odom" in event:
+            # //Compatible Older owners can attach a transform even to an
+            # empty scan. Preserve its grid receipt, never extend pose evidence.
+            correction = event["kind"] == "graph_correction"
+            hits = event.get("hit_count")
+            if (
+                owner
+                and "map_from_odom" in event
+                and (correction or type(hits) is int and hits > 0)
+            ):
                 key = (
                     event["stamp_ns"],
                     event["graph_sequence"],
@@ -833,7 +841,7 @@ class SlamSession:
                 ):
                     anchor = GraphAnchor(*key, RobotPosePayload(x=x, y=y, yaw=yaw))
                     self._io.loop.call_soon_threadsafe(
-                        self._queue_anchor, anchor, event.get("attempt", "")
+                        self._queue_anchor, anchor, event.get("attempt", ""), correction
                     )
             if event.get("fixed") is not True:
                 return
@@ -1383,7 +1391,9 @@ class SlamSession:
                 # Capture before the next SDK message can replace this first valid pose.
                 self.update_observation()
 
-    def _queue_anchor(self, anchor: GraphAnchor, attempt: str = "") -> None:
+    def _queue_anchor(
+        self, anchor: GraphAnchor, attempt: str = "", correction: bool = False
+    ) -> None:
         if (
             attempt != self._attempt
             or not self.alive
@@ -1393,6 +1403,12 @@ class SlamSession:
         ):
             return
         previous = self._pending_anchor or self._accepted_anchor
+        if (
+            correction
+            and self.localization_lost
+            and (previous is None or anchor.stamp_ns != previous.stamp_ns)
+        ):
+            return
         if previous and (
             anchor.stamp_ns < previous.stamp_ns
             or anchor.revision < previous.revision

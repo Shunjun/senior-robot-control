@@ -6,17 +6,31 @@
 
 namespace minimal_vehicle::native {
 
+enum class TrackingResult { unknown, clear_only, consistent, conflict, lost };
+
+class TrackingConsistency {
+public:
+    TrackingResult observe(const FixedGrid& grid, double resolution, AnchorPose2D pose,
+                           const std::vector<GeometryBeam>& rays);
+
+private:
+    unsigned conflicts_ = 0;
+};
+
 // Check only the current prediction against the previous display. A hit
 // in unknown space can extend the map. Only measured free space contradicts
 // a hit, and a stable wall within 12 cm takes precedence over a free pixel.
-inline bool contradicts_map(const FixedGrid& grid, double resolution, AnchorPose2D pose,
-                            const std::vector<GeometryBeam>& rays) {
+inline TrackingResult TrackingConsistency::observe(
+    const FixedGrid& grid, double resolution, AnchorPose2D pose,
+    const std::vector<GeometryBeam>& rays) {
     const auto width = grid.extent.upper.x - grid.extent.lower.x;
     const auto height = grid.extent.upper.y - grid.extent.lower.y;
     const auto radius = static_cast<std::int64_t>(std::ceil(.12 / resolution));
     const double c = std::cos(pose.yaw), s = std::sin(pose.yaw);
     unsigned hits = 0, conflicts = 0;
+    bool has_clear = false;
     for (const auto& ray : rays) {
+        if (ray.kind == BeamKind::clear) has_clear = true;
         if (ray.kind != BeamKind::hit) continue;
         ++hits;
         const auto& p = *ray.endpoint_odom;
@@ -36,6 +50,11 @@ inline bool contradicts_map(const FixedGrid& grid, double resolution, AnchorPose
         }
         if (!wall) ++conflicts;
     }
-    return conflicts >= 24 && 2*conflicts > hits;
+    // Neither occlusion nor inferred free space can confirm the prediction.
+    if (!hits) return has_clear ? TrackingResult::clear_only : TrackingResult::unknown;
+    if (conflicts >= 24 && 2*conflicts > hits)
+        return ++conflicts_ >= 3 ? TrackingResult::lost : TrackingResult::conflict;
+    conflicts_ = 0;
+    return TrackingResult::consistent;
 }
 }  // namespace minimal_vehicle::native

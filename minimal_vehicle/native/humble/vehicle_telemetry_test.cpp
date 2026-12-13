@@ -1,12 +1,44 @@
 #include "vehicle_telemetry.hpp"
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 using namespace minimal_vehicle::telemetry;
 namespace {
 void near(double a, double b) {
     if (!std::isfinite(a) || !std::isfinite(b) || std::abs(a-b) > 1e-10)
         throw std::runtime_error("formula mismatch");
+}
+void test_display_yaw() {
+    using namespace std::chrono_literals;
+    const auto now = std::chrono::steady_clock::time_point{};
+    constexpr int64_t epoch = 1700000000000000001LL;
+    DisplayYaw yaw;
+    if (yaw.read(epoch, now)) throw std::runtime_error("invented yaw");
+    yaw.observe(epoch, 1., now);
+    near(yaw.read(epoch, now).value().rad, 0);
+    yaw.observe(epoch+125000003, .8, now);
+    near(yaw.read(epoch+125000003, now).value().rad, .1000000024);
+    yaw.observe(epoch+125000003, 20., now);
+    yaw.observe(epoch+100000000, 20., now);
+    yaw.observe(epoch+150000000, std::numeric_limits<double>::infinity(), now);
+    const int64_t t = epoch+175000003;
+    yaw.observe(t, -.4, now);
+    near(yaw.read(t, now).value().rad, .0800000024);
+    if (yaw.read(t, now+1s) || yaw.read(t+1000000000, now))
+        throw std::runtime_error("expired yaw");
+    yaw.observe(t+1000000000, .2, now+1s);
+    near(yaw.read(t+1000000000, now+1s).value().rad, .2800000024);
+    yaw.observe(t+2000000001, .2, now+2s);
+    near(yaw.read(t+2000000001, now+2s).value().rad, .2800000024);
+    yaw.observe(t+2010000001, .2, now+2s);
+    near(yaw.read(t+2010000001, now+2s).value().rad, .2820000024);
+    yaw.observe(t+2020000001, .2, now+4s);
+    near(yaw.read(t+2020000001, now+4s).value().rad, .2820000024);
+    yaw.rewind_clock();
+    if (yaw.read(t, now+4s)) throw std::runtime_error("old yaw survived clock rewind");
+    yaw.observe(100, 1., now+4s);
+    near(yaw.read(100, now+4s).value().rad, .2820000024);
 }
 std::array<double,4> multiply(const std::array<double,4>& a, const std::array<double,4>& b) {
     return {a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],
@@ -16,6 +48,7 @@ std::array<double,4> multiply(const std::array<double,4>& a, const std::array<do
 }
 }
 int main() {
+    test_display_yaw();
     // C2/C3/C4: independent SE2 exponential oracle, nonzero yaw and lever arm.
     const double theta = .17, dt = .127000003, vx = -.24, vy = .03;
     const double a = std::sin(theta)/theta, b = (1-std::cos(theta))/theta;
@@ -55,11 +88,14 @@ int main() {
     std::cout << encode(sample) << '\n';
     sample.sequence++; sample.start_ns = 1700000000000000000LL;
     sample.rates = rates; sample.attitude = attitude;
+    sample.imu_yaw = ImuYaw{1700000000111111113LL, 0};
     sample.valid = true; sample.reason = "qualified";
     std::cout << encode(sample) << '\n';
     sample.sequence++; sample.rates = body_rates({}, {}, dt);
+    sample.imu_yaw = ImuYaw{1700000000111111114LL, -.25};
     std::cout << encode(sample) << '\n';
     sample.sequence++; sample.valid = false; sample.reason = "unobservable_geometry";
     sample.rates.reset(); sample.start_ns.reset();
+    sample.imu_yaw.reset();
     std::cout << encode(sample) << '\n';
 }

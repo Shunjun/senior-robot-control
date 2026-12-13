@@ -88,6 +88,7 @@ class Mapping:
     def __init__(self, storage: MapStorage, slam: SlamIO, catalog: Catalog) -> None:
         self._storage = storage
         self._slam = slam
+        self.startup_inputs: asyncio.Event | None = None
         self._catalog = catalog
         self._lock = asyncio.Lock()
         self.initial_recovery_done = asyncio.Event()
@@ -245,7 +246,6 @@ class Mapping:
         if not current():
             return
         self._match_task = None
-        self.initial_recovery_done.set()
         if confirmed and session.alive and not session.journal_poisoned:
             self.localization = "ready"
             self._changed.set()
@@ -256,6 +256,7 @@ class Mapping:
                 if session.alive and not session.journal_poisoned
                 else "unavailable"
             )
+        self.initial_recovery_done.set()
 
     def catalog(self, robot_id: str) -> MapCatalogData:
         ref = self.ref
@@ -289,7 +290,7 @@ class Mapping:
         reads.clear()
         self._reads.discard(reads)
 
-    async def run(self) -> None:
+    async def run(self, *, initial_matching_complete=None) -> None:
         """Restore the selected graph, then process only the latest SDK sample."""
         self._display_task = asyncio.create_task(self._refresh_display())
         if self._slam.native:
@@ -308,6 +309,11 @@ class Mapping:
                     self._phase = "failed"
             if self._match_task is None:
                 self.initial_recovery_done.set()
+        # A switch can supersede the first attempt. Wait outside the transaction
+        # lock for the current selection to finish, or for close to wake us.
+        await self.initial_recovery_done.wait()
+        if not self._closing and initial_matching_complete is not None:
+            initial_matching_complete()
         while not self._closing:
             await self._changed.wait()
             self._changed.clear()
@@ -340,6 +346,8 @@ class Mapping:
     async def _start(
         self, map_id: str, restoring: bool
     ) -> tuple[SlamSession, Raster | None, JournalWriter | None]:
+        if self.startup_inputs is not None and not self.startup_inputs.is_set():
+            raise SlamError("Waiting for fused startup inputs")
         with TemporaryDirectory(prefix="minimal-vehicle-restore-") as temp:
             prefix = Path(temp) / "map"
             if self._slam.native:
@@ -517,7 +525,8 @@ class Mapping:
         for reads in self._reads:
             reads.select(self.generation)
         self._phase = "idle" if session is None else "mapping"
-        if self._match_task is None:
+        # Clearing a selected map briefly has no owner while the new one starts.
+        if self._match_task is None and (session is not None or not catalog.active_id):
             self.initial_recovery_done.set()
 
     async def _refresh_display(self) -> None:
@@ -1038,6 +1047,9 @@ class Mapping:
             # A failed close is quarantined: no further operation may start a
             # second owner. A late callback only wakes an empty/new selection.
             self._phase = "failed"
+            if self._slam.active is None:
+                self.localization = "unavailable"
+                self.initial_recovery_done.set()
             raise
         return None
 

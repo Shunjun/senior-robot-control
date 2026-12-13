@@ -18,6 +18,7 @@
 
 // Derived from lslidar_x10_driver.cpp; modified 2026 for N10Plus scan-only use.
 #include "lslidar_driver/scan_builder.hpp"
+#include "lslidar_driver/deskew/beam_timing.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -86,6 +87,9 @@ std::optional<sensor_msgs::msg::LaserScan> ScanBuilder::accept(
     std::optional<sensor_msgs::msg::LaserScan> completed;
     for (int group = 0; group < 16; ++group) {
         const int angle = (start + static_cast<int>(increment * group)) % 36000;
+        // Classify at the same physical bearing as TimedSweep. Preserve the
+        // original scan rounding for wrap detection, masks and vendor bins.
+        const auto bearing = deskew::bearing(deskew::group_angle(start, end, group));
         for (int echo = 0; echo < 2; ++echo) {
             const int index = group * 2 + echo;
             if (last_azimuth_ && std::abs(angle - *last_azimuth_) > 35000) {
@@ -101,9 +105,12 @@ std::optional<sensor_msgs::msg::LaserScan> ScanBuilder::accept(
             last_azimuth_ = angle;
             if (!synchronized_) continue;
             const int position = 7 + group * 6 + echo * 3;
-            Point point{angle, static_cast<float>((data[position] << 8) + data[position + 1]) * 0.001f,
-                        static_cast<float>(data[position + 2])};
-            if (valid(point)) sweep_.push_back(point);
+            const auto mm = static_cast<std::uint16_t>((data[position] << 8) | data[position + 1]);
+            Point point{angle, mm * 0.001f, static_cast<float>(data[position + 2]), false};
+            if (!valid(point) || (config_.body_filter && !mm)) continue;
+            // Keep the original complete-circle threshold even for a fully occluded scan.
+            point.self = config_.body_filter && config_.body_filter->contains(bearing, mm);
+            sweep_.push_back(point);
         }
     }
     // No time from the discarded startup half-sweep enters the first complete sweep.
@@ -130,12 +137,19 @@ sensor_msgs::msg::LaserScan ScanBuilder::project(double stamp) const {
         const float x = point.distance * cos_[point.azimuth];
         const float y = point.distance * sin_[point.azimuth];
         const double range = std::hypot(static_cast<double>(x), static_cast<double>(y));
-        if (range < config_.min_range || range > config_.max_range) continue;
+        // Self hits have passed the raw range check. Rounding at a range
+        // boundary must not change an unknown direction into an empty bin.
+        if (!point.self && (range < config_.min_range || range > config_.max_range)) continue;
         //Compatible: retain the vendor's sign, float Cartesian conversion and bin rounding.
         const double angle = std::atan2(-static_cast<double>(y), static_cast<double>(x));
         if (angle < scan.angle_min || angle > scan.angle_max) continue;
         const auto index = static_cast<std::size_t>((angle - scan.angle_min) / std::abs(scan.angle_increment));
-        if (index < count && range < scan.ranges[index]) {
+        if (index >= count) continue;
+        if (point.self) {
+            // A hidden bin is unknown. Never overwrite a different external echo.
+            if (std::isinf(scan.ranges[index]))
+                scan.ranges[index] = std::numeric_limits<float>::quiet_NaN();
+        } else if (!std::isfinite(scan.ranges[index]) || range < scan.ranges[index]) {
             scan.ranges[index] = range;
             scan.intensities[index] = point.intensity;
         }

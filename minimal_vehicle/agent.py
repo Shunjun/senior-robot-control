@@ -319,7 +319,11 @@ async def run_vehicle(
     slam = None
     mapping = None
     navigation = None
+    startup = None
+    nav2_action = None
     try:
+        if os.environ.get("SENIOR_STARTUP_RUN"):
+            startup = ros.observe_startup(config)
         drive = Drive(drive_config(driving), ros.publish)
         settings = DrivingSettings(
             database.path, driving, drive, robot_id=robot_id, maximum=maximum
@@ -330,22 +334,26 @@ async def run_vehicle(
             root.mkdir(mode=0o700, exist_ok=True)
             slam = SlamIO(SlamConfig(**parameters))
             mapping = await Mapping.open(root, slam, database=database, robot_id=robot_id)
+            if startup is not None:
+                mapping.startup_inputs = startup.gate.fusion
         if mapping is not None:
             from minimal_vehicle.nav2 import Nav2Action
             from minimal_vehicle.navigation import Navigation
 
+            nav2_action = Nav2Action(
+                ros,
+                drive,
+                slam.config,
+                dimensions=vehicle_dimensions,
+                overlay=(root_dir / config["lidar_overlay"])
+                if config.get("lidar_overlay")
+                else None,
+                defer_preflight=True,
+            )
             navigation = Navigation(
                 mapping,
                 drive,
-                Nav2Action(
-                    ros,
-                    drive,
-                    slam.config,
-                    dimensions=vehicle_dimensions,
-                    overlay=(root_dir / config["lidar_overlay"])
-                    if config.get("lidar_overlay")
-                    else None,
-                ),
+                nav2_action,
             )
         telemetry = Telemetry(slam.project_local_scan if slam is not None else None)
         performance = Performance()
@@ -370,7 +378,17 @@ async def run_vehicle(
         )
         agent_task = asyncio.create_task(agent.run())
         tasks = (ros_task, agent_task, asyncio.create_task(performance.run()))
-        mapping_task = asyncio.create_task(mapping.run()) if mapping is not None else None
+
+        mapping_started = False
+
+        async def run_mapping():
+            nonlocal mapping_started
+            if startup is not None and mapping.ref is not None:
+                await startup.gate.fusion.wait()
+            mapping_started = True
+            await mapping.run(initial_matching_complete=nav2_action.initial_matching_complete)
+
+        mapping_task = asyncio.create_task(run_mapping()) if mapping is not None else None
         watched = (*tasks, mapping_task) if mapping_task is not None else tasks
         try:
             done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
@@ -386,9 +404,13 @@ async def run_vehicle(
                 if navigation is not None:
                     await navigation.close()
                 if mapping is not None:
+                    if not mapping_started:
+                        mapping_task.cancel()
                     await mapping.close()
                     await asyncio.gather(mapping_task, return_exceptions=True)
     finally:
+        if startup is not None:
+            startup.close()
         if slam is not None and mapping is None:
             await slam.close()
         ros.close()

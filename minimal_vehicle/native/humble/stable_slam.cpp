@@ -507,7 +507,8 @@ private:
     std::unique_ptr<loc::Matcher> matcher_;
     std::string attempt_, match_status_, match_source_, match_prediction_;
     Bytes match_proof_;
-    unsigned conflicts_ = 0;
+    TrackingConsistency tracking_;
+    std::int64_t last_hit_stamp_ = 0;
     std::uint64_t last_checked_stamp_ = 0;
 
     Pose map_from_logical() const {
@@ -651,7 +652,8 @@ private:
         // this epoch, never by shifting the old clock or inventing a scan.
         first_measurement_=true;
         sdk_gate_calls_=sdk_gate_stamp_=0;
-        conflicts_=0;
+        tracking_ = {};
+        last_hit_stamp_ = 0;
         last_checked_stamp_=0;
         qualified_.reset();
         mode_="live";
@@ -1605,17 +1607,17 @@ private:
                 if(input.stamp<=last_checked_stamp_) { processing_.reset(); return; }
                 last_checked_stamp_=input.stamp;
                 const auto anchor=map_from_logical();
-                if (contradicts_map(*evidence_->preview_grid(),evidence_->resolution(),
-                                    {{anchor.x,anchor.y},anchor.yaw},input.rays)) {
-                    // Quarantine suspicious frames before either SDK or journal entry.
-                    if (++conflicts_ >= 3) {
-                        mode_="lost";
-                        publish_observation("localization_lost",input.stamp,false,0,0,nullptr);
-                    }
+                const auto result = tracking_.observe(*evidence_->preview_grid(), evidence_->resolution(),
+                                                      {{anchor.x,anchor.y},anchor.yaw}, input.rays);
+                if (result == TrackingResult::lost) {
+                    mode_ = "lost";
+                    publish_observation("localization_lost", input.stamp, false, 0, 0, nullptr);
+                }
+                // Only real hits or valid double-zero clears reach the SDK and journal.
+                if (result != TrackingResult::consistent && result != TrackingResult::clear_only) {
                     processing_.reset();
                     return;
                 }
-                conflicts_=0;
             }
             entry = &journal_.begin(input.scan.size() + input.odom.size() + input.laser.size() + 8192 + 36 + SHA256_DIGEST_LENGTH);
         } catch (const std::exception& error) {
@@ -1772,8 +1774,11 @@ private:
         json << '{';
         // Bind the physical map->odom transform to this exact graph cut.
         // A separate SDK pose topic cannot identify equal-time corrections.
-        if (evidence_->cell_mode() && mode_ == "live" && basis_ &&
-            (result || std::string(kind) == "graph_correction")) {
+        // A clear-only circle may update the grid, never the pose deadline.
+        // Even a later graph correction must refer to a live hit-bearing scan.
+        if (result && mode_ == "live") last_hit_stamp_ = hits ? stamp : 0;
+        if (evidence_->cell_mode() && mode_ == "live" && basis_ && stamp > 0 &&
+            stamp == last_hit_stamp_ && (result || std::string(kind) == "graph_correction")) {
             auto anchor = map_from_logical();
             if (bridge_) anchor = compose(anchor, bridge_->pose);
             json << "\"map_from_odom\":[" << anchor.x << ',' << anchor.y << ',' << anchor.yaw << "],";

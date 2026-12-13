@@ -974,8 +974,16 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         self.slam = FixtureSlam()
         self.slam.native = native
         self.mapping = await Mapping.open(self.root, self.slam)
-        self.worker = asyncio.create_task(self.mapping.run())
+        self.start_worker()
         self.session = ControlSession("robot", 5, self.drive, mapping=self.mapping)
+
+    def start_worker(self):
+        self.preflight = []
+        self.worker = asyncio.create_task(
+            self.mapping.run(
+                initial_matching_complete=lambda: self.preflight.append(self.mapping.localization)
+            )
+        )
 
     async def close_mapping(self):
         self.session.close()
@@ -992,7 +1000,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
     async def catalog(self):
         return (await self.reply(frame("map.catalog", 1))).data
 
-    async def test_restore_gate_waits_for_first_attempt_but_not_for_operator(self):
+    async def begin_restore(self, match):
         await self.reply(operation("map.create", 1, "new", 0, name="a"))
         selected = self.slam.active
         selected.emit(sample(21))
@@ -1002,36 +1010,87 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         self.slam.native = True
         self.mapping = await Mapping.open(self.root, self.slam)
         self.session = ControlSession("robot", 5, self.drive, mapping=self.mapping)
-        gate = asyncio.Event()
         old = FixtureSession(self.mapping._changed.set)
         old._recovering_pose = True
         old.suspend = lambda: None
         old.cell_owner = True
         old.observation = MappedObservation("old", old.first_pose)
 
-        async def fail(*_):
-            await gate.wait()
-            return False
-
-        old.match = fail
+        old.match = match
         from minimal_vehicle.mapping import JournalWriter
 
-        async def start(*_):
+        start_fresh = self.mapping._start
+
+        async def start(map_id, restoring):
+            if not restoring:
+                return await start_fresh(map_id, restoring)
             return old, occupancy_raster(sample(21)), JournalWriter(self.mapping.ref.map_id, old)
 
         self.mapping._start = start
-        self.worker = asyncio.create_task(self.mapping.run())
-        await until(lambda: self.mapping.localization == "global_matching")
+        self.start_worker()
+
+    async def test_restore_gate_waits_for_first_attempt_but_not_for_operator(self):
+        gate = asyncio.Event()
+
+        async def fail(attempt, seed, confirming):
+            confirming()
+            await gate.wait()
+            return False
+
+        await self.begin_restore(fail)
+        await until(lambda: self.mapping.localization == "confirming")
         self.assertFalse(self.mapping.initial_recovery_done.is_set())
+        self.assertFalse(self.preflight)
         self.assertIsNone(self.mapping.observation)
         self.assertEqual((await self.catalog()).selection.state, "matching")
         self.assertIsNotNone(self.session.snapshot().payload.map_grid_id)
         gate.set()
         await asyncio.wait_for(self.mapping.initial_recovery_done.wait(), 1)
         self.assertEqual(self.mapping.localization, "manual_required")
+        self.assertEqual(self.preflight, ["manual_required"])
+
+    async def test_switch_releases_preflight_once_despite_late_initial_match(self):
+        cancelled = asyncio.Event()
+
+        async def late(*_):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                return True
+
+        await self.begin_restore(late)
+        await until(lambda: self.mapping.localization == "global_matching")
+        self.assertFalse(self.preflight)
+        result = await asyncio.wait_for(self.reply(operation("map.create", 2, "b", 1, name="b")), 1)
+        self.assertTrue(result.ok)
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(self.preflight, ["ready"])
+        self.assertIsNone(self.mapping.observation)
+
+    async def test_close_during_initial_match_never_starts_preflight(self):
+        async def wait(*_):
+            await asyncio.Event().wait()
+
+        await self.begin_restore(wait)
+        await until(lambda: self.mapping.localization == "global_matching")
+        await asyncio.wait_for(self.mapping.close(), 1)
+        await asyncio.wait_for(self.worker, 1)
+        self.assertFalse(self.preflight)
+
+    async def test_dead_owner_releases_preflight_as_unavailable(self):
+        async def unavailable(*_):
+            self.slam.active.alive = False
+            return False
+
+        await self.begin_restore(unavailable)
+        await asyncio.wait_for(self.mapping.initial_recovery_done.wait(), 1)
+        self.assertEqual(self.preflight, ["unavailable"])
 
     async def test_matching_manual_retry_and_late_result_after_switch(self):
         await asyncio.wait_for(self.mapping.initial_recovery_done.wait(), 1)
+        self.assertIsNone(self.mapping.ref)
+        self.assertEqual(self.preflight, ["ready"])
         await self.reply(operation("map.create", 1, "create", 0, name="A"))
         old = self.slam.active
         old.emit(sample(20))
@@ -1078,6 +1137,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(self.mapping.ref.map_id, ref["map_id"])
         stale = operation("map.calibrate", 4, "late", 1, **ref, x=0.1, y=0.05, yaw=2)
         self.assertEqual((await self.reply(stale)).error, "conflict")
+        self.assertEqual(self.preflight, ["ready"])
 
     async def test_home_wire_edit_before_first_pose_retry_restart_and_conflicts(self):
         self.assertTrue((await self.reply(operation("map.create", 1, "new", 0, name="A"))).ok)

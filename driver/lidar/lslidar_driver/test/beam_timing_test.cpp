@@ -4,7 +4,68 @@
 #include <iostream>
 using namespace lslidar_driver::deskew;
 bool close(double a, double b) { return std::abs(a-b) < 1e-8; }
+void seal(std::array<unsigned char, 108>& packet) {
+    packet[0] = 0xa5;
+    packet[1] = 0x5a;
+    packet.back() = 0;
+    for (int i = 0; i < 107; ++i) packet.back() += packet[i];
+}
+
+void no_return_cases() {
+    BeamTiming timing("mixed", 10, .15, 5);
+    BeamTiming short_range("short", 10, .15, 4.99);
+    std::array<unsigned char, 108> bytes{};
+    std::optional<Sweep> sweep, limited;
+    for (int start : {35000, 0, 1000, 2000, 35000, 0}) {
+        const int end = start + 950;
+        bytes[5] = start >> 8; bytes[6] = start & 255;
+        bytes[105] = end >> 8; bytes[106] = end & 255;
+        bytes[7+6+2] = 42;       // zero distance with intensity
+        bytes[7+12+4] = 106;     // second echo too close
+        bytes[7+18] = 20;        // first echo beyond configured range
+        bytes[7+24+3] = 4;       // second echo hit
+        seal(bytes);
+        if (start == 1000) bytes.back() ^= 1;
+        if (start == 2000) {
+            std::array<unsigned char, 107> partial{};
+            std::copy_n(bytes.begin(), partial.size(), partial.begin());
+            assert(!timing.accept(partial, 2));
+            bytes[0] = 0;
+        }
+        if (auto result = timing.accept(bytes, 2)) sweep = std::move(result);
+        if (auto result = short_range.accept(bytes, 2)) limited = std::move(result);
+    }
+    assert(sweep && limited && sweep->beams.size() == 64);
+    for (const auto& b : limited->beams) assert(b.state != State::clear);
+    for (const auto& b : sweep->beams) {
+        assert(b.start_angle == 0 || b.start_angle == 35000);
+        if (b.group == 4 && b.echo == 1) assert(b.state == State::hit);
+        else if (b.group >= 1 && b.group <= 4) assert(b.state == State::unknown);
+        else assert(b.state == State::clear);
+    }
+    sweep->beams.resize(2);
+    Prediction covered{1, {{1, {}, 0, .01}, {2, {}, 0, .01}}};
+    const auto clear = compensate(*sweep, covered, {.5,0,0});
+    for (const auto& b : clear->beams) {
+        assert(b.geometry_valid && b.state == State::clear && !b.raw.raw_mm);
+        assert(close(b.endpoint.x, 5.5) && close(b.position_uncertainty, 5.5*.02));
+    }
+    Prediction missing{2, {{2, {}}}};
+    assert(!compensate(*sweep, missing, {})->beams.front().geometry_valid);
+    auto single = *sweep;
+    single.beams.pop_back();
+    assert(!compensate(single, covered, {})->beams.front().geometry_valid);
+    for (auto& b : sweep->beams) {
+        assert(published_state(b, {-100}, {0}) == State::clear);
+        assert(published_state(b, {-100,0}, {100,0}) == State::clear);
+        b.state = published_state(b, {-100}, {100});
+        assert(b.state == State::unknown);
+    }
+    assert(!compensate(*sweep, covered, {})->beams.front().geometry_valid);
+}
+
 int main(int argc, char** argv) {
+    no_return_cases();
     {
         // Coordinator reproduction: the prediction ends exactly at sweep.end_time.
         BeamTiming real_interface("8Hz", 8, .15, 50);
@@ -15,6 +76,7 @@ int main(int argc, char** argv) {
             packet[5] = start >> 8; packet[6] = start & 255;
             packet[105] = end >> 8; packet[106] = end & 255;
             for (int k = 0; k < 32; ++k) packet[7+k*3] = 4; // 1024mm
+            seal(packet);
             if (auto s = real_interface.accept(packet, 1+j/288.)) sweep8 = std::move(s);
         }
         assert(sweep8 && sweep8->beams.size() == 1152);
@@ -57,12 +119,13 @@ int main(int argc, char** argv) {
             bytes[5] = start >> 8; bytes[6] = start & 255;
             const int end = (start + 1500) % 36000;
             bytes[105] = end >> 8; bytes[106] = end & 255;
+            seal(bytes);
             if (auto result = batched.accept(bytes, 2)) completed = std::move(result);
         }
         assert(completed);
         double previous = -INFINITY;
         for (const auto& b : completed->beams) {
-            assert(b.time >= previous && b.state == State::unknown);
+            assert(b.time >= previous && b.state == State::clear && !b.raw_mm && !b.intensity);
             previous = b.time;
         }
     }

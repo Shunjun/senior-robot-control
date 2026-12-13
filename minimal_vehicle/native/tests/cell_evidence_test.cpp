@@ -30,10 +30,23 @@ void check_tracking_consistency() {
         rays.push_back({static_cast<std::size_t>(i),BeamKind::hit,{},Point{1.0,i*.03}});
         grid.pixels[(33+i)*100+33]=4;
     }
-    require(!contradicts_map(grid,.03,{{-2,0},0},rays),"exact stable wall disagrees");
-    require(contradicts_map(grid,.03,{{-1,0},0},rays),"lost pose was admitted");
+    TrackingConsistency tracking;
+    const auto conflict = [&] { return tracking.observe(grid,.03,{{-1,0},0},rays); };
+    require(conflict() == TrackingResult::conflict, "lost pose was admitted");
+    require(tracking.observe(grid,.03,{{-2,0},0},rays) == TrackingResult::consistent,
+            "exact stable wall disagrees");
+    const std::vector<GeometryBeam> hidden(30, {0,BeamKind::invalid,{},std::nullopt});
+    const std::vector<GeometryBeam> clear{{0,BeamKind::clear,{},Point{5,0}}};
+    require(conflict() == TrackingResult::conflict, "first conflict lost lock");
+    for (int i=0; i<10; ++i)
+        require(tracking.observe(grid,.03,{},hidden) == TrackingResult::unknown,
+                "occlusion confirmed or contradicted the pose");
+    require(conflict() == TrackingResult::conflict, "stable wall did not reset the streak");
+    require(tracking.observe(grid,.03,{},clear) == TrackingResult::clear_only,
+            "inferred free was used for tracking");
+    require(conflict() == TrackingResult::lost, "missing hits reset the conflict streak");
     std::fill(grid.pixels.begin(),grid.pixels.end(),2);
-    require(!contradicts_map(grid,.03,{{-1,0},0},rays),"inferred free caused loss");
+    require(conflict() == TrackingResult::consistent, "inferred free caused loss");
 }
 
 void check_new_epoch_after_movement() {

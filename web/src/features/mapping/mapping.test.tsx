@@ -305,11 +305,14 @@ it("uses the live catalog for lifecycle operations and discards replies from the
       expect(body.body.expected_generation).toBe(7);
       data = { ...data, entries: [...data.entries, row("c", body.body.name!)],
         selection: { map_ref: ref("c"), generation: 8, state: "ready" } };
+    } else if (type === "map.activate" && data.selection.generation === 8) {
+      expect(body.body).toEqual({ ...ref("b"), expected_generation: 8 });
+      data = { ...data, selection: { map_ref: ref("b"), generation: 9, state: "matching" }, phase: "matching" };
     } else if (type === "map.activate") {
-      expect(body.body).toEqual({ ...ref("a"), expected_generation: 8 });
-      data = { ...data, selection: { map_ref: ref("a"), generation: 9, state: "pending_calibration" }, phase: "pending_calibration" };
+      expect(body.body).toEqual({ ...ref("a"), expected_generation: 9 });
+      data = { ...data, selection: { map_ref: ref("a"), generation: 10, state: "pending_calibration" }, phase: "pending_calibration" };
     } else if (type === "map.delete") {
-      expect(body.body).toEqual({ ...ref("b"), expected_generation: 9 });
+      expect(body.body).toEqual({ ...ref("b"), expected_generation: 10 });
       data = { ...data, entries: data.entries.filter(entry => entry.map_ref.map_id !== "b") };
     } else throw new Error("No map raster in this fixture");
     return { request_type: type, ok: true, operation_id: body.operation_id, status: "succeeded" };
@@ -324,8 +327,12 @@ it("uses the live catalog for lifecycle operations and discards replies from the
   fireEvent.click(screen.getByRole("button", { name: "新建并开始建图" }));
   await screen.findByText("车间");
   const { within, act } = await import("@testing-library/react");
+  fireEvent.click(within(screen.getByRole("group", { name: "院子地图" })).getByRole("button", { name: "切换" }));
+  await screen.findByText("正在自动匹配车辆位置");
+  expect(screen.getByRole("button", { name: "＋ 新建地图" })).toHaveProperty("disabled", true);
   fireEvent.click(within(screen.getByRole("group", { name: "仓库地图" })).getByRole("button", { name: "切换" }));
   await screen.findByText("等待校准车辆位置");
+  expect(screen.getByLabelText("控制页状态").textContent).toMatch(/导航定位.*车辆位置.*朝向/);
   fireEvent.click(within(screen.getByRole("group", { name: "院子地图" })).getByRole("button", { name: "删除" }));
   fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
   await waitFor(() => expect(screen.queryByText("院子")).toBeNull());

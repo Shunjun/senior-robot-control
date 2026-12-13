@@ -72,4 +72,43 @@ it('retains exact native stamps and nulls through the actual vehicle decoder', (
   expect(decoded.vehicle_telemetry).toEqual(sample);
   expect(decodeVehicleFrame(runtime()).vehicle_telemetry).toBeUndefined();
   expect(decodeVehicleFrame(runtime({ vehicle_telemetry: null })).vehicle_telemetry).toBeNull();
+  const imu_yaw = { stamp_ns: '1700000000111111113', rad: -.25 };
+  for (const value of [imu_yaw, null]) {
+    const telemetry = { ...sample, imu_yaw: value };
+    expect(decodeVehicleFrame(runtime({ vehicle_telemetry: telemetry })).vehicle_telemetry).toEqual(telemetry);
+  }
+  for (const invalid of [{ rad: 1 }, { ...imu_yaw, rad: Infinity }, { ...imu_yaw, stamp_ns: '1e9' }]) {
+    expect(() => decodeVehicleFrame({ ...runtime(), vehicle_telemetry: { ...sample, imu_yaw: invalid } })).toThrow();
+  }
+});
+
+it('keeps gyro yaw independent of localization, sweep matching and quaternion attitude', () => {
+  const port = testPort();
+  const gyroOnly = { ...sample, valid: false, reason: 'initializing', interval_start_ns: null,
+    vx_mps: null, vy_mps: null, wz_rad_s: null, imu_stamp_ns: null, imu_frame: null,
+    pitch_rad: null, roll_rad: null, imu_yaw: { stamp_ns: '1700000000111111113', rad: Math.PI / 2 } };
+  port.update(runtime({ sequence: 2, vehicle_telemetry: gyroOnly }), true);
+  const view = (state: RobotSnapshot) => <StatusOverlay snapshot={state} port={port} tab="motion"
+    onTabChange={() => {}} performanceExpired={false} visible />;
+  const { container, rerender } = render(view(snapshot));
+  const yaw = () => screen.getByText('Yaw 相对转角').nextElementSibling?.textContent;
+  const arrow = () => container.querySelector('.status-overlay-heading')?.previousElementSibling
+    ?.querySelector('svg')?.style.transform;
+  expect(yaw()).toBe('90.0°');
+  expect(arrow()).toBe('rotate(0deg)');
+  const mapped = { ...snapshot, localized: true, map_generation: 'other', robot_pose: { x: 1, y: 2, yaw: -.5 } };
+  rerender(view(mapped));
+  expect(yaw()).toBe('90.0°');
+  rerender(view({ ...mapped, stale: true }));
+  expect(yaw()).toBe('不可用');
+  rerender(view(mapped));
+  act(() => port.update(runtime({ sequence: 3, vehicle_telemetry: { ...sample, imu_yaw: null } }), true));
+  expect(yaw()).toBe('不可用');
+  expect(arrow()).toBe('');
+  act(() => port.update(runtime({ sequence: 4, vehicle_telemetry: sample }), true));
+  expect(yaw()).toBe('不可用');
+  act(() => port.update(runtime({ sequence: 5, vehicle_telemetry: { ...sample,
+    imu_yaw: { stamp_ns: '1700000000111111114', rad: 0 } } }), true));
+  expect(yaw()).toBe('0.0°');
+  expect(arrow()).toBe('rotate(90deg)');
 });

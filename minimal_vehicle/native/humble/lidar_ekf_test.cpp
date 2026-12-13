@@ -42,6 +42,24 @@ void test_delayed_measurement() {
     check(filter.bias() == 0);
 }
 
+void test_display_yaw_ignores_scan_correction() {
+    LidarEkf filter;
+    DisplayYaw display;
+    const auto now = std::chrono::steady_clock::time_point{};
+    for (int64_t stamp : {100000000, 200000000, 300000000}) {
+        filter.wheel(stamp, 0, 0);
+        check(filter.gyro(stamp, .5));
+        display.observe(stamp, filter.rates.wz, now);
+    }
+    const auto prior = filter.pose.yaw;
+    check(filter.scan({100000000, 200000000, {0, 0, -.5}, {}}));
+    check(std::abs(filter.pose.yaw-prior) > .01);
+    check(std::abs(display.read(300000000, now).value().rad-.1) < 1e-12);
+    check(filter.gyro(400000000, -.25));
+    display.observe(400000000, filter.rates.wz, now);
+    check(std::abs(display.read(400000000, now).value().rad-.075) < 1e-12);
+}
+
 void test_stationary_and_reverse() {
     LidarEkf filter;
     double baseline = 0;
@@ -200,20 +218,30 @@ void test_projection_and_identity() {
     near.echo = 1;
     near.raw_mm = 1000;
     auto clear = near;
-    clear.angle = 1;
+    clear.packet = 2;
+    clear.echo = 0;
+    clear.raw_mm = 0;
+    clear.start_angle = 9000;
+    clear.end_angle = 9950;
+    clear.angle = -90*degree;
+    clear.time = clear.received_at;
+    clear.time_uncertainty = .003;
     clear.state = deskew::State::clear;
+    auto second = clear;
+    second.echo = 1;
     auto unknown = near;
     unknown.state = deskew::State::unknown;
     unknown.raw_mm = 100;
     auto uncovered = near;
     uncovered.time_uncertainty = .1;
     uncovered.raw_mm = 50;
-    deskew::Sweep sweep{"a", 99, .1, {far, near, clear, unknown, uncovered}};
+    deskew::Sweep sweep{"a", 99, .1, {far, near, clear, second, unknown, uncovered}};
     const deskew::Prediction p{1, {{.01, {}}, {.1, {}}}};
     const auto result = deskew::compensate(sweep, p, {.1, 0, 0});
-    check(result->beams.size() == 5 && result->beams[1].raw.echo == 1);
+    check(result->beams.size() == 6 && result->beams[1].raw.echo == 1);
     check(result->beams[2].state == deskew::State::clear);
-    check(!result->beams[4].geometry_valid && result->beams[4].raw.state == deskew::State::hit);
+    check(result->beams[3].geometry_valid && result->beams[3].endpoint.y == -5);
+    check(!result->beams[5].geometry_valid && result->beams[5].raw.state == deskew::State::hit);
     for (auto [hz, count] : {std::pair{8, 675u}, {10, 540u}}) {
         const auto bins = lslidar_driver::scan_geometry(hz, false).bins;
         check(bins == count && window(sweep, bins).has_value());
@@ -435,5 +463,6 @@ int main() {
     test_observation();
     test_deadband();
     test_delayed_measurement();
+    test_display_yaw_ignores_scan_correction();
     test_stationary_and_reverse();
 }

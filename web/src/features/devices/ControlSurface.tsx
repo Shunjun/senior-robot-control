@@ -297,6 +297,7 @@ export function ControlSurface({
     return () => observer.disconnect();
   }, [active]);
   const [mapLoad, setMapLoad] = useState(0);
+  const [hintGeneration, setHintGeneration] = useState<number | null>(null);
   const [navPick, setNavPick] = useState<"goal" | "hint" | "home" | null>(null);
   const [mode, setMode] = useState<WorkspaceMode>("manual");
   const [view, setView] = useState<PrimaryView>("map");
@@ -383,13 +384,28 @@ export function ControlSurface({
   const currentRaster = activeMap && availability === "ready";
   const updatingRaster = activeMap && availability === "loading";
   const mappingEdits = snapshot.mapping_protocol_version === 2;
+  const matching = snapshot.navigation_block_reason === "localization_matching";
+  const needsHint = snapshot.navigation_block_reason === "localization_pending_calibration";
+  const live = connected && snapshot.connected && !snapshot.stale;
+  const [hintAccepted, setHintAccepted] = useControlFeedback(false, [
+    robotId, link, live, refKey, recoveryScope, snapshot.display_order?.generation, snapshot.display_order?.epoch,
+  ]);
+  //Compatible: injected links without a transport sequence deliver a new object per snapshot.
+  const snapshotSequence = snapshot.display_order?.sequence ?? snapshot;
+  useLayoutEffect(() => {
+    // A receipt cannot promote the snapshot already on screen, even if the panel rerenders.
+    if (hintAccepted && (matching || needsHint || (snapshot.localized && snapshot.robot_pose != null))) {
+      setHintAccepted(false);
+    }
+  }, [snapshotSequence]);
+  const locating = matching || needsHint || hintAccepted;
   const homeEdits = mappingEdits && snapshot.vehicle_ui?.capabilities.includes("map.home.v1") === true;
   const pickMap = activeMap || mappingEdits ? map : { ...map, map_ref: null };
   const currentScan = useCurrentScan(snapshot);
   const liveMapTelemetry =
     activeMap &&
-    snapshot.connected &&
-    !snapshot.stale &&
+    live &&
+    !locating &&
     snapshot.localized &&
     snapshot.map_generation !== undefined &&
     snapshot.map_generation === referenceVersion &&
@@ -399,7 +415,7 @@ export function ControlSurface({
     snapshot.map_ref.reference_revision === map.map_ref.reference_revision;
   const mappedRobot = liveMapTelemetry ? (snapshot.robot_pose ?? null) : null;
   const localScan = localObservations?.lidar;
-  const originPreview = occupancy === undefined && connected && snapshot.connected && !snapshot.stale &&
+  const originPreview = occupancy === undefined && live && !locating &&
     (snapshot.map_ref === null || availability === "raster_unavailable");
   const displayedRobot = mappedRobot ?? (originPreview ? ORIGIN_POSE : null);
   const displayedHome = activeMap && snapshot.home && snapshot.map_ref &&
@@ -411,7 +427,10 @@ export function ControlSurface({
 
   //Compatible: older vehicles advertise navigation eligibility only in the map manifest.
   const readyToNavigate = snapshot.navigation_ready ?? navigationReady;
-  const directNavigation = currentRaster && readyToNavigate === true;
+  //Compatible: pre-v2 vehicles can report navigation eligibility without a display pose.
+  const positionReady = mappingEdits ? mappedRobot !== null : !locating && snapshot.localized;
+  const goalAvailable = currentRaster && positionReady && readyToNavigate !== false;
+  const directNavigation = goalAvailable && readyToNavigate === true;
   const route = snapshot.route_progress;
   const routeActive =
     activeMap &&
@@ -421,15 +440,22 @@ export function ControlSurface({
       route.status === "running" ||
       route.status === "cancel_pending");
   const [navigationBusy, setNavigationBusy] = useState(false);
+  const canCalibrate = !matching && !hintAccepted && !navigationBusy && !routeActive &&
+    (!mappingEdits || (live && activeMap));
   const navigationScope = useRef(0);
   useLayoutEffect(() => {
     navigationScope.current += 1;
     setNavigationBusy(false);
     setFeedback(null);
+    setHintGeneration(null);
+    if (navPick === "hint") {
+      setNavPick(null);
+      setDraft(null);
+    }
     return () => {
       navigationScope.current += 1;
     };
-  }, [robotId, link, refKey, connected, recoveryScope, snapshot.display_order?.epoch, mode]);
+  }, [statusScope, refKey, recoveryScope, live, matching, needsHint, mappingEdits]);
 
   async function runNavigation(
     action: "goal" | "return_home",
@@ -480,7 +506,7 @@ export function ControlSurface({
   }
 
   function onGoal(goal: MapGoal): void {
-    if (!connected || !currentRaster || readyToNavigate === false) return;
+    if (!connected || !goalAvailable) return;
     if (directNavigation) {
       void runNavigation("goal", goal.pose);
     } else {
@@ -492,12 +518,52 @@ export function ControlSurface({
     }
   }
 
+  async function readPoseGeneration(ref: MapGoal["map_ref"], calibrating: boolean): Promise<number> {
+    const { selection, phase, runtime_available } = await readMappingCatalog(link, robotId);
+    if (!runtime_available) throw new CommandError("unavailable", "地图服务不可用");
+    if (selection.map_ref?.map_id !== ref.map_id ||
+        selection.map_ref.reference_revision !== ref.reference_revision ||
+        (calibrating && (phase === "matching" || selection.state === "matching" ||
+          (needsHint && selection.state !== "pending_calibration")))) {
+      throw new CommandError("conflict", "地图或定位状态已变化");
+    }
+    return selection.generation;
+  }
+
+  async function startHint(): Promise<void> {
+    if (!canCalibrate) return;
+    if (mappingEdits) {
+      if (!snapshot.map_ref) return;
+      // Pin the selection before picking. A map can be reactivated with the same reference.
+      const owner = navigationScope.current;
+      setNavigationBusy(true);
+      try {
+        const generation = await readPoseGeneration(snapshot.map_ref, true);
+        if (owner !== navigationScope.current) return;
+        setHintGeneration(generation);
+      } catch (error) {
+        if (owner === navigationScope.current) {
+          const note = error instanceof CommandError && error.code === "conflict"
+            ? "地图或定位状态已变化，请等待最新快照。" : "无法确认当前地图，请重试。";
+          setFeedback({ refKey, severity: "warning", note });
+        }
+        return;
+      } finally {
+        if (owner === navigationScope.current) setNavigationBusy(false);
+      }
+    }
+    setView("map");
+    setDraft(null);
+    setNavPick("hint");
+    onStatusClose?.();
+  }
+
   async function editMappingPose(
     kind: "map.calibrate" | "map.home",
     hint: MapGoal,
   ): Promise<void> {
     if (
-      !(kind === "map.home" ? homeEdits : mappingEdits) ||
+      !(kind === "map.home" ? homeEdits : mappingEdits && canCalibrate) ||
       hint.pose === null ||
       snapshot.map_ref === null ||
       !connected ||
@@ -507,22 +573,17 @@ export function ControlSurface({
       return;
     const owner = navigationScope.current;
     const id = newId();
-    const label = kind === "map.home" ? "Home 坐标更新" : "车辆局部匹配";
+    const label = kind === "map.home" ? "Home 坐标更新" : "定位提示";
     setNavigationBusy(true);
-    setFeedback({ refKey, note: `正在进行${label}…`, severity: "progress", details: { operationKind: kind, operationId: id } });
+    setFeedback({ refKey, note: `正在提交${label}…`, severity: "progress", details: { operationKind: kind, operationId: id } });
     try {
-      const catalog = await readMappingCatalog(link, robotId);
+      const generation = await readPoseGeneration(hint.map_ref, kind === "map.calibrate");
       if (owner !== navigationScope.current) return;
-      const selected = catalog.selection.map_ref;
-      if (
-        selected?.map_id !== hint.map_ref.map_id ||
-        selected.reference_revision !== hint.map_ref.reference_revision
-      ) {
+      if (kind === "map.calibrate" && generation !== hintGeneration)
         throw new CommandError("conflict", "地图选择已变化");
-      }
-      let status: ResponsePayload["status"] = "running";
+      let status: ResponsePayload["status"] = null;
       try {
-        const body = { ...hint.map_ref, ...hint.pose, expected_generation: catalog.selection.generation };
+        const body = { ...hint.map_ref, ...hint.pose, expected_generation: generation };
         const reply = kind === "map.home"
           ? await sendMapCommand(link, kind, id, { ...body, expected_home_revision: snapshot.home_revision })
           : await sendMapCommand(link, kind, id, body);
@@ -536,6 +597,7 @@ export function ControlSurface({
       }
       while (
         owner === navigationScope.current &&
+        (kind === "map.home" || status == null) &&
         !["succeeded", "failed", "needs_review"].includes(status ?? "")
       ) {
         await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -549,6 +611,16 @@ export function ControlSurface({
         status = reply.status;
       }
       if (owner === navigationScope.current) {
+        if (kind === "map.calibrate" && status && status !== "failed" && status !== "needs_review") {
+          setHintAccepted(true);
+          setNavPick(null);
+          setDraft(null);
+          publishFeedbacks(previous => {
+            const { [kind]: _submitted, ...rest } = previous ?? {};
+            return rest;
+          });
+          return;
+        }
         const result = operationFeedback(kind, label, id, status ?? null);
         setFeedback({ refKey, ...result, note: kind === "map.home" && status === "succeeded"
           ? "车端已保存 Home，坐标以新快照为准。" : result.title });
@@ -559,7 +631,11 @@ export function ControlSurface({
       if (owner === navigationScope.current) {
         const code = reason instanceof CommandError ? reason.code : undefined;
         const result = operationFeedback(kind, label, id, code && code !== "timeout" && code !== "operation_unknown" ? "failed" : "needs_review", code);
-        setFeedback({ refKey, ...result, note: result.title });
+        if (kind === "map.calibrate" && code === "conflict") {
+          setNavPick(null);
+          setDraft(null);
+          setFeedback({ refKey, ...result, note: "定位提示已失效，请在当前地图重新选择位置和朝向。" });
+        } else setFeedback({ refKey, ...result, note: result.title });
       }
     } finally {
       if (owner === navigationScope.current) setNavigationBusy(false);
@@ -597,8 +673,22 @@ export function ControlSurface({
   const recoveryScopeKey = recoveryScope ?? `${robotId}:${snapshot.display_order?.epoch ?? 0}:${snapshot.module_recovery?.service_run_id ?? ""}`;
   const statusItems: ControlStatusItem[] = recoveryStatusItems(snapshot.module_recovery, recoveryScopeKey, onRecoveryLogs);
   if (availability !== "ready" && !updatingRaster && message) statusItems.push({ id: "map", source: "map", causeKey: availability === "waypoints_unavailable" ? "map:waypoints" : MAP_CAUSE, severity: availability === "loading" ? "progress" : availability === "raster_unavailable" || availability === "waypoints_unavailable" ? "error" : "warning", title: message, ...(availability === "missing_reference" ? { suggestion: "到地图管理新建或切换地图。" } : {}) });
-  if (occupancy && !displayOnly && (!snapshot.localized || snapshot.robot_pose == null)) statusItems.push({ id: "localization", source: "navigation", causeKey: LOCALIZATION_CAUSE, severity: "warning", title: "等待车辆定位，可校准车辆位置" });
-  if (mode === "navigation" && !directNavigation && !(updatingRaster && readyToNavigate === true)) {
+  const promptForHint = needsHint && !hintAccepted;
+  const localizationNotice = hintAccepted ? "定位提示已受理，等待车辆确认位置"
+    : matching ? "正在自动匹配车辆位置"
+    : promptForHint ? "自动匹配失败，请选择「校准车辆位置」，在地图上点选车辆位置，拖动设置车头朝向。"
+    : null;
+  if (localizationNotice) {
+    statusItems.push({
+      id: "localization", source: "navigation", causeKey: LOCALIZATION_CAUSE,
+      severity: promptForHint ? "warning" : "progress",
+      title: promptForHint ? "自动匹配失败，请到导航定位校准车辆位置" : localizationNotice,
+      ...(promptForHint ? { suggestion: localizationNotice } : {}),
+    });
+  } else if (activeMap && (!snapshot.localized || snapshot.robot_pose == null)) {
+    statusItems.push({ id: "localization", source: "navigation", causeKey: LOCALIZATION_CAUSE, severity: "warning", title: "等待车辆定位，可校准车辆位置" });
+  }
+  if (mode === "navigation" && !locating && !directNavigation && !(activeMap && readyToNavigate === true)) {
     const reason = snapshot.navigation_block_reason;
     const fromMap = reason === "map or localization unavailable" || reason === "map or localization generation changed";
     const mapQualification = fromMap || (!activeMap && reason == null && snapshot.navigation_ready !== false);
@@ -648,8 +738,8 @@ export function ControlSurface({
               interactionsEnabled: connected && activeMap,
               pickEnabled:
                 mode === "navigation" && navPick !== null && activeMap &&
-                (navPick !== "goal" || (currentRaster && readyToNavigate !== false)),
-              draft: mode === "navigation" ? draft : null,
+                (navPick !== "goal" || goalAvailable) && (navPick !== "hint" || canCalibrate),
+              draft: mode === "navigation" && navPick !== null ? draft : null,
               onPick: (pose) => setDraft(pose, false),
               onPickHeading: (pose) => setDraft(pose),
               taskRoute: [],
@@ -763,7 +853,7 @@ export function ControlSurface({
               }
               onDraftChange={setDraft}
               orientationReady={selection.headingReady}
-              pending={navigationBusy || routeActive || (navPick === "goal" && (!currentRaster || readyToNavigate === false))}
+              pending={navigationBusy || routeActive || (navPick === "goal" && !goalAvailable) || (navPick === "hint" && !canCalibrate)}
               onRefresh={() => setMapLoad((n) => n + 1)}
               onGoal={onGoal}
               onHint={onHint}
@@ -802,25 +892,16 @@ export function ControlSurface({
                   snapshot={snapshot}
                   link={link}
                   homeMapAvailable={activeMap && homeEdits}
-                  goalAvailable={
-                    currentRaster &&
-                    snapshot.localized &&
-                    !routeActive &&
-                    !navigationBusy &&
-                    readyToNavigate !== false
-                  }
+                  goalAvailable={goalAvailable && !routeActive && !navigationBusy}
+                  localizationNotice={localizationNotice}
+                  canCalibrate={canCalibrate}
                   onPickGoal={() => {
                     setView("map");
                     setDraft(null);
                     setNavPick("goal");
                     onStatusClose?.();
                   }}
-                  onCalibrate={() => {
-                    setView("map");
-                    setDraft(null);
-                    setNavPick("hint");
-                    onStatusClose?.();
-                  }}
+                  onCalibrate={() => void startHint()}
                   {...(homeEdits
                     ? {
                         onEditHome: () => {
