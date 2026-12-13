@@ -90,6 +90,7 @@ public:
     const std::shared_ptr<const FixedGrid>& display_grid() const;
     std::vector<std::uint8_t> persistent_pixels() const;
     StableCheckpoint capture_checkpoint() const;
+    void begin_epoch();
     CellRuntimeCut capture_runtime() const;
     static std::unique_ptr<CellEvidence> restore_checkpoint(const StableCheckpoint&, const StableGraphCut&,
         const std::vector<std::uint8_t>& runtime, const CellRuntimeBinding&, std::size_t max_bytes);
@@ -115,6 +116,7 @@ public:
     const std::shared_ptr<const FixedGrid>& preview_grid() const;
     std::vector<std::uint8_t> persistent_pixels() const;
     StableCheckpoint capture_checkpoint() const;
+    void begin_epoch();
     CellRuntimeCut capture_runtime() const;
     static std::unique_ptr<MappingEvidence> restore_checkpoint(const StableCheckpoint&, const StableGraphCut&,
         const std::vector<std::uint8_t>&, const CellRuntimeBinding&, std::size_t max_bytes);

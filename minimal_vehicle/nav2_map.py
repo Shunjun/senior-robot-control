@@ -29,6 +29,8 @@ class NavigationMap:
         self._revision = (0, 0)
 
     def publish_cells(self, display: CellDisplay) -> None:
+        if self._grid is None:
+            return
         grid = self._io.grid_type()
         grid.header.frame_id = self._io.config.map_frame
         grid.header.stamp = self._io.node.get_clock().now().to_msg()
@@ -72,4 +74,4 @@ class NavigationMap:
     def close(self) -> None:
         self._io.node.destroy_publisher(self._grid)
         self._io.node.destroy_publisher(self._tf)
-        self._tf = None
+        self._grid = self._tf = None

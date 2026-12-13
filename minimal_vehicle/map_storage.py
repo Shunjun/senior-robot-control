@@ -222,7 +222,7 @@ class MapStorage:
             ),
         )
 
-    def record_failure(self, receipt: Receipt) -> None:
+    def record_receipt(self, receipt: Receipt) -> None:
         with self._connect(write=True) as db:
             self._record(db, receipt)
 

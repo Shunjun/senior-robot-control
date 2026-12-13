@@ -161,6 +161,11 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         callback, *args = pending.pop()
         callback(*args)
         self.assertEqual(seen, [("same circle", b"original cdr")])
+        io._receive_sweep(b"prior attempt")
+        io.active._attempt = "next"
+        callback, *args = pending.pop()
+        callback(*args)
+        self.assertEqual(seen, [("same circle", b"original cdr")])
         io._receive_sweep(b"prior session")
         io._active = NS(forward_scan=lambda *args: seen.append(args))
         callback, *args = pending.pop()
@@ -196,6 +201,135 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         io.now = 1
         return io, publishers
+
+    async def test_reanchor_waits_for_fresh_confirmation_and_loses_old_tf(self):
+        io, publishers = self.navigation_io()
+        io.native = True
+        io.config.service_timeout = 2
+        io.odom_transform = lambda *_: NS(translation=NS(x=0, y=0), rotation=NS(x=0, y=0, z=0, w=1))
+        io.latest_transform = lambda *_: None
+        io._time_type = lambda nanoseconds: NS(
+            to_msg=lambda: NS(sec=nanoseconds // 10**9, nanosec=nanoseconds % 10**9)
+        )
+        session = self.session(True)
+        session._io = io
+        session._match_input = asyncio.Event()
+        session._cell_seen = asyncio.Event()
+        session._journal_identity = ("room", 9)
+        session.journal_owner = "stream"
+        session.suspend()
+        io.active = session
+        session._store_cells(decode_cell_display(display_packet([4])))
+        self.assertEqual(publishers, {})
+        attempt = "a" * 32
+        calls = []
+        seen = []
+        lost = []
+
+        async def command(op, fields):
+            calls.append(op)
+            self.assertEqual(fields["attempt"], attempt)
+            self.assertFalse(session._forwarding)
+            self.assertIsNone(session.observation)
+            self.assertEqual(publishers, {})
+            state = dict(
+                attempt=attempt,
+                mode="matching",
+                poisoned=False,
+                owner_id="stream",
+                map_id="room",
+                content_generation=9,
+                assigned=23,
+                completed=23,
+            )
+            if op == "begin_match":
+                self.assertEqual(fields["seed"], [2.0, 1.0, 0.3])
+            if op == "match_sweep":
+                n = int(fields["sweep"], 16)
+                state.update(match_status="confirming")
+                if n == 3:
+                    state.update(
+                        match_status="confirmed",
+                        handoff_id=attempt,
+                        handoff_stamp_ns=5_000_000_003,
+                        map_from_odom=[2.1, 1.2, 0.25],
+                    )
+            if op == "activate_match":
+                state.update(mode="live", active_handoff=attempt, graph=7, display=2)
+                asyncio.get_running_loop().call_soon(
+                    session._store_cells, decode_cell_display(display_packet([1], revision=2))
+                )
+            if op != "activate_match" and len(calls) <= 3:
+                n = len(calls)
+                sample = NS(header=NS(stamp=NS(sec=5, nanosec=n)))
+                asyncio.get_running_loop().call_soon(session.forward_scan, sample, bytes([n]))
+            return state
+
+        session._journal_command = command
+        session.localization_lost = lambda owner: (lost.append(owner), owner.suspend())
+        with patch("minimal_vehicle.slam_io.time.time_ns", return_value=5_950_000_000):
+            self.assertTrue(
+                await session.match(
+                    attempt, RobotPosePayload(x=2, y=1, yaw=0.3), lambda: seen.append(True)
+                )
+            )
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(session._forwarding)
+        self.assertEqual(session.observation.pose.x, 2.1)
+        self.assertEqual(len(publishers["/tf"].messages), 1)
+        self.assertEqual(list(publishers[MAP_TOPIC].messages[0].data), [0])
+        event = dict(
+            kind="scan",
+            attempt=attempt,
+            cell_owner=True,
+            graph_sequence=7,
+            display_revision=2,
+            evidence_revision=24,
+            stamp_ns=5_010_000_000,
+            hit_count=30,
+            map_from_odom=[2.2, 0, 0],
+        )
+        with patch("minimal_vehicle.slam_io.time.time_ns", return_value=5_950_000_000):
+            session._receive_fixed(NS(data=json.dumps(event)))
+            await asyncio.sleep(0)
+            self.assertEqual(session.observation.pose.x, 2.2)
+            timer = session._evidence_timer
+            event.update(hit_count=0, map_from_odom=[99, 0, 0])
+            for i in range(5):
+                # Even a previous owner that attached a pose to an occluded
+                # scan or its subsequent correction cannot extend the deadline.
+                event.update(evidence_revision=25 + i, stamp_ns=5_900_000_000 + i)
+                for kind in ("scan", "graph_correction"):
+                    event["kind"] = kind
+                    session._receive_fixed(NS(data=json.dumps(event)))
+                await asyncio.sleep(0)
+                self.assertIs(session._evidence_timer, timer)
+                self.assertEqual(session.observation.pose.x, 2.2)
+            self.assertEqual(len(publishers["/tf"].messages), 2)
+        await asyncio.sleep(0.1)
+        self.assertEqual(lost, [session])
+        self.assertFalse(session._forwarding)
+        self.assertIsNone(session.observation)
+        self.assertIsNone(session._map_from_odom)
+        event.update(kind="scan", hit_count=30)
+        with patch("minimal_vehicle.slam_io.time.time_ns", return_value=5_950_000_000):
+            session._receive_fixed(NS(data=json.dumps(event)))
+            await asyncio.sleep(0)
+        self.assertIsNone(session.observation)
+        self.assertFalse(publishers)
+
+    async def test_native_loss_only_revokes_the_live_attempt(self):
+        session = self.session(True)
+        session._io.active = session
+        session._attempt = "current"
+        lost = []
+        session.localization_lost = lambda owner: (lost.append(owner), owner.suspend())
+        for attempt in ("old", "current", "current"):
+            event = dict(kind="localization_lost", attempt=attempt)
+            session._receive_fixed(NS(data=json.dumps(event)))
+            await asyncio.sleep(0)
+            self.assertEqual(lost, [] if attempt == "old" else [session])
+        self.assertFalse(session._forwarding)
 
     async def test_live_cells_retain_new_wall_without_refresh(self):
         io, publishers = self.navigation_io()

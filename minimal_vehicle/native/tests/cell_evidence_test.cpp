@@ -1,4 +1,5 @@
 #include "cell_evidence.hpp"
+#include "tracking_consistency.hpp"
 #include "n10plus_geometry_profile.hpp"
 #include "cell_evidence_fixture.hpp"
 
@@ -20,6 +21,61 @@ std::vector<std::uint8_t> semantic_checkpoint(const CellEvidence& core) {
     auto cp = core.capture_checkpoint();
     cp.cut_revision = 0;
     return encode_checkpoint(cp);
+}
+
+void check_tracking_consistency() {
+    FixedGrid grid{{{0,0},{100,100}}, {-2,-1}, 1, std::vector<std::uint8_t>(10000,1)};
+    std::vector<GeometryBeam> rays;
+    for(int i=0; i<30; ++i) {
+        rays.push_back({static_cast<std::size_t>(i),BeamKind::hit,{},Point{1.0,i*.03}});
+        grid.pixels[(33+i)*100+33]=4;
+    }
+    TrackingConsistency tracking;
+    const auto conflict = [&] { return tracking.observe(grid,.03,{{-1,0},0},rays); };
+    require(conflict() == TrackingResult::conflict, "lost pose was admitted");
+    require(tracking.observe(grid,.03,{{-2,0},0},rays) == TrackingResult::consistent,
+            "exact stable wall disagrees");
+    const std::vector<GeometryBeam> hidden(30, {0,BeamKind::invalid,{},std::nullopt});
+    const std::vector<GeometryBeam> clear{{0,BeamKind::clear,{},Point{5,0}}};
+    require(conflict() == TrackingResult::conflict, "first conflict lost lock");
+    for (int i=0; i<10; ++i)
+        require(tracking.observe(grid,.03,{},hidden) == TrackingResult::unknown,
+                "occlusion confirmed or contradicted the pose");
+    require(conflict() == TrackingResult::conflict, "stable wall did not reset the streak");
+    require(tracking.observe(grid,.03,{},clear) == TrackingResult::clear_only,
+            "inferred free was used for tracking");
+    require(conflict() == TrackingResult::lost, "missing hits reset the conflict streak");
+    std::fill(grid.pixels.begin(),grid.pixels.end(),2);
+    require(conflict() == TrackingResult::consistent, "inferred free caused loss");
+}
+
+void check_new_epoch_after_movement() {
+    Episode e;
+    for (int i=0; i<6; ++i) e.wall({0,0});
+    const auto before=semantic_checkpoint(e.core);
+    const auto cp=e.core.capture_checkpoint();
+    auto prior=CellEvidence::restore_checkpoint(cp,cp.graph,
+        e.core.capture_runtime().encode({"map",7,6,std::string(64,'b'),"old"},8*1024*1024),
+        {"map",7,6,std::string(64,'b'),"old"},8*1024*1024);
+    Episode moved;
+    moved.wall({2,1});
+    auto consume=[&](CellEvidence& owner) {
+        return owner.consume(owner.revision(),{1,"a",e.pose},moved.scan,
+            &n10plus_geometry_profile,moved.scan.sample_steady_ns).status;
+    };
+    require(consume(*prior)==StableFrameStatus::duplicate,"ordinary rewind passed");
+    for(auto* owner:{&e.core,prior.get()}) {
+        owner->begin_epoch();
+        require(semantic_checkpoint(*owner)==before,"reanchor changed the stable map");
+        require(consume(*owner)==StableFrameStatus::applied,"real new clock was rejected");
+    }
+    require(semantic_checkpoint(e.core)==semantic_checkpoint(*prior),"reanchor replay diverged");
+    const auto next=e.core.capture_checkpoint();
+    const CellRuntimeBinding binding{"map",7,7,std::string(64,'a'),"new"};
+    auto restarted=CellEvidence::restore_checkpoint(next,next.graph,
+        e.core.capture_runtime().encode(binding,8*1024*1024),binding,8*1024*1024);
+    moved.wall({2,1});
+    require(consume(*restarted)==StableFrameStatus::applied,"second restart failed");
 }
 
 void check_runtime_cut_preserves_partial_view() {
@@ -546,6 +602,8 @@ void check_late_capacity_failure_keeps_staged_confirmation_out_of_archive() {
 int main() {
     using Test = std::pair<const char*,void(*)()>;
     const Test tests[] = {
+        {"tracking",check_tracking_consistency},
+        {"new_epoch", check_new_epoch_after_movement},
         {"check_runtime_cut_preserves_partial_view", check_runtime_cut_preserves_partial_view},
         {"check_candidate_visibility_and_finite_ray", check_candidate_visibility_and_finite_ray},
         {"check_stationary_room_range_jitter", check_stationary_room_range_jitter},

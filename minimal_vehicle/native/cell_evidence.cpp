@@ -390,6 +390,20 @@ CellEvidence::CellEvidence(Point origin, RasterExtent extent, double resolution_
     : state_(std::make_unique<State>(origin, extent, resolution_m)) {}
 CellEvidence::~CellEvidence() = default;
 
+void CellEvidence::begin_epoch() {
+    // A confirmed discontinuity retires only transient views and source clocks.
+    // Preserve stable supports, free masks, graph and all revision high waters.
+    auto& s = *state_;
+    s.free = FreeEvidence(s.size, FreeEvidence::Mode::cells);
+    s.tracker.reset();
+    s.candidates.clear();
+    s.candidate_world.clear();
+    s.display_dirty = true;
+    s.last_stamp.reset();
+    s.independent_source.reset();
+    s.independent_frame = s.last_sample = s.last_received = 0;
+}
+
 bool CellEvidence::apply_graph(std::uint64_t expected, const StableGraphCut& graph) {
     auto& s = *state_;
     if (expected != revision() || (s.graph && graph.sequence <= s.graph->sequence)) return false;
