@@ -65,15 +65,14 @@ struct FreeFrame {
     std::vector<Cell> protected_cells{};
 };
 
+inline constexpr std::int64_t max_ray_distance = 8190;
 inline constexpr double free_cell_size_m = 0.05;
 
 enum class FrameStatus {
     applied,
     repeated_or_older,
     ray_capacity,
-    scan_capacity,
-    confidence_capacity,
-    invalid_ray,
+    invalid_ray = 5,  //Compatible Preserve the replay trace status code.
 };
 
 struct FreeUpdate {

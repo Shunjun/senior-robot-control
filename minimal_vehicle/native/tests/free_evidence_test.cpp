@@ -61,6 +61,36 @@ void check_rejected_frames() {
           "failed frames changed confidence");
 }
 
+void check_large_windows() {
+    constexpr std::size_t budget = 32u << 20;
+    for (const bool split : {false, true}) {
+        FreeEvidence evidence(.03, FreeEvidence::Mode::cells);
+        const auto prior = [](const AnchorScope&, Cell) { return 0.0; };
+        FreeFrame frame{1, 1, {{"source","bridge",1,1},"r","digest","0"}, {}};
+        for (int row = 0; row < 101; ++row) {
+            const double y = (row + .5) * .03;
+            frame.clears.push_back({{.015, y}, {30.015, y}});
+            if (split && row == 49) {
+                check(evidence.update(frame, prior).status == FrameStatus::applied, "first half");
+                ++frame.ros_stamp_ns;
+                ++frame.sample_steady_ns;
+                frame.clears.clear();
+            }
+        }
+        check(evidence.update(frame, prior).status == FrameStatus::applied, "large window");
+        const auto bytes = evidence.encode_runtime(budget);
+        auto restored = FreeEvidence::restore_runtime(bytes, budget);
+        check(restored.encode_runtime(budget) == bytes, "large confidence restore");
+        for (int i = 0; i < 2; ++i) {
+            ++frame.ros_stamp_ns;
+            ++frame.sample_steady_ns;
+            const auto result = restored.update(frame, prior);
+            check(result.status == FrameStatus::applied, "large window continuation");
+            if (i) check(result.inferred_cells.size() == 1001 * frame.clears.size(), "lost free cells");
+        }
+    }
+}
+
 void check_runtime_snapshot() {
     FreeEvidence original(.03, FreeEvidence::Mode::cells);
     const auto prior=[](const AnchorScope&,Cell){ return 0.0; };
@@ -266,6 +296,7 @@ int main(int argc, char** argv) {
         check(static_cast<bool>(input), "could not open trace");
         std::ios::sync_with_stdio(false);
         if (!profile) {
+            check_large_windows();
             check_runtime_snapshot();
             check_rejected_frames();
             check_exact_corner_hit();

@@ -36,6 +36,7 @@ struct StableFrameResult {
     StableFrameStatus status;
     GeometryStatus geometry;
     bool association_unresolved;
+    const char* rejection = nullptr;
 };
 
 struct StableCheckpoint {

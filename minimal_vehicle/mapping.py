@@ -30,7 +30,11 @@ from senior_contracts.snapshot import RobotPosePayload
 
 from minimal_vehicle.database import Database
 from minimal_vehicle.map_storage import Catalog, MapStorage, Receipt, graph_files
-from minimal_vehicle.observation_journal import ObservationCut, ObservationJournal
+from minimal_vehicle.observation_journal import (
+    JournalCorruption,
+    ObservationCut,
+    ObservationJournal,
+)
 from minimal_vehicle.raster import CellDisplay, Raster, RasterReads, cell_raster
 from minimal_vehicle.slam_io import (
     MappedObservation,
@@ -110,6 +114,7 @@ class Mapping:
         self._closing = False
         self._retired: SlamSession | None = None
         self._runtime_blocked = False
+        self._journal_recovery_failed = False
         self._phase: MapPhase = "idle" if catalog.active_id is None else "loading"
         self.raster: Raster | None = None
         self._saved_fixed: tuple[str, int, int] | None = None
@@ -193,7 +198,9 @@ class Mapping:
 
     def _restore_selection(self) -> None:
         session = self._slam.active
-        if session and session.alive and getattr(session, "_recovering_pose", False):
+        if session and session.journal_poisoned:
+            self.localization = "unavailable"
+        elif session and session.alive and getattr(session, "_recovering_pose", False):
             if self._journal:
                 self._begin_match(session)
                 return
@@ -209,6 +216,11 @@ class Mapping:
             return
         self._revoke()
         session.suspend()
+        if session.journal_poisoned:
+            self.localization = "unavailable"
+            self._phase = "failed"
+            self.initial_recovery_done.set()
+            return
         self._begin_match(session)
 
     def _begin_match(self, session: SlamSession, seed: RobotPosePayload | None = None) -> None:
@@ -264,7 +276,14 @@ class Mapping:
         state: Literal["none", "ready", "matching", "pending_calibration"] = (
             "none" if ref is None else "ready" if self.raster is not None else "matching"
         )
+        # The selected journal can fail while the map management service is healthy.
+        session = self._slam.active
+        isolated = self._journal_recovery_failed or (
+            session is not None and session.journal_poisoned
+        )
         phase = "failed" if self._journal and self._journal.sync_failed else self._phase
+        if isolated and phase != "loading":
+            phase = "failed"
         if ref and self.localization != "ready":
             state = "pending_calibration" if self.localization == "manual_required" else "matching"
             if phase not in ("failed", "loading"):
@@ -277,7 +296,12 @@ class Mapping:
             selection=MapSelectionPayload(
                 map_ref=ref, generation=self._catalog.generation, state=state
             ),
-            runtime_available=self.localization != "unavailable",
+            runtime_available=(
+                not self._closing
+                and self._retired is None
+                and not self._runtime_blocked
+                and (self.localization != "unavailable" or isolated)
+            ),
             phase=phase,
         )
 
@@ -304,8 +328,12 @@ class Mapping:
                         active.map_ref.map_id, active.checkpoint_id is not None
                     )
                     self._select(self._catalog, session, raster, writer)
-                except MAP_FAILURES:
+                except MAP_FAILURES as exc:
                     LOGGER.exception("Could not restore the selected map")
+                    # Journal preflight can reject the selected map before starting an owner.
+                    self._journal_recovery_failed = (
+                        isinstance(exc, JournalCorruption) and self._slam.active is None
+                    )
                     self.localization = "unavailable"
                     self._phase = "failed"
             if self._match_task is None:
@@ -420,23 +448,32 @@ class Mapping:
                 generation = log.synced_cut().generation
                 batches = await asyncio.to_thread(log.replay_batches)
                 if (batches[-1][-1].sequence if batches else baseline) != log.committed_through:
-                    raise SlamError("replay batches do not reach the synchronized journal frontier")
+                    raise JournalCorruption(
+                        "replay batches do not reach the synchronized journal frontier"
+                    )
                 if cut is not None:
                     cut.check_map(map_id, generation)
         if saved is not None and cut is None:
             if batches:
-                raise SlamError("historical graph cannot adopt an existing observation stream")
+                raise JournalCorruption(
+                    "historical graph cannot adopt an existing observation stream"
+                )
             # //Compatible: stock and earlier fixed owners retain ordinary Deserialize.
             return await self._start_backend(prefix)
         if batches:
             first = batches[0][0]
-            meta = observation_metadata(first.payload, first.sequence)
+            try:
+                meta = observation_metadata(first.payload, first.sequence)
+            except ValueError as exc:
+                raise JournalCorruption(
+                    "invalid stored observation at the replay frontier"
+                ) from exc
             if (
                 meta.get("map_id") != map_id
                 or type(meta.get("content_generation")) is not int
                 or meta["content_generation"] != generation
             ):
-                raise SlamError(
+                raise JournalCorruption(
                     "existing journal tail requires native replay with matching content identity"
                 )
         session = await self._slam.start(None, self._changed.set)
@@ -499,6 +536,7 @@ class Mapping:
         if self.localization != "restoring":
             self._revoke()
         self._catalog = catalog
+        self._journal_recovery_failed = False
         self.localization = "ready"
         self._slam.active = session
         self._journal = writer
@@ -604,6 +642,7 @@ class Mapping:
             return
         if writer.next_source is not None and batch.first != writer.next_source:
             writer.session.journal_poisoned = True
+            self._lost(writer.session)
             self._changed.set()
             raise SlamError("first live source does not follow the verified replay frontier")
         if writer.last_batch is None or writer.last_batch.digest != batch.digest:

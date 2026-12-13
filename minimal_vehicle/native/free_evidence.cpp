@@ -13,9 +13,7 @@
 namespace minimal_vehicle::native {
 namespace {
 
-constexpr std::int64_t max_ray_distance = 8190;
 constexpr std::size_t max_ray_cells = 8192;
-constexpr std::size_t max_confidence_cells = 100000;
 constexpr unsigned clear_count = 3;
 constexpr std::uint64_t clear_span_ns = 1'000'000'000;
 constexpr double hit_weight = 1.0;
@@ -57,7 +55,6 @@ class FrameCells {
     }
 
 public:
-    void reserve(std::size_t count) { values_.reserve(count); }
     std::size_t size() const noexcept { return count_; }
     auto begin() const noexcept { return values_.begin(); }
     auto end() const noexcept { return values_.end(); }
@@ -72,6 +69,7 @@ public:
         }
         auto& slot = cached_->slots[offset(cell)];
         if (slot == absent) {
+            if (values_.size() == absent) throw std::length_error("frame page index exhausted");
             values_.emplace_back(cell, FreeObservation{});
             slot = static_cast<std::uint32_t>(values_.size() - 1);
             ++count_;
@@ -350,26 +348,7 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
 
     FrameCells<CellHash> free;
     std::unordered_set<Cell, CellHash> hits;
-    std::size_t bound = 0;
-    const auto budget = [&](const RaySegment& ray) {
-        const double steps = std::ceil(std::abs(ray.endpoint.x - ray.origin.x) / resolution_)
-            + std::ceil(std::abs(ray.endpoint.y - ray.origin.y) / resolution_) + 1;
-        const auto remaining = max_confidence_cells + 1 - bound;
-        bound += std::isfinite(steps) && steps >= 0 && steps < static_cast<double>(remaining)
-            ? static_cast<std::size_t>(steps) : remaining;
-    };
-    // Allocation only: the L1 cell bound never accepts/rejects a ray. Keep
-    // all tracing, hit precedence and confidence qualification below intact.
-    for (const auto& ray : frame.hits) {
-        budget(ray);
-        if (bound == max_confidence_cells + 1) break;
-    }
-    for (const auto& ray : frame.clears) {
-        if (bound == max_confidence_cells + 1) break;
-        budget(ray);
-    }
-    if (bound) free.reserve(bound);
-    if (!frame.hits.empty()) hits.reserve(std::min(frame.hits.size(), max_confidence_cells + 1));
+    hits.reserve(frame.hits.size());
     std::vector<Cell> segment;
     const auto trace = [&](const RaySegment& ray) {
         const auto start = timing ? Clock::now() : Clock::time_point{};
@@ -387,12 +366,7 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         for (auto cell = segment.begin(); cell != segment.end() - 1; ++cell) {
             free[*cell].measured = true;
         }
-        if (free.size() > max_confidence_cells) {
-            return {FrameStatus::scan_capacity, {}};
-        }
-        if (hits.size() <= max_confidence_cells) {
-            hits.insert(segment.back());
-        }
+        hits.insert(segment.back());
     }
     std::vector<std::vector<Cell>> clear_paths;
     if (mode_ == Mode::legacy_rays) clear_paths.reserve(frame.clears.size());
@@ -418,9 +392,6 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
             }
             observation.no_return = true;
         }
-        if (free.size() > max_confidence_cells) {
-            return {FrameStatus::scan_capacity, {}};
-        }
         // Cell evidence consumes the observations above directly. Retain the
         // traversal buffer for the next ray instead of allocating every path.
         if (mode_ == Mode::legacy_rays) clear_paths.push_back(std::move(segment));
@@ -428,9 +399,6 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     for (Cell cell : frame.protected_cells) hits.insert(cell);
     for (Cell cell : hits) {
         free.erase(cell);
-    }
-    if (hits.size() + free.size() > max_confidence_cells) {
-        return {FrameStatus::confidence_capacity, {}};
     }
     mark(&FreeFrameTiming::aggregate_ms);
     if (timing) timing->aggregate_ms -= timing->trace_ms;
@@ -442,9 +410,6 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
                 return entry.second.active && new_cell(entry.first);
             })
         : hits.size() + free.size();
-    if ((same_scope ? cell_count_ : 0) + added > max_confidence_cells) {
-        return {FrameStatus::confidence_capacity, {}};
-    }
 
     // Stage new entries and all potentially allocating work before updating
     // existing confidence. The caller's prior lookup can throw.
@@ -609,7 +574,6 @@ FreeEvidence FreeEvidence::restore_runtime(const std::vector<std::uint8_t>& byte
         archive(result.mode_, result.resolution_, result.scope_, result.last_ros_stamp_ns_, cells, result.rays_);
     });
     if ((result.mode_ != Mode::legacy_rays && result.mode_ != Mode::cells) || result.resolution_ <= 0
-        || cells.size() > max_confidence_cells || result.rays_.size() > max_confidence_cells
         || (!result.scope_ && (!cells.empty() || !result.rays_.empty())))
         throw std::invalid_argument("invalid free runtime state");
     for (const auto& [cell, value] : cells) {

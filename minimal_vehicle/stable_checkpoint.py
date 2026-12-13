@@ -204,6 +204,102 @@ def _anchor_valid(meta: dict[str, object], sequence: int, version: int) -> bool:
     )
 
 
+def replayable_fixed(meta: dict) -> bool:
+    """Check terminal shape here. Native replay must reproduce the actual refusal."""
+    status = meta.get("fixed_status")
+    # //Compatible Applied records predate the explicit fixed protocol.
+    protocol = meta.get("fixed_protocol", 1)
+    if type(status) is not int or type(protocol) is not int or protocol != 1:
+        return False
+    if status == 0:
+        return "fixed_rejection" not in meta and meta.get("error", "") == ""
+    if (
+        status != 3
+        or "fixed_protocol" not in meta
+        or meta.get("fixed_rejection")
+        not in (
+            "hit_footprint",
+            "world_tail",
+            "local_tail",
+            "ray_span",
+            "invalid_ray",
+            "candidate_ray",
+            "projection",
+            "raster_extent",
+        )
+        or meta.get("error") != ""
+        or meta.get("legacy") is not False
+        or meta.get("sdk_callback_entered") is not True
+        or meta.get("receipted_replay") is not False
+        or type(meta.get("sdk_registered")) is not bool
+        or type(meta.get("sdk_addscan_entered")) is not bool
+        or type(meta.get("sdk_unique_id")) is not int
+        or any(
+            type(meta.get(key)) is not int or not 0 <= meta[key] < 1 << 64
+            for key in (
+                "graph_before",
+                "graph_after",
+                "evidence_before",
+                "evidence_after",
+                "persistent_before",
+                "persistent_after",
+                "sdk_anchor_count",
+                "source_stamp_ns",
+                "sampled_steady_ns",
+            )
+        )
+    ):
+        return False
+    for key in ("anchor_digest", "persistent_state_sha256"):
+        digest = meta.get(key)
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)
+        ):
+            return False
+    continuation = meta.get("continuation")
+    if not isinstance(continuation, dict):
+        return False
+    basis = continuation.get("basis")
+    if not isinstance(basis, dict) or type(basis.get("anchor_id")) is not int:
+        return False
+    if (
+        any(
+            type(continuation.get(key)) is not int or not 0 < continuation[key] < 1 << 64
+            for key in ("gate_calls", "gate_stamp_ns")
+        )
+        or continuation.get("source_stamp_ns") != meta["source_stamp_ns"]
+        or continuation.get("sampled_steady_ns") != meta["sampled_steady_ns"]
+        or continuation["gate_stamp_ns"] > meta["source_stamp_ns"]
+        or (
+            meta["sdk_addscan_entered"] and continuation["gate_stamp_ns"] != meta["source_stamp_ns"]
+        )
+        or meta["persistent_before"] > meta["evidence_before"]
+        or meta["persistent_after"] > meta["evidence_after"]
+    ):
+        return False
+    registered = meta["sdk_registered"]
+    if registered:
+        if not meta["sdk_addscan_entered"] or meta["sdk_unique_id"] != basis["anchor_id"]:
+            return False
+    elif meta["sdk_unique_id"] != -1:
+        return False
+    if (
+        basis["anchor_id"] < 0
+        or not meta["sdk_anchor_count"]
+        or not meta["graph_after"]
+        or meta["graph_after"] != meta["graph_before"] + registered
+    ):
+        return False
+    if meta["evidence_after"] == meta["evidence_before"]:
+        return meta["persistent_after"] == meta["persistent_before"]
+    return (
+        registered
+        and meta["persistent_after"] == meta["evidence_after"] == meta["evidence_before"] + 1
+    )
+
+
 def observation_metadata(payload: bytes, sequence: int) -> dict:
     if not RECORD_HEADER.size <= len(payload) <= MAX_RECORD:
         raise ValueError("invalid native observation size")
@@ -335,6 +431,7 @@ class NativeJournalCut:
             if (
                 not isinstance(meta, dict)
                 or not _anchor_valid(meta, w, data["version"])
+                or not replayable_fixed(meta)
                 or (
                     runtime is not None
                     and (
@@ -372,13 +469,14 @@ class NativeJournalCut:
             meta.get("owner_id") != self.owner_id
             or meta.get("reference_generation") != cut["reference_generation"]
             or meta.get("continuation") != cut["continuation"]
-            or meta.get("fixed_status") != 0
+            or not replayable_fixed(meta)
             or meta.get("error") != ""
         ):
             raise ValueError("journal cut differs from its terminal observation")
         source_version = RECORD_HEADER.unpack_from(record)[1]
         if not _anchor_valid(meta, self.watermark, cut["version"]) or (
-            (source_version in (2, 3)) and sha256(record).hexdigest() != cut.get("record_sha256")
+            (source_version in (2, 3) or meta.get("fixed_status") == 3)
+            and sha256(record).hexdigest() != cut.get("record_sha256")
         ):
             raise ValueError("bridge cut differs from its exact terminal observation")
         if cut["version"] >= 2:

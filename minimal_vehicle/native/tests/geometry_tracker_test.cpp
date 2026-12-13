@@ -112,6 +112,14 @@ void check_n10plus_geometry_profile() {
         if (stationary.stable.size() != (i >= 5 ? 1u : 0u)) {
             throw std::runtime_error("N10 Plus preset did not confirm a static wall after half a second");
         }
+        if (i == 5) {
+            std::vector<std::string> supports;
+            for (int j = 0; j < 2049; ++j) supports.push_back("c" + std::to_string(j+1));
+            wall.bind_support(stationary.stable.front().local_track_id, supports, true);
+            auto restored = GeometryTracker::restore_runtime(wall.encode_runtime(1 << 20), 1 << 20);
+            if (restored.bound_support_ids().size() != supports.size())
+                throw std::runtime_error("large support binding lost on restore");
+        }
         for (auto& beam : scan.beams) {
             beam.endpoint_odom->x += 0.12 * static_cast<double>(i);
         }

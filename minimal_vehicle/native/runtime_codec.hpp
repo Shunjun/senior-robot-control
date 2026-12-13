@@ -20,7 +20,7 @@
 
 namespace minimal_vehicle::native::runtime {
 using Bytes=std::vector<std::uint8_t>;
-inline constexpr std::size_t header_size=28, max_elements=1'000'000;
+inline constexpr std::size_t header_size=28;
 inline std::uint64_t checksum(const Bytes& bytes) {
     std::uint64_t value=14695981039346656037ull;
     for(std::size_t i=0;i<bytes.size();++i) value=(value^((i>=20 && i<28)?0:bytes[i]))*1099511628211ull;
@@ -62,7 +62,6 @@ private:
     void write(const std::string& value) { write(std::uint64_t(value.size()));append(reinterpret_cast<const std::uint8_t*>(value.data()),value.size()); }
     template<class T> void write(const std::optional<T>& value) { write(value.has_value());if(value) write(*value); }
     template<class T> void sequence(const T& value) {
-        if(value.size()>max_elements) throw std::length_error("runtime collection count");
         write(std::uint64_t(value.size()));for(const auto& item:value) write(item);
     }
     template<class T> void write(const std::vector<T>& value) { sequence(value); }
@@ -74,7 +73,6 @@ private:
     }
     template<class K,class V,class H,class E> void write(const std::unordered_map<K,V,H,E>& value) { sequence_map(value); }
     template<class M> void sequence_map(const M& value) {
-        if(value.size()>max_elements) throw std::length_error("runtime map count");
         write(std::uint64_t(value.size()));
         std::vector<std::pair<Bytes,const typename M::value_type*>> entries;entries.reserve(value.size());
         std::size_t minimum=0;
@@ -94,7 +92,6 @@ private:
             if(found->second.type!=std::type_index(typeid(Plain))) throw std::invalid_argument("runtime shared alias type");
             write(found->second.id*2);return;
         }
-        if(nodes_.size()>=max_elements) throw std::length_error("runtime shared object count");
         const auto id=std::uint64_t(nodes_.size()+1);nodes_.emplace(value.get(),Node{id,typeid(Plain)});
         write(id*2+1);write(*value);
     }
@@ -121,7 +118,7 @@ private:
     }
     std::size_t count() {
         std::uint64_t n;read(n);
-        if(n>max_elements || n>bytes_.size()-offset_) throw std::invalid_argument("runtime collection bounds");
+        if(n>bytes_.size()-offset_) throw std::invalid_argument("runtime collection bounds");
         return static_cast<std::size_t>(n);
     }
     template<class T> std::enable_if_t<std::is_integral_v<T>> read(T& value) {
@@ -159,7 +156,7 @@ private:
             const auto node=nodes_.find(id);if(node==nodes_.end() || node->second.type!=std::type_index(typeid(Plain)))throw std::invalid_argument("invalid runtime shared reference");
             value=std::static_pointer_cast<Plain>(node->second.object);return;
         }
-        if(id!=nodes_.size()+1 || nodes_.size()>=max_elements)throw std::invalid_argument("runtime shared object order");
+        if(id!=nodes_.size()+1)throw std::invalid_argument("runtime shared object order");
         charge(1,sizeof(Plain)+4*sizeof(void*));auto object=std::make_shared<Plain>();nodes_.emplace(id,Node{object,typeid(Plain)});read(*object);value=std::move(object);
     }
     template<class T> std::enable_if_t<!std::is_integral_v<T> && !std::is_enum_v<T>> read(T& value) {

@@ -126,6 +126,81 @@ class ObservationCheckpointTests(unittest.TestCase):
         self.prefix.with_suffix(".journal-cut").write_text(json.dumps(receipt))
         return record, runtime
 
+    def test_rejected_tail_requires_versioned_consistent_terminal(self):
+        from minimal_vehicle.slam_io import SealedObservations
+
+        self.runtime_capture()
+        path = self.prefix.with_suffix(".journal-cut")
+        cut = json.loads(path.read_bytes())
+        base = json.loads(bytes.fromhex(cut["context_hex"]))
+        for registered in (False, True):
+            valid = dict(
+                base,
+                fixed_protocol=1,
+                fixed_status=3,
+                fixed_rejection="raster_extent",
+                sdk_callback_entered=True,
+                receipted_replay=False,
+                sdk_registered=registered,
+                sdk_addscan_entered=registered,
+                sdk_unique_id=0 if registered else -1,
+                sdk_anchor_count=1,
+                legacy=False,
+                graph_before=0 if registered else 1,
+                evidence_before=1,
+                persistent_before=1,
+                persistent_after=1,
+                persistent_state_sha256="b" * 64,
+                source_stamp_ns=10,
+                sampled_steady_ns=11,
+                continuation=dict(
+                    basis=dict(anchor_id=0),
+                    gate_calls=1,
+                    gate_stamp_ns=10,
+                    source_stamp_ns=10,
+                    sampled_steady_ns=11,
+                ),
+            )
+            old = valid.copy()
+            del old["fixed_protocol"], old["fixed_rejection"]
+            for meta in (
+                valid,
+                old,
+                dict(valid, fixed_rejection="other"),
+                dict(valid, sdk_unique_id=4),
+                dict(valid, persistent_after=2),
+                dict(valid, error="SDK failed"),
+                dict(valid, fixed_status=0),
+            ):
+                encoded = json.dumps(meta).encode()
+                record = (
+                    RECORD_HEADER.pack(b"MVOBSRC\0", 1, 1, len(encoded), 1, 1, 1) + encoded + b"xyz"
+                )
+                batch = dict(
+                    version=1,
+                    owner_id=meta["owner_id"],
+                    first_sequence=1,
+                    last_sequence=1,
+                    batch_sha256=sha256(pack("<QI", 1, len(record)) + record).hexdigest(),
+                    records=[dict(sequence=1, payload_hex=record.hex())],
+                )
+                self.assertEqual(
+                    SealedObservations.decode(json.dumps(batch)).poisoned, meta is not valid
+                )
+                cut.update(
+                    continuation=meta["continuation"],
+                    context_hex=encoded.hex(),
+                    record_sha256=sha256(record).hexdigest(),
+                    context_sha256=sha256(encoded).hexdigest(),
+                )
+                path.write_text(json.dumps(cut))
+                if meta is valid:
+                    frozen = FixedCapture.read(self.prefix, journal=True)
+                    frozen.journal_cut.bind_record(record)
+                else:
+                    with self.assertRaises(ValueError):
+                        FixedCapture.read(self.prefix, journal=True)
+
     def test_compensated_record_seal_and_cut_bridge_are_independent(self):
         previous, _ = self.runtime_capture()
         path = self.prefix.with_suffix(".journal-cut")

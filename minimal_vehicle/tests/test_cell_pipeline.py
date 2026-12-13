@@ -626,6 +626,28 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
                         with self.assertRaises(SlamError):
                             await task
 
+    async def test_rejection_event_does_not_publish_pose_or_lose_owner(self):
+        session = self.session(None)
+        session._receive_fixed(
+            NS(
+                data=json.dumps(
+                    dict(
+                        kind="journal_rejected",
+                        journal_owner_id="owner",
+                        cell_owner=True,
+                        journal_poisoned=False,
+                        journal_completed=1,
+                    )
+                )
+            )
+        )
+        await asyncio.sleep(0)
+        session.require_clean_journal()
+        self.assertEqual(session.journal_owner, "owner")
+        self.assertIsNone(session.fixed_hint)
+        self.assertIsNone(session.first_pose)
+        self.assertEqual(session.wakes, [])
+
     async def test_terminal_poison_before_scan_hint_is_latched(self):
         session = self.session(None)
         for kind in ("journal_failed", "journal_processed"):

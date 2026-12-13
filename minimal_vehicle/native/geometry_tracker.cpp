@@ -699,7 +699,7 @@ std::vector<std::uint64_t> GeometryTracker::active_track_ids() const {
 
 void GeometryTracker::bind_support(TrackId local_track_id, const std::vector<std::string>& support_ids,
                                    bool cell_segment_proven) {
-    if (support_ids.size() > 2048 || !std::all_of(support_ids.begin(), support_ids.end(),
+    if (!std::all_of(support_ids.begin(), support_ids.end(),
         [](const std::string& id) { return id.size() <= 128 && nonblank(id); })) {
         throw std::invalid_argument("invalid support binding");
     }
@@ -725,7 +725,6 @@ void GeometryTracker::bind_support(TrackId local_track_id, const std::vector<std
     auto& track = found->second;
     if (cell_segment_proven) {
         requested.insert(track.supports.begin(), track.supports.end());
-        if (requested.size() > 2048) throw std::length_error("cell segment support binding capacity");
         track.supports.assign(requested.begin(), requested.end());
     } else track.supports = support_ids;
     if (track.partial_confirmation) {
@@ -891,7 +890,7 @@ GeometryTracker GeometryTracker::restore_runtime(const std::vector<std::uint8_t>
     };
     for(const auto& [id,track]:s.tracks) {
         if(!id || id!=track.identity || id>s.next_id || track.stable.size()>s.limits.max_frames
-            || track.motion.size()>s.limits.max_frames || track.visible.size()>s.limits.max_frames || track.supports.size()>2048)
+            || track.motion.size()>s.limits.max_frames || track.visible.size()>s.limits.max_frames)
             throw std::invalid_argument("invalid runtime track");
         std::set<std::string> bindings;
         for(const auto& support:track.supports) if(support.size()>128 || !nonblank(support) || !bindings.insert(support).second)

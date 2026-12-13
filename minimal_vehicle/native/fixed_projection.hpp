@@ -3,8 +3,13 @@
 #include "free_evidence.hpp"
 
 #include <array>
+#include <stdexcept>
 
 namespace minimal_vehicle::native {
+
+struct ProjectionLimit : std::length_error {
+    using std::length_error::length_error;
+};
 
 struct AnchorPose2D {
     Point translation;

@@ -114,7 +114,7 @@ using BitReverse = std::map<Cell, std::set<Bit, BitOrder>, CellOrder>;
 
 std::uint64_t axis_size(std::int64_t lower, std::int64_t upper) {
     if (lower >= upper) {
-        throw std::length_error("coverage_limit: fixed extent");
+        throw CoverageLimit{};
     }
     return static_cast<std::uint64_t>(upper) - static_cast<std::uint64_t>(lower);
 }
@@ -123,7 +123,7 @@ void check_extent(RasterExtent bounds) {
     const auto width = axis_size(bounds.lower.x, bounds.upper.x);
     const auto height = axis_size(bounds.lower.y, bounds.upper.y);
     if (width > max_grid_side || height > max_grid_side || width > max_grid_cells / height) {
-        throw std::length_error("coverage_limit: fixed extent");
+        throw CoverageLimit{};
     }
 }
 
