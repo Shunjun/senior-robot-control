@@ -231,7 +231,7 @@ def _close_group(process):
 class Nav2Action:
     """One private process and action goal; exit fences every Twist from this run."""
 
-    def __init__(self, ros, drive, config, *, dimensions, overlay):
+    def __init__(self, ros, drive, config, *, dimensions, overlay, defer_preflight=False):
         self.ros, self.drive, self.config = ros, drive, config
         self.options = dict(
             scan_topic="/lidar/body_scan", odom_topic="/odom_combined", dimensions=dimensions
@@ -239,9 +239,22 @@ class Nav2Action:
 
         self.overlay = overlay
         self.block_reason = "navigation_preflight_pending"
+
+        self.check_task = None
+        # //Compatible: standalone callers retain the immediate resource check.
+        if not defer_preflight:
+            self.initial_matching_complete()
+
+    def initial_matching_complete(self):
+        """Release the one-time resource check after initial recovery/matching.
+
+        Stage C may call this when its first matching attempt releases compute,
+        including manual-required. Repeated notifications are harmless.
+        """
         import asyncio
 
-        self.check_task = asyncio.create_task(self._check())
+        if self.check_task is None:
+            self.check_task = asyncio.create_task(self._check())
 
     async def _check(self):
         import asyncio

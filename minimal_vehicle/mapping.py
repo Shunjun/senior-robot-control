@@ -81,6 +81,7 @@ class Mapping:
     def __init__(self, storage: MapStorage, slam: SlamIO, catalog: Catalog) -> None:
         self._storage = storage
         self._slam = slam
+        self.startup_inputs: asyncio.Event | None = None
         self._catalog = catalog
         self._lock = asyncio.Lock()
         self._changed = asyncio.Event()
@@ -164,7 +165,7 @@ class Mapping:
         reads.clear()
         self._reads.discard(reads)
 
-    async def run(self) -> None:
+    async def run(self, *, initial_matching_complete=None) -> None:
         """Restore the selected graph, then process only the latest SDK sample."""
         self._display_task = asyncio.create_task(self._refresh_display())
         if self._slam.native:
@@ -180,6 +181,8 @@ class Mapping:
                 except MAP_FAILURES:
                     LOGGER.exception("Could not restore the selected map")
                     self._phase = "failed"
+        if initial_matching_complete is not None:
+            initial_matching_complete()
         while not self._closing:
             await self._changed.wait()
             self._changed.clear()
@@ -208,6 +211,8 @@ class Mapping:
     async def _start(
         self, map_id: str, restoring: bool
     ) -> tuple[SlamSession, Raster | None, JournalWriter | None]:
+        if self.startup_inputs is not None and not self.startup_inputs.is_set():
+            raise SlamError("Waiting for fused startup inputs")
         with TemporaryDirectory(prefix="minimal-vehicle-restore-") as temp:
             prefix = Path(temp) / "map"
             if self._slam.native:
