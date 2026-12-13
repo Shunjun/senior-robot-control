@@ -24,7 +24,7 @@ from uuid import UUID, uuid4
 from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload
 
 from minimal_vehicle.nav2_map import NavigationMap
-from minimal_vehicle.observation_journal import JournalRecord
+from minimal_vehicle.observation_journal import JournalCorruption, JournalRecord
 from minimal_vehicle.raster import CellDisplay, Geometry, Raster, decode_cell_display
 from minimal_vehicle.stable_checkpoint import (
     MAX_RECORD,
@@ -32,6 +32,7 @@ from minimal_vehicle.stable_checkpoint import (
     FixedCapture,
     NativeJournalCut,
     observation_metadata,
+    replayable_fixed,
 )
 from minimal_vehicle.telemetry import LIDAR_DISPLAY_SECONDS, scan_preview
 
@@ -128,7 +129,8 @@ class SealedObservations:
             if metadata.get("owner_id") != owner:
                 raise ValueError("observation owner differs from sealed batch")
             if metadata.get("error") or (
-                metadata.get("legacy") is False and metadata.get("fixed_status") != 0
+                (metadata.get("legacy") is not True or metadata.get("fixed_status") == 3)
+                and not replayable_fixed(metadata)
             ):
                 poisoned = True
             proof.update(pack("<QI", source, len(payload)))
@@ -824,7 +826,7 @@ class SlamSession:
             if event.get("kind") == "localization_lost":
                 self._io.loop.call_soon_threadsafe(self._lose, event.get("attempt", ""))
                 return
-            if event.get("kind") in ("journal_processed", "journal_failed"):
+            if event.get("kind") in ("journal_processed", "journal_rejected", "journal_failed"):
                 owner = event.get("journal_owner_id")
                 if isinstance(owner, str) and type(event.get("journal_poisoned")) is bool:
                     self._io.loop.call_soon_threadsafe(
@@ -993,8 +995,6 @@ class SlamSession:
         through = cut.watermark if cut else 0
         owner = cut.owner_id if cut else None
         reference = json.loads(cut.receipt)["reference_generation"] if cut else None
-        if batches and batches[-1][-1].sequence - through > 4096:
-            raise SlamError("native replay tail exceeds its bounded capacity")
 
         def verify(state, mode, frontier, stream, ref):
             counters = [state.get(k) for k in ("assigned", "completed", "acked")]
@@ -1041,7 +1041,10 @@ class SlamSession:
             proof = sha256()
             encoded = []
             for record in records:
-                meta = observation_metadata(record.payload, record.sequence)
+                try:
+                    meta = observation_metadata(record.payload, record.sequence)
+                except ValueError as exc:
+                    raise JournalCorruption("invalid stored replay record") from exc
                 if owner is None:
                     owner, reference = meta.get("owner_id"), meta.get("reference_generation")
                     if (
@@ -1050,7 +1053,7 @@ class SlamSession:
                         or not isinstance(reference, str)
                         or not reference
                     ):
-                        raise SlamError(
+                        raise JournalCorruption(
                             "missing persistent stream or reference in first replay record"
                         )
                 if (
@@ -1061,13 +1064,12 @@ class SlamSession:
                     or meta["content_generation"] != generation
                     or meta.get("owner_id") != owner
                     or meta.get("reference_generation") != reference
-                    or type(meta.get("fixed_status")) is not int
-                    or meta["fixed_status"] != 0
+                    or not replayable_fixed(meta)
                     or meta.get("legacy") is not False
                     or meta.get("error") != ""
                 ):
-                    raise SlamError(
-                        "existing journal tail requires native replay of a verified stream"
+                    raise JournalCorruption(
+                        f"unverified stored observation at sequence {record.sequence}"
                     )
                 proof.update(pack("<QI", record.sequence, len(record.payload)))
                 proof.update(record.payload)
@@ -1122,7 +1124,12 @@ class SlamSession:
             and attempt == self._attempt
             and not self._recovering_pose
         ):
-            logging.getLogger(__name__).warning("Localization lost: tracking or session failure")
+            if self.journal_poisoned:
+                logging.getLogger(__name__).error("Observation journal integrity failure")
+            else:
+                logging.getLogger(__name__).warning(
+                    "Localization lost: tracking or session failure"
+                )
             self.localization_lost(self)
 
     async def match(

@@ -171,7 +171,7 @@ void visit_candidates(const FixedProjection& raster, Point origin, double size,
     const auto width = hi.x - lo.x + 1;
     const auto height = hi.y - lo.y + 1;
     if (width > max_projected_cells / height) {
-        throw std::length_error("fixed_capacity: projected region");
+        throw ProjectionLimit("fixed_capacity: projected region");
     }
     for (auto y = lo.y; y <= hi.y; ++y) {
         for (auto x = lo.x; x <= hi.x; ++x) {
@@ -237,7 +237,7 @@ std::vector<Cell> FixedProjection::support_projection(
     const auto add = [&](Cell cell) {
         occupied.insert(cell);
         if (occupied.size() > max_projected_cells) {
-            throw std::length_error("fixed_capacity: occupied projection");
+            throw ProjectionLimit("fixed_capacity: occupied projection");
         }
     };
     for (const Cell local : support.local_cells) {

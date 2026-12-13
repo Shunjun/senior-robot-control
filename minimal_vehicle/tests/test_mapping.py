@@ -41,6 +41,7 @@ from minimal_vehicle.slam_io import (
     occupancy_raster,
 )
 from minimal_vehicle.stable_checkpoint import (
+    RECORD_HEADER,
     FixedCapture,
     FixedCheckpoint,
     FixedCutProof,
@@ -1077,6 +1078,16 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.mapping.close(), 1)
         await asyncio.wait_for(self.worker, 1)
         self.assertFalse(self.preflight)
+        self.assertFalse((await self.catalog()).runtime_available)
+
+    async def test_backend_start_failure_keeps_management_unavailable(self):
+        await self.reply(operation("map.create", 1, "create", 0, name="A"))
+        await self.close_mapping()
+        with patch.object(FixtureSlam, "start", side_effect=SlamError("backend unavailable")):
+            await self.open_mapping(native=True)
+            await asyncio.wait_for(self.mapping.initial_recovery_done.wait(), 1)
+        catalog = await self.catalog()
+        self.assertEqual((catalog.phase, catalog.runtime_available), ("failed", False))
 
     async def test_dead_owner_releases_preflight_as_unavailable(self):
         async def unavailable(*_):
@@ -1086,6 +1097,137 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         await self.begin_restore(unavailable)
         await asyncio.wait_for(self.mapping.initial_recovery_done.wait(), 1)
         self.assertEqual(self.preflight, ["unavailable"])
+        self.assertFalse((await self.catalog()).runtime_available)
+
+    async def failed_journal_catalog(self):
+        catalog = await self.catalog()
+        self.assertEqual((catalog.phase, catalog.runtime_available), ("failed", True))
+        self.assertEqual(self.mapping.localization, "unavailable")
+        self.assertIsNone(self.mapping._match_task)
+        self.assertIsNone(self.mapping.observation)
+        snapshot = self.session.snapshot().payload
+        self.assertFalse(snapshot.localized)
+        self.assertIsNone(snapshot.robot_pose)
+        self.assertFalse(snapshot.navigation_ready)
+        self.assertEqual(snapshot.navigation_block_reason, "current_map_localization_unavailable")
+        return catalog.selection
+
+    async def poison_selected_owner(self):
+        old = self.slam.active
+        old.emit(sample(20))
+        await until(lambda: self.mapping.raster)
+        old.observation = MappedObservation("bad", old.first_pose)
+        old.suspend = lambda: None
+        old._io = self.slam
+        old._attempt = ""
+        old._recovering_pose = False
+        old._changed = old.wake
+        old.journal_owner = None
+        old.localization_lost = self.mapping._lost
+        old._lose = SlamSession._lose.__get__(old)
+        SlamSession._journal_status(old, "owner", True)
+        return await self.failed_journal_catalog()
+
+    async def test_poisoned_owner_isolated_until_explicit_clear(self):
+        await self.reply(operation("map.create", 1, "create", 0, name="A"))
+        old = self.slam.active
+        selection = await self.poison_selected_owner()
+        ref = selection.map_ref.model_dump()
+        clear = operation("map.clear", 2, "reset", selection.generation, **ref)
+        self.assertTrue((await self.reply(clear)).ok)
+        self.assertIsNot(self.slam.active, old)
+        self.assertFalse(self.slam.active.journal_poisoned)
+        self.assertEqual((await self.catalog()).phase, "mapping")
+
+    async def test_poisoned_owner_allows_switch_to_healthy_map(self):
+        await self.reply(operation("map.create", 1, "good", 0, name="Good"))
+        good = (await self.catalog()).selection.map_ref
+        await self.reply(operation("map.create", 2, "bad", 1, name="Bad"))
+        old = self.slam.active
+        selection = await self.poison_selected_owner()
+        switch = operation("map.activate", 3, "switch", selection.generation, **good.model_dump())
+        self.assertTrue((await self.reply(switch)).ok)
+        self.assertFalse(old.alive)
+        catalog = await self.catalog()
+        self.assertEqual(catalog.selection.map_ref, good)
+        self.assertEqual((catalog.phase, catalog.runtime_available), ("mapping", True))
+        self.assertIsNone(self.mapping.localization_block_reason)
+
+    async def test_old_failed_tail_reopens_for_explicit_clear(self):
+        await self.reply(operation("map.create", 1, "create", 0, name="A"))
+        map_id = self.mapping.ref.map_id
+        await self.close_mapping()
+        log = MapStorage(self.root).open_journal(map_id)
+        owner = "00000000-0000-4000-8000-000000000001"
+
+        def record(sequence, status):
+            meta = json.dumps(
+                dict(
+                    owner_id=owner,
+                    map_id=map_id,
+                    content_generation=log.synced_cut().generation,
+                    evidence_epoch_id=owner,
+                    reference_generation="reference",
+                    legacy=False,
+                    fixed_status=status,
+                    error="",
+                    graph_before=1,
+                    graph_after=1,
+                    continuation={},
+                    algorithm_version=1,
+                    laser_frame="mv_circle_end_projection",
+                    projection_bins=900,
+                    installation_hex="00",
+                    circle=sequence,
+                    prediction_version=1,
+                    source_stamp_ns=sequence,
+                    source="laser",
+                    prediction_source="odom",
+                    sensor_frame="laser",
+                    body_frame="base",
+                )
+            ).encode()
+            body = RECORD_HEADER.pack(b"MVOBSRC\0", 3, sequence, len(meta), 1, 1, 1) + meta + b"abc"
+            return body + sha256(body).digest()
+
+        records = (record(1, 0), record(2, 3))
+        log.append(1, records)
+        commands = []
+
+        async def command(session, op, fields):
+            commands.append(op)
+            return dict(
+                version=1,
+                mode="replay",
+                cell_owner=True,
+                poisoned=False,
+                map_id=map_id,
+                content_generation=fields["content_generation"],
+                owner_id=owner,
+                assigned=0,
+                completed=0,
+                acked=0,
+            )
+
+        # Exercise the real journal decoder and restore checks with a transport stub.
+        with (
+            patch.object(FixtureSession, "resume_journal", SlamSession.resume_journal),
+            patch.object(FixtureSession, "_journal_command", command, create=True),
+        ):
+            await self.open_mapping(native=True)
+            await asyncio.wait_for(self.mapping.initial_recovery_done.wait(), 1)
+        self.assertEqual(commands, ["restore"])
+        self.assertIsNone(self.slam.active)
+        selection = await self.failed_journal_catalog()
+        ref = selection.map_ref.model_dump()
+        clear = operation("map.clear", 2, "reset", selection.generation, **ref)
+        self.assertTrue((await self.reply(clear)).ok)
+        catalog = await self.catalog()
+        self.assertEqual((catalog.phase, catalog.runtime_available), ("mapping", True))
+        self.assertEqual(catalog.selection.generation, selection.generation + 1)
+        self.assertIsNone(self.mapping.localization_block_reason)
+        self.assertEqual(tuple(r.payload for r in log.read_after()), records)
+        self.assertEqual(self.mapping._journal.log.committed_through, 0)
 
     async def test_matching_manual_retry_and_late_result_after_switch(self):
         await asyncio.wait_for(self.mapping.initial_recovery_done.wait(), 1)
@@ -1908,6 +2050,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.slam.active)
         self.assertIsNone(self.mapping.raster)
         self.assertEqual((await self.catalog()).phase, "failed")
+        self.assertFalse((await self.catalog()).runtime_available)
         self.assertEqual((await self.mapping.query("failed-clear"))[0], "failed")
         self.assertFalse((await self.reply(request)).ok)
         self.assertFalse((await self.reply(operation("map.create", 4, "blocked", 2, name="B"))).ok)
@@ -1960,6 +2103,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
                 (await self.reply(operation("map.create", 4, "other", 2, name="B"))).ok
             )
             start.assert_not_called()
+            self.assertFalse((await self.catalog()).runtime_available)
             self.assertEqual((await self.mapping.query("clear"))[0], "failed")
 
     async def test_create_switch_stale_callback_replay_and_delete(self):

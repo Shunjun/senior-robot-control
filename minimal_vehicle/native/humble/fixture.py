@@ -1030,7 +1030,7 @@ def journal_scenarios(
                 assert metadata["owner_id"] == batch["owner_id"]
             return response.message, batch
 
-        def scan(self, x, pending=False, fast=False):
+        def scan(self, x, pending=False, fast=False, oversized=False):
             started = time.monotonic()
             msg = LaserScan()
             msg.header.frame_id = "probe_laser"
@@ -1046,6 +1046,11 @@ def journal_scenarios(
                 horizontal = ((5.0 if dx > 0 else -3.0) - x - 0.15) / dx if dx else math.inf
                 vertical = (4.0 if dy > 0 else -2.0) / dy if dy else math.inf
                 msg.ranges.append(min(horizontal, vertical))
+            if oversized:
+                # Within the DDA span. A single diagonal endpoint exceeds the
+                # fixed raster area, after real SDK registration or throttling.
+                msg.range_max = 121.0
+                msg.ranges[225] = 120.0
             stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
             self.inputs[stamp] = serialize_message(msg)
             if fast:
@@ -1068,15 +1073,21 @@ def journal_scenarios(
                     ),
                     "fixture exact TF",
                 )
-                self.processed(msg)
+                self.processed(msg, rejected=oversized)
             return msg
 
-        def processed(self, msg, failure=False):
+        def processed(self, msg, failure=False, rejected=False):
             stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
             kind = (
                 "historical_scan"
                 if self.historical
-                else ("journal_failed" if failure else "journal_processed")
+                else (
+                    "journal_failed"
+                    if failure
+                    else "journal_rejected"
+                    if rejected
+                    else "journal_processed"
+                )
             )
             self.wait(
                 lambda: any(row["kind"] == kind and row["stamp_ns"] == stamp for row in self.rows),
@@ -2095,6 +2106,68 @@ def journal_scenarios(
     if restore:
         active = None
         try:
+            identity = dict(map_id="capacity", content_generation=7)
+            active = Session("capacity-live")
+            active.command("restore", prefix="", cut=None, **identity)
+            active.command("start_live", through=0, basis="continuous_odom_same_position")
+            for _ in range(14):
+                active.scan(0.0, fast=True)
+            active.scan(0.01, oversized=True)
+            active.scan(0.02)
+            active.spin(1.1)
+            active.scan(0.8, oversized=True)
+            refused = active.capture("capacity-tail")
+            _, batch = active.drain()
+            records = batch["records"]
+            assert refused["watermark"] == len(records)
+            for index, registered in ((-3, False), (-1, True)):
+                meta = decode(records[index])[1]
+                assert meta["sdk_registered"] is registered
+                assert meta["fixed_status"] == 3 and meta["fixed_rejection"] == "raster_extent"
+                assert meta["error"] == "" and meta["fixed_protocol"] == 1
+            assert decode(records[-2])[1]["fixed_status"] == 0
+            active.ack.publish(UInt64(data=len(records)))
+            active.spin(0.1)
+            active.scan(0.81)
+            _, batch = active.drain()
+            tail = batch["records"]
+            assert len(tail) == 1 and decode(tail[0])[1]["fixed_status"] == 0
+            final = active.capture("capacity-final")
+            active.close()
+            active = None
+            for label, cut in (("from-empty", None), ("from-rejection", refused)):
+                active = Session(label)
+                active.command(
+                    "restore",
+                    prefix=str(output / "capacity-tail") if cut else "",
+                    terminal_sha256=refused["record_sha256"] if cut else "",
+                    cut=cut,
+                    **identity,
+                )
+                if not cut:
+                    active.replay(records)
+                    active.replay(records)
+                active.replay(tail)
+                saved = active.capture(label + "-cut")
+                assert saved["continuation"] == final["continuation"]
+                assert saved["proof_sha256"]["fixed_grid"] == final["proof_sha256"]["fixed_grid"]
+                active.close()
+                active = None
+            for label, key, replacement in (
+                ("old", b"fixed_protocol", b"other_protocol"),
+                ("forged", b"raster_extent", b"hit_footprint"),
+            ):
+                active = Session(label)
+                active.command("restore", prefix="", cut=None, **identity)
+                raw = bytes.fromhex(records[-1]["payload_hex"])
+                altered = raw.replace(key, replacement, 1)
+                assert altered != raw and len(altered) == len(raw)
+                active.replay(
+                    records[:-1] + [dict(records[-1], payload_hex=altered.hex())], success=False
+                )
+                assert active.state()["poisoned"]
+                active.close()
+                active = None
             active = Session("live-A")
             active.command(
                 "restore",

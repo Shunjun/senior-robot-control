@@ -73,6 +73,38 @@ std::uint64_t json_u64(const Json& value, const std::string& key) {
     if(end!=text.size()) throw std::invalid_argument("invalid uint64 "+key);
     return number;
 }
+//Compatible Old records have no fixed protocol. Only an applied record
+// may omit it. A refusal must also be reproduced by replay_record.
+bool replayable_terminal(const Json& m) {
+    if (!m.get<std::string>("error").empty() || m.get<bool>("legacy")) return false;
+    const auto status = m.get<int>("fixed_status");
+    if (m.count("fixed_protocol") && json_u64(m, "fixed_protocol") != 1) return false;
+    if (!status) return !m.count("fixed_rejection");
+    if (status != static_cast<int>(StableFrameStatus::capacity) || !m.count("fixed_protocol")) return false;
+    const auto reason = m.get<std::string>("fixed_rejection");
+    if (reason != "hit_footprint" && reason != "world_tail" && reason != "local_tail"
+        && reason != "ray_span" && reason != "invalid_ray" && reason != "candidate_ray"
+        && reason != "projection" && reason != "raster_extent") return false;
+    const bool registered = m.get<bool>("sdk_registered");
+    const auto id = m.get<int>("sdk_unique_id");
+    const auto graph = json_u64(m,"graph_before");
+    const auto evidence = json_u64(m,"evidence_before");
+    const auto after = json_u64(m,"evidence_after");
+    const auto stamp = json_u64(m,"source_stamp_ns");
+    const auto gate_stamp = json_u64(m,"continuation.gate_stamp_ns");
+    return m.get<bool>("sdk_callback_entered") && !m.get<bool>("receipted_replay")
+        && json_u64(m,"continuation.gate_calls") && gate_stamp && gate_stamp <= stamp
+        && (!m.get<bool>("sdk_addscan_entered") || gate_stamp == stamp)
+        && stamp == json_u64(m,"continuation.source_stamp_ns")
+        && json_u64(m,"sampled_steady_ns") == json_u64(m,"continuation.sampled_steady_ns")
+        && json_u64(m,"persistent_before") <= evidence && json_u64(m,"persistent_after") <= after
+        && json_u64(m,"sdk_anchor_count") && graph + registered == json_u64(m,"graph_after")
+        && (registered ? m.get<bool>("sdk_addscan_entered") && id >= 0
+                         && id == m.get<int>("continuation.basis.anchor_id") : id == -1)
+        && (after == evidence ? json_u64(m,"persistent_after") == json_u64(m,"persistent_before")
+                              : registered && after == evidence + 1 && json_u64(m,"persistent_after") == after);
+}
+
 std::array<double,3> json_pose(const Json& value) {
     std::array<double,3> result{};std::size_t i=0;
     for(const auto& entry:value) {
@@ -323,6 +355,7 @@ private:
     bool sdk_addscan_entered_ = false;
     AnchorPose2D sdk_raw_{};
     int fixed_status_ = 4;
+    std::string fixed_rejection_;
     std::string last_continuation_ = "{}";
     std::optional<geometry_msgs::msg::TransformStamped> continuation_extrinsic_;
     std::string cached_result_ = "null";
@@ -763,12 +796,17 @@ private:
                 || context.get<std::string>("owner_id")!=cut.get<std::string>("owner_id")
                 || context.get<std::string>("reference_generation")!=cp.graph.reference_generation
                 || cut.get<std::string>("reference_generation")!=cp.graph.reference_generation
-                || context.get<int>("fixed_status")!=0 || !context.get<std::string>("error").empty())
+                || !replayable_terminal(context))
                 throw std::invalid_argument("cut context differs from frozen evidence");
             const auto saved_epoch=context.get<std::string>("evidence_epoch_id");
             // Validate the entire bounded window before the SDK can replace its mapper.
             auto runtime_candidate=MappingEvidence::restore_checkpoint(cp,cp.graph,read_bytes(runtime_path),
                 {map,generation,watermark,cut.get<std::string>("proof_sha256.fixed"),saved_epoch},runtime_budget_);
+            if (context.get<int>("fixed_status") &&
+                (cp.graph.anchors.size() != json_u64(context,"sdk_anchor_count")
+                 || cp.graph.anchor_digest != context.get<std::string>("anchor_digest")
+                 || runtime_candidate->persistent_revision() != json_u64(context,"persistent_after")))
+                throw std::invalid_argument("rejection cut differs from SDK or runtime");
             const auto request=std::make_shared<slam_toolbox::srv::DeserializePoseGraph::Request>();
             const auto response=std::make_shared<slam_toolbox::srv::DeserializePoseGraph::Response>();
             request->filename=prefix;request->match_type=request->START_AT_FIRST_NODE;
@@ -789,7 +827,8 @@ private:
                 throw std::invalid_argument("cut bridge frontier");
             bridge_=restored_bridge;
             terminal_digest_=command.get<std::string>("terminal_sha256","");
-            if((restored_bridge || context.count("algorithm_version")) && (!hex_id(terminal_digest_,64) || cut.get<std::string>("record_sha256")!=terminal_digest_))
+            if ((restored_bridge || context.count("algorithm_version") || context.get<int>("fixed_status"))
+                && (!hex_id(terminal_digest_,64) || cut.get<std::string>("record_sha256")!=terminal_digest_))
                 throw std::invalid_argument("cut terminal digest differs");
             apply_continuation(context);
             last_context_=std::string(bytes.begin(),bytes.end());
@@ -815,12 +854,30 @@ private:
     static std::string json_string(const Json& tree) {
         std::ostringstream out;boost::property_tree::write_json(out,tree,false);return out.str();
     }
+    void verify_rejection(const Json& m) const {
+        const auto& pin = m.get_child("continuation.basis");
+        const auto raw = json_pose(pin.get_child("raw_odom"));
+        const auto gate = json_pose(m.get_child("continuation.gate_pose"));
+        if (!graph_ || !basis_ || fixed_rejection_.empty()
+            || graph_->sequence != json_u64(m,"graph_after")
+            || graph_->anchors.size() != json_u64(m,"sdk_anchor_count")
+            || evidence_->evidence_revision() != json_u64(m,"evidence_after")
+            || evidence_->persistent_revision() != json_u64(m,"persistent_after")
+            || basis_->anchor_id != pin.get<int>("anchor_id")
+            || raw != std::array<double,3>{basis_->raw_odom.translation.x,basis_->raw_odom.translation.y,basis_->raw_odom.yaw}
+            || sdk_addscan_entered_ != m.get<bool>("sdk_addscan_entered")
+            || sdk_gate_stamp_ != json_u64(m,"continuation.gate_stamp_ns")
+            || std::abs(gate[0]-sdk_gate_pose_.translation.x)>1e-8
+            || std::abs(gate[1]-sdk_gate_pose_.translation.y)>1e-8
+            || std::abs(std::remainder(gate[2]-sdk_gate_pose_.yaw,2*M_PI))>1e-8)
+            throw std::runtime_error("SDK or fixed rejection continuation differs");
+    }
+
     void replay_record(std::uint64_t sequence,const Bytes& bytes) {
         const auto value=decode_observation(bytes);
         if(value.sequence!=sequence) throw std::invalid_argument("record sequence envelope");
         const auto metadata=parse_json(value.metadata);
-        if(metadata.get<int>("fixed_status")!=0 || !metadata.get<std::string>("error").empty()
-            || metadata.get<bool>("legacy") || metadata.get<std::string>("profile_digest")!=n10plus_geometry_profile.evidence_digest)
+        if(!replayable_terminal(metadata) || metadata.get<std::string>("profile_digest")!=n10plus_geometry_profile.evidence_digest)
             throw std::invalid_argument("tainted/unsupported observation cannot replay");
         const auto record_map=metadata.get<std::string>("map_id",map_id_);
         if(record_map!=map_id_ || json_u64(metadata,"content_generation")!=content_generation_)
@@ -842,8 +899,8 @@ private:
                 throw std::invalid_argument("replay retry differs/expired");
             return;
         }
-        if(journal_.completed()==std::numeric_limits<std::uint64_t>::max() || sequence!=journal_.completed()+1
-            || replay_hashes_.size()>=ObservationLedger::max_records) throw std::invalid_argument("replay gap/capacity");
+        if(journal_.completed()==std::numeric_limits<std::uint64_t>::max() || sequence!=journal_.completed()+1)
+            throw std::invalid_argument("replay gap");
         const auto record_epoch=metadata.get<std::string>("evidence_epoch_id");
         const auto next_bridge=saved_bridge(metadata);
         const bool changed=next_bridge && (!bridge_ || next_bridge->id!=bridge_->id);
@@ -921,19 +978,33 @@ private:
         processing_replay_=true;
         registered_.reset();sdk_addscan_entered_=false;sdk_raw_=processing_->raw;fixed_status_=4;
         try {
-            if(metadata.get<bool>("sdk_registered")) {
+            const bool rejected = metadata.get<int>("fixed_status") != 0;
+            const bool registered = metadata.get<bool>("sdk_registered");
+            fixed_rejection_.clear();
+            if (rejected && (json_u64(metadata,"graph_before") != processing_->graph_before
+                || json_u64(metadata,"evidence_before") != processing_->evidence_before
+                || json_u64(metadata,"persistent_before") != processing_->persistent_before
+                || json_u64(metadata,"continuation.gate_calls") != (reanchor ? 1 : sdk_gate_calls_ + 1)))
+                throw std::runtime_error("fixed rejection predecessor differs");
+            if(registered || (metadata.count("fixed_protocol") && metadata.get<bool>("sdk_addscan_entered"))) {
                 if(!tf_->setTransform(extrinsic,"observation-journal-installation",true))
                     throw std::runtime_error("record SDK installation TF insertion failed");
                 const auto logical=canonical({raw[0],raw[1],raw[2]});karto::Pose2 pose(logical.x,logical.y,logical.yaw);auto* laser_model=getLaser(scan);
                 if(!laser_model) throw std::runtime_error("replay laser unavailable");
                 // The first durable source is the known original PROCESS frame, not localization.
                 processor_type_=slam_toolbox::PROCESS;first_measurement_=false;
-                if(!addScan(laser_model,scan,pose) || !registered_
-                    || registered_->anchor_id!=metadata.get<int>("sdk_unique_id")) throw std::runtime_error("SDK replay acceptance differs");
-                basis_=registered_;
+                const bool accepted = addScan(laser_model,scan,pose) != nullptr;
+                if (accepted != registered || registered_.has_value() != registered
+                    || (registered_ && registered_->anchor_id != metadata.get<int>("sdk_unique_id")))
+                    throw std::runtime_error("SDK replay acceptance differs");
+                if (registered_) basis_=registered_;
             }
+            if (metadata.count("fixed_protocol")) interrupt_missing_circles();
             consume_scan(*scan,sampled);
-            if(fixed_status_!=0) throw std::runtime_error("fixed replay rejected observation");
+            if (fixed_status_ != metadata.get<int>("fixed_status")
+                || fixed_rejection_ != metadata.get<std::string>("fixed_rejection",""))
+                throw std::runtime_error("fixed replay outcome differs");
+            if (rejected) verify_rejection(metadata);
             if((registered_.has_value())!=metadata.get<bool>("sdk_registered")) throw std::runtime_error("replay terminal differs");
             if(!graph_ || graph_->anchor_digest!=metadata.get<std::string>("anchor_digest"))
                 throw std::runtime_error("SDK replay anchor table differs");
@@ -942,6 +1013,7 @@ private:
             apply_continuation(metadata);
             last_context_=value.metadata;last_continuation_=continuation();
             terminal_digest_=digest;replay_hashes_.emplace(sequence,digest);journal_.replay_completed(sequence);
+            if (replay_hashes_.size() > ObservationLedger::max_records) replay_hashes_.erase(replay_hashes_.begin());
             if(graph_) publish_observation("journal_replayed",processing_->stamp,registered_.has_value(),scan->ranges.size(),0,nullptr);
             processing_.reset();processing_replay_=false;
         } catch(...) { journal_.poison();mode_="failed";processing_.reset();processing_replay_=false;throw; }
@@ -1316,7 +1388,8 @@ private:
             << ",\"receipted_replay\":" << (processing_replay_?"true":"false") << ",\"sdk_anchor_count\":" << sdk_anchors
             << ",\"anchor_digest\":" << observation_text(graph_?graph_->anchor_digest:"")
             << ",\"legacy\":" << (legacy_ ? "true" : "false")
-            << ",\"fixed_status\":" << fixed_status_
+            << ",\"fixed_protocol\":1,\"fixed_status\":" << fixed_status_
+            << (fixed_rejection_.empty() ? "" : ",\"fixed_rejection\":" + observation_text(fixed_rejection_))
             << ",\"graph_before\":" << input.graph_before << ",\"graph_after\":" << (graph_ ? graph_->sequence : 0)
             << ",\"evidence_before\":" << input.evidence_before << ",\"evidence_after\":" << evidence_->evidence_revision()
             << ",\"persistent_before\":" << input.persistent_before << ",\"persistent_after\":" << evidence_->persistent_revision()
@@ -1327,7 +1400,10 @@ private:
     }
     void write_journal_cut(const std::string& prefix, std::uint64_t watermark) {
         std::ostringstream out;
-        out << '{';if(bridge_ || parse_json(last_context_).count("algorithm_version")) out << "\"record_sha256\":"<<observation_text(terminal_digest_)<<',';
+        const auto terminal = parse_json(last_context_);
+        out << '{';
+        if (bridge_ || terminal.count("algorithm_version") || terminal.get<int>("fixed_status"))
+            out << "\"record_sha256\":" << observation_text(terminal_digest_) << ',';
         out << "\"version\":" << (map_id_.empty()?2:(bridge_?(bridge_->reanchor?5:4):3)) << ",\"owner_id\":" << observation_text(journal_.owner())
             << ",\"map_id\":" << observation_text(map_id_) << ",\"content_generation\":" << content_generation_
             << ",\"context_hex\":" << observation_text(observation_hex(reinterpret_cast<const unsigned char*>(last_context_.data()),last_context_.size()))
@@ -1657,10 +1733,28 @@ private:
             if(managed_restore_ && last_context_!="{}") {
                 const auto previous=parse_json(last_context_);
                 if (bridge_ && input.stamp <= bridge_->stamp) { processing_.reset(); return; }
-                if(!epoch_boundary() && (input.stamp<=json_u64(previous,"source_stamp_ns") || input.sampled<json_u64(previous,"sampled_steady_ns"))) {
-                    journal_.poison();mode_="failed";
-                    throw std::runtime_error("live source clock/steady epoch not confirmed");
+                if (!epoch_boundary()) {
+                    const auto stamp = json_u64(previous,"source_stamp_ns");
+                    const auto sampled_before = json_u64(previous,"sampled_steady_ns");
+                    if (input.stamp < stamp || input.sampled < sampled_before) {
+                        journal_.poison();
+                        mode_ = "failed";
+                        throw std::runtime_error("live source clock/steady epoch not confirmed");
+                    }
+                    if (input.stamp == stamp || input.sampled == sampled_before) {
+                        processing_.reset();
+                        return;
+                    }
                 }
+            }
+            // A rigid transform preserves length. Even with both endpoint
+            // quantization errors this span cannot fit any SDK anchor lattice.
+            for (const auto& beam : input.rays) {
+                if (!beam.endpoint_odom) continue;
+                if (std::hypot(beam.endpoint_odom->x - beam.origin_odom.x,
+                               beam.endpoint_odom->y - beam.origin_odom.y)
+                    > (max_ray_distance + 2) * evidence_->resolution())
+                    throw std::length_error("ray_span");
             }
             if (managed_restore_ && input.sweep && basis_ && graph_) {
                 if(input.stamp<=last_checked_stamp_) { processing_.reset(); return; }
@@ -1696,13 +1790,15 @@ private:
         registered_.reset(); sdk_addscan_entered_ = false;
         sdk_raw_ = processing_->raw;
         fixed_status_ = 4;
+        fixed_rejection_.clear();
         bool clean = false;
         std::string error_text;
         try {
             sdk_callback_seen_=true;++sdk_gate_calls_;AsynchronousSlamToolbox::laserCallback(scan);
             if (registered_) basis_ = registered_;
+            interrupt_missing_circles();
             consume_scan(*scan, static_cast<std::uint64_t>(sampled));
-            clean = fixed_status_ == 0 || legacy_;
+            clean = fixed_status_ == 0 || legacy_ || !fixed_rejection_.empty();
             if (!clean) journal_.poison();
         } catch (const std::exception& error) {
             journal_.poison();
@@ -1714,17 +1810,37 @@ private:
         try {
             last_continuation_ = continuation();
             const auto metadata = outcome_metadata(error_text);
+            if (clean && !fixed_rejection_.empty()) {
+                const auto proof = parse_json(metadata);
+                if (!replayable_terminal(proof)) throw std::runtime_error("unverified fixed refusal");
+                verify_rejection(proof);
+                RCLCPP_WARN(get_logger(), "Observation %llu fixed evidence rejected: %s (registered=%d)",
+                    static_cast<unsigned long long>(entry->sequence), fixed_rejection_.c_str(), int(bool(registered_)));
+            }
             last_context_ = metadata;
             encode_observation(entry->payload, entry->sequence, metadata, processing_->scan, processing_->odom, processing_->laser,sweep?3:(bridge_?2:1));
             terminal_digest_=observation_digest(entry->payload);
             journal_.finish(clean);
-            if (graph_) publish_observation(clean ? "journal_processed" : "journal_failed", processing_->stamp,
+            const auto event = !clean ? "journal_failed" :
+                (fixed_rejection_.empty() ? "journal_processed" : "journal_rejected");
+            if (graph_) publish_observation(event, processing_->stamp,
                 registered_.has_value(), scan->ranges.size(), 0, nullptr);
         } catch (const std::exception& error) {
             journal_.poison();
-            RCLCPP_ERROR(get_logger(), "Could not encode observation outcome: %s", error.what());
+            RCLCPP_ERROR(get_logger(), "Could not verify or encode observation outcome: %s", error.what());
+            if (graph_) publish_observation("journal_failed", processing_->stamp,
+                registered_.has_value(), scan->ranges.size(), 0, nullptr);
         }
         processing_.reset();
+    }
+
+    void interrupt_missing_circles() {
+        if (!processing_->sweep || last_context_ == "{}" || !evidence_->cell_mode()) return;
+        const auto previous = parse_json(last_context_);
+        const auto& raw = processing_->sweep->raw;
+        if (!previous.count("circle") || previous.get<std::string>("source") != raw.source
+            || raw.circle != json_u64(previous,"circle") + 1)
+            evidence_->interrupt_confirmation();
     }
 
     void consume_scan(const Scan& scan, std::uint64_t sampled) {
@@ -1784,9 +1900,16 @@ private:
             }
         }
         const StableBasis basis{graph_->sequence, id, basis_->raw_odom};
+        const auto before = evidence_->revision();
         const auto result = evidence_->consume(
             evidence_->revision(), basis, frame, &n10plus_geometry_profile, sampled, false);
         fixed_status_ = static_cast<int>(result.status);
+        if (result.status == StableFrameStatus::capacity && result.rejection && evidence_->cell_mode()) {
+            if (before != evidence_->revision()) throw std::logic_error("partial fixed commit");
+            evidence_->interrupt_confirmation();
+            fixed_rejection_ = result.rejection;
+            return;
+        }
         if (result.status == StableFrameStatus::applied) {
             if (!fixed_) {
                 const auto& pixels = evidence_->raster().grid->pixels;

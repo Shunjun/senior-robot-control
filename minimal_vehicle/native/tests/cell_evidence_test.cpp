@@ -746,6 +746,58 @@ void check_product_owner_selects_new_cells_and_retains_legacy_scale() {
     }
 }
 
+void check_large_candidate_cut() {
+    Episode e;
+    // One connected contour. Synthetic coincident origins isolate the candidate
+    // window from ray length and occlusion. Corners are deliberately ambiguous.
+    std::vector<GeometryBeam> beams;
+    for (int y = 0; y < 316; ++y) {
+        for (int i = 0; i < 320; ++i) {
+            const Point p{((y % 2 ? 319 - i : i) + .5) * .03, (y + .5) * .03};
+            beams.push_back({beams.size(), BeamKind::hit, p, p, 0.0});
+        }
+    }
+    require(e.send(std::move(beams), &n10plus_geometry_profile) == StableFrameStatus::applied,
+            "large candidate frame rejected");
+    constexpr std::size_t budget = 32u << 20;
+    const CellRuntimeBinding binding{"map",7,1,std::string(64,'a'),"epoch"};
+    const auto cp = e.core.capture_checkpoint();
+    const auto bytes = e.core.capture_runtime().encode(binding, budget);
+    auto restored = CellEvidence::restore_checkpoint(cp, cp.graph, bytes, binding, budget);
+    std::size_t count = 0;
+    for (int y = 0; y < 316; ++y)
+        for (int x = 0; x < 320; ++x)
+            count += restored->cell({x,y}).candidate;
+    require(count > 100'000, "candidate runtime was truncated");
+}
+
+void check_confirmation_gap() {
+    Episode e;
+    const GeometryBeam clear{0, BeamKind::clear, {.015,.015}, Point{5.015,.015}};
+    for (int i=0; i<2; ++i) e.send({clear});
+    e.send({{0, BeamKind::clear, {0,0}, Point{1e6,0}}});
+    const auto failed = e.core.consume(e.core.revision(), {1,"a",e.pose}, e.scan, nullptr,
+                                       e.scan.sample_steady_ns);
+    require(failed.rejection && std::string(failed.rejection) == "ray_span", "wrong ray refusal");
+    e.core.interrupt_confirmation();
+    for (int i=1; i<=3; ++i) {
+        require(e.send({clear}) == StableFrameStatus::applied, "gap stopped mapping");
+        require(e.core.cell({120,0}).inferred == (i==3), "clear bridged gap");
+    }
+    Episode wall;
+    wall.wall({0,0});
+    wall.wall({0,0});
+    auto bad = wall.scan.beams;
+    bad.push_back({100, BeamKind::clear, {1000,1000}, Point{1000.03,1000}});
+    wall.send(bad, &n10plus_geometry_profile);
+    const auto late = wall.core.consume(wall.core.revision(), {1,"a",wall.pose}, wall.scan,
+                                        &n10plus_geometry_profile, wall.scan.sample_steady_ns);
+    require(late.rejection && std::string(late.rejection) == "raster_extent", "wrong late refusal");
+    wall.core.interrupt_confirmation();
+    wall.wall({0,2});
+    require(!wall.core.cell({133,45}).stable, "wall bridged rejected frame");
+}
+
 void check_late_capacity_failure_keeps_staged_confirmation_out_of_archive() {
     Episode e;
     for (unsigned i = 0; i < 2; ++i) e.wall({0, 0});
@@ -794,6 +846,8 @@ int main() {
         {"check_candidate_display_is_independent_of_durable_cut", check_candidate_display_is_independent_of_durable_cut},
         {"check_v3_same_cut_roundtrip_and_watermarks", check_v3_same_cut_roundtrip_and_watermarks},
         {"check_product_owner_selects_new_cells_and_retains_legacy_scale", check_product_owner_selects_new_cells_and_retains_legacy_scale},
+        {"check_large_candidate_cut", check_large_candidate_cut},
+        {"check_confirmation_gap", check_confirmation_gap},
         {"check_late_capacity_failure_keeps_staged_confirmation_out_of_archive", check_late_capacity_failure_keeps_staged_confirmation_out_of_archive},
     };
     unsigned failed=0;

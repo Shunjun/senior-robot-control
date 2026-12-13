@@ -4,8 +4,13 @@
 
 #include <map>
 #include <memory>
+#include <stdexcept>
 
 namespace minimal_vehicle::native {
+
+struct CoverageLimit : std::length_error {
+    CoverageLimit() : std::length_error("coverage_limit: fixed extent") {}
+};
 
 struct RasterExtent {
     Cell lower;

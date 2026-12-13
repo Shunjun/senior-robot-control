@@ -198,6 +198,8 @@ bool penetrates(RaySegment ray, Cell square, double size, double margin) {
         && (leave - enter) * length > 1e-9 && (1 - leave) * length > margin;
 }
 
+struct CandidateTraversalLimit {};
+
 void revoke_crossed(Candidates& candidates, const GeometryScan& scan, const GeometryProfile& profile,
                     double size) {
     struct Probe {
@@ -234,7 +236,7 @@ void revoke_crossed(Candidates& candidates, const GeometryScan& scan, const Geom
         const auto range = distance(beam.origin_odom, end);
         const auto margin = error_at(profile, range, beam);
         if (detail::evidence_cells({beam.origin_odom, end}, width, path) != FrameStatus::applied)
-            throw std::length_error("candidate ray traversal capacity");
+            throw CandidateTraversalLimit{};
         for (const auto bin : path) {
             const auto bucket = buckets.find(bin);
             if (bucket == buckets.end()) continue;
@@ -289,7 +291,7 @@ void stage_crossings(const CrossingContext& context, const std::vector<Cell>& me
             const auto w = context.projection.cell_at(
                 anchor.apply({(cell.x + .5) * context.size, (cell.y + .5) * context.size}));
             measured_world.insert(w);
-            const auto ids = raster.nearby_supports({w, {w.x + 1, w.y + 1}}, 100'000);
+            const auto ids = raster.nearby_supports({w, {w.x + 1, w.y + 1}}, originals.size());
             if (ids) crossed_supports.insert(ids->begin(), ids->end());
         }
     }
@@ -390,8 +392,8 @@ CellEvidence::CellEvidence(Point origin, RasterExtent extent, double resolution_
     : state_(std::make_unique<State>(origin, extent, resolution_m)) {}
 CellEvidence::~CellEvidence() = default;
 
-void CellEvidence::begin_epoch() {
-    // A confirmed discontinuity retires only transient views and source clocks.
+void CellEvidence::interrupt_confirmation() {
+    // Drop transient votes without rewinding source clocks or durable evidence.
     // Preserve stable supports, free masks, graph and all revision high waters.
     auto& s = *state_;
     s.free = FreeEvidence(s.size, FreeEvidence::Mode::cells);
@@ -399,6 +401,11 @@ void CellEvidence::begin_epoch() {
     s.candidates.clear();
     s.candidate_world.clear();
     s.display_dirty = true;
+}
+
+void CellEvidence::begin_epoch() {
+    interrupt_confirmation();
+    auto& s = *state_;
     s.last_stamp.reset();
     s.independent_source.reset();
     s.independent_frame = s.last_sample = s.last_received = 0;
@@ -520,7 +527,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                     const auto lo = local.cell_at({ray.endpoint.x - radius, ray.endpoint.y - radius});
                     const auto hi = local.cell_at({ray.endpoint.x + radius, ray.endpoint.y + radius});
                     if (hi.x - lo.x > 256 || hi.y - lo.y > 256)
-                        throw std::length_error("hit error footprint capacity");
+                        return {StableFrameStatus::capacity, geometry.status, false, "hit_footprint"};
                     for (auto x = lo.x; x <= hi.x; ++x) {
                         for (auto y = lo.y; y <= hi.y; ++y) {
                             const Point centre{(x + .5) * s.size, (y + .5) * s.size};
@@ -539,10 +546,10 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                     const RaySegment tail{{endpoint.x - s.lattice_origin.x, endpoint.y - s.lattice_origin.y},
                                           {end.x - s.lattice_origin.x, end.y - s.lattice_origin.y}};
                     if (detail::evidence_cells(tail, s.size, path) != FrameStatus::applied)
-                        throw std::length_error("tail traversal capacity");
+                        return {StableFrameStatus::capacity, geometry.status, false, "world_tail"};
                     batch.inferred_invalidations.insert(batch.inferred_invalidations.end(), path.begin(), path.end());
                     if (detail::evidence_cells({ray.endpoint, anchor.inverse(end)}, s.size, path) != FrameStatus::applied)
-                        throw std::length_error("local tail traversal capacity");
+                        return {StableFrameStatus::capacity, geometry.status, false, "local_tail"};
                     local_revocations.insert(local_revocations.end(), path.begin(), path.end());
                 }
             }
@@ -582,8 +589,11 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
             timing->free_stage_ms = free_timing.stage_ms;
             timing->free_write_ms = free_timing.write_ms;
         }
+        if (qualified.status == FrameStatus::repeated_or_older)
+            return {StableFrameStatus::duplicate, geometry.status, false};
         if (qualified.status != FrameStatus::applied)
-            return {StableFrameStatus::capacity, geometry.status, false};
+            return {StableFrameStatus::capacity, geometry.status, false,
+                    qualified.status == FrameStatus::ray_capacity ? "ray_span" : "invalid_ray"};
         free.revoke_inferred(local_revocations);
         const auto add_tiles = [&](const std::vector<Cell>& cells, FreeLayer layer) {
             for (const auto& [index, mask] : masks_of(cells)) {
@@ -815,7 +825,6 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
             }
         }
         if (independent && profile) revoke_crossed(candidates, scan, *profile, s.size);
-        std::size_t count = 0;
         for (auto it = candidates.begin(); it != candidates.end();) {
             auto& cells = it->second.cells;
             cells.erase(std::remove_if(cells.begin(), cells.end(), [&](const CandidateCell& cell) {
@@ -823,11 +832,9 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
             }), cells.end());
             for (const auto& cell : cells)
                 if (cell.first_view && !cell.confirmed) candidate_world.insert(cell.display_cell);
-            count += cells.size();
             if (cells.empty()) it = candidates.erase(it);
             else ++it;
         }
-        if (count > 100'000) throw std::length_error("cell candidate capacity");
         const bool candidate_change = candidate_world != s.candidate_world;
         // A crossing can trim the same support that gains new cells in this scan.
         // Publish its final geometry once, after both operations have completed.
@@ -845,8 +852,12 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         s.supports.merge(supports);
         s.display_dirty |= candidate_change || s.raster.current().content_changed;
         s.candidate_world.swap(candidate_world);
-    } catch (const std::length_error&) {
-        return {StableFrameStatus::capacity, geometry.status, unresolved};
+    } catch (const CandidateTraversalLimit&) {
+        return {StableFrameStatus::capacity, geometry.status, unresolved, "candidate_ray"};
+    } catch (const ProjectionLimit&) {
+        return {StableFrameStatus::capacity, geometry.status, unresolved, "projection"};
+    } catch (const CoverageLimit&) {
+        return {StableFrameStatus::capacity, geometry.status, unresolved, "raster_extent"};
     }
     ++s.evidence_revision;
     if (s.raster.current().content_changed) s.persistent_revision = s.evidence_revision;
@@ -935,8 +946,7 @@ std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheck
         || !cp.graph.sequence || !loaded.sequence
         || cp.graph.anchors.empty() || !digest_valid(cp.graph.anchor_digest)
         || cp.graph.anchor_digest != loaded.anchor_digest || cp.graph.anchors.size() != loaded.anchors.size()
-        || cp.graph.reference_generation.empty() || loaded.reference_generation.empty()
-        || cp.free_tiles.size() > 100'000 || cp.supports.size() > 100'000)
+        || cp.graph.reference_generation.empty() || loaded.reference_generation.empty())
         throw std::invalid_argument("invalid v3 checkpoint or graph identity");
     for (const auto& [id, pose] : cp.graph.anchors) {
         if (!loaded.anchors.count(id) || !same_pose(pose, loaded.anchors.at(id)))
@@ -1050,18 +1060,18 @@ std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheck
     if (d.structural_checksum != checksum(encode_checkpoint(normalized)) || d.evidence_revision != cp.evidence_revision
         || d.identity != cp.support_high_water || d.persistent_revision > d.evidence_revision
         || loaded.reference_generation != cp.graph.reference_generation || loaded.sequence != cp.graph.sequence
-        || d.candidates.size() > 256 || d.candidate_world.size() > 100'000)
+        // A track can stay visible for max_frames after leaving the current set.
+        || d.candidates.size() > GeometryLimits{}.max_tracks * (GeometryLimits{}.max_frames + 1))
         throw std::invalid_argument("runtime fixed-cut mismatch");
     if (!legacy && (d.independent_frame > d.evidence_revision
         || (d.independent_frame && (!d.independent_source || !d.last_stamp))))
         throw std::invalid_argument("runtime independent scan frontier invalid");
-    std::size_t cells = 0;
     if (legacy) {
         for (const auto& [id, candidate] : old_candidates) {
-            if (!id || old_candidates.size() > 256 || candidate.missing_frames > GeometryLimits{}.max_frames)
+            if (!id || old_candidates.size() > GeometryLimits{}.max_tracks || candidate.missing_frames > GeometryLimits{}.max_frames)
                 throw std::invalid_argument("legacy runtime candidate bounds");
             for (const auto& cell : candidate.cells) {
-                if (++cells > 100'000 || !cp.graph.anchors.count(cell.anchor) || !cell.odom_anchor || !d.last_stamp
+                if (!cp.graph.anchors.count(cell.anchor) || !cell.odom_anchor || !d.last_stamp
                    || cell.last_hit > *d.last_stamp || cell.run.first_stamp > *d.last_stamp
                    || (cell.run.count && !cell.run.sample) || (cell.first_view && cell.first_view->error < 0))
                     throw std::invalid_argument("legacy runtime candidate invalid");
@@ -1072,12 +1082,11 @@ std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheck
             }
         }
     }
-    cells = 0;
     for (const auto& [id, candidate] : d.candidates) {
-        if (!id || candidate.missing_frames > GeometryLimits{}.max_frames || candidate.support_ids.size() > 100'000)
+        if (!id || candidate.missing_frames > GeometryLimits{}.max_frames)
             throw std::invalid_argument("runtime candidate bounds");
         for (const auto& cell : candidate.cells) {
-            if (++cells > 100'000 || !cp.graph.anchors.count(cell.anchor) || !cell.odom_anchor || !d.last_stamp
+            if (!cp.graph.anchors.count(cell.anchor) || !cell.odom_anchor || !d.last_stamp
                || cell.last_hit > *d.last_stamp || cell.run.first_stamp > *d.last_stamp
                || (cell.run.count && !cell.run.sample)
                || (cell.first_view && cell.first_view->error < 0) || (cell.run.sample && cell.run.sample->error < 0))
