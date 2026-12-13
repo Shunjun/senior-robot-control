@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 from array import array
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, closing, suppress
 from hashlib import sha256
 from itertools import pairwise
 from pathlib import Path
@@ -709,6 +709,33 @@ def _stop_journal_process(process):
         process.wait(timeout=4)
 
 
+def _room_ranges(pose):
+    """Ray-cast a stationary 450-firing sweep from a base pose in the map."""
+    x, y, yaw = pose
+    # The body frame is 5 cm ahead of base_link, the sensor another 10 cm.
+    x += 0.15 * math.cos(yaw)
+    y += 0.15 * math.sin(yaw)
+    # Interior half-planes nx*x + ny*y <= d. Unequal clipped corners break
+    # the 180-degree ambiguity of a rectangular room.
+    walls = (
+        (1, 0, 1.815),
+        (-1, 0, 1.515),
+        (0, 1, 1.395),
+        (0, -1, 1.185),
+        (1, 1, 2.05),
+        (-1, 1.4, 2.7),
+    )
+    for i in range(450):
+        angle = -i * math.tau / 450
+        dx, dy = math.cos(yaw + angle), math.sin(yaw + angle)
+        distance = min(
+            (d - nx * x - ny * y) / projection
+            for nx, ny, d in walls
+            if (projection := nx * dx + ny * dy) > 0
+        )
+        yield angle, round(distance * 1000)
+
+
 def journal_scenarios(
     binary,
     faults=True,
@@ -717,8 +744,9 @@ def journal_scenarios(
     handoff=False,
     tf_isolation=False,
     compensated=False,
+    reanchor=False,
 ):
-    """Short real-SDK contracts; no restart/replay/localization assertion."""
+    """Exercise the real SDK and its private journal protocol on an isolated domain."""
     import os
     import signal
 
@@ -1139,14 +1167,14 @@ def journal_scenarios(
     if compensated:
         # The stored circle includes its own installation. Only the live owner
         # receives the body TF, so replay cannot silently use a live lookup.
-        def send_circle(session, number):
+        def circle(session, number, odom_x, pose, source):
             msg = CompensatedSweep()
             msg.header.frame_id = "body"
             # An exact binary fraction keeps float seconds and the ns stamp identical.
-            end = round(session.node.get_clock().now().nanoseconds / 1e9 * 256) / 256
-            stamp = round(end * 256) * 3906250
+            ticks = session.node.get_clock().now().nanoseconds // 3906250
+            stamp, end = ticks * 3906250, ticks / 256
             msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 10**9)
-            msg.raw.source, msg.raw.circle, msg.raw.end_time = "fixture", number, end
+            msg.raw.source, msg.raw.circle, msg.raw.end_time = source, number, end
             msg.raw.frame_id, msg.raw.projection_bins = "probe_laser", 900
             msg.body_from_sensor.translation.x = 0.1
             msg.body_from_sensor.rotation.w = 1.0
@@ -1161,9 +1189,13 @@ def journal_scenarios(
 
             scan.angle_max = f32(scan.angle_min) + 899 * f32(scan.angle_increment)
             scan.ranges = [math.nan] * 900
-            for i in range(450):
-                angle = -i * math.tau / 450
-                x, y = 0.1 + 4 * math.cos(angle), 4 * math.sin(angle)
+            returns = (
+                _room_ranges(pose)
+                if pose is not None
+                else ((-i * math.tau / 450, 4000) for i in range(450))
+            )
+            for i, (angle, mm) in enumerate(returns):
+                x, y = 0.1 + mm * 0.001 * math.cos(angle), mm * 0.001 * math.sin(angle)
                 index = round((math.atan2(y, x) - scan.angle_min) / scan.angle_increment) % 900
                 scan.ranges[index] = math.hypot(x, y)
                 for echo in (0, 1):
@@ -1177,23 +1209,212 @@ def journal_scenarios(
                     )
                     beam = CompensatedBeam()
                     if not echo:
-                        raw.state, raw.raw_mm = TimedBeam.HIT, 4000
+                        raw.state, raw.raw_mm = TimedBeam.HIT, mm
                         beam.geometry_valid, beam.state = True, raw.state
                         beam.origin_x, beam.endpoint_x, beam.endpoint_y = 0.1, x, y
                         beam.position_uncertainty = 0.01
                     msg.raw.beams.append(raw)
                     msg.beams.append(beam)
+            session.dynamic.sendTransform(session.tf("odom", "base_link", msg.header.stamp, odom_x))
+            return stamp, msg
+
+        def send_circle(session, number, odom_x=0.0, pose=None, source="fixture", journal=None):
+            stamp, msg = circle(session, number, odom_x, pose, source)
             session.inputs[stamp] = serialize_message(msg)
-            session.dynamic.sendTransform(session.tf("odom", "base_link", msg.header.stamp, 0.0))
             session.scanner.publish(msg)
             session.processed(msg)
             _, batch = session.drain()
             assert len(batch["records"]) == 1
             record = batch["records"][0]
-            assert decode(record)[1]["circle"] == number
-            session.ack.publish(UInt64(data=number))
-            session.wait(lambda: session.state()["acked"] == number, "circle ack")
+            payload, metadata, _, _ = decode(record)
+            assert metadata["circle"] == number
+            sequence = record["sequence"]
+            if journal is not None:
+                assert math.dist(metadata["raw_odom"], [odom_x, 0, 0]) < 1e-8, metadata
+                journal.append(sequence, [payload])
+            else:
+                assert sequence == number
+            session.ack.publish(UInt64(data=sequence))
+            session.wait(lambda: session.state()["acked"] == sequence, "circle ack")
             return record
+
+        if reanchor:
+            identity = dict(map_id="anchor-room", content_generation=1)
+            # Physical odom restarts at zero. The room stays in the first map frame.
+            moved = (0.77, -0.37, 1.83)
+
+            def room_pose(distance):
+                x, y, yaw = moved
+                return x + distance * math.cos(yaw), y + distance * math.sin(yaw), yaw
+
+            def open_journal():
+                return ObservationJournal(
+                    output, identity["map_id"], identity["content_generation"], max_bytes=8 << 20
+                )
+
+            def mount(session):
+                now = session.node.get_clock().now().to_msg()
+                session.static.sendTransform(session.tf("base_link", "body", now, 0.05))
+                session.spin(0.1)
+
+            def restore_room(session, name, cut):
+                terminal = open_journal().read_after(cut["watermark"] - 1)[0]
+                digest = sha256(terminal.payload).hexdigest()
+                assert terminal.sequence == cut["watermark"] and digest == cut["record_sha256"]
+                state = session.command(
+                    "restore",
+                    prefix=str(output / name),
+                    cut=cut,
+                    terminal_sha256=digest,
+                    **identity,
+                )["state"]
+                assert state["mode"] == "replay" and state["completed"] == cut["watermark"], state
+                session.wait(lambda: bool(session.cells), "restored room")
+                return state
+
+            def confirm_room(session, base):
+                restored = restore_room(session, "room-base", base)
+                mount(session)
+                attempt = uuid4().hex
+                state = session.command(
+                    "begin_match",
+                    attempt=attempt,
+                    owner_id=base["owner_id"],
+                    **identity,
+                )["state"]
+                graph = state["graph"], state["display"]
+                assert state["match_status"] == "waiting" and state["graph"] > 0, state
+                for number, distance in enumerate((0.0, 0.04, 0.08), 1):
+                    stamp, msg = circle(session, number, distance, room_pose(distance), "relocated")
+                    # Exercise the live input fence too. Only the command may use these circles.
+                    session.scanner.publish(msg)
+                    session.spin(0.02)
+                    state = session.command(
+                        "match_sweep",
+                        attempt=attempt,
+                        sweep=serialize_message(msg).hex(),
+                    )["state"]
+                    report.append({"match_circle": number, "stamp_ns": stamp, "state": state})
+                    assert state["mode"] == "matching" and state["attempt"] == attempt, state
+                    assert state["completed"] == state["assigned"] == base["watermark"], state
+                    assert not state["poisoned"] and not state["active_handoff"], state
+                    assert state["gate_calls"] == restored["gate_calls"], state
+                    assert (state["graph"], state["display"]) == graph, state
+                    if number < 3:
+                        assert state["match_status"] == "confirming", state
+                        assert "handoff_id" not in state and "map_from_odom" not in state, state
+                assert state["match_status"] == "confirmed", state
+                assert state["handoff_id"] == attempt, state
+                assert state["handoff_stamp_ns"] == stamp, state
+                fitted = state["map_from_odom"]
+                assert math.dist(fitted[:2], moved[:2]) < 0.05, (fitted, moved)
+                assert abs(math.remainder(fitted[2] - moved[2], math.tau)) < 0.03, (fitted, moved)
+                activated = session.command("activate_match", attempt=attempt)["state"]
+                assert activated["mode"] == "live" and activated["active_handoff"] == attempt
+                assert activated["assigned"] == activated["completed"] == base["watermark"]
+                assert not any("map_from_odom" in row for row in session.rows), session.rows[-3:]
+                report.append(dict(expected_map_from_odom=moved, activated=activated))
+                return attempt, stamp
+
+            def replay_room(name, cut, expected):
+                # No live odometry or body TF in either readback process.
+                with closing(Session("read-" + name)) as session:
+                    restore_room(session, name, cut)
+                    journal = open_journal()
+                    for record in journal.read_after(cut["watermark"]):
+                        session.replay(
+                            [dict(sequence=record.sequence, payload_hex=record.payload.hex())]
+                        )
+                    result = session.capture("read-" + name)
+                    assert result["watermark"] == journal.committed_through > cut["watermark"]
+                    for key in (
+                        "version",
+                        "watermark",
+                        "record_sha256",
+                        "context_hex",
+                        "continuation",
+                    ):
+                        assert result[key] == expected[key], (name, key)
+                    pixels = result["proof_sha256"]["fixed_grid"]
+                    assert pixels == expected["proof_sha256"]["fixed_grid"], name
+                    report.append(
+                        dict(replayed_from=name, through=result["watermark"], fixed_grid=pixels)
+                    )
+
+            def build_room():
+                with closing(Session("anchor-build")) as session:
+                    session.command("restore", prefix="", cut=None, **identity)
+                    session.command("start_live", through=0, basis="continuous_odom_same_position")
+                    mount(session)
+                    journal = open_journal()
+                    # Multiple real circles at each viewpoint qualify the durable obstacles.
+                    for number, x in enumerate([0.0] * 5 + [0.12] * 5, 1):
+                        send_circle(session, number, x, (x, 0.0, 0.0), journal=journal)
+                    base = session.capture("room-base")
+                    stable = (output / "room-base.fixed-grid").read_bytes().count(4)
+                    report.append({"stable_cells": stable, "watermark": base["watermark"]})
+                    assert base["version"] == 3 and stable >= 200, (base["version"], stable)
+                    assert base["watermark"] == journal.committed_through == 10
+                    return base
+
+            def continue_room(base):
+                with closing(Session("anchor-live")) as session:
+                    attempt, stamp = confirm_room(session, base)
+                    journal = open_journal()
+
+                    def advance(number, distance):
+                        return send_circle(
+                            session, number, distance, room_pose(distance), "relocated", journal
+                        )
+
+                    advance(4, 0.10)
+                    modern = session.capture("room-v5")
+                    anchor = modern["continuation"]["reanchor"]
+                    assert modern["version"] == 5 and modern["watermark"] == base["watermark"] + 1
+                    assert anchor["id"] == attempt and anchor["stamp_ns"] == stamp, anchor
+                    assert anchor["parent"] == base["record_sha256"] and not anchor["previous"]
+                    assert anchor["through"] == base["watermark"] and anchor["frames"] == 3
+                    assert len(bytes.fromhex(anchor["evidence_sha256"])) == 32, anchor
+                    assert "witness_sha256" not in anchor and "bridge" not in modern["continuation"]
+
+                    for number, distance in enumerate((0.14, 0.18, 0.22, 0.29, 0.39, 0.43), 5):
+                        terminal = advance(number, distance)
+                    live = session.capture("room-end")
+                    assert live["watermark"] == journal.committed_through == base["watermark"] + 7
+                    assert (
+                        live["record_sha256"]
+                        == sha256(bytes.fromhex(terminal["payload_hex"])).hexdigest()
+                    )
+                    assert live["continuation"]["reanchor"] == anchor
+                    before = json.loads(bytes.fromhex(base["context_hex"]))
+                    after = json.loads(bytes.fromhex(live["context_hex"]))
+                    assert after["evidence_epoch_id"] == attempt, after
+                    assert after["evidence_after"] > before["evidence_after"], after
+                    assert after["sdk_anchor_count"] > before["sdk_anchor_count"], after
+                    assert any(
+                        row.get("attempt") == attempt and "map_from_odom" in row
+                        for row in session.rows
+                    )
+                    report.append(
+                        dict(
+                            reanchor=anchor,
+                            sdk_anchors=[before["sdk_anchor_count"], after["sdk_anchor_count"]],
+                            evidence=[before["evidence_after"], after["evidence_after"]],
+                            watermark=live["watermark"],
+                        )
+                    )
+                    return modern, live
+
+            try:
+                base = build_room()
+                modern, live = continue_room(base)
+                replay_room("room-base", base, live)
+                replay_room("room-v5", modern, live)
+            finally:
+                rclpy.shutdown()
+                (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+            print("JOURNAL_REANCHOR_PASSED", json.dumps(report), flush=True)
+            return
 
         active = None
         try:
@@ -2359,6 +2580,7 @@ if __name__ == "__main__":
         "--journal",
         "--journal-smoke",
         "--journal-sweep",
+        "--journal-reanchor",
         "--journal-restore",
         "--journal-car-replay",
         "--journal-handoff",
@@ -2367,7 +2589,8 @@ if __name__ == "__main__":
         journal_scenarios(
             str(Path(sys.argv[1]).resolve()),
             faults=sys.argv[2] == "--journal",
-            compensated=sys.argv[2] == "--journal-sweep",
+            compensated=sys.argv[2] in ("--journal-sweep", "--journal-reanchor"),
+            reanchor=sys.argv[2] == "--journal-reanchor",
             restore=sys.argv[2] == "--journal-restore",
             car_replay=sys.argv[2] == "--journal-car-replay",
             handoff=sys.argv[2] == "--journal-handoff",
