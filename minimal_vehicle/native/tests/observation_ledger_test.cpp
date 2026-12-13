@@ -5,7 +5,24 @@
 
 using namespace minimal_vehicle::native;
 
+void check_full_drain() {
+    ObservationLedger ledger("owner");
+    const auto append = [&] {
+        auto& entry = ledger.begin(175000);
+        entry.payload.resize(175000, 42);
+        ledger.finish(true);
+    };
+    for (int i = 0; i < 8; ++i) append();
+    const auto batch = ledger.drain();
+    append();
+    if (batch.find(R"("last_sequence":8,)") == std::string::npos ||
+        batch != ledger.drain() || !ledger.acknowledge(8) ||
+        ledger.drain().find(R"("first_sequence":9,)") == std::string::npos)
+        throw std::runtime_error("drain must seal all ready observations and defer later arrivals");
+}
+
 int main() {
+    check_full_drain();
     const ObservationBytes sweep{0,1,2,3,255}, odom{2}, mount{3};
     for (unsigned version : {1,2,3}) {
         ObservationLedger ledger("owner");

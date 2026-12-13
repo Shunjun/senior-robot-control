@@ -33,6 +33,30 @@ class ObservationJournalTests(unittest.TestCase):
     def records(self, journal, watermark=0):
         return [(record.sequence, record.payload) for record in journal.read_after(watermark)]
 
+    def test_compressed_drain_reopens_alongside_legacy_batch_and_replays_in_order(self):
+        from minimal_vehicle.slam_io import _replay_chunks
+
+        journal = self.journal(max_bytes=2_000_000)
+        journal.append(1, [b"old"])
+        scans = [bytes([n]) * 175_000 for n in range(8)]
+        journal.append(2, scans)
+        self.assertLess(sum(f.stat().st_size for f in journal.directory.glob("*.batch")), 100_000)
+        reopened = self.journal(max_bytes=2_000_000)
+        self.assertFalse(reopened.append(2, scans).created)
+        chunks = list(_replay_chunks(reopened.replay_batches()))
+        self.assertEqual([len(chunk) for chunk in chunks], [1, 5, 3])
+        self.assertEqual([r.payload for chunk in chunks for r in chunk], [b"old", *scans])
+        self.assertEqual(reopened.collect(6), 1)
+        self.assertEqual(self.records(reopened, 6), list(enumerate(scans[5:], 7)))
+
+    def test_restarted_journal_counts_retained_bytes_towards_early_checkpoint(self):
+        journal = self.journal(max_bytes=10_000)
+        journal.append(1, [b"a" * 3000])
+        self.assertFalse(journal.checkpoint_due)
+        reopened = self.journal(max_bytes=10_000)
+        reopened.append(2, [b"b" * 3000])
+        self.assertTrue(reopened.checkpoint_due)
+
     def test_reanchor_survives_clock_and_odometry_reset_and_reopen(self):
         from minimal_vehicle.stable_checkpoint import RECORD_HEADER, observation_metadata
 

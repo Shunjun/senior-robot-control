@@ -202,7 +202,7 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         io.now = 1
         return io, publishers
 
-    async def test_reanchor_waits_for_fresh_confirmation_and_loses_old_tf(self):
+    async def test_reanchor_keeps_pose_during_gap_until_native_loss(self):
         io, publishers = self.navigation_io()
         io.native = True
         io.config.service_timeout = 2
@@ -293,20 +293,24 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
             session._receive_fixed(NS(data=json.dumps(event)))
             await asyncio.sleep(0)
             self.assertEqual(session.observation.pose.x, 2.2)
-            timer = session._evidence_timer
             event.update(hit_count=0, map_from_odom=[99, 0, 0])
             for i in range(5):
-                # Even a previous owner that attached a pose to an occluded
-                # scan or its subsequent correction cannot extend the deadline.
+                # Occluded scans and corrections cannot replace the accepted anchor.
                 event.update(evidence_revision=25 + i, stamp_ns=5_900_000_000 + i)
                 for kind in ("scan", "graph_correction"):
                     event["kind"] = kind
                     session._receive_fixed(NS(data=json.dumps(event)))
                 await asyncio.sleep(0)
-                self.assertIs(session._evidence_timer, timer)
                 self.assertEqual(session.observation.pose.x, 2.2)
             self.assertEqual(len(publishers["/tf"].messages), 2)
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(1.1)
+        self.assertEqual(lost, [])
+        self.assertTrue(session._forwarding)
+        self.assertEqual(session.observation.pose.x, 2.2)
+        self.assertIsNotNone(session._map_from_odom)
+        loss = dict(kind="localization_lost", attempt=attempt)
+        session._receive_fixed(NS(data=json.dumps(loss)))
+        await asyncio.sleep(0)
         self.assertEqual(lost, [session])
         self.assertFalse(session._forwarding)
         self.assertIsNone(session.observation)
@@ -317,6 +321,77 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
         self.assertIsNone(session.observation)
         self.assertFalse(publishers)
+
+    async def test_local_correction_is_replaced_by_graph_anchor(self):
+        io, publishers = self.navigation_io()
+        io.native = True
+        io._time_type = lambda nanoseconds: NS(
+            to_msg=lambda: NS(sec=nanoseconds // 10**9, nanosec=nanoseconds % 10**9)
+        )
+        io.odom_transform = lambda *_: NS(translation=NS(x=1, y=0), rotation=NS(x=0, y=0, z=0, w=1))
+        io.latest_transform = lambda *_: None
+        session = self.session(True)
+        session._io = io
+        session._source_id = "current"
+        session._attempt = "live"
+        session._recovering_pose = False
+        session._scan = None
+        session.journal_owner = "stream"
+        session.localization_lost = lambda _: self.fail("unexpected search")
+        io.active = session
+        session._store_cells(decode_cell_display(display_packet([4])))
+        writer = publishers["/tf"]
+        event = dict(
+            kind="local_correction",
+            journal_owner_id="stream",
+            attempt="live",
+            cell_owner=True,
+            graph_sequence=7,
+            display_revision=1,
+            evidence_revision=6,
+            hit_count=40,
+            stamp_ns=5_000_000_000,
+            map_from_odom=[2, 0, 0],
+        )
+
+        async def send(**overrides):
+            session._receive_fixed(NS(data=json.dumps(event | overrides)))
+            await asyncio.sleep(0)
+
+        with patch("minimal_vehicle.slam_io.time.time_ns", return_value=5_200_000_000):
+            await send(attempt="old")
+            await send(journal_owner_id="old")
+            await send(stamp_ns=4_000_000_000)
+            await send(display_revision=0)
+            self.assertFalse(writer.messages)
+            await send()
+            await send()
+            self.assertEqual(len(writer.messages), 1)
+            self.assertEqual(session.observation.pose.x, 3)
+            self.assertEqual(writer.messages[0].transforms[0].header.stamp.sec, 5)
+            self.assertIsNone(session.fixed_hint)
+            await send(
+                kind="graph_correction",
+                graph_sequence=8,
+                display_revision=2,
+                map_from_odom=[3, 0, 0],
+            )
+            self.assertEqual(session.observation.pose.x, 3)
+            session._store_cells(CellDisplay(8, 2, session.stable_grid.geometry, bytes([4])))
+            self.assertEqual(session.observation.pose.x, 4)
+            await send(
+                kind="scan",
+                graph_sequence=8,
+                display_revision=2,
+                evidence_revision=7,
+                stamp_ns=5_100_000_000,
+                map_from_odom=[4, 0, 0],
+            )
+            await send()
+            self.assertEqual(session.observation.pose.x, 5)
+            self.assertEqual(len(writer.messages), 3)
+            self.assertEqual(writer.messages[-1].transforms[0].transform.translation.x, 4)
+            self.assertEqual(session._attempt, "live")
 
     async def test_native_loss_only_revokes_the_live_attempt(self):
         session = self.session(True)
