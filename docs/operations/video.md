@@ -6,9 +6,28 @@
 
 - 信令复用已认证的 `/ws/agent` 和 `/ws/control`。不开独立的视频端口，也没有未认证入口。
 - `VideoSession` 在车端按单个观看者创建，构造时带上云端已验证的连接身份（`role` 和所选 `robot_id`）。每次 `offer`、`add_ice_candidate`、`turn_credentials` 都会重新核对：连接必须是 `control` 角色，请求的机器人必须等于所选机器人，也必须等于本车。
-- 视频帧与手动意图使用独立的有界队列；Supervisor 只管理连接和后台任务。帧的路径是：相机 → 一个只保留最新帧的槽 → 对端。对端拥塞时丢帧并计数，心跳和停止不受影响。
-- 车端 Agent 尚未装配相机帧源。收到 offer 时会回送 `video.close`，浏览器清除视频画面，心跳和控制连接继续运行。
+- 视频帧与手动意图使用独立的有界队列；视频协商与传输使用独立任务。帧的路径是：相机 → 一个只保留最新帧的槽 → 对端。对端拥塞时丢帧并计数，心跳和停止不受影响。
+- 独立实车 Agent 在观看期间订阅 `/camera/color/image_raw`。可选依赖缺失时回复 `video.close`。关闭、离开页面或连接退役会释放观看资源，ASTRA 的常驻采集由实车 supervisor 单独持有。
 - `aiortc` 在可选依赖 `video` 里。`import senior_control` 不会导入它。只有 `AiortcPeerFactory.open` 才导入，缺少时报告 `aiortc_not_installed`。安装：`uv sync --group dev --extra video`。
+
+### ASTRA S 与控制页视频
+
+1. 在待部署的 release 保留 `ros2/src/senior_robot/config/astra_capture.yaml`。用同一套
+   ROS、厂商 underlay 和选定 overlay 检查 `ros2 pkg prefix astra_camera`、
+   `ros2 pkg executables astra_camera` 和 `ros2 pkg prefix senior_sensor_ingress`。确认
+   `astra_camera_node` 的 SDK、USB 权限及服务账号，使用 Agent 的解释器检查
+   `from senior_sensor_ingress.ros_video import RosCameraSource` 和 `import aiortc, av`。
+   视频依赖来自 `senior-vehicle[video]`。离线 wheelhouse 安装时以同一解释器调用
+   `python -m pip install --no-index --find-links /absolute/wheelhouse 'senior-vehicle[video]==0.1.0'`，
+   wheelhouse 须含同版项目套件和目标架构的依赖。
+2. 按[实车部署命令](vehicle-deploy.md#原命令)执行 dry-run、部署与启动。默认启动常驻 RGB 和深度采集及相应内参。
+   只为对照实验或维护在同一 `config.json` 中设置 `"camera_enabled": false` 跳过整组，
+   或设置 `"camera_depth_enabled": false` 运行 RGB 单流。停止后调整采集配置并重新启动。
+   相机异常退出由 supervisor 独立清理及重试，日志可用现有 `logs` 命令查看。
+3. 先保持网页地图并确认实车实际出帧及 TF 发布者，再从原入口打开视频并确认解码及呈现
+   计数持续递增。关闭后核对 RGB 订阅和编码线程释放，采集组按配置继续运行。
+   用同一控制页检查断线重开和实际选中 ICE candidate pair。
+   跨 NAT 需要中继时，现有 TURN 模板与工具需另行装配后实测。
 
 ## 信令消息
 
@@ -22,7 +41,7 @@
 | 车端 → 控制端 | 状态 | `status()` |
 | 任一端 | 结束 | `close()` |
 
-`/ws/control` 与 `/ws/agent` 已转发 `video.offer`、`video.answer`、`video.candidate` 和 `video.close`。车端为当前连接代次管理一个观看会话，并在连接关闭时释放它。相机帧源和 TURN 临时凭据的生产装配仍待接入。
+`/ws/control` 与 `/ws/agent` 已转发 `video.offer`、`video.answer`、`video.candidate` 和 `video.close`。车端为当前连接代次管理一个观看会话，并在连接关闭时释放它。独立实车已接入 ROS 彩色帧源。目标网络需要 TURN 时，须装配两端 ICE 服务器和临时凭据签发。
 
 `aiortc` 的限制：它在 `setLocalDescription` 返回前收集完本地 candidate，并放进 answer，所以车端本地 candidate 随 answer 一次给出，不再逐条 trickle。控制端到车端的 candidate 可以逐条追加。
 
@@ -81,7 +100,7 @@ credential = base64(HMAC-SHA1(共享密钥, username))
    - 抓包或 coturn 日志里没有两端之间的直连 UDP。
 5. 过期：把系统时间推进到凭据过期之后（或等待 TTL），新建分配被 coturn 拒绝，状态进入 `relay_failed`。重新调用 `turn_credentials` 得到的新凭据可恢复。
 6. 故障：停掉 coturn，`status().state` 变为 `relay_failed`，页面显示“中继不可用”，不显示旧画面。
-7. 带宽：用 `VideoLimits.max_bitrate_bps` 的两倍压力观察，`bitrate_bps` 不超过上限。
+7. 带宽：分别记录媒体字节和物理接口字节，观察压力下的实际码率、丢帧与延迟。`VideoLimits.max_bitrate_bps` 是编码器配置值，接口流量需按实测统计。
 8. 拥塞：用 `tc netem` 限制上行带宽，确认心跳不中断，`drive.stop` 在一个心跳周期内到达车端。
 9. 吊销：在云端撤销机器人或登出，确认控制连接关闭会释放会话，`frames_sent` 不再增加，coturn 上对应分配在 TTL 内释放。
 

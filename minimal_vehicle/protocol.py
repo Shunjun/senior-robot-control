@@ -1,7 +1,7 @@
 """Shared v1 wire boundary and manual control ownership for one agent connection."""
 
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
@@ -40,7 +40,10 @@ from senior_contracts.wire import (
     MapCatalogEnvelope,
     ResponseEnvelope,
     ResponsePayload,
+    VideoCandidateEnvelope,
+    VideoCloseEnvelope,
     VideoEnvelope,
+    VideoSdpEnvelope,
     validate_frame,
 )
 from senior_contracts.workspace import MapManifestRequest, MapTileRequest
@@ -87,6 +90,7 @@ class ControlSession:
         performance: Performance | None = None,
         vehicle_dimensions: VehicleDimensions | None = None,
         navigation=None,
+        submit_video: Callable[[VideoEnvelope], None] | None = None,
     ) -> None:
         self._navigation = navigation
         self.robot_id = robot_id
@@ -97,6 +101,7 @@ class ControlSession:
         self._mapping = mapping
         self._performance = performance
         self._vehicle_dimensions = vehicle_dimensions
+        self._submit_video = submit_video
         self._map_reads = mapping.open_reads(epoch) if mapping is not None else None
         self.authority: Authority | None = None
         self._generation = 0
@@ -132,6 +137,11 @@ class ControlSession:
         if request.connection_epoch != self.epoch or isinstance(
             request, (ResponseEnvelope, SnapshotEnvelope)
         ):
+            return []
+        if self._submit_video is not None and isinstance(
+            request, (VideoSdpEnvelope, VideoCandidateEnvelope, VideoCloseEnvelope)
+        ):
+            self._submit_video(request)
             return []
         if isinstance(request, ManualIntentEnvelope):
             self._intent(request)

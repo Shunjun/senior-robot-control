@@ -226,6 +226,8 @@ class Connection:
     session_hash: str | None = None
     video_session_id: str | None = None
     video_offer_request_id: str | None = None
+    video_offer_epoch: int = 0
+    video_offer_seq: int = -1
     heartbeat_at: float | None = None
     started_at: float = 0.0
     highest_seq: int = 0
@@ -277,12 +279,12 @@ class Hub:
     def _stop_viewer_video(self, connection: Connection) -> None:
         """Tell the agent that this viewer's video is over; the media does not pass through here."""
         session_id, connection.video_session_id = connection.video_session_id, None
-        connection.video_offer_request_id = None
-        if connection.role != "control" or session_id is None:
+        offer_id, connection.video_offer_request_id = connection.video_offer_request_id, None
+        if connection.role != "control" or session_id is None or offer_id is None:
             return
         link = self._links.get(connection.robot_id)
         agent = link.agent if link is not None else None
-        if agent is None:
+        if agent is None or connection.video_offer_epoch != agent.epoch:
             return
         frame = serialize_envelope(
             VideoCloseEnvelope(
@@ -290,7 +292,7 @@ class Hub:
                 robot_id=connection.robot_id,
                 session_id=session_id,
                 connection_epoch=agent.epoch,
-                request_id="video-close",
+                request_id=offer_id,
                 seq=0,
                 expires_at=time.time() + VIDEO_CLOSE_TTL_SECONDS,
                 type="video.close",
@@ -579,9 +581,13 @@ class Hub:
             # which also carries stop and heartbeat replies, stays open.
             ending = envelope.type == "video.close"
             for controller in list(link.controllers):
-                if controller.video_session_id == envelope.session_id and (
-                    isinstance(envelope, VideoCandidateEnvelope)
-                    or controller.video_offer_request_id == envelope.request_id
+                if (
+                    controller.video_session_id == envelope.session_id
+                    and controller.video_offer_epoch == connection.epoch
+                    and (
+                        isinstance(envelope, VideoCandidateEnvelope)
+                        or controller.video_offer_request_id == envelope.request_id
+                    )
                 ):
                     controller.outbox.put(raw, VIDEO_CLOSE if ending else VIDEO)
                     if ending:
@@ -862,7 +868,10 @@ class Hub:
         kind: str = envelope.type
         if isinstance(envelope, (VideoSdpEnvelope, VideoCandidateEnvelope, VideoCloseEnvelope)):
             kind = VIDEO_CLOSE if envelope.type == "video.close" else VIDEO
-            if not self._claim_video(connection, link, envelope):
+            if envelope.connection_epoch != agent.epoch:
+                self._reject(connection, envelope, ErrorCode.CONFLICT)
+                return
+            if not self._valid_video_scope(connection, link, envelope):
                 self._reject(connection, envelope, ErrorCode.VALIDATION)
                 return
         if not agent.outbox.put(raw, kind):
@@ -887,28 +896,37 @@ class Hub:
                 envelope.seq,
                 envelope.type,
             )
+        elif envelope.type == "video.offer":
+            connection.video_session_id = envelope.session_id
+            connection.video_offer_request_id = envelope.request_id
+            connection.video_offer_epoch = envelope.connection_epoch
+            connection.video_offer_seq = envelope.seq
         elif kind == VIDEO_CLOSE:
             connection.video_session_id = None
             connection.video_offer_request_id = None
 
     @staticmethod
-    def _claim_video(
+    def _valid_video_scope(
         connection: Connection,
         link: _Link | None,
         envelope: VideoSdpEnvelope | VideoCandidateEnvelope | VideoCloseEnvelope,
     ) -> bool:
-        """An offer names the signaling id of this socket; later frames must use the same id."""
+        """Only the current offer can receive candidates and closes on this socket."""
+        same_epoch = connection.video_offer_epoch == envelope.connection_epoch
         if envelope.type == "video.offer":
-            taken = link is not None and any(
-                other is not connection and other.video_session_id == envelope.session_id
+            if same_epoch and envelope.seq <= connection.video_offer_seq:
+                return False
+            return link is None or not any(
+                other is not connection
+                and other.video_offer_epoch == envelope.connection_epoch
+                and other.video_session_id == envelope.session_id
                 for other in link.controllers
             )
-            if taken:
-                return False
-            connection.video_session_id = envelope.session_id
-            connection.video_offer_request_id = envelope.request_id
-            return True
-        return connection.video_session_id == envelope.session_id
+        return (
+            same_epoch
+            and connection.video_session_id == envelope.session_id
+            and envelope.seq >= connection.video_offer_seq
+        )
 
     def _reject(
         self, connection: Connection, envelope: Envelope | VideoEnvelope, error: ErrorCode

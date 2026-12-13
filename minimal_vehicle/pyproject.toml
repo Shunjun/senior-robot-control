@@ -16,6 +16,9 @@ dependencies = [
     "websockets>=15,<17",
 ]
 
+[project.optional-dependencies]
+video = ["vehicle-manager[video]==0.1.0"]
+
 [project.scripts]
 senior-vehicle = "minimal_vehicle.agent:main"
 senior-vehicle-imu-calibrate = "minimal_vehicle.imu_calibrate:main"

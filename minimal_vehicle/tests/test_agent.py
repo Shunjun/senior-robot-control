@@ -2,6 +2,7 @@ import asyncio
 import json
 import unittest
 from http import HTTPStatus
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from senior_contracts.wire import validate_frame
@@ -151,6 +152,118 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AgentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_video_is_scoped_to_the_current_offer_and_agent_epoch(self):
+        connected = asyncio.Queue()
+        opened = asyncio.Queue()
+        closed = asyncio.Queue()
+        candidates = asyncio.Queue()
+        release_first = asyncio.Event()
+        epochs = iter((5, 6))
+        outputs = []
+        drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), outputs.append)
+
+        class Preview:
+            async def offer(self, robot_id, offer):
+                assert robot_id == "robot"
+                self.sdp = offer.sdp
+                opened.put_nowait(self.sdp)
+                return SimpleNamespace(sdp="answer")
+
+            async def add_ice_candidate(self, candidate):
+                candidates.put_nowait(candidate)
+
+            async def close(self):
+                closed.put_nowait(self.sdp)
+                if self.sdp == "first":
+                    await release_first.wait()
+
+        def handshake(_connection, request, response):
+            self.assertEqual(request.headers["Authorization"], "Bearer test-token")
+            response.headers["x-connection-epoch"] = str(next(epochs))
+            return response
+
+        async def peer(socket):
+            connected.put_nowait(socket)
+            await socket.wait_closed()
+
+        async def receive(socket, kind):
+            while (message := json.loads(await asyncio.wait_for(socket.recv(), 2)))["type"] != kind:
+                pass
+            return message
+
+        async def queue_get(queue):
+            return await asyncio.wait_for(queue.get(), 2)
+
+        async def connect():
+            socket = await queue_get(connected)
+            heartbeat = await receive(socket, "heartbeat.request")
+            await socket.send(
+                json.dumps({**heartbeat, "type": "heartbeat.reply", "server_time": 100})
+            )
+            return socket
+
+        async def offer(socket, seq, sdp, *, epoch=5):
+            await socket.send(frame("video.offer", seq, {"sdp": sdp}, epoch=epoch))
+
+        with patch("minimal_vehicle.agent.INITIAL_RETRY_SECONDS", 0.02):
+            async with serve(peer, "127.0.0.1", 0, process_response=handshake) as server:
+                port = server.sockets[0].getsockname()[1]
+                agent = Agent(
+                    f"ws://127.0.0.1:{port}/ws/agent",
+                    "robot",
+                    "test-token",
+                    drive,
+                    make_video=Preview,
+                )
+                task = asyncio.create_task(agent.run())
+                try:
+                    first = await connect()
+                    await offer(first, 1, "first")
+                    self.assertEqual(await queue_get(opened), "first")
+                    answer = await receive(first, "video.answer")
+                    self.assertEqual(
+                        (answer["session_id"], answer["request_id"], answer["connection_epoch"]),
+                        ("browser", "browser-1", 5),
+                    )
+                    await first.send(frame("video.close", 3))
+                    self.assertEqual(await queue_get(closed), "first")
+                    await offer(first, 4, "second")
+                    # Management and control remain responsive while the first peer closes.
+                    await first.send(frame("control.acquire", 5))
+                    reply = await receive(first, "response")
+                    self.assertTrue(reply["payload"]["ok"])
+                    self.assertTrue(opened.empty())
+                    release_first.set()
+                    self.assertEqual(await queue_get(opened), "second")
+                    self.assertEqual(
+                        (await receive(first, "video.answer"))["request_id"], "browser-4"
+                    )
+                    await first.send(frame("video.close", 3))
+                    await first.send(frame("video.candidate", 2, {"candidate": "candidate:old"}))
+                    await first.send(
+                        frame("video.candidate", 6, {"candidate": "candidate:current"})
+                    )
+                    self.assertEqual(await queue_get(candidates), "candidate:current")
+                    self.assertTrue(closed.empty())
+                    await first.close()
+                    self.assertEqual(await queue_get(closed), "second")
+                    self.assertEqual(outputs[-1], Velocity(0, 0))
+
+                    second = await connect()
+                    await offer(second, 7, "stale", epoch=5)
+                    await offer(second, 8, "current", epoch=6)
+                    self.assertEqual(await queue_get(opened), "current")
+                    answer = await receive(second, "video.answer")
+                    self.assertEqual(
+                        (answer["connection_epoch"], answer["request_id"]), (6, "browser-8")
+                    )
+                    await second.send(frame("video.close", 9, epoch=6))
+                    self.assertEqual(await queue_get(closed), "current")
+                finally:
+                    release_first.set()
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
     async def test_socket_heartbeat_reply_matching_timeout_and_reconnect(self):
         connected = asyncio.Queue()
         outputs = []

@@ -371,7 +371,6 @@ export class RobotClient implements RobotLink {
   readonly recovery: ModuleRecoveryPort;
   private recoveryView: RecoveryView = { scope: "", connected: false, snapshot: null, unavailableReason: "管理通道未连接" };
   private readonly recoveryListeners = new Set<() => void>();
-  private readonly managedRecoveryRobots = new Set<string>();
   private readonly recoveryFlights = new Map<string, { body: ModuleRestartBody; scope: string }>();
   private readonly browserLogs: BrowserVehicleLogs;
   private readonly socketFactory: (url: string) => SocketLike;
@@ -477,7 +476,6 @@ export class RobotClient implements RobotLink {
         return old && (old.owner_epoch > row.owner_epoch || old.state_revision > row.state_revision) ? old : row;
       }) };
     }
-    if (snapshot && this.robotId !== null) this.managedRecoveryRobots.add(this.robotId);
     this.recoveryView = { scope, connected, snapshot,
       unavailableReason: !connected ? "车辆离线或管理权限已撤销" : snapshot === null ? "车端不支持模块恢复" : null };
     this.recoveryListeners.forEach(listener => listener());
@@ -621,9 +619,7 @@ export class RobotClient implements RobotLink {
     const snapshot = recovery.snapshot;
     const run = snapshot && recovery.connected && recovery.scope === `${robotId}:${this.generation}:${this.epoch}:${snapshot.service_run_id}`
       ? snapshot.service_run_id : null;
-    // Known managed vehicles cannot fall back to an unbound offer while their new scope is unconfirmed.
-    if (run === null && this.managedRecoveryRobots.has(robotId)) throw new CommandError("unavailable", "等待当前服务的视频标识");
-    //Compatible: vehicles without recovery capability retain the legacy SDP-only offer.
+    //Compatible: a current managed service verifies its own run ID; independent vehicles use the socket epoch.
     return run === null ? { sdp: payload.sdp } : { sdp: payload.sdp, service_run_id: run };
   }
   sendVideoSignal(...args: VideoSignalArgs): void {

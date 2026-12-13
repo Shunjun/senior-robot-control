@@ -371,6 +371,72 @@ async def test_relay_failure_reports_state_without_video() -> None:
     await session.close()
 
 
+def test_ros_camera_strips_padding_and_recovers_from_source_clock_rollback() -> None:
+    from senior_sensor_ingress.ros_video import RosCameraSource
+
+    clock = SimpleNamespace(nanoseconds=100 * 10**9)
+    node = SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: clock))
+    source = RosCameraSource("/camera/color/image_raw", frame_factory=ImageFrame)
+    data = b"\x01\x02\x03" + bytes(256) + b"\x04\x05\x06" + bytes(256)
+    image = SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=100, nanosec=0)),
+        width=1,
+        height=2,
+        step=259,
+        encoding="rgb8",
+        data=data,
+    )
+    source._receive(image, node)
+    frame = source._latest
+    assert frame is not None
+    assert frame.data == b"\x01\x02\x03\x04\x05\x06"
+
+    clock.nanoseconds = 50 * 10**9
+    source._receive(image, node)
+    assert source._latest is frame
+    image.header.stamp.sec = 50
+    image.encoding = "16UC1"
+    source._receive(image, node)
+    assert source._latest is frame
+    image.encoding = "rgb8"
+    source._receive(image, node)
+    assert source._latest is not frame
+
+
+async def test_independent_video_binding_opens_only_rgb_and_closes_its_owners(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from senior_sensor_ingress import ros_video
+
+    from minimal_vehicle import media
+
+    events = []
+
+    class Source:
+        def __init__(self, topic, *, frame_factory):
+            assert frame_factory is ImageFrame
+            events.append(topic)
+
+        async def close(self):
+            events.append("source closed")
+
+    class Factory:
+        def close(self):
+            events.append("encoder closed")
+
+    monkeypatch.setattr(ros_video, "RosCameraSource", Source)
+    monkeypatch.setattr(media, "AiortcPeerFactory", Factory)
+    monkeypatch.setattr(media, "find_spec", lambda _: None)
+    binding = media.VehicleVideo("robot-a")
+    assert binding.session() is None
+    assert events == []
+    monkeypatch.setattr(media, "find_spec", lambda _: object())
+    session = binding.session()
+    assert session is not None
+    await session.close()
+    assert events == ["/camera/color/image_raw", "source closed", "encoder closed"]
+
+
 # --------------------------------------------------------------------- close and limits
 
 
@@ -835,6 +901,35 @@ async def test_video_answer_reaches_only_the_viewer_that_offered() -> None:
     assert len(drain_outbox(rig.controller)) == 1
     assert drain_outbox(bystander) == []
     assert not bystander.outbox.closed
+
+
+async def test_late_video_signaling_cannot_remove_the_current_offer_route() -> None:
+    pytest.importorskip("fastapi")
+    rig = WireRig()
+    first = offer_frame(seq=2, request_id="first")
+    current = offer_frame(seq=5, request_id="current")
+    rig.hub.handle_control_frame(rig.controller, first)
+    rig.hub.handle_control_frame(rig.controller, current)
+    rig.hub.handle_control_frame(rig.controller, wire_frame("video.close", {}, seq=3))
+    rig.hub.handle_control_frame(rig.controller, candidate_frame(seq=4))
+    assert drain_outbox(rig.agent) == [first, current]
+    for _ in range(2):
+        assert json.loads(await rig.controller.outbox.get())["type"] == "response"
+    late = answer_frame(first, "late")
+    answer = answer_frame(current, "current")
+    rig.hub.handle_agent_frame(rig.agent, late)
+    rig.hub.handle_agent_frame(rig.agent, answer)
+    assert drain_outbox(rig.controller) == [answer]
+
+    rig.agent = rig.hub.attach_agent("robot-a", epoch=2)
+    drain_outbox(rig.controller)
+    rig.hub.handle_control_frame(rig.controller, offer_frame(seq=6, request_id="old-epoch"))
+    assert drain_outbox(rig.agent) == []
+    newest = offer_frame(seq=7, request_id="new-epoch", connection_epoch=2)
+    rig.hub.handle_control_frame(rig.controller, newest)
+    assert drain_outbox(rig.agent) == [newest]
+    rig.hub.detach(rig.controller)
+    assert close_frames(rig.agent)[0]["request_id"] == "new-epoch"
 
 
 async def test_malformed_or_misdirected_video_frames_are_refused() -> None:

@@ -1,4 +1,4 @@
-"""Own required vehicle process groups including localization."""
+"""Own required vehicle process groups and optional ASTRA capture."""
 
 import argparse
 import fcntl
@@ -12,7 +12,11 @@ import sys
 import tempfile
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+
+# Reuse the camera demand retry interval after a failed start or a settled exit.
+CAMERA_RETRY_SECONDS = 2
 
 
 def read_json(path: Path) -> dict:
@@ -54,6 +58,35 @@ def lidar_command(overlay: Path, serial_port: str) -> list[str]:
         str(overlay / "live-n10plus.yaml"),
         "-p",
         "serial_port:=" + serial_port,
+    ]
+
+
+def camera_command(project: Path, *, depth: bool) -> list[str]:
+    from ament_index_python.packages import get_package_prefix
+
+    executable = Path(get_package_prefix("astra_camera")) / "lib/astra_camera/astra_camera_node"
+    params = project / "ros2/src/senior_robot/config/astra_capture.yaml"
+    if not params.is_file():
+        raise FileNotFoundError(params)
+    return [
+        str(executable),
+        "--ros-args",
+        "-r",
+        "__ns:=/camera",
+        "-r",
+        "__node:=camera",
+        "--params-file",
+        str(params),
+        "-p",
+        "enable_color:=true",
+        "-p",
+        f"enable_depth:={str(depth).lower()}",
+        "-p",
+        "enable_ir:=false",
+        "-p",
+        "enable_point_cloud:=false",
+        "-p",
+        "enable_colored_point_cloud:=false",
     ]
 
 
@@ -212,6 +245,72 @@ def stop_group(child: subprocess.Popen, first_signal: int) -> None:
     child.wait()
 
 
+class CameraCapture:
+    """Track one optional process group, including asynchronous cleanup before replacement."""
+
+    def __init__(self, project: Path, environment: dict[str, str], *, depth: bool) -> None:
+        self.project = project
+        self.environment = environment
+        self.depth = depth
+        self.child: subprocess.Popen | None = None
+        self.cleanup: Future | None = None
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="camera-stop")
+        self.retry_at = 0.0
+        self.reported_start_error = False
+
+    def _stop(self) -> None:
+        if self.child is not None and self.cleanup is None:
+            self.cleanup = self.executor.submit(stop_group, self.child, signal.SIGINT)
+
+    def poll(self, groups: list[int]) -> bool:
+        """Return whether the persisted group list needs to be updated."""
+        now = time.monotonic()
+        if self.child is not None:
+            if self.cleanup is None and self.child.poll() is not None and now >= self.retry_at:
+                print("Optional ASTRA capture exited; cleaning its group.", file=sys.stderr)
+                self._stop()
+            if self.cleanup is None or not self.cleanup.done():
+                return False
+            try:
+                self.cleanup.result()
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                print("Optional ASTRA group exit unconfirmed; retrying cleanup.", file=sys.stderr)
+            else:
+                groups.remove(self.child.pid)
+                self.child = None
+            self.cleanup = None
+            self.retry_at = now + CAMERA_RETRY_SECONDS
+            return self.child is None
+        if now < self.retry_at:
+            return False
+        try:
+            self.child = subprocess.Popen(
+                camera_command(self.project, depth=self.depth),
+                cwd=self.project,
+                env=self.environment,
+                start_new_session=True,
+            )
+        except (ImportError, OSError, LookupError, ValueError):
+            if not self.reported_start_error:
+                print("Optional ASTRA capture unavailable; retrying.", file=sys.stderr)
+                self.reported_start_error = True
+            self.retry_at = now + CAMERA_RETRY_SECONDS
+            return False
+        self.reported_start_error = False
+        groups.append(self.child.pid)
+        return True
+
+    def begin_shutdown(self) -> None:
+        self._stop()
+
+    def finish_shutdown(self) -> None:
+        try:
+            if self.cleanup is not None:
+                self.cleanup.result()
+        finally:
+            self.executor.shutdown()
+
+
 def supervise(
     live: Path,
     control: Path,
@@ -227,6 +326,7 @@ def supervise(
     children: list[tuple[str, subprocess.Popen]] = []
     current = {"run_id": run_id, "groups": []}
     stopping = False
+    camera = None
 
     def request_stop(*_):
         nonlocal stopping
@@ -316,6 +416,12 @@ def supervise(
                 ],
             ),
         ]
+        if config.get("camera_enabled", True) is not False:
+            camera = CameraCapture(
+                project_dir or live,
+                environment,
+                depth=config.get("camera_depth_enabled", True) is not False,
+            )
         pending = iter(commands)
         next_child = next(pending, None)
         while not stopping:
@@ -325,6 +431,8 @@ def supervise(
             if any(child.poll() is not None for _, child in children):
                 raise RuntimeError("required vehicle child exited")
             if next_child is None:
+                if camera is not None and camera.poll(current["groups"]):
+                    write_json(directory / "current.json", current)
                 time.sleep(0.1)
                 continue
             name, command = next_child
@@ -354,6 +462,8 @@ def supervise(
         code = 1
     finally:
         confirmed = True
+        if camera is not None:
+            camera.begin_shutdown()
         # Reverse spawn order: Agent must exit while chassis can still accept its zero speed.
         ordered = sorted(
             children,
@@ -362,6 +472,11 @@ def supervise(
         for name, child in ordered:
             try:
                 stop_group(child, signal.SIGTERM if name == "agent" else signal.SIGINT)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                confirmed = False
+        if camera is not None:
+            try:
+                camera.finish_shutdown()
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 confirmed = False
         if confirmed:

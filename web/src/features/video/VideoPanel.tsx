@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactElement } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactElement } from "react";
 import type { RobotLink } from "../../api/client";
 import { DetectionOverlay, type Detection } from "./DetectionOverlay";
 import { useControlStatusSource } from "../devices/ControlStatusRegion";
@@ -32,6 +32,85 @@ const ui = {
 
 const MAX_PENDING_CANDIDATES = 64;
 
+function useVideoFrame(stream: MediaStream | null, scopeKey: string) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [presentedStream, setPresentedStream] = useState<MediaStream | null>(null);
+
+  useLayoutEffect(() => {
+    const element = videoRef.current;
+    if (element === null || stream === null) {
+      setPresentedStream(null);
+      return;
+    }
+
+    const video = element;
+    const tracks = stream.getVideoTracks();
+    const hasFrameCallback = typeof video.requestVideoFrameCallback === "function";
+    let pendingFrame: number | null = null;
+
+    function cancelFrame() {
+      if (pendingFrame === null) return;
+      const request = pendingFrame;
+      pendingFrame = null;
+      video.cancelVideoFrameCallback?.(request);
+    }
+
+    function clearFrame() {
+      cancelFrame();
+      setPresentedStream(null);
+    }
+
+    function waitForFrame() {
+      clearFrame();
+      if (!hasFrameCallback) return;
+      const request = video.requestVideoFrameCallback(() => {
+        if (pendingFrame !== request) return;
+        pendingFrame = null;
+        setPresentedStream(stream);
+      });
+      pendingFrame = request;
+    }
+
+    //Compatible: use decoded-image readiness when the compositor callback is unavailable.
+    function decodedFrame() {
+      if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) {
+        setPresentedStream(stream);
+      }
+    }
+
+    const interrupted = ["waiting", "stalled", "emptied"] as const;
+    for (const event of interrupted) video.addEventListener(event, waitForFrame);
+    video.addEventListener("error", clearFrame);
+    video.addEventListener("ended", clearFrame);
+    for (const track of tracks) {
+      track.addEventListener("mute", waitForFrame);
+      track.addEventListener("ended", clearFrame);
+    }
+    if (!hasFrameCallback) {
+      video.addEventListener("loadeddata", decodedFrame);
+      video.addEventListener("playing", decodedFrame);
+    }
+    video.srcObject = stream;
+    waitForFrame();
+
+    return () => {
+      cancelFrame();
+      for (const event of interrupted) video.removeEventListener(event, waitForFrame);
+      video.removeEventListener("error", clearFrame);
+      video.removeEventListener("ended", clearFrame);
+      for (const track of tracks) {
+        track.removeEventListener("mute", waitForFrame);
+        track.removeEventListener("ended", clearFrame);
+      }
+      video.removeEventListener("loadeddata", decodedFrame);
+      video.removeEventListener("playing", decodedFrame);
+      video.srcObject = null;
+    };
+  }, [stream, scopeKey]);
+
+  return { videoRef, hasFrame: stream !== null && presentedStream === stream };
+}
+
 interface VideoPanelProps {
   link?: Pick<RobotLink, "sendVideoSignal" | "subscribeVideo">;
   live?: boolean;
@@ -55,10 +134,12 @@ export function VideoPanel({
 }: VideoPanelProps): ReactElement {
   const [intent, setIntent] = useState(() => ({ scope: scopeKey, enabled }));
   const requested = intent.scope === scopeKey && intent.enabled && !blocked;
-  const [remoteStream, setRemoteStream] = useState<MediaStream | null>(suppliedStream);
-  const stream = suppliedStream ?? (requested ? remoteStream : null);
+  const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [phase, setPhase] = useState<"connecting" | "unavailable">("connecting");
   const [page, setPage] = useState(() => ({ visible: document.visibilityState === "visible", generation: 0 }));
+  //Compatible: supplied streams can play without starting a signaling session.
+  const stream = suppliedStream ?? (requested && live && page.visible ? remoteStream : null);
+  const { videoRef, hasFrame } = useVideoFrame(stream, scopeKey);
 
   useEffect(() => { if (!live) setIntent({ scope: scopeKey, enabled: false }); }, [live, scopeKey]);
 
@@ -167,35 +248,43 @@ export function VideoPanel({
     };
   }, [link, live, page, requested, scopeKey]);
 
-  const connecting = phase === "connecting" && link?.sendVideoSignal !== undefined && typeof RTCPeerConnection !== "undefined";
-  const aggregated = useControlStatusSource("video", stream === null ? [{ id: "video-stream", source: "video", causeKey: recoveryCause ?? "video:stream", ...(recoveryCause ? { derivedFrom: recoveryCause } : {}), severity: connecting ? "progress" : "error", title: connecting ? "正在连接视频…" : "视频不可用", suggestion: connecting ? "等待可用视频帧。" : "当前没有可用视频帧。" }] : [], requested && live && page.visible);
+  const connecting = phase === "connecting" && link?.sendVideoSignal !== undefined &&
+    link.subscribeVideo !== undefined && typeof RTCPeerConnection !== "undefined";
+  const waiting = stream !== null || connecting;
+  const title = stream !== null ? "等待可用视频帧" : connecting ? "正在连接视频…" : "视频不可用";
+  const aggregated = useControlStatusSource("video", hasFrame ? [] : [{
+    id: "video-stream",
+    source: "video",
+    causeKey: recoveryCause ?? "video:stream",
+    ...(recoveryCause ? { derivedFrom: recoveryCause } : {}),
+    severity: waiting ? "progress" : "error",
+    title,
+    ...(stream === null ? { suggestion: connecting ? "等待可用视频帧。" : "当前没有可用视频帧。" } : {}),
+  }], (requested || suppliedStream !== null) && live && page.visible);
 
   return (
     <section className={ui.panel} data-compact={compact} aria-label="实时视频">
       <header><p className={ui.kicker}>VIDEO / WEBRTC</p><h3>实时视频</h3></header>
       <div className={ui.viewport}>
-        {stream === null ? (
+        {stream !== null && <video key={`${scopeKey}:${stream.id}`} ref={videoRef} autoPlay muted playsInline />}
+        {stream !== null && !hasFrame && (
+          <div className={`pointer-events-none absolute inset-0 z-[1] grid place-items-center bg-video-viewport-background-color ${ui.unavailable}`}>
+            {!aggregated && <p role="status">{title}</p>}
+          </div>
+        )}
+        {stream === null && (
           /* //Compatible: standalone VideoPanel retains its local unavailable description. */
           <div className={!aggregated ? ui.unavailable : "text-ink-dim font-data"}>
-            {!aggregated && <p>{requested ? "视频不可用" : "视频已关闭"}</p>}
+            {!aggregated && <p>{requested ? title : "视频已关闭"}</p>}
             {!enabled && <button type="button" disabled={!live || blocked} onClick={() => setIntent({ scope: scopeKey, enabled: !requested })}>{requested ? "关闭视频" : "开启视频"}</button>}
             {blocked && onLogs && <button type="button" onClick={onLogs}>相机故障 · 查看日志</button>}
           </div>
-        ) : (
-          <video
-            autoPlay
-            muted
-            playsInline
-            ref={(element) => {
-              if (element !== null && element.srcObject !== stream) element.srcObject = stream;
-            }}
-          />
         )}
         {!enabled && stream !== null && <button type="button" className="absolute right-3 bottom-3 z-10 rounded-control bg-graphite-900 px-3 py-2 text-xs text-ink" onClick={() => setIntent({ scope: scopeKey, enabled: false })}>关闭视频</button>}
         <DetectionOverlay frameTimestamp={frameTimestamp} detections={detections} />
       </div>
       <dl className={ui.facts}>
-        <div><dt>帧龄 / 延迟</dt><dd>{stream === null ? "无可用视频帧" : "由 WebRTC 媒体统计提供"}</dd></div>
+        <div><dt>帧龄 / 延迟</dt><dd>{hasFrame ? "由 WebRTC 媒体统计提供" : "无可用视频帧"}</dd></div>
         <div><dt>视觉推理</dt><dd>推理未启用</dd></div>
       </dl>
     </section>

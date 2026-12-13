@@ -8,6 +8,7 @@ import os
 import signal
 import sqlite3
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
@@ -20,8 +21,11 @@ from senior_contracts.wire import (
     DEVICE_REVOKED_CLOSE_CODE,
     HEARTBEAT_WINDOW_SECONDS,
     MAX_MESSAGE_BYTES,
+    VideoEnvelope,
     serialize_envelope,
 )
+from vehicle_manager.media.signaling import VideoSignaling
+from vehicle_manager.media.stream import VideoSession
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
@@ -62,6 +66,7 @@ class Agent:
         performance: Performance | None = None,
         vehicle_dimensions: VehicleDimensions | None = None,
         navigation=None,
+        make_video: Callable[[], VideoSession | None] | None = None,
     ) -> None:
         if not robot_id or len(robot_id) > 128 or not token:
             raise ValueError("a valid robot ID and a device token are required")
@@ -75,7 +80,9 @@ class Agent:
         self._mapping = mapping
         self._performance = performance
         self._vehicle_dimensions = vehicle_dimensions
+        self._make_video = make_video
         self._reply_tasks: set[asyncio.Task[None]] = set()
+        self._video_cleanup: asyncio.Task[None] | None = None
 
     async def run(self) -> None:
         """Keep one agent connection active until cancelled or authentication fails."""
@@ -129,6 +136,18 @@ class Agent:
         if epoch < 1:
             raise InvalidHandshake("invalid connection epoch")
 
+        async def send_video(frame: VideoEnvelope) -> None:
+            await socket.send(serialize_envelope(frame).decode())
+
+        previous_video = self._video_cleanup
+        video = VideoSignaling(
+            self.robot_id,
+            epoch,
+            send=send_video,
+            make_session=self._make_video or (lambda: None),
+            queue_factory=lambda _name, limit: asyncio.Queue(limit),
+            previous_cleanup=previous_video,
+        )
         control = ControlSession(
             self.robot_id,
             epoch,
@@ -139,6 +158,7 @@ class Agent:
             mapping=self._mapping,
             performance=self._performance,
             vehicle_dimensions=self._vehicle_dimensions,
+            submit_video=video.submit,
         )
         loop = asyncio.get_running_loop()
         deadline = loop.time() + HEARTBEAT_WINDOW_SECONDS
@@ -253,6 +273,16 @@ class Agent:
                     task.result()
         finally:
             control.close()
+            video.retire()
+
+            async def cleanup_video() -> None:
+                await video.close()
+                if previous_video is not None:
+                    await asyncio.wait({previous_video})
+
+            cleanup = self._video_cleanup = asyncio.create_task(cleanup_video())
+            self._reply_tasks.add(cleanup)
+            cleanup.add_done_callback(reply_finished)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -271,6 +301,7 @@ async def run_vehicle(
     """Run ROS IO and the WebSocket agent on one event loop."""
     from minimal_vehicle.data_import import import_legacy
     from minimal_vehicle.database import Database, database_path
+    from minimal_vehicle.media import VehicleVideo
 
     root_dir = config_dir or settings_path.parent
     database = Database(database_path(config, root_dir))
@@ -357,6 +388,11 @@ async def run_vehicle(
             )
         telemetry = Telemetry(slam.project_local_scan if slam is not None else None)
         performance = Performance()
+        video = (
+            VehicleVideo(robot_id)
+            if config.get("kind") == "real" and config.get("camera_enabled", True) is not False
+            else None
+        )
         agent = Agent(
             url,
             robot_id,
@@ -368,6 +404,7 @@ async def run_vehicle(
             mapping=mapping,
             performance=performance,
             vehicle_dimensions=vehicle_dimensions,
+            make_video=video.session if video is not None else None,
         )
         ros_task = asyncio.create_task(
             ros.run(

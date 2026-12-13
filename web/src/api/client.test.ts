@@ -654,11 +654,12 @@ it('binds explicit video offers to the current independent recovery run without 
     client.sendVideoSignal('video.close',{});
     expect(socket.sent.at(-1)?.payload).toEqual({});
     socket.receive({v:1,type:'control.connection',robot_id:'robot',connection_epoch:4});
-    const retiredCount=socket.sent.length;
-    expect(()=>client.sendVideoSignal('video.offer',caller)).toThrow();
-    expect(socket.sent).toHaveLength(retiredCount);
+    client.sendVideoSignal('video.offer',caller);
+    const standalone=socket.sent.at(-1)!;
+    expect(standalone.connection_epoch).toBe(4);
+    expect(standalone.payload).toEqual({sdp:'offer'});
     await setRun('run3');
-    expect(socket.sent.filter(frame=>frame.type==='video.offer')).toHaveLength(offersBeforeChange+1);
+    expect(socket.sent.filter(frame=>frame.type==='video.offer')).toHaveLength(offersBeforeChange+2);
     client.sendVideoSignal('video.offer',caller);
     const current=socket.sent.at(-1)!;
     expect(current.connection_epoch).toBe(4);
