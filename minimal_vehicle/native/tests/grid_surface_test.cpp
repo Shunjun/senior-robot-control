@@ -1,5 +1,6 @@
 #include "cell_evidence_fixture.hpp"
 #include "sweep_geometry.hpp"
+#include "../../../driver/lidar/lslidar_driver/include/lslidar_driver/deskew/deskew.hpp"
 #include <iostream>
 #include <algorithm>
 #include <fstream>
@@ -10,7 +11,8 @@ namespace {
 struct Echo {
     static constexpr int HIT=1, CLEAR=2;
     int packet, group, echo, state, raw_mm;
-    double angle=0, time=1, received_at=1, time_uncertainty=0;
+    double angle=0, time=1, received_at=1, time_uncertainty=.003;
+    int intensity=0, start_angle=0, end_angle=950;
 };
 struct Result {
     int state;
@@ -19,9 +21,74 @@ struct Result {
     double position_uncertainty, yaw_uncertainty=0, origin_yaw=0;
 };
 struct Circle {
-    struct { std::vector<Echo> beams; } raw;
+    struct { std::vector<Echo> beams; double end_time=1; } raw;
     std::vector<Result> beams;
 };
+
+void no_return() {
+    Circle pair;
+    namespace deskew = lslidar_driver::deskew;
+    deskew::BeamTiming timing("fixture", 10, .15, 50);
+    std::optional<deskew::Sweep> sweep;
+    for (int start : {35000,0,17000,35000,0}) {
+        std::array<unsigned char,108> packet{0xa5,0x5a};
+        packet[5]=start>>8; packet[6]=start&255;
+        packet[105]=(start+950)>>8; packet[106]=(start+950)&255;
+        for (int i=0;i<107;++i) packet.back()+=packet[i];
+        if (auto next=timing.accept(packet,1)) sweep=std::move(next);
+    }
+    require(sweep && sweep->beams.size()==96,"unexpected missing-packet fill");
+    const auto result=deskew::compensate(*sweep,{1,{{0,{}},{1,{}}}},{.015,.015,0});
+    // Capture one firing with the raw and compensated fields carried by v3.
+    for (int i : {0,1}) {
+        const auto& b=result->beams[i];
+        const auto& r=b.raw;
+        pair.raw.beams.push_back({int(r.packet),r.group,r.echo,int(r.state),r.raw_mm,r.angle,
+            r.time,r.received_at,r.time_uncertainty,r.intensity,r.start_angle,r.end_angle});
+        pair.beams.push_back({int(b.state),b.geometry_valid,b.origin.x,b.origin.y,
+            b.endpoint.x,b.endpoint.y,b.position_uncertainty,b.yaw_uncertainty,b.origin.yaw});
+    }
+    const auto rays=[](const Circle& s) {
+        return sweep_geometry(s,[](double x,double y) { return Point{x,y}; });
+    };
+    const auto clear=rays(pair);
+    require(clear.size()==1 && clear.front().kind==BeamKind::clear,"missing paired clear");
+    Episode e;
+    for (int i=1; i<=3; ++i) {
+        require(e.send(clear,&n10plus_geometry_profile)==StableFrameStatus::applied,"clear rejected");
+        require(e.core.cell({120,0}).inferred==(i==3) && !e.core.cell({168,0}).inferred,
+                "wrong inference duration or distance");
+    }
+    const auto invalid=[&](Circle s) {
+        for (const auto& ray : rays(s))
+            require(ray.kind==BeamKind::invalid && !ray.endpoint_odom,"invalid clear escaped");
+    };
+    auto bad=pair;
+    bad.raw.beams.pop_back(); bad.beams.pop_back(); invalid(bad);
+    bad=pair; bad.raw.beams[1].packet++; invalid(bad);
+    bad=pair; bad.raw.beams[1].intensity=1; invalid(bad);
+    bad=pair; bad.raw.beams[0].raw_mm=106; invalid(bad);
+    bad=pair; bad.raw.beams[0].time-=.001; invalid(bad);
+    bad=pair; bad.raw.beams[1].angle=.01; invalid(bad);
+    bad=pair; bad.raw.beams[0].time=bad.raw.beams[1].time=.5; invalid(bad);
+    bad=pair; bad.raw.beams[0].end_angle=bad.raw.beams[1].end_angle=35999; invalid(bad);
+    bad=pair; bad.beams[1].geometry_valid=false; invalid(bad);
+    bad=pair; bad.beams[1].endpoint_x=4; invalid(bad);
+    bad=pair; bad.beams[1].position_uncertainty=NAN; invalid(bad);
+    bad=pair; bad.beams[0].endpoint_x=-4.985; bad.beams[1]=bad.beams[0]; invalid(bad);
+    bad=pair;
+    for (int i : {0,1}) {
+        bad.raw.beams[i].state=0;
+        bad.beams[i]={};
+        invalid(bad); // mixed, then historical UNKNOWN/UNKNOWN
+    }
+    pair.raw.beams[1].state=1; pair.raw.beams[1].raw_mm=2000;
+    pair.beams[1]={1,true,.015,.015,2.015,.015,0};
+    const auto hit=rays(pair);
+    require(hit.size()==1 && hit.front().kind==BeamKind::hit &&
+            e.send(hit,&n10plus_geometry_profile)==StableFrameStatus::applied &&
+            !e.core.cell({120,0}).inferred,"hit left inferred tail");
+}
 
 void compensated_wall() {
     Circle s;
@@ -87,6 +154,7 @@ void compensated_wall() {
 
 int main(int argc,char** argv) {
     try {
+        no_return();
         compensated_wall();
         if(argc==2) {
             const auto read=[&](const char* suffix) {
