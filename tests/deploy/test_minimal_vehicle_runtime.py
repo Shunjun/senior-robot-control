@@ -339,6 +339,8 @@ root = Path(os.environ["TEST_ROOT"])
 name = Path(sys.argv[0]).name
 if name == "vehicle_telemetry_node":
     role = "telemetry"
+elif name == "astra_camera_node":
+    role = "camera"
 elif name == "agent.py":
     role = "agent"
 else:
@@ -369,8 +371,13 @@ def stop(*_):
     record("stopped")
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
-signal.signal(signal.SIGINT, stop)
+signal.signal(signal.SIGINT, signal.SIG_IGN if role == "camera"
+              and os.environ.get("TEST_SLOW_CAMERA") else stop)
 record("started")
+if role == "camera" and os.environ.get("TEST_CAMERA_DEVICE"):
+    if not (root / "device-connected").exists():
+        record("device-missing")
+        sys.exit(7)
 if role == "agent":
     receipt = Path(os.environ["SENIOR_STARTUP_RECEIPT"])
     pending = receipt.with_suffix(".pending")
@@ -549,6 +556,102 @@ class RuntimeIntegrationTest(unittest.TestCase):
 
     def state(self, name):
         return json.loads((self.live / ".runtime" / name).read_text())
+
+    def prepare_camera(self):
+        from shutil import copyfile
+
+        asset = Path("ros2/src/senior_robot/config/astra_capture.yaml")
+        params = self.live / asset
+        params.parent.mkdir(parents=True)
+        copyfile(DEPLOY.parent / asset, params)
+        ament = self.overlay_python / "ament_index_python"
+        ament.mkdir()
+        (ament / "__init__.py").touch()
+        (ament / "packages.py").write_text(
+            f'def get_package_prefix(name):\n    assert name == "astra_camera"\n'
+            f"    return {str(self.overlay)!r}\n"
+        )
+        binary = self.overlay / "lib/astra_camera/astra_camera_node"
+        binary.parent.mkdir(parents=True)
+        return binary
+
+    def install_camera(self, binary):
+        staged = binary.with_suffix(".staged")
+        staged.write_text(f"#!{Path(sys._base_executable).resolve()}\n" + HELPER)
+        staged.chmod(0o700)
+        staged.replace(binary)
+
+    def started_cameras(self):
+        return [
+            row for row in self.events() if row["role"] == "camera" and row["event"] == "started"
+        ]
+
+    def test_astra_dual_stream_starts_after_core_and_stops(self):
+        import yaml
+
+        binary = self.prepare_camera()
+        self.install_camera(binary)
+        self.start()
+        wait_until(lambda: len(self.events()) >= 5)
+        started = {row["role"]: row for row in self.events() if row["event"] == "started"}
+        self.assertEqual(set(started), {"camera", "agent", "chassis", "lidar", "telemetry"})
+        camera = started["camera"]
+        wait_until(lambda: len(self.state("current.json")["groups"]) == 5)
+        self.assertEqual(
+            self.state("current.json")["groups"],
+            [started[role]["pid"] for role in ("chassis", "agent", "lidar", "telemetry", "camera")],
+        )
+        args = camera["argv"]
+        self.assertIn("__ns:=/camera", args)
+        self.assertIn("__node:=camera", args)
+        self.assertIn("enable_color:=true", args)
+        self.assertIn("enable_depth:=true", args)
+        self.assertIn("enable_ir:=false", args)
+        self.assertIn("enable_point_cloud:=false", args)
+        self.assertIn("enable_colored_point_cloud:=false", args)
+        params = yaml.safe_load(Path(args[args.index("--params-file") + 1]).read_text())
+        values = params["/**"]["ros__parameters"]
+        self.assertIn("color_camera_info_qos", values)
+        self.assertIn("depth_camera_info_qos", values)
+        self.assertIsNone(camera["token"])
+        self.assertIsNone(camera["retired_token"])
+        self.assertEqual(camera["domain"], "183")
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.assertIn(camera["pid"], self.state("stopped.json")["groups"])
+        self.assertEqual(
+            [
+                row["pid"]
+                for row in self.events()
+                if row["event"] == "stopped" and row["role"] == "camera"
+            ],
+            [camera["pid"]],
+        )
+
+    def test_missing_astra_then_camera_exit_and_slow_stop_keeps_core_independent(self):
+        binary = self.prepare_camera()
+        self.start(TEST_SLOW_CAMERA="1", TEST_CAMERA_DEVICE="1")
+        wait_until(lambda: len(self.events()) >= 4)
+        wait_until(lambda: len(self.state("current.json")["groups"]) == 4)
+        core = self.state("current.json")["groups"]
+        self.assertEqual(len(core), 4)
+        self.assertFalse(self.started_cameras())
+        self.install_camera(binary)
+        wait_until(lambda: any(row["event"] == "device-missing" for row in self.events()))
+        (self.root / "device-connected").touch()
+        wait_until(lambda: len(self.started_cameras()) == 2)
+        first = self.started_cameras()[1]
+        os.kill(first["pid"], signal.SIGKILL)
+        wait_until(lambda: len(self.started_cameras()) == 3)
+        second = self.started_cameras()[2]
+        wait_until(lambda: self.state("current.json")["groups"] == [*core, second["pid"]])
+        self.assertIsNone(self.process.poll())
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        stopped = [row["role"] for row in self.events() if row["event"] == "stopped"]
+        self.assertLess(stopped.index("agent"), stopped.index("chassis"))
+        self.assertLess(stopped.index("chassis"), stopped.index("camera"))
+        self.assertEqual(self.state("stopped.json")["groups"], [*core, second["pid"]])
 
     def test_pipeline_credentials_and_ordered_stop(self):
         # Catches a token passed to hardware, wrong launch params, or hardware stopped first.

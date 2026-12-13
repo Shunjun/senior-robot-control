@@ -62,13 +62,16 @@ class RosCameraSource(Generic[FrameT]):
             not 0 < width <= 640
             or not 0 < height <= 480
             or message.encoding not in {"rgb8", "bgr8"}
-            or not row <= step <= row + 128
+            or step < row
             or len(message.data) != step * height
         ):
             return
         received_at = time.time()
-        age = (node.get_clock().now().nanoseconds - stamp) / 1e9
-        if stamp <= self._last_stamp or not 0 <= age <= 2.0:
+        now = node.get_clock().now().nanoseconds
+        age = (now - stamp) / 1e9
+        # A backward clock correction can put the last accepted stamp in the future.
+        # Accept the fresh epoch once its own source-time check succeeds.
+        if not 0 <= age <= 2.0 or stamp <= self._last_stamp <= now:
             return
         self._last_stamp = stamp
         data = bytes(message.data)

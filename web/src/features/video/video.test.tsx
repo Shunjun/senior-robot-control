@@ -148,3 +148,173 @@ it('cancels explicit video intent on real epoch or service run replacement', asy
     expect(sendVideoSignal).toHaveBeenCalledWith('video.close',{});
   } finally {vi.unstubAllGlobals();}
 });
+
+describe("preview frame presentation", () => {
+  function mediaFixture(hasFrameCallback = true) {
+    const peers: Peer[] = [];
+    class Peer {
+      ontrack: ((event: { streams: MediaStream[] }) => void) | null = null;
+      constructor() { peers.push(this); }
+      addTransceiver() {}
+      close() {}
+      async createOffer() { return { type: "offer", sdp: "offer" }; }
+      async setLocalDescription() {}
+    }
+    vi.stubGlobal("RTCPeerConnection", Peer);
+    const requests = new Map<HTMLVideoElement, { id: number; callback: VideoFrameRequestCallback }>();
+    let nextFrameId = 0;
+    const prototype = HTMLVideoElement.prototype;
+    const requestDescriptor = Object.getOwnPropertyDescriptor(prototype, "requestVideoFrameCallback");
+    const cancelDescriptor = Object.getOwnPropertyDescriptor(prototype, "cancelVideoFrameCallback");
+    Object.defineProperties(prototype, {
+      requestVideoFrameCallback: {
+        configurable: true,
+        value: hasFrameCallback ? function (this: HTMLVideoElement, callback: VideoFrameRequestCallback) {
+          const id = ++nextFrameId;
+          requests.set(this, { id, callback });
+          return id;
+        } : undefined,
+      },
+      cancelVideoFrameCallback: {
+        configurable: true,
+        value(this: HTMLVideoElement, id: number) {
+          if (requests.get(this)?.id === id) requests.delete(this);
+        },
+      },
+    });
+    function restore() {
+      cleanup();
+      vi.unstubAllGlobals();
+      for (const [name, descriptor] of [
+        ["requestVideoFrameCallback", requestDescriptor],
+        ["cancelVideoFrameCallback", cancelDescriptor],
+      ] as const) {
+        if (descriptor) Object.defineProperty(prototype, name, descriptor);
+        else Reflect.deleteProperty(prototype, name);
+      }
+    }
+    function media(id: string) {
+      const track = new EventTarget();
+      return {
+        track,
+        stream: { id, getVideoTracks: () => [track] } as unknown as MediaStream,
+      };
+    }
+    function present(video: HTMLVideoElement) {
+      const request = requests.get(video);
+      expect(request).toBeDefined();
+      requests.delete(video);
+      act(() => request!.callback(0, {} as VideoFrameCallbackMetadata));
+    }
+    return {
+      peers, media, requests, restore, present,
+      link: { sendVideoSignal: vi.fn(), subscribeVideo: () => () => {} },
+    };
+  }
+
+  it("mounts the track without withdrawing the wait until the first presented frame", () => {
+    const fixture = mediaFixture();
+    try {
+      const { container } = render(<VideoPanel enabled link={fixture.link} />);
+      const { stream } = fixture.media("rgb");
+      act(() => fixture.peers[0]!.ontrack?.({ streams: [stream] }));
+      const video = container.querySelector("video")!;
+      expect(video.srcObject).toBe(stream);
+      expect(screen.getByText("等待可用视频帧")).toBeTruthy();
+      fireEvent.loadedMetadata(video);
+      fireEvent.playing(video);
+      expect(screen.getByText("等待可用视频帧")).toBeTruthy();
+      fixture.present(video);
+      expect(screen.queryByText("等待可用视频帧")).toBeNull();
+    } finally {
+      fixture.restore();
+    }
+  });
+
+  it("covers the old frame after waiting or track mute and resumes on a new frame", () => {
+    const fixture = mediaFixture();
+    try {
+      const { container } = render(<VideoPanel enabled link={fixture.link} />);
+      const { stream, track } = fixture.media("rgb");
+      act(() => fixture.peers[0]!.ontrack?.({ streams: [stream] }));
+      const video = container.querySelector("video")!;
+      fixture.present(video);
+      fireEvent.waiting(video);
+      expect(screen.getByText("等待可用视频帧")).toBeTruthy();
+      const queuedBeforeMute = fixture.requests.get(video)!.callback;
+      act(() => track.dispatchEvent(new Event("mute")));
+      act(() => queuedBeforeMute(0, {} as VideoFrameCallbackMetadata));
+      expect(screen.getByText("等待可用视频帧")).toBeTruthy();
+      act(() => track.dispatchEvent(new Event("unmute")));
+      expect(screen.getByText("等待可用视频帧")).toBeTruthy();
+      fixture.present(video);
+      expect(screen.queryByText("等待可用视频帧")).toBeNull();
+      expect(container.querySelector("video")).toBe(video);
+      expect(fixture.peers).toHaveLength(1);
+    } finally {
+      fixture.restore();
+    }
+  });
+
+  it("ignores old peer, track and frame events after replacing the viewing scope", () => {
+    const fixture = mediaFixture();
+    try {
+      const { container, rerender } = render(<VideoPanel link={fixture.link} scopeKey="robot:1" />);
+      fireEvent.click(screen.getByRole("button", { name: "开启视频" }));
+      const old = fixture.media("rgb");
+      act(() => fixture.peers[0]!.ontrack?.({ streams: [old.stream] }));
+      const oldVideo = container.querySelector("video")!;
+      const oldFrame = fixture.requests.get(oldVideo)!.callback;
+      rerender(<VideoPanel link={fixture.link} scopeKey="robot:2" />);
+      expect(fixture.requests.has(oldVideo)).toBe(false);
+      fireEvent.click(screen.getByRole("button", { name: "开启视频" }));
+      const current = fixture.media("rgb");
+      act(() => fixture.peers[1]!.ontrack?.({ streams: [current.stream] }));
+      const video = container.querySelector("video")!;
+      expect(video).not.toBe(oldVideo);
+      act(() => {
+        fixture.peers[0]!.ontrack?.({ streams: [old.stream] });
+        oldFrame(0, {} as VideoFrameCallbackMetadata);
+        old.track.dispatchEvent(new Event("mute"));
+      });
+      expect(video.srcObject).toBe(current.stream);
+      expect(screen.getByText("等待可用视频帧")).toBeTruthy();
+      fixture.present(video);
+      expect(screen.queryByText("等待可用视频帧")).toBeNull();
+    } finally {
+      fixture.restore();
+    }
+  });
+
+  it("keeps supplied streams playable without signaling and falls back to decoded frames", () => {
+    const fixture = mediaFixture(false);
+    try {
+      const { stream } = fixture.media("supplied");
+      const { container, rerender } = render(<VideoPanel link={fixture.link} stream={stream} />);
+      const video = container.querySelector("video")!;
+      expect(video.srcObject).toBe(stream);
+      expect(fixture.peers).toHaveLength(0);
+      expect(fixture.link.sendVideoSignal).not.toHaveBeenCalled();
+      fireEvent.loadedMetadata(video);
+      fireEvent.playing(video);
+      expect(screen.getByText("等待可用视频帧")).toBeTruthy();
+
+      Object.defineProperties(video, {
+        readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },
+        videoWidth: { value: 640 },
+      });
+      fireEvent.loadedData(video);
+      expect(screen.queryByText("等待可用视频帧")).toBeNull();
+      fireEvent.stalled(video);
+      expect(screen.getByText("等待可用视频帧")).toBeTruthy();
+      fireEvent.playing(video);
+      expect(screen.queryByText("等待可用视频帧")).toBeNull();
+
+      rerender(<VideoPanel link={fixture.link} />);
+      expect(container.querySelector("video")).toBeNull();
+      expect(video.srcObject).toBeNull();
+    } finally {
+      fixture.restore();
+    }
+  });
+});
