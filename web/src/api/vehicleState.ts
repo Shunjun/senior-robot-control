@@ -310,7 +310,7 @@ export function decodeVehicleFrame(value: unknown): VehicleFrame {
 export function decodeVehicleTelemetry(value: unknown): VehicleTelemetry {
   const r = record(value, ['schema', 'source_id', 'sequence', 'body_frame', 'linear_unit', 'angular_unit', 'attitude_unit', 'interval_start_ns', 'interval_end_ns', 'valid', 'reason', 'vx_mps', 'vy_mps', 'wz_rad_s', 'imu_stamp_ns', 'imu_frame', 'pitch_rad', 'roll_rad']);
   if (r.schema !== 1) throw new VehicleDecodeError();
-  return {
+  const result: VehicleTelemetry = {
     schema: 1, source_id: text(r.source_id), sequence: count(r.sequence), body_frame: text(r.body_frame),
     linear_unit: oneOf(r.linear_unit, ['m/s']), angular_unit: oneOf(r.angular_unit, ['rad/s']), attitude_unit: oneOf(r.attitude_unit, ['rad']),
     interval_start_ns: nullable(r.interval_start_ns, text), interval_end_ns: text(r.interval_end_ns),
@@ -319,6 +319,16 @@ export function decodeVehicleTelemetry(value: unknown): VehicleTelemetry {
     imu_stamp_ns: nullable(r.imu_stamp_ns, text), imu_frame: nullable(r.imu_frame, text),
     pitch_rad: nullable(r.pitch_rad, number), roll_rad: nullable(r.roll_rad, number)
   };
+  //Compatible: earlier telemetry carries only the quaternion-derived pitch and roll.
+  if ('imu_yaw' in r) {
+    result.imu_yaw = nullable(r.imu_yaw, value => {
+      const yaw = record(value, ['stamp_ns', 'rad']);
+      const stamp_ns = text(yaw.stamp_ns);
+      if (!/^[1-9][0-9]{0,18}$/.test(stamp_ns)) throw new VehicleDecodeError();
+      return { stamp_ns, rad: number(yaw.rad) };
+    });
+  }
+  return result;
 }
 export function decodeDriving(value: unknown): DrivingSettings {
   const r = record(value, DRIVING);

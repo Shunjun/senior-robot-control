@@ -128,6 +128,7 @@ private:
             order_.rewind_clock();
             fusion_ = {};
             filter_ = {};
+            display_yaw_.rewind_clock();
             matcher_.reset();
             sample_ = {};
             sample_.source_id = boost::uuids::to_string(boost::uuids::random_generator()());
@@ -187,6 +188,8 @@ private:
                                    .dot(tf2::Vector3(w.x,w.y,w.z));
                 const auto stamp = nanos(message.header.stamp);
                 if (filter_.gyro(stamp,z)) {
+                    // drain() can publish pending sweeps and apply scan corrections.
+                    display_yaw_.observe(stamp, filter_.rates.wz, Clock::now());
                     drain();
                     publish_pose(message.header.stamp);
                 }
@@ -280,6 +283,7 @@ private:
         if (publisher_) {
             try {
                 std_msgs::msg::String output;
+                sample_.imu_yaw = display_yaw_.read(now().nanoseconds(), Clock::now());
                 output.data = encode(sample_);
                 publisher_->publish(output);
             } catch (const rclcpp::exceptions::RCLError& e) {
@@ -300,6 +304,7 @@ private:
     std::unique_ptr<tf2_ros::TransformBroadcaster> broadcaster_;
     sm::LocalMatcher matcher_;
     Sample sample_;
+    DisplayYaw display_yaw_;
     tf2_ros::Buffer buffer_;
     tf2_ros::TransformListener listener_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr publisher_;

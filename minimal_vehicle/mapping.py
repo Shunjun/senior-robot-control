@@ -16,6 +16,7 @@ from uuid import uuid4
 from senior_contracts.errors import ErrorCode
 from senior_contracts.mapping import (
     MapActivateRequest,
+    MapCalibrateRequest,
     MapCatalogData,
     MapClearRequest,
     MapCreateRequest,
@@ -47,10 +48,16 @@ from minimal_vehicle.stable_checkpoint import (
 
 LOGGER = logging.getLogger(__name__)
 MapCommand = (
-    MapCreateRequest | MapActivateRequest | MapDeleteRequest | MapClearRequest | MapHomeRequest
+    MapCalibrateRequest
+    | MapCreateRequest
+    | MapActivateRequest
+    | MapDeleteRequest
+    | MapClearRequest
+    | MapHomeRequest
 )
 MapOperationStatus = Literal["running", "succeeded", "failed"]
 MAP_COMMANDS = (
+    MapCalibrateRequest,
     MapCreateRequest,
     MapActivateRequest,
     MapDeleteRequest,
@@ -81,8 +88,13 @@ class Mapping:
     def __init__(self, storage: MapStorage, slam: SlamIO, catalog: Catalog) -> None:
         self._storage = storage
         self._slam = slam
+        self.startup_inputs: asyncio.Event | None = None
         self._catalog = catalog
         self._lock = asyncio.Lock()
+        self.initial_recovery_done = asyncio.Event()
+        self.localization = "restoring" if catalog.active_id else "ready"
+        self._attempt: str | None = None
+        self._match_task: asyncio.Task[None] | None = None
         self._changed = asyncio.Event()
         self._display_changed = asyncio.Event()
         self._display_task: asyncio.Task[None] | None = None
@@ -137,21 +149,135 @@ class Mapping:
     def observation(self) -> MappedObservation | None:
         """Only the selected backend may overlay a committed grid."""
         session = self._slam.active
-        if self.raster is None or session is None or not session.alive:
+        if (
+            self.localization != "ready"
+            or self.raster is None
+            or session is None
+            or not session.alive
+        ):
             return None
         return session.observation
 
+    @property
+    def localization_block_reason(self) -> str | None:
+        if self.localization == "unavailable":
+            return "current_map_localization_unavailable"
+        if self.localization == "manual_required":
+            return "localization_pending_calibration"
+        if self.localization != "ready":
+            return "localization_matching"
+        return None
+
+    def _revoke(self) -> None:
+        self.localization = "restoring"
+        self._attempt = None
+        if self._match_task is not None:
+            self._match_task.cancel()
+            self._match_task = None
+        navigation = getattr(self, "navigation", None)
+        if navigation is not None:
+            navigation.map_changed()
+
+    def _pause_selection(self) -> None:
+        self._revoke()
+        session = self._slam.active
+        # A fresh, empty owner has no pose or archived evidence to reacquire
+        # if the selection transaction rolls back.
+        if (
+            self._journal
+            and session
+            and (session.observation or getattr(session, "_recovering_pose", False))
+        ):
+            session.suspend()
+
+    def _restore_selection(self) -> None:
+        session = self._slam.active
+        if session and session.alive and getattr(session, "_recovering_pose", False):
+            if self._journal:
+                self._begin_match(session)
+                return
+            self.localization = "unavailable"
+        else:
+            self.localization = (
+                "ready" if (session and session.alive) or not self.ref else "unavailable"
+            )
+        self.initial_recovery_done.set()
+
+    def _lost(self, session: SlamSession) -> None:
+        if self._closing or session is not self._slam.active or self.localization != "ready":
+            return
+        self._revoke()
+        session.suspend()
+        self._begin_match(session)
+
+    def _begin_match(self, session: SlamSession, seed: RobotPosePayload | None = None) -> None:
+        self.localization = "local_matching" if seed else "global_matching"
+        self._attempt = uuid4().hex
+        self._match_task = asyncio.create_task(
+            self._match(session, self.ref, self.generation, self._attempt, seed)
+        )
+
+    async def _match(
+        self,
+        session: SlamSession,
+        ref: MapRefPayload | None,
+        generation: str | None,
+        attempt: str,
+        seed: RobotPosePayload | None,
+    ) -> None:
+        def current() -> bool:
+            return (
+                not self._closing
+                and session is self._slam.active
+                and self.generation == generation
+                and self.ref == ref
+                and self._attempt == attempt
+            )
+
+        def confirming() -> None:
+            if current():
+                self.localization = "confirming"
+
+        try:
+            confirmed = await session.match(attempt, seed, confirming)
+        except (*MAP_FAILURES, KeyError, TypeError):
+            LOGGER.exception("Localization could not confirm the selected map")
+            confirmed = False
+        if not current():
+            return
+        self._match_task = None
+        if confirmed and session.alive and not session.journal_poisoned:
+            self.localization = "ready"
+            self._changed.set()
+        else:
+            session.suspend()
+            self.localization = (
+                "manual_required"
+                if session.alive and not session.journal_poisoned
+                else "unavailable"
+            )
+        self.initial_recovery_done.set()
+
     def catalog(self, robot_id: str) -> MapCatalogData:
         ref = self.ref
-        state = "none" if ref is None else ("ready" if self.raster is not None else "matching")
+        state: Literal["none", "ready", "matching", "pending_calibration"] = (
+            "none" if ref is None else "ready" if self.raster is not None else "matching"
+        )
+        phase = "failed" if self._journal and self._journal.sync_failed else self._phase
+        if ref and self.localization != "ready":
+            state = "pending_calibration" if self.localization == "manual_required" else "matching"
+            if phase not in ("failed", "loading"):
+                phase = state
+        if self.localization == "unavailable" and phase != "failed":
+            phase = "unavailable"
         return MapCatalogData(
             robot_id=robot_id,
             entries=list(self._catalog.entries.values()),
             selection=MapSelectionPayload(
                 map_ref=ref, generation=self._catalog.generation, state=state
             ),
-            runtime_available=True,
-            phase="failed" if self._journal and self._journal.sync_failed else self._phase,
+            runtime_available=self.localization != "unavailable",
+            phase=phase,
         )
 
     def open_reads(self, epoch: int) -> RasterReads:
@@ -164,7 +290,7 @@ class Mapping:
         reads.clear()
         self._reads.discard(reads)
 
-    async def run(self) -> None:
+    async def run(self, *, initial_matching_complete=None) -> None:
         """Restore the selected graph, then process only the latest SDK sample."""
         self._display_task = asyncio.create_task(self._refresh_display())
         if self._slam.native:
@@ -179,7 +305,15 @@ class Mapping:
                     self._select(self._catalog, session, raster, writer)
                 except MAP_FAILURES:
                     LOGGER.exception("Could not restore the selected map")
+                    self.localization = "unavailable"
                     self._phase = "failed"
+            if self._match_task is None:
+                self.initial_recovery_done.set()
+        # A switch can supersede the first attempt. Wait outside the transaction
+        # lock for the current selection to finish, or for close to wake us.
+        await self.initial_recovery_done.wait()
+        if not self._closing and initial_matching_complete is not None:
+            initial_matching_complete()
         while not self._closing:
             await self._changed.wait()
             self._changed.clear()
@@ -190,6 +324,7 @@ class Mapping:
     async def close(self) -> None:
         """Finish admitted transactions before releasing the SLAM process."""
         self._closing = True
+        self.initial_recovery_done.set()
         self._journal_stop.set()
         self._cancel_save_timer()
         self._changed.set()
@@ -203,11 +338,16 @@ class Mapping:
             if self._retired is not None:
                 await self._retired.close()
                 self._retired = None
+            if self._match_task is not None:
+                self._match_task.cancel()
+                await asyncio.gather(self._match_task, return_exceptions=True)
             await self._slam.close()
 
     async def _start(
         self, map_id: str, restoring: bool
     ) -> tuple[SlamSession, Raster | None, JournalWriter | None]:
+        if self.startup_inputs is not None and not self.startup_inputs.is_set():
+            raise SlamError("Waiting for fused startup inputs")
         with TemporaryDirectory(prefix="minimal-vehicle-restore-") as temp:
             prefix = Path(temp) / "map"
             if self._slam.native:
@@ -353,15 +493,22 @@ class Mapping:
         previous = self._slam.active
         if previous is not None:
             previous.display_changed = None
+            previous.localization_lost = None
         self._preview_owner = None
+        if self.localization != "restoring":
+            self._revoke()
         self._catalog = catalog
-        navigation = getattr(self, "navigation", None)
-        if navigation is not None:
-            navigation.map_changed()
+        self.localization = "ready"
         self._slam.active = session
         self._journal = writer
         if session is not None:
             session.display_changed = self._display_changed.set
+            if writer is not None:
+                session.localization_lost = self._lost
+                if getattr(session, "_recovering_pose", False):
+                    self._begin_match(session)
+            elif getattr(session, "_recovering_pose", False):
+                self.localization = "unavailable"
         self._display_changed.set()
         self.raster = raster
         restored = session.restored_fixed if session is not None else None
@@ -378,6 +525,9 @@ class Mapping:
         for reads in self._reads:
             reads.select(self.generation)
         self._phase = "idle" if session is None else "mapping"
+        # Clearing a selected map briefly has no owner while the new one starts.
+        if self._match_task is None and (session is not None or not catalog.active_id):
+            self.initial_recovery_done.set()
 
     async def _refresh_display(self) -> None:
         """Coalesce display samples independently of the durable transaction lock."""
@@ -541,6 +691,8 @@ class Mapping:
             self._save_timer = asyncio.get_running_loop().call_at(self._save_not_before, wake)
 
     async def _save_latest(self) -> None:
+        if self.localization != "ready":
+            return
         session = self._slam.active
         if session is None:
             return
@@ -730,7 +882,7 @@ class Mapping:
             existing = await asyncio.to_thread(self._storage.receipt, operation_id)
             if existing is not None:
                 return
-            await asyncio.to_thread(self._storage.record_failure, receipt)
+            await asyncio.to_thread(self._storage.record_receipt, receipt)
         except sqlite3.Error:
             LOGGER.exception("Could not persist the map failure receipt")
             self._failures[operation_id] = (fingerprint, error)
@@ -746,7 +898,27 @@ class Mapping:
         expected = getattr(body, "expected_generation", None)
         if type(expected) is not int or expected != current.generation:
             return ErrorCode.CONFLICT
+        if isinstance(request, MapCalibrateRequest):
+            body = request.payload.body
+            session = self._slam.active
+            if (
+                self.ref is None
+                or body.map_id != self.ref.map_id
+                or body.reference_revision != self.ref.reference_revision
+            ):
+                return ErrorCode.CONFLICT
+            if self.localization != "manual_required" or not session or not session.alive:
+                return ErrorCode.UNAVAILABLE
+            # This receipt attests admission only. The selected map, Home and
+            # its generation stay unchanged while the private search runs.
+            await asyncio.to_thread(
+                self._storage.record_receipt,
+                Receipt(payload.operation_id, fingerprint, current.generation, map_id=body.map_id),
+            )
+            self._begin_match(session, RobotPosePayload(x=body.x, y=body.y, yaw=body.yaw))
+            return None
         if isinstance(request, MapHomeRequest):
+            body = request.payload.body
             entry = current.entries.get(body.map_id)
             if (
                 entry is None
@@ -788,12 +960,18 @@ class Mapping:
                     selecting = True
             else:
                 active_id = target.map_id
-                selecting = active_id != current.active_id or previous is None or not previous.alive
+                selecting = (
+                    active_id != current.active_id
+                    or previous is None
+                    or not previous.alive
+                    or previous.journal_poisoned
+                )
 
         generation = current.generation + int(selecting)
         receipt = Receipt(payload.operation_id, fingerprint, generation)
         candidate, raster, writer = None, None, None
         if selecting:
+            self._pause_selection()
             self._phase = "loading"
         try:
             if selecting and active_id is not None:
@@ -809,6 +987,7 @@ class Mapping:
                 await candidate.close()
             if selecting:
                 self._phase = "failed"
+                self._restore_selection()
             raise
         if selecting:
             self._select(catalog, candidate, raster, writer)
@@ -842,9 +1021,14 @@ class Mapping:
             ErrorCode.UNAVAILABLE,
             body.map_id,
         )
-        catalog = await asyncio.to_thread(
-            self._storage.clear, body.map_id, receipt, expected_generation=current.generation
-        )
+        self._pause_selection()
+        try:
+            catalog = await asyncio.to_thread(
+                self._storage.clear, body.map_id, receipt, expected_generation=current.generation
+            )
+        except BaseException:
+            self._restore_selection()
+            raise
         self._retired = self._slam.active
         self._select(catalog, None, None)
         self._phase = "loading"
@@ -863,6 +1047,9 @@ class Mapping:
             # A failed close is quarantined: no further operation may start a
             # second owner. A late callback only wakes an empty/new selection.
             self._phase = "failed"
+            if self._slam.active is None:
+                self.localization = "unavailable"
+                self.initial_recovery_done.set()
             raise
         return None
 

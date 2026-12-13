@@ -17,6 +17,9 @@ std::unique_ptr<MappingEvidence> MappingEvidence::restore_checkpoint(const Stabl
         return std::unique_ptr<MappingEvidence>(new MappingEvidence(CellEvidence::restore_checkpoint(cp, loaded)));
     return std::unique_ptr<MappingEvidence>(new MappingEvidence(StableEvidence::restore_checkpoint(cp, loaded)));
 }
+void MappingEvidence::begin_epoch() {
+    std::get<std::unique_ptr<CellEvidence>>(owner_)->begin_epoch();
+}
 CellRuntimeCut MappingEvidence::capture_runtime() const {
     if(!cell_mode()) throw std::logic_error("runtime cut requires five-state owner");
     return std::get<std::unique_ptr<CellEvidence>>(owner_)->capture_runtime();

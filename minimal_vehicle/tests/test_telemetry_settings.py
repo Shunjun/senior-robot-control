@@ -65,6 +65,29 @@ def scan():
 
 
 class TelemetryTests(unittest.TestCase):
+    def test_filtered_scan_keeps_external_distance_and_replaces_an_occluded_preview(self):
+        from minimal_vehicle.telemetry import Telemetry
+
+        telemetry = Telemetry()
+        drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda _: None)
+        sectors = ScanSectors(0, 0.4, 0.4)
+        message = scan()
+        message.angle_min = -math.pi
+        message.ranges = [math.inf] * 540
+        message.ranges[0] = message.ranges[270] = math.nan
+        message.ranges[271] = 0.4
+        observe_scan(drive, telemetry, sectors, message)
+        self.assertEqual((drive.front_m, drive.rear_m), (0.4, None))
+        first = telemetry.snapshot().lidar
+        self.assertEqual(len(first.points), 1)
+        self.assertAlmostEqual(first.points[0].x, 0.4 * math.cos(math.tau / 540))
+        message.ranges[271] = math.nan
+        observe_scan(drive, telemetry, sectors, message)
+        self.assertEqual((drive.front_m, drive.rear_m), (None, None))
+        second = telemetry.snapshot().lidar
+        self.assertEqual(second.sequence, first.sequence + 1)
+        self.assertEqual(second.points, [])
+
     def test_snapshot_reports_signed_odometry_speed_without_a_map(self):
         from minimal_vehicle.telemetry import Telemetry
 

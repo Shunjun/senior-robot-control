@@ -60,6 +60,10 @@ export class ManualController {
       this.release();
       return;
     }
+    // A neutral intent closes the gesture on the vehicle even while the pointer is held.
+    if (this.current?.linear === 0 && this.current.turn === 0 && (linear !== 0 || turn !== 0)) {
+      this.gesture++;
+    }
     this.current = {
       authority_id: this.authority.authority_id,
       gesture: this.gesture,

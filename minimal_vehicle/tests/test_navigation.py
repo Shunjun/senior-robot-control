@@ -57,6 +57,19 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.navigation.close()
 
+    async def test_loss_cancels_even_with_cached_pose(self):
+        self.assertTrue(self.goal().ok)
+        self.action.accept.set()
+        await asyncio.sleep(0)
+        self.mapping.localization_block_reason = "localization_matching"
+        self.navigation.map_changed()
+        self.assertTrue(self.navigation.stopping)
+        self.assertEqual(self.navigation.block_reason, "localization_matching")
+        self.assertFalse(self.goal("other").ok)
+        self.mapping.localization_block_reason = None
+        await self.navigation.worker
+        self.assertEqual(self.navigation.state.phase, "canceled")
+
     async def test_duplicate_disconnect_query_and_completion(self):
         self.assertTrue(self.goal().ok)
         self.assertTrue(self.goal().ok)

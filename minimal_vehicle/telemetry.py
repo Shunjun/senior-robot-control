@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 DISPLAY_SECONDS = 2.0
 LIDAR_DISPLAY_SECONDS = 0.5
+YAW_DISPLAY_SECONDS = 1.0
 Sample = TypeVar("Sample", bound=LocalSensorSample)
 
 
@@ -47,15 +48,34 @@ class Telemetry:
         self.wheel_linear_mps: float | None = None
         self._scan: tuple[LocalSensorSample, LaserScan] | None = None
         self._lidar: LocalLidar | None = None
-        self.vehicle_telemetry: VehicleTelemetry | None = None
+        self._vehicle_telemetry: VehicleTelemetry | None = None
+        self._yaw_source: str | None = None
+        self._yaw_stamp_ns = 0
+        self._yaw_deadline = 0.0
+
+    @property
+    def vehicle_telemetry(self) -> VehicleTelemetry | None:
+        """Heartbeats can outlive the last sweep. Expire only its gyro reading."""
+        sample = self._vehicle_telemetry
+        if sample is None or sample.imu_yaw is None:
+            return sample
+        if int(sample.imu_yaw.stamp_ns) < self._yaw_stamp_ns or monotonic() >= self._yaw_deadline:
+            return sample.model_copy(update={"imu_yaw": None})
+        return sample
 
     def observe_vehicle_telemetry(self, message: "String") -> None:
-        """Bridge the native payload verbatim; no geometry, timing or sequence policy."""
+        """Several sweeps may share the same gyro stamp and its original deadline."""
         try:
             sample = VehicleTelemetry.model_validate_json(message.data)
         except ValidationError:
             return
-        self.vehicle_telemetry = sample
+        if sample.imu_yaw is not None:
+            stamp = int(sample.imu_yaw.stamp_ns)
+            if sample.source_id != self._yaw_source or stamp > self._yaw_stamp_ns:
+                self._yaw_source = sample.source_id
+                self._yaw_stamp_ns = stamp
+                self._yaw_deadline = monotonic() + YAW_DISPLAY_SECONDS
+        self._vehicle_telemetry = sample
 
     def observe_odometry(self, message: "Odometry") -> None:
         """Capture measured forward speed and pose from the source odometry."""

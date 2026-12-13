@@ -188,6 +188,12 @@ class RosIO:
         """Send a command to the configured Twist topic."""
         publish_twist(self._publisher, self._twist_type, velocity)
 
+    def observe_startup(self, config):
+        """Attach startup subscriptions to this context and existing spin loop."""
+        from minimal_vehicle.startup_ros import StartupObserver
+
+        return StartupObserver(self._node, config)
+
     async def run(
         self,
         drive: Drive,

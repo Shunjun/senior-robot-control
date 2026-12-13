@@ -2003,6 +2003,116 @@ it.each([false, true])(
   },
 );
 
+it("uses a dragged pose only as a hint until the selected map reports a live vehicle pose", async ({ onTestFinished }) => {
+  vi.stubGlobal("PointerEvent", MouseEvent);
+  onTestFinished(() => { vi.unstubAllGlobals(); });
+  const link = Object.assign(new FakeLink(), { vehicle: testPort() });
+  link.vehicle.update(runtime({ sequence: 2, vehicle_telemetry: {
+    schema: 1, source_id: "gyro-start", sequence: 1, body_frame: "base_footprint",
+    linear_unit: "m/s", angular_unit: "rad/s", attitude_unit: "rad",
+    interval_start_ns: null, interval_end_ns: "1700000000127000003",
+    valid: false, reason: "initializing", vx_mps: null, vy_mps: null, wz_rad_s: null,
+    imu_stamp_ns: null, imu_frame: null, pitch_rad: null, roll_rad: null,
+    imu_yaw: { stamp_ns: "1700000000127000004", rad: -Math.PI / 4 },
+  } }), true);
+  const ref = { map_id: "map-1", reference_revision: 2 };
+  const current = snapshot("robot-alpha", {
+    mapping_protocol_version: 2, map_generation: "map-1:7", map_grid_id: "grid",
+    home: { waypoint_id: "home", map_ref: ref, status: "confirmed", pose: { x: 0, y: 0, yaw: 0 } },
+    robot_pose: { x: 1, y: 1, yaw: 0 }, navigation_ready: true,
+  });
+  const matching = { ...current, navigation_block_reason: "localization_matching" };
+  const pending = { ...current, localized: false, navigation_block_reason: "localization_pending_calibration" };
+  const identity = { robot_id: current.robot_id, map_ref: ref, grid_id: "grid", width: 1, height: 1 };
+  let generation = 7;
+  let finishHint: (() => void) | undefined;
+  link.requestImpl = async (type, payload) => {
+    if (type === "map.manifest") return { data: { ...identity, resolution: 1, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32 } };
+    if (type === "map.tile") return { data: { ...identity, tile_x: 0, tile_y: 0, cells: [0] } };
+    if (type === "map.catalog") return { ok: true, data: {
+      robot_id: current.robot_id, entries: [], runtime_available: true, phase: "pending_calibration",
+      selection: { map_ref: ref, generation, state: "pending_calibration" },
+    } };
+    if (type === "map.calibrate") {
+      const { operation_id } = payload as { operation_id: string };
+      if (generation === 9) await new Promise<void>(resolve => { finishHint = resolve; });
+      return { ok: true, status: "succeeded", operation_id };
+    }
+    throw new Error(type);
+  };
+  const view = (value: RobotSnapshot) => <ControlSurface robotId={current.robot_id} link={link} snapshot={value} statusOpen />;
+  const { container, rerender } = render(view(matching));
+  const button = (name: string) => screen.getByRole("button", { name });
+  const marker = () => container.querySelector('[data-marker="robot"]');
+  const blocked = () => {
+    expect(screen.getByText("Yaw 相对转角").nextElementSibling?.textContent).toBe("-45.0°");
+    expect(marker()).toBeNull();
+    expect(button("在地图上设置目标")).toHaveProperty("disabled", true);
+    expect(button("返回 Home")).toHaveProperty("disabled", true);
+  };
+  fireEvent.click(button("导航与定位"));
+  await waitFor(() => expect(container.querySelector('[data-marker="home"]')).not.toBeNull());
+  expect(container.textContent).toContain("正在自动匹配车辆位置");
+  expect(button("校准车辆位置")).toHaveProperty("disabled", true);
+  blocked();
+
+  const pick = async () => {
+    fireEvent.click(button("校准车辆位置"));
+    await screen.findByLabelText("地图位姿选取");
+    const surface = screen.getByRole("application", { name: "地图" });
+    fireEvent.pointerDown(surface, { clientX: 320, clientY: 210 });
+    fireEvent.pointerMove(surface, { clientX: 320, clientY: 110 });
+    fireEvent.pointerUp(surface, { clientX: 320, clientY: 110 });
+  };
+  rerender(view(pending));
+  expect(screen.getByLabelText("Home 与导航").textContent).toMatch(/匹配失败.*地图.*位置.*拖动.*朝向/);
+  await pick();
+  generation = 8;
+  fireEvent.click(button("提交定位提示"));
+  await waitFor(() => expect(container.textContent).toContain("定位提示已失效"));
+  expect(link.requests.some(r => r.type === "map.calibrate")).toBe(false);
+
+  const order = { client: {}, generation: 1, epoch: 1, sequence: 1 };
+  const selected = { ...pending, map_generation: "map-1:8", display_order: order };
+  rerender(view(selected));
+  await waitFor(() => expect(button("校准车辆位置")).toHaveProperty("disabled", false));
+  await pick();
+  fireEvent.click(button("提交定位提示"));
+  await waitFor(() => expect(container.textContent).toContain("定位提示已受理，等待车辆确认位置"));
+  expect(link.requests.filter(r => r.type === "map.calibrate")).toEqual([{
+    type: "map.calibrate",
+    payload: { operation_id: expect.any(String), body: { ...ref, expected_generation: 8, x: 0, y: 0, yaw: Math.PI / 2 } },
+  }]);
+  expect(screen.queryByLabelText("地图位姿选取")).toBeNull();
+  blocked();
+  const confirmed = { ...current, map_generation: selected.map_generation, display_order: { ...order, sequence: 3 },
+    robot_pose: { x: 0.2, y: 0.3, yaw: Math.PI } };
+  rerender(view({ ...selected }));
+  expect(container.textContent).toContain("定位提示已受理");
+  rerender(view({ ...confirmed, display_order: { ...order, sequence: 2 }, robot_pose: null }));
+  expect(container.textContent).toContain("等待车辆确认位置");
+  blocked();
+  rerender(view(confirmed));
+  expect(marker()?.getAttribute("transform")).toContain("rotate(-180)");
+  expect(screen.getByText("Yaw 相对转角").nextElementSibling?.textContent).toBe("-45.0°");
+  expect(button("在地图上设置目标")).toHaveProperty("disabled", false);
+  expect(button("返回 Home")).toHaveProperty("disabled", false);
+  expect(container.textContent).not.toContain("定位提示已受理");
+
+  generation = 9;
+  rerender(view({ ...pending, map_generation: "map-1:9", display_order: { ...order, sequence: 4 } }));
+  await waitFor(() => expect(button("校准车辆位置")).toHaveProperty("disabled", false));
+  await pick();
+  fireEvent.click(button("提交定位提示"));
+  await waitFor(() => expect(finishHint).toBeDefined());
+  rerender(view({ ...confirmed, map_generation: "map-1:10", display_order: { ...order, sequence: 5 } }));
+  await act(async () => { finishHint!(); });
+  await waitFor(() => expect(marker()).not.toBeNull());
+  expect(container.textContent).not.toContain("定位提示已受理");
+  expect(screen.queryByLabelText("地图位姿选取")).toBeNull();
+  expect(button("在地图上设置目标")).toHaveProperty("disabled", false);
+});
+
 it("validates optional navigation block diagnostics", () => {
   const parse = (navigation_block_reason?: unknown) =>
     parseInbound(

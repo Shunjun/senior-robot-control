@@ -3,6 +3,7 @@
 import argparse
 import fcntl
 import json
+import math
 import os
 import signal
 import stat
@@ -19,6 +20,76 @@ def read_json(path: Path) -> dict:
     if not isinstance(value, dict):
         raise ValueError("expected JSON object")
     return value
+
+
+def stage_ready(name: str, receipt: dict, run_id: str) -> bool:
+    if name in {"chassis", "agent"}:
+        return True
+    if receipt.get("run_id") != run_id:
+        return False
+    required = {"wheel", "imu", "installation"}
+    if name == "localization":
+        required.add("raw")
+    return required <= set(receipt.get("inputs", []))
+
+
+def lidar_command(overlay: Path, serial_port: str) -> list[str]:
+    executable = overlay / "lib/lslidar_driver/lslidar_driver_node"
+    # //Compatible: existing colcon overlays can use an isolated package prefix.
+    if not executable.is_file():
+        executable = overlay / "lslidar_driver/lib/lslidar_driver/lslidar_driver_node"
+    return [
+        "/bin/bash",
+        "-ec",
+        'source "$1/local_setup.bash"; shift; exec "$@"',
+        "vehicle-lidar",
+        str(overlay),
+        str(executable),
+        "--ros-args",
+        "-r",
+        "__ns:=/x10",
+        "-r",
+        "__node:=lslidar_driver_node",
+        "--params-file",
+        str(overlay / "live-n10plus.yaml"),
+        "-p",
+        "serial_port:=" + serial_port,
+    ]
+
+
+def body_filter_args(dimensions, receipt: dict) -> list[str]:
+    """Bind this run's measured rectangle and static installation to the driver."""
+    projection = receipt.get("body_from_lidar_xy")
+    frames = receipt.get("frames")
+    if not isinstance(frames, dict):
+        print("Lidar body filter disabled: installation frames missing", file=sys.stderr)
+        return []
+    sensor = frames.get("lidar")
+    if not isinstance(dimensions, dict):
+        print("Lidar body filter disabled: vehicle_dimensions missing", file=sys.stderr)
+        return []
+    length, width = dimensions.get("length_m"), dimensions.get("width_m")
+    if (
+        not isinstance(projection, list)
+        or len(projection) != 6
+        or not isinstance(sensor, str)
+        or not sensor
+        or frames.get("body") != "base_footprint"
+        or not all(
+            type(v) in (int, float) and math.isfinite(v) for v in (length, width, *projection)
+        )
+        or length <= 0
+        or width <= 0
+    ):
+        print("Lidar body filter disabled: invalid dimensions or installation", file=sys.stderr)
+        return []
+    values = [float(v) for v in (length, width, *projection)]
+    return [
+        "-p",
+        "body_filter_frame:=" + json.dumps(sensor),
+        "-p",
+        "body_filter:=" + json.dumps(values),
+    ]
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -191,6 +262,10 @@ def supervise(
         # //Compatible: retired caller credentials must never reach hardware children.
         environment.pop("MINIMAL_VEHICLE_TOKEN", None)
         environment["ROS_DOMAIN_ID"] = str(domain)
+        environment["SENIOR_STARTUP_RUN"] = run_id
+        environment["SENIOR_STARTUP_TIME"] = str(time.time())
+        environment["SENIOR_STARTUP_RECEIPT"] = str(directory / "ready.json")
+        environment["SENIOR_STARTUP_LIDAR_PARAMETERS"] = str(overlay / "live-n10plus.yaml")
         localization = (
             project_dir or live
         ) / "native-install/libexec/minimal_vehicle/vehicle_telemetry_node"
@@ -212,15 +287,19 @@ def supervise(
                 ],
             ),
             (
-                "lidar",
+                "agent",
                 [
-                    "/bin/bash",
-                    "-ec",
-                    'source "$1/local_setup.bash"; exec ros2 launch lslidar_driver '
-                    'n10plus.launch.py "params_file:=$1/live-n10plus.yaml"',
-                    "vehicle-lidar",
-                    str(overlay),
+                    sys.executable,
+                    "-Bu",
+                    "-m",
+                    "minimal_vehicle.agent",
+                    "--config",
+                    str(config_path),
                 ],
+            ),
+            (
+                "lidar",
+                lidar_command(overlay, config.get("lidar_serial_port", "/dev/wheeltec_lidar")),
             ),
             (
                 "localization",
@@ -236,38 +315,39 @@ def supervise(
                     + config.get("imu_calibration", {}).get("raw_topic", "/imu/data_raw"),
                 ],
             ),
-            (
-                "agent",
-                [
-                    sys.executable,
-                    "-Bu",
-                    "-m",
-                    "minimal_vehicle.agent",
-                    "--config",
-                    str(config_path),
-                ],
-            ),
         ]
-        for name, command in commands:
-            if stopping:
-                break
-            child_environment = dict(environment)
-            if name == "agent":
-                child_environment["SENIOR_VEHICLE_TOKEN"] = token
-            child = subprocess.Popen(
-                command, cwd=project_dir or live, env=child_environment, start_new_session=True
-            )
-            children.append((name, child))
-            current["groups"].append(child.pid)
-            write_json(directory / "current.json", current)
-        del token
+        pending = iter(commands)
+        next_child = next(pending, None)
         while not stopping:
             request = directory / "request.json"
             if request.exists() and read_json(request).get("run_id") == run_id:
                 break
             if any(child.poll() is not None for _, child in children):
                 raise RuntimeError("required vehicle child exited")
-            time.sleep(0.1)
+            if next_child is None:
+                time.sleep(0.1)
+                continue
+            name, command = next_child
+            receipt_path = directory / "ready.json"
+            receipt = read_json(receipt_path) if receipt_path.exists() else {}
+            if not stage_ready(name, receipt, run_id):
+                time.sleep(0.1)
+                continue
+            child_environment = dict(environment)
+            if name == "agent":
+                child_environment["SENIOR_VEHICLE_TOKEN"] = token
+            if name == "lidar":
+                command = command + body_filter_args(config.get("vehicle_dimensions"), receipt)
+            child = subprocess.Popen(
+                command, cwd=project_dir or live, env=child_environment, start_new_session=True
+            )
+            children.append((name, child))
+            current["groups"].append(child.pid)
+            next_child = next(pending, None)
+            current["waiting_for"] = next_child[0] if next_child is not None else None
+            write_json(directory / "current.json", current)
+            if name == "agent":
+                del token
     except (OSError, ValueError, RuntimeError):
         # Never include credential contents or arbitrary JSON parse errors in journald.
         print("Vehicle runtime failed; shutting down tracked groups.", file=sys.stderr, flush=True)
@@ -275,7 +355,11 @@ def supervise(
     finally:
         confirmed = True
         # Reverse spawn order: Agent must exit while chassis can still accept its zero speed.
-        for name, child in reversed(children):
+        ordered = sorted(
+            children,
+            key=lambda entry: {"agent": 0, "localization": 1, "lidar": 2, "chassis": 3}[entry[0]],
+        )
+        for name, child in ordered:
             try:
                 stop_group(child, signal.SIGTERM if name == "agent" else signal.SIGINT)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

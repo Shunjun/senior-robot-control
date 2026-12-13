@@ -59,6 +59,15 @@ lslidar_driver::ScanConfig parameters(const rclcpp::Node::SharedPtr& node) {
     config.first_point_time = node->declare_parameter<bool>("use_first_point_time", false);
     config.disable_min = node->declare_parameter<std::vector<std::int64_t>>("angle_disable_min", {0});
     config.disable_max = node->declare_parameter<std::vector<std::int64_t>>("angle_disable_max", {0});
+    const auto frame = node->declare_parameter<std::string>("body_filter_frame", "");
+    const auto geometry = node->declare_parameter<std::vector<double>>("body_filter", std::vector<double>{});
+    if (!frame.empty() && frame == config.frame_id)
+        config.body_filter = lslidar_driver::BodyFilter::from_parameters(geometry);
+    //Compatible: standalone drivers and older profiles have no measured installation.
+    if (!config.body_filter)
+        RCLCPP_WARN(node->get_logger(),
+                    "Body filter unavailable: missing dimensions or invalid installation for frame %s; "
+                    "preserving original scans", config.frame_id.c_str());
     return config;
 }
 

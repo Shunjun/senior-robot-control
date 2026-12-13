@@ -59,6 +59,18 @@ inline std::optional<PredictionPoint> sample(const Prediction& p, double t) {
         error(a.position_uncertainty, next->position_uncertainty),
         error(a.yaw_uncertainty, next->yaw_uncertainty)};
 }
+// TimedSweep decode preserves CLEAR verbatim. Require both source echoes
+// before giving either a geometric extent. No synthetic range enters raw_mm.
+inline double beam_range(const Sweep& sweep, std::size_t i) {
+    const auto& beam = sweep.beams[i];
+    if (beam.state == State::hit) return beam.raw_mm * .001;
+    if (beam.state != State::clear || (beam.echo != 0 && beam.echo != 1) ||
+        (beam.echo == 1 && i == 0)) return 0;
+    const auto first = i - beam.echo;
+    return first + 1 < sweep.beams.size() &&
+        clear_pair(sweep.beams[first], sweep.beams[first+1], sweep.end_time) ? inferred_range_m : 0;
+}
+
 // Pure result, shared as const by every consumer; no EKF or mapping ownership here.
 inline std::shared_ptr<const Result> compensate(const Sweep& sweep, const Prediction& prediction,
                                                const Pose& body_from_sensor) {
@@ -101,7 +113,8 @@ inline std::shared_ptr<const Result> compensate(const Sweep& sweep, const Predic
     result->source = sweep.source; result->circle = sweep.circle;
     result->prediction_version = prediction.version; result->reference_time = sweep.end_time;
     const auto reference = sample(prediction, sweep.end_time);
-    for (const auto& beam : sweep.beams) {
+    for (std::size_t i = 0; i < sweep.beams.size(); ++i) {
+        const auto& beam = sweep.beams[i];
         CompensatedBeam out; out.raw = beam;
         // Acquisition precedes packet reception. The estimated latency allowance
         // extends into history; the latest possible time is reception, not an
@@ -113,13 +126,14 @@ inline std::shared_ptr<const Result> compensate(const Sweep& sweep, const Predic
         const auto late = sample(prediction, latest);
         const bool covered = beam.time_uncertainty >= 0 && std::isfinite(beam.time_uncertainty) &&
             latest >= beam.time && early && late;
-        if (reference && at && covered && beam.state != State::unknown && std::isfinite(beam.angle)) {
+        const double range = beam_range(sweep, i);
+        if (reference && at && covered && range > 0 && std::isfinite(beam.angle)) {
             const auto& r = reference->pose;
             const Pose inverse{-std::cos(r.yaw)*r.x-std::sin(r.yaw)*r.y,
                                 std::sin(r.yaw)*r.x-std::cos(r.yaw)*r.y, -r.yaw};
             out.origin = compose(compose(inverse, at->pose), body_from_sensor);
-            out.endpoint = compose(out.origin, {beam.raw_mm*.001*std::cos(beam.angle),
-                                               beam.raw_mm*.001*std::sin(beam.angle), 0});
+            out.endpoint = compose(out.origin, {range*std::cos(beam.angle),
+                                               range*std::sin(beam.angle), 0});
             out.state = beam.state; out.geometry_valid = true;
             const double motion_position = path_at(distance_prefix, latest) - path_at(distance_prefix, oldest);
             const double motion_yaw = path_at(yaw_prefix, latest) - path_at(yaw_prefix, oldest);
@@ -132,7 +146,7 @@ inline std::shared_ptr<const Result> compensate(const Sweep& sweep, const Predic
             out.yaw_uncertainty = yaw_error + motion_yaw;
             out.position_uncertainty = position_error +
                 motion_position + (std::hypot(body_from_sensor.x, body_from_sensor.y) +
-                beam.raw_mm * .001) * out.yaw_uncertainty;
+                range) * out.yaw_uncertainty;
         }
         result->beams.push_back(out);
     }

@@ -127,7 +127,7 @@ class ObservationCheckpointTests(unittest.TestCase):
         return record, runtime
 
     def test_compensated_record_seal_and_cut_bridge_are_independent(self):
-        self.runtime_capture()
+        previous, _ = self.runtime_capture()
         path = self.prefix.with_suffix(".journal-cut")
         cut = json.loads(path.read_bytes())
         base = json.loads(bytes.fromhex(cut["context_hex"]))
@@ -140,10 +140,17 @@ class ObservationCheckpointTests(unittest.TestCase):
             stamp_ns=99,
             pose=[0.0, 0.1, 0.0],
         )
-        for continuation in ({}, dict(bridge=bridge)):
+        reanchor = dict(
+            bridge, parent=sha256(previous).hexdigest(), evidence_sha256="d" * 64, frames=3
+        )
+        del reanchor["witness_sha256"]
+        for continuation in ({}, dict(bridge=bridge), dict(reanchor=reanchor)):
             meta = dict(
                 base,
                 continuation=continuation,
+                evidence_epoch_id=reanchor["id"]
+                if "reanchor" in continuation
+                else base["evidence_epoch_id"],
                 source_stamp_ns=100,
                 source="driver",
                 circle=42,
@@ -161,7 +168,7 @@ class ObservationCheckpointTests(unittest.TestCase):
             data = prefix + encoded + b"sweepol"
             record = data + sha256(data).digest()
             cut.update(
-                version=4 if continuation else 3,
+                version=5 if "reanchor" in continuation else 4 if continuation else 3,
                 continuation=continuation,
                 context_hex=encoded.hex(),
                 context_sha256=sha256(encoded).hexdigest(),
@@ -174,6 +181,29 @@ class ObservationCheckpointTests(unittest.TestCase):
             context = frozen.journal_cut.bind_record(record)
             verify_observation_context(context, frozen.fixed, 2)
             self.assertEqual(observation_metadata(record, 2), meta)
+            if cut["version"] == 5:
+                archive = MapStorage(self.root / "anchor-db")
+                archive.open()
+                archive.change("a", Receipt("new", "create", 1), create=("a", "A"))
+                log = archive.open_journal("a")
+                log.append(1, [previous, record])
+                archive.save_fixed(
+                    "a",
+                    frozen.raster,
+                    self.prefix,
+                    frozen.fixed,
+                    expected_checkpoint_id=None,
+                    expected_generation=1,
+                    observation_cut=log.synced_cut(2),
+                    observation_context=context,
+                )
+                reopened = MapStorage(self.root / "anchor-db")
+                reopened.open()
+                restored = reopened.read_checkpoint("a")
+                self.assertEqual(restored.observation_context, context)
+                self.assertEqual(
+                    verify_observation_context(context, restored.fixed, 2), frozen.journal_cut
+                )
             for index in (8, 20, record.index(b"driver"), len(data) - 6, len(data) - 1, -1):
                 bad = bytearray(record)
                 bad[index] ^= 1

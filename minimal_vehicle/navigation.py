@@ -33,6 +33,9 @@ class Navigation:
             return "navigation_closed"
         if self.blocked:
             return "navigation_cleanup_unconfirmed"
+        reason = getattr(self.mapping, "localization_block_reason", None)
+        if reason:
+            return reason
         reason = getattr(self.action, "block_reason", None)
         if reason:
             return reason
@@ -83,7 +86,9 @@ class Navigation:
             self._ack()
 
     def map_changed(self):
-        if self.selection is not None and self.selection != self.mapping.generation:
+        if getattr(self.mapping, "localization_block_reason", None) or (
+            self.selection is not None and self.selection != self.mapping.generation
+        ):
             self.stop("cancel")
 
     def submit(self, request, manual=False):

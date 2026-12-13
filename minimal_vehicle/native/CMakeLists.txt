@@ -1,6 +1,15 @@
 cmake_minimum_required(VERSION 3.16)
 project(minimal_vehicle_free_evidence LANGUAGES CXX)
 
+add_library(relocalization STATIC relocalization.cpp relocalization_index.cpp)
+target_compile_features(relocalization PUBLIC cxx_std_17)
+set_target_properties(relocalization PROPERTIES CXX_EXTENSIONS OFF)
+target_include_directories(relocalization PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+add_executable(relocalization_test tests/relocalization_test.cpp)
+target_link_libraries(relocalization_test PRIVATE relocalization)
+enable_testing()
+add_test(NAME relocalization COMMAND relocalization_test)
+
 # Independent local replay build. The vehicle does not load this target.
 add_library(free_evidence STATIC free_evidence.cpp)
 target_compile_features(free_evidence PUBLIC cxx_std_17)

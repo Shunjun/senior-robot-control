@@ -101,6 +101,7 @@ export function StatusOverlay({
     measured !== null && body && !body.stale ? body.average.wz : null;
   const pitch = telemetry?.pitch_rad ?? null;
   const roll = telemetry?.roll_rad ?? null;
+  const yaw = snapshot.connected && !snapshot.stale ? telemetry?.imu_yaw?.rad : undefined;
   // Source identity belongs to a scan, never to the snapshot heartbeat.
   const sampleIdentity = native
     ? (view.frame?.vehicle_telemetry
@@ -170,13 +171,6 @@ export function StatusOverlay({
       ],
     });
   }, [samples, unit, tab, visible]);
-  const yaw =
-    snapshot.connected &&
-    !snapshot.stale &&
-    snapshot.localized &&
-    snapshot.map_generation !== undefined
-      ? snapshot.robot_pose?.yaw
-      : undefined;
   return (
     <FloatingCard className={ui.panel} aria-label="车辆状态浮层">
       <header className={ui.head}>
@@ -257,7 +251,7 @@ export function StatusOverlay({
                 />
               </div>
               <div className={ui.heading}>
-                <span>Yaw 朝向</span>{" "}
+                <span>Yaw 相对转角</span>{" "}
                 <span>
                   {yaw === undefined
                     ? "不可用"

@@ -476,7 +476,7 @@ class JournalRecoveryTests(unittest.IsolatedAsyncioTestCase):
             observation_context=cut.bind_record(self.batch.records[cut.watermark - 1]),
         )
 
-    def mapping_with_peer(self, *, position=True, stale=False, state_fault=None):
+    def mapping_with_peer(self, *, stale=False, state_fault=None):
         # Use the actual command publisher/state-query adapter. The transport returns
         # the native wire shape; archive, journal, graph staging and all replay bytes are real.
         session = SlamSession.__new__(SlamSession)
@@ -494,7 +494,6 @@ class JournalRecoveryTests(unittest.IsolatedAsyncioTestCase):
         stream = "00000000-0000-4000-8000-000000000001"
         ref = "fresh-reference"
         result = None
-        checked = False
 
         self.commands = []
         self.state_queries = []
@@ -540,14 +539,11 @@ class JournalRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 frontier = self.batch.last
                 stream = self.batch.owner
                 ref = self.frozen.fixed.identity[0]
-            elif op == "start_live":
-                self.assertTrue(checked)
-                self.assertEqual(
-                    (cmd["through"], cmd["basis"]), (frontier, "continuous_odom_same_position")
-                )
+            else:
+                self.fail("replay must remain read-only until localization")
             state = dict(
                 version=1,
-                mode="live" if op == "start_live" else "replay",
+                mode="replay",
                 cell_owner=True,
                 poisoned=False,
                 map_id=self.map_id,
@@ -593,14 +589,6 @@ class JournalRecoveryTests(unittest.IsolatedAsyncioTestCase):
             remove_pending_request=self.pending_states.remove,
         )
 
-        async def basis(payload, through):
-            nonlocal checked
-            self.assertEqual((payload, through), (self.batch.records[-1], self.batch.last))
-            if not position:
-                raise SlamError("stationary handoff not observed")
-            checked = True
-            return observation_metadata(payload, through)["source_stamp_ns"]
-
         async def start(graph, changed):
             self.assertIsNone(graph)
             session._changed = changed
@@ -615,7 +603,6 @@ class JournalRecoveryTests(unittest.IsolatedAsyncioTestCase):
             config=NS(service_timeout=0.4 if stale or state_fault == "drop_all" else 2),
             string_type=lambda **kw: NS(**kw),
             trigger_type=NS(Request=lambda: None),
-            confirm_continuation=basis,
         )
         session._command = NS(get_subscription_count=lambda: 1, publish=publish)
         return Mapping(
@@ -627,12 +614,15 @@ class JournalRecoveryTests(unittest.IsolatedAsyncioTestCase):
         before = self.storage.read_checkpoint(self.map_id)
         mapping, session = self.mapping_with_peer(state_fault="drop_first")
         candidate, raster, writer = await mapping._start(self.map_id, True)
+        self.assertTrue(session._recovering_pose)
+        # Feed the pre-recorded live batch only after simulating confirmation.
+        session._recovering_pose = False
         mapping._select(self.catalog, candidate, raster, writer)
-        self.assertEqual(self.ops, ["restore", "replay", "start_live"])
+        self.assertEqual(self.ops, ["restore", "replay"])
         ids = [command["request_id"] for command in self.commands]
         self.assertEqual(self.state_queries, [ids[0], *ids])
         self.assertFalse(self.pending_states)
-        self.assertTrue(session._forwarding)
+        self.assertFalse(session._forwarding)
         self.assertEqual(session.journal_owner, self.batch.owner)
         self.assertEqual((writer.committed_w, writer.next_source), (15, 60))
         self.assertEqual(self.storage.read_checkpoint(self.map_id), before)
@@ -713,6 +703,9 @@ class JournalRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.save_baseline()
         mapping, session = self.mapping_with_peer()
         candidate, raster, writer = await mapping._start(self.map_id, True)
+        self.assertTrue(session._recovering_pose)
+        # Feed the pre-recorded live batch only after simulating confirmation.
+        session._recovering_pose = False
         mapping._select(self.catalog, candidate, raster, writer)
         deadline = mapping._save_not_before
         (batch,) = writer.log.directory.glob("*.batch")
@@ -799,31 +792,31 @@ class JournalRecoveryTests(unittest.IsolatedAsyncioTestCase):
         mapping, session = self.mapping_with_peer()
         _, raster, writer = await mapping._start(self.map_id, False)
         self.assertIsNone(raster)
-        self.assertTrue(session._forwarding)
+        self.assertFalse(session._forwarding)
         self.assertEqual((writer.committed_w, writer.next_source), (0, 60))
-        self.assertEqual(self.ops, ["restore", "replay", "start_live"])
+        self.assertEqual(self.ops, ["restore", "replay"])
         self.assertEqual(self.log.read_after()[0].sequence, 1)
 
     async def test_stale_result_or_unproven_position_preserves_official_group(self):
         self.save_baseline()
         before = self.storage.read_checkpoint(self.map_id)
-        for stale in (True, False):
-            self.ops.clear()
-            mapping, session = self.mapping_with_peer(position=False, stale=stale)
-            with self.assertRaises(SlamError):
-                await mapping._start(self.map_id, True)
-            self.assertTrue(session._closed)
-            self.assertFalse(session._forwarding)
-            self.assertNotIn("start_live", self.ops)
-            self.assertFalse(self.pending_states)
-            if stale:
-                self.assertGreater(len(self.commands), 1)
-                self.assertTrue(all(cmd == self.commands[0] for cmd in self.commands))
-            if not stale:
-                self.assertEqual(mapping.raster.grid_id, before.grid_id)
-                self.assertIsNone(mapping.observation)
-            self.assertEqual(self.storage.read_checkpoint(self.map_id), before)
-            self.assertEqual(len(self.log.read_after()), 59)
+        mapping, session = self.mapping_with_peer(stale=True)
+        with self.assertRaises(SlamError):
+            await mapping._start(self.map_id, True)
+        self.assertTrue(session._closed)
+        self.assertFalse(session._forwarding)
+        self.assertFalse(self.pending_states)
+        self.assertGreater(len(self.commands), 1)
+        self.assertTrue(all(cmd == self.commands[0] for cmd in self.commands))
+
+        mapping, session = self.mapping_with_peer()
+        _, raster, _ = await mapping._start(self.map_id, True)
+        self.assertFalse(session._forwarding)
+        self.assertNotIn("start_live", self.ops)
+        self.assertEqual(raster.grid_id, before.grid_id)
+        self.assertIsNone(mapping.observation)
+        self.assertEqual(self.storage.read_checkpoint(self.map_id), before)
+        self.assertEqual(len(self.log.read_after()), 59)
 
     async def test_explicit_restore_rejection_and_changed_state_stop_before_replay(self):
         self.save_baseline()
@@ -981,8 +974,16 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         self.slam = FixtureSlam()
         self.slam.native = native
         self.mapping = await Mapping.open(self.root, self.slam)
-        self.worker = asyncio.create_task(self.mapping.run())
+        self.start_worker()
         self.session = ControlSession("robot", 5, self.drive, mapping=self.mapping)
+
+    def start_worker(self):
+        self.preflight = []
+        self.worker = asyncio.create_task(
+            self.mapping.run(
+                initial_matching_complete=lambda: self.preflight.append(self.mapping.localization)
+            )
+        )
 
     async def close_mapping(self):
         self.session.close()
@@ -998,6 +999,145 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
 
     async def catalog(self):
         return (await self.reply(frame("map.catalog", 1))).data
+
+    async def begin_restore(self, match):
+        await self.reply(operation("map.create", 1, "new", 0, name="a"))
+        selected = self.slam.active
+        selected.emit(sample(21))
+        await until(lambda: self.mapping.raster)
+        await self.close_mapping()
+        self.slam = FixtureSlam()
+        self.slam.native = True
+        self.mapping = await Mapping.open(self.root, self.slam)
+        self.session = ControlSession("robot", 5, self.drive, mapping=self.mapping)
+        old = FixtureSession(self.mapping._changed.set)
+        old._recovering_pose = True
+        old.suspend = lambda: None
+        old.cell_owner = True
+        old.observation = MappedObservation("old", old.first_pose)
+
+        old.match = match
+        from minimal_vehicle.mapping import JournalWriter
+
+        start_fresh = self.mapping._start
+
+        async def start(map_id, restoring):
+            if not restoring:
+                return await start_fresh(map_id, restoring)
+            return old, occupancy_raster(sample(21)), JournalWriter(self.mapping.ref.map_id, old)
+
+        self.mapping._start = start
+        self.start_worker()
+
+    async def test_restore_gate_waits_for_first_attempt_but_not_for_operator(self):
+        gate = asyncio.Event()
+
+        async def fail(attempt, seed, confirming):
+            confirming()
+            await gate.wait()
+            return False
+
+        await self.begin_restore(fail)
+        await until(lambda: self.mapping.localization == "confirming")
+        self.assertFalse(self.mapping.initial_recovery_done.is_set())
+        self.assertFalse(self.preflight)
+        self.assertIsNone(self.mapping.observation)
+        self.assertEqual((await self.catalog()).selection.state, "matching")
+        self.assertIsNotNone(self.session.snapshot().payload.map_grid_id)
+        gate.set()
+        await asyncio.wait_for(self.mapping.initial_recovery_done.wait(), 1)
+        self.assertEqual(self.mapping.localization, "manual_required")
+        self.assertEqual(self.preflight, ["manual_required"])
+
+    async def test_switch_releases_preflight_once_despite_late_initial_match(self):
+        cancelled = asyncio.Event()
+
+        async def late(*_):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                return True
+
+        await self.begin_restore(late)
+        await until(lambda: self.mapping.localization == "global_matching")
+        self.assertFalse(self.preflight)
+        result = await asyncio.wait_for(self.reply(operation("map.create", 2, "b", 1, name="b")), 1)
+        self.assertTrue(result.ok)
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(self.preflight, ["ready"])
+        self.assertIsNone(self.mapping.observation)
+
+    async def test_close_during_initial_match_never_starts_preflight(self):
+        async def wait(*_):
+            await asyncio.Event().wait()
+
+        await self.begin_restore(wait)
+        await until(lambda: self.mapping.localization == "global_matching")
+        await asyncio.wait_for(self.mapping.close(), 1)
+        await asyncio.wait_for(self.worker, 1)
+        self.assertFalse(self.preflight)
+
+    async def test_dead_owner_releases_preflight_as_unavailable(self):
+        async def unavailable(*_):
+            self.slam.active.alive = False
+            return False
+
+        await self.begin_restore(unavailable)
+        await asyncio.wait_for(self.mapping.initial_recovery_done.wait(), 1)
+        self.assertEqual(self.preflight, ["unavailable"])
+
+    async def test_matching_manual_retry_and_late_result_after_switch(self):
+        await asyncio.wait_for(self.mapping.initial_recovery_done.wait(), 1)
+        self.assertIsNone(self.mapping.ref)
+        self.assertEqual(self.preflight, ["ready"])
+        await self.reply(operation("map.create", 1, "create", 0, name="A"))
+        old = self.slam.active
+        old.emit(sample(20))
+        await until(lambda: self.mapping.raster)
+        old.observation = MappedObservation("old", old.first_pose)
+        home = self.mapping.home
+        attempts = []
+        finished = asyncio.Event()
+
+        async def match(attempt, seed, confirming):
+            attempts.append((attempt, seed))
+            if seed is None:
+                return False
+            confirming()
+            try:
+                await finished.wait()
+            except asyncio.CancelledError:
+                pass
+            return True
+
+        old.match = match
+        old.suspend = lambda: None
+        self.mapping._lost(old)
+        self.assertIsNone(self.mapping.observation)
+        await until(lambda: self.mapping.localization == "manual_required")
+        snap = self.session.snapshot().payload
+        self.assertFalse(snap.localized)
+        self.assertEqual(snap.navigation_block_reason, "localization_pending_calibration")
+        self.assertEqual((await self.catalog()).selection.state, "pending_calibration")
+        ref = self.mapping.ref.model_dump()
+        hint = operation("map.calibrate", 2, "seed", 1, **ref, x=0.1, y=0.05, yaw=2)
+        self.assertTrue((await self.reply(hint)).ok)
+        self.assertTrue((await self.reply(hint)).ok)
+        await until(lambda: len(attempts) == 2)
+        self.assertNotEqual(attempts[0][0], attempts[1][0])
+        self.assertEqual(self.mapping.home, home)
+        snap = self.session.snapshot().payload
+        self.assertIsNone(snap.robot_pose)
+        self.assertEqual(snap.navigation_block_reason, "localization_matching")
+        self.assertTrue((await self.reply(operation("map.create", 3, "switch", 1, name="B"))).ok)
+        finished.set()
+        await asyncio.sleep(0)
+        self.assertIsNone(self.mapping.observation)
+        self.assertNotEqual(self.mapping.ref.map_id, ref["map_id"])
+        stale = operation("map.calibrate", 4, "late", 1, **ref, x=0.1, y=0.05, yaw=2)
+        self.assertEqual((await self.reply(stale)).error, "conflict")
+        self.assertEqual(self.preflight, ["ready"])
 
     async def test_home_wire_edit_before_first_pose_retry_restart_and_conflicts(self):
         self.assertTrue((await self.reply(operation("map.create", 1, "new", 0, name="A"))).ok)

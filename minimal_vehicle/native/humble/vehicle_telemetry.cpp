@@ -7,6 +7,7 @@
 
 namespace minimal_vehicle::telemetry {
 namespace {
+constexpr std::int64_t second_ns = 1000000000;
 Pose compose_pose(const Pose& a, const Pose& b) {
     const auto c = std::cos(a.yaw), s = std::sin(a.yaw);
     return {a.x + c*b.x - s*b.y, a.y + s*b.x + c*b.y,
@@ -59,6 +60,29 @@ Attitude body_attitude(std::int64_t stamp, std::string frame,
     return {stamp, std::move(frame), std::asin(std::clamp(2*(w*y-z*x)/norm, -1.0, 1.0)),
             std::atan2(2*(w*x+y*z), norm-2*(x*x+y*y))};
 }
+void DisplayYaw::observe(std::int64_t stamp_ns, double wz, Time received) {
+    if (stamp_ns <= yaw_.stamp_ns || !std::isfinite(wz)) return;
+    const auto elapsed_ns = stamp_ns - yaw_.stamp_ns;
+    // Use the gyro prediction's right endpoint. Keep accumulated turns across gaps.
+    if (yaw_.stamp_ns && elapsed_ns <= second_ns &&
+        received - received_ <= std::chrono::seconds(1)) {
+        const auto next = yaw_.rad + wz * (elapsed_ns * 1e-9);
+        if (!std::isfinite(next)) {
+            rewind_clock();
+            return;
+        }
+        yaw_.rad = next;
+    }
+    yaw_.stamp_ns = stamp_ns;
+    received_ = received;
+}
+
+std::optional<ImuYaw> DisplayYaw::read(std::int64_t now_ns, Time now) const {
+    if (!yaw_.stamp_ns || now_ns < yaw_.stamp_ns || now_ns - yaw_.stamp_ns >= second_ns ||
+        now - received_ >= std::chrono::seconds(1)) return std::nullopt;
+    return yaw_;
+}
+
 std::string encode(const Sample& s) {
     std::ostringstream out;
     out.imbue(std::locale::classic());
@@ -81,6 +105,10 @@ std::string encode(const Sample& s) {
     if (s.attitude) quoted(out, s.attitude->frame); else out << "null";
     out << ",\"pitch_rad\":"; number(out, s.attitude ? std::optional<double>(s.attitude->pitch) : std::nullopt);
     out << ",\"roll_rad\":"; number(out, s.attitude ? std::optional<double>(s.attitude->roll) : std::nullopt);
+    out << ",\"imu_yaw\":";
+    if (s.imu_yaw && s.imu_yaw->stamp_ns > 0 && std::isfinite(s.imu_yaw->rad)) {
+        out << "{\"stamp_ns\":\"" << s.imu_yaw->stamp_ns << "\",\"rad\":" << s.imu_yaw->rad << '}';
+    } else out << "null";
     out << '}';
     return out.str();
 }
