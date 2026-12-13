@@ -3,6 +3,7 @@
 import argparse
 import fcntl
 import json
+import math
 import os
 import signal
 import stat
@@ -53,6 +54,41 @@ def lidar_command(overlay: Path, serial_port: str) -> list[str]:
         str(overlay / "live-n10plus.yaml"),
         "-p",
         "serial_port:=" + serial_port,
+    ]
+
+
+def body_filter_args(dimensions, receipt: dict) -> list[str]:
+    """Bind this run's measured rectangle and static installation to the driver."""
+    projection = receipt.get("body_from_lidar_xy")
+    frames = receipt.get("frames")
+    if not isinstance(frames, dict):
+        print("Lidar body filter disabled: installation frames missing", file=sys.stderr)
+        return []
+    sensor = frames.get("lidar")
+    if not isinstance(dimensions, dict):
+        print("Lidar body filter disabled: vehicle_dimensions missing", file=sys.stderr)
+        return []
+    length, width = dimensions.get("length_m"), dimensions.get("width_m")
+    if (
+        not isinstance(projection, list)
+        or len(projection) != 6
+        or not isinstance(sensor, str)
+        or not sensor
+        or frames.get("body") != "base_footprint"
+        or not all(
+            type(v) in (int, float) and math.isfinite(v) for v in (length, width, *projection)
+        )
+        or length <= 0
+        or width <= 0
+    ):
+        print("Lidar body filter disabled: invalid dimensions or installation", file=sys.stderr)
+        return []
+    values = [float(v) for v in (length, width, *projection)]
+    return [
+        "-p",
+        "body_filter_frame:=" + json.dumps(sensor),
+        "-p",
+        "body_filter:=" + json.dumps(values),
     ]
 
 
@@ -300,6 +336,8 @@ def supervise(
             child_environment = dict(environment)
             if name == "agent":
                 child_environment["SENIOR_VEHICLE_TOKEN"] = token
+            if name == "lidar":
+                command = command + body_filter_args(config.get("vehicle_dimensions"), receipt)
             child = subprocess.Popen(
                 command, cwd=project_dir or live, env=child_environment, start_new_session=True
             )

@@ -51,6 +51,30 @@ void no_return() {
     const auto rays=[](const Circle& s) {
         return sweep_geometry(s,[](double x,double y) { return Point{x,y}; });
     };
+    // A masked body hit keeps the physical millimetres in v3. It supplies
+    // neither a measured crossing nor a vote towards dual-zero inference.
+    auto occluded = pair;
+    occluded.raw.beams[0].raw_mm = 200;
+    occluded.raw.beams[0].intensity = 17;
+    for (int i : {0,1}) {
+        occluded.raw.beams[i].state = 0;
+        occluded.beams[i] = {};
+    }
+    Episode hidden;
+    for (int i=0; i<3; ++i) {
+        const auto empty = rays(occluded);
+        require(empty.size()==1 && empty[0].kind==BeamKind::invalid && !empty[0].endpoint_odom,
+                "self plus zero produced a ray");
+        require(hidden.send(empty,&n10plus_geometry_profile)==StableFrameStatus::applied,
+                "occluded circle failed");
+    }
+    require(hidden.core.free_tiles().empty(),"occluded echoes generated free space");
+    occluded.raw.beams[1].state=1;
+    occluded.raw.beams[1].raw_mm=400;
+    occluded.beams[1]={1,true,.015,.015,.415,.015,0};
+    const auto external=rays(occluded);
+    require(external.size()==1 && external[0].kind==BeamKind::hit && external[0].index==1,
+            "recorded self echo hid a valid external hit");
     const auto clear=rays(pair);
     require(clear.size()==1 && clear.front().kind==BeamKind::clear,"missing paired clear");
     Episode e;
@@ -98,7 +122,8 @@ void compensated_wall() {
         const auto scale=mm*.001/std::hypot(4.005,y);
         s.raw.beams.push_back({i/16,i%16,0,1,int(mm)});
         s.beams.push_back({1,true,0,0,4.005*scale,y*scale,.02});
-        s.raw.beams.push_back({i/16,i%16,1,0,0});
+        // Alternate empty and filtered near slots in the same replayed wall.
+        s.raw.beams.push_back({i/16,i%16,1,0,i%2 ? 200 : 0});
         s.beams.push_back({});
     }
     const auto identity=[](double x,double y) {return Point{x,y};};
