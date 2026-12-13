@@ -19,6 +19,7 @@
 // Modified 2026: N10Plus scan-only assembly without PCL or asynchronous publication.
 #pragma once
 
+#include "lslidar_driver/body_filter.hpp"
 #include "lslidar_driver/scan_builder_geometry.hpp"
 #include <array>
 #include <cstdint>
@@ -41,6 +42,7 @@ struct ScanConfig {
     bool first_point_time = false;
     std::vector<std::int64_t> disable_min{0};
     std::vector<std::int64_t> disable_max{0};
+    std::optional<BodyFilter> body_filter;
 };
 
 class ScanBuilder {
@@ -51,7 +53,7 @@ public:
         const lslidar_msgs::msg::LslidarPacket& packet, double received_at);
 
 private:
-    struct Point { int azimuth; float distance; float intensity; };
+    struct Point { int azimuth; float distance; float intensity; bool self; };
     bool valid(const Point& point) const;
     sensor_msgs::msg::LaserScan project(double stamp) const;
 

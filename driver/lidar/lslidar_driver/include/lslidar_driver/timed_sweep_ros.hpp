@@ -17,8 +17,11 @@ inline lslidar_msgs::msg::TimedSweep timed_message(const deskew::Sweep& sweep, c
         output.raw_mm = beam.raw_mm; output.intensity = beam.intensity;
         output.angle = beam.angle; output.received_at = beam.received_at;
         output.time = beam.time; output.time_uncertainty = beam.time_uncertainty;
-        output.state = static_cast<std::uint8_t>(
-            deskew::published_state(beam, config.disable_min, config.disable_max));
+        auto state = deskew::published_state(beam, config.disable_min, config.disable_max);
+        if (state == deskew::State::hit && config.body_filter &&
+            config.body_filter->contains(beam.angle, beam.raw_mm))
+            state = deskew::State::unknown;
+        output.state = static_cast<std::uint8_t>(state);
         message.beams.push_back(output);
     }
     return message;

@@ -188,6 +188,70 @@ class StartupObserverTest(unittest.TestCase):
         self.callbacks["/tf_static"](NS(transforms=[self.tf("base_footprint", "laser")]))
         self.assertEqual(before, self.observer.gate.snapshot())
 
+    def test_lidar_installation_composes_static_chain_before_xy_projection(self):
+        spec = importlib.util.spec_from_file_location("supervise", DEPLOY / "vehicle-supervise.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        # The common parent is rotated 90 degrees from the chassis. A pitched
+        # intermediate frame turns the vertical offset into a horizontal one.
+        base = self.tf("root", "base_footprint")
+        base.transform.rotation.z = base.transform.rotation.w = 0.5**0.5
+        base.transform.translation.y = 0.1
+        mount = self.tf("root", "mount")
+        mount.transform.rotation.y = mount.transform.rotation.w = 0.5**0.5
+        laser = self.tf("mount", "laser")
+        laser.transform.translation.z = 0.2
+        laser.transform.rotation.x, laser.transform.rotation.w = 1.0, 0.0
+        callback = self.callbacks["/tf_static"]
+        callback(NS(transforms=[base, laser]))
+        self.assertNotIn("installation", self.observer.gate.inputs)
+        callback(NS(transforms=[mount]))
+        receipt = json.loads(self.observer.path.read_text())
+        projection = receipt["body_from_lidar_xy"]
+        for actual, expected in zip(projection, [-0.1, -0.2, 0, -1, 0, 0], strict=True):
+            self.assertAlmostEqual(actual, expected)
+        dimensions = {"length_m": 0.6, "width_m": 0.5}
+        args = module.body_filter_args(dimensions, receipt)
+        self.assertIn('body_filter_frame:="laser"', args)
+        values = json.loads(
+            next(arg.split(":=")[1] for arg in args if arg.startswith("body_filter:="))
+        )
+        self.assertEqual(values, [0.6, 0.5, *projection])
+        with patch("sys.stderr") as errors:
+            for invalid in (None, {}, {"length_m": 0.6, "width_m": 0}):
+                self.assertEqual(module.body_filter_args(invalid, receipt), [])
+            self.assertEqual(module.body_filter_args(dimensions, {}), [])
+            self.assertEqual(module.body_filter_args(dimensions, {**receipt, "frames": None}), [])
+            self.assertIn("vehicle_dimensions missing", str(errors.write.call_args_list))
+
+    def test_cyclic_installation_cannot_supply_an_identity_fallback(self):
+        callback = self.callbacks["/tf_static"]
+        callback(NS(transforms=[self.tf("laser", "mount"), self.tf("mount", "laser")]))
+        self.assertNotIn("installation", self.observer.gate.inputs)
+        self.assertIsNone(json.loads(self.observer.path.read_text())["body_from_lidar_xy"])
+        laser = self.tf("base_footprint", "laser")
+        laser.transform.translation.x = 0.15699
+        laser.transform.translation.y = 0.00201
+        callback(NS(transforms=[laser]))
+        receipt = json.loads(self.observer.path.read_text())
+        self.assertEqual(receipt["body_from_lidar_xy"], [0.15699, 0.00201, 1, 0, 0, 1])
+
+    def test_occluded_circle_releases_raw_only(self):
+        raw = self.raw()
+        raw.beams[0].state = 0  # Unknown still carries its original range.
+        self.callbacks["/lidar/timed_sweep"](raw)
+        self.assertIn("raw", self.observer.gate.inputs)
+        message = NS(
+            raw=raw,
+            header=NS(frame_id="base_footprint", stamp=NS(sec=102, nanosec=0)),
+            beams=[NS(geometry_valid=False, state=0)],
+            prediction_source="current-predictor",
+        )
+        self.callbacks["/lidar/compensated_sweep"](message)
+        self.assertNotIn("compensated", self.observer.gate.inputs)
+        self.assertFalse(self.observer.gate.fusion.is_set())
+        self.assertNotIn("/lidar/compensated_sweep", self.destroyed)
+
     def test_reconnected_source_can_finish_without_raw_subscription(self):
         self.callbacks["/lidar/timed_sweep"](self.raw("first"))
         raw = self.raw("after-reenumeration", end=103)

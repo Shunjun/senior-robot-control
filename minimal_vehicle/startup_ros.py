@@ -50,6 +50,21 @@ def lidar_frame(config):
     return next(iter(frames), "laser")
 
 
+def _dot(a, b):
+    return sum(x * y for x, y in zip(a, b, strict=True))
+
+
+def _rotation_rows(q):
+    """Rotate a child-frame vector into its parent, including roll and pitch."""
+    x, y, z, w = q.x, q.y, q.z, q.w
+    scale = 2 / (x * x + y * y + z * z + w * w)
+    return (
+        (1 - scale * (y * y + z * z), scale * (x * y - z * w), scale * (x * z + y * w)),
+        (scale * (x * y + z * w), 1 - scale * (x * x + z * z), scale * (y * z - x * w)),
+        (scale * (x * z - y * w), scale * (y * z + x * w), 1 - scale * (x * x + y * y)),
+    )
+
+
 class StaticChain:
     """Accumulate valid static edges, including zero-stamped intermediate frames."""
 
@@ -64,19 +79,36 @@ class StaticChain:
             if not valid_transform(transform.transform):
                 self.parents.pop(child, None)
             elif child in self.parents or len(self.parents) < 512:
-                self.parents[child] = parent
+                self.parents[child] = (parent, transform.transform)
 
-    def connected(self, base, sensor):
-        def ancestors(frame):
-            path = set()
-            while frame not in path:
-                path.add(frame)
-                if frame not in self.parents:
-                    return path
-                frame = self.parents[frame]
-            return set()  # TF cycles cannot establish an installation.
+    def _in_root(self, frame):
+        """Express the origin and the two in-plane axes in the static tree root."""
+        origin, x_axis, y_axis = (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+        seen = set()
+        while frame in self.parents:
+            if frame in seen:
+                return None
+            seen.add(frame)
+            frame, transform = self.parents[frame]
+            rows = _rotation_rows(transform.rotation)
+            t = transform.translation
+            origin = tuple(
+                _dot(row, origin) + d for row, d in zip(rows, (t.x, t.y, t.z), strict=True)
+            )
+            x_axis = tuple(_dot(row, x_axis) for row in rows)
+            y_axis = tuple(_dot(row, y_axis) for row in rows)
+        return frame, origin, x_axis, y_axis
 
-        return bool(ancestors(base) & ancestors(sensor))
+    def projection(self, base, sensor):
+        body, laser = self._in_root(base), self._in_root(sensor)
+        if base == sensor or not body or not laser or body[0] != laser[0]:
+            return None
+        # Apply the inverse body rotation only after composing both 3-D paths.
+        _, body_origin, x, y = body
+        _, laser_origin, u, v = laser
+        offset = tuple(s - b for s, b in zip(laser_origin, body_origin, strict=True))
+        values = [_dot(x, offset), _dot(y, offset), _dot(x, u), _dot(x, v), _dot(y, u), _dot(y, v)]
+        return values if all(map(math.isfinite, values)) else None
 
 
 class StartupObserver:
@@ -98,6 +130,7 @@ class StartupObserver:
         self.base, self.odom = "base_footprint", "odom_combined"
         self.sensor = lidar_frame(config)
         self.static_chain = StaticChain()
+        self.body_from_lidar_xy = None
 
         def subscribe(name, kind, topic, callback, qos=qos_profile_sensor_data):
             def receive(message):
@@ -145,6 +178,7 @@ class StartupObserver:
         temporary = self.path.with_suffix(".pending")
         receipt = {
             **self.gate.snapshot(),
+            "body_from_lidar_xy": self.body_from_lidar_xy,
             "frames": {
                 "body": self.base,
                 "odom": self.odom,
@@ -170,7 +204,8 @@ class StartupObserver:
         self.static_chain.update(message)
         # Static TF has no acquisition age. Old owned publishers must have exited
         # before this run; dynamic evidence separately checks the current run time.
-        return self.gate.started_at, self.static_chain.connected(self.base, self.sensor)
+        self.body_from_lidar_xy = self.static_chain.projection(self.base, self.sensor)
+        return self.gate.started_at, self.body_from_lidar_xy is not None
 
     def _tf(self, message):
         timestamps = []
