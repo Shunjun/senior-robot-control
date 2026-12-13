@@ -330,6 +330,7 @@ class Mapping:
                     self._select(self._catalog, session, raster, writer)
                 except MAP_FAILURES as exc:
                     LOGGER.exception("Could not restore the selected map")
+                    # Journal preflight can reject the selected map before starting an owner.
                     self._journal_recovery_failed = (
                         isinstance(exc, JournalCorruption) and self._slam.active is None
                     )
@@ -447,23 +448,32 @@ class Mapping:
                 generation = log.synced_cut().generation
                 batches = await asyncio.to_thread(log.replay_batches)
                 if (batches[-1][-1].sequence if batches else baseline) != log.committed_through:
-                    raise SlamError("replay batches do not reach the synchronized journal frontier")
+                    raise JournalCorruption(
+                        "replay batches do not reach the synchronized journal frontier"
+                    )
                 if cut is not None:
                     cut.check_map(map_id, generation)
         if saved is not None and cut is None:
             if batches:
-                raise SlamError("historical graph cannot adopt an existing observation stream")
+                raise JournalCorruption(
+                    "historical graph cannot adopt an existing observation stream"
+                )
             # //Compatible: stock and earlier fixed owners retain ordinary Deserialize.
             return await self._start_backend(prefix)
         if batches:
             first = batches[0][0]
-            meta = observation_metadata(first.payload, first.sequence)
+            try:
+                meta = observation_metadata(first.payload, first.sequence)
+            except ValueError as exc:
+                raise JournalCorruption(
+                    "invalid stored observation at the replay frontier"
+                ) from exc
             if (
                 meta.get("map_id") != map_id
                 or type(meta.get("content_generation")) is not int
                 or meta["content_generation"] != generation
             ):
-                raise SlamError(
+                raise JournalCorruption(
                     "existing journal tail requires native replay with matching content identity"
                 )
         session = await self._slam.start(None, self._changed.set)
