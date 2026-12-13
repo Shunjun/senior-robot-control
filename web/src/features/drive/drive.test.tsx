@@ -132,6 +132,61 @@ it("a request acknowledgement does not claim confirmed emergency stop", async ()
   expect(screen.queryByText("软件急停已锁存")).toBeNull();
 });
 
+it.each([
+  {
+    path: "press at center then push forward",
+    startY: 100,
+    initialLinear: 0,
+    push: { clientX: 100, clientY: 0 },
+    resumed: { linear: 1, turn: 0 },
+  },
+  {
+    path: "push forward, return to center then turn without lifting",
+    startY: 0,
+    initialLinear: 1,
+    push: { clientX: 0, clientY: 100 },
+    resumed: { linear: 0, turn: 1 },
+  },
+])("starts a new gesture once on $path", async ({ startY, initialLinear, push, resumed }) => {
+  vi.useFakeTimers();
+  const sent: [string, unknown][] = [];
+  const port = testPort(async (type, value) => {
+    sent.push([type, value]);
+    return { authority_id: "a", state: "prepared" };
+  });
+  render(<DriveView robotId="robot" link={link(port)} snapshot={null} />);
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "获取控制权" })),
+  );
+  const stick = screen.getByRole("group", { name: "驾驶摇杆" });
+  vi.spyOn(stick, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 200));
+  function pointer(type: string, position: MouseEventInit = {}) {
+    const event = new MouseEvent(type, { bubbles: true, ...position });
+    fireEvent(stick, Object.assign(event, { pointerId: 7 }));
+  }
+
+  pointer("pointerdown", { clientX: 100, clientY: startY });
+  pointer("pointermove", { clientX: 100, clientY: 100 });
+  expect(sent).toMatchObject([
+    ["control.acquire", {}],
+    ["drive.intent", { gesture: 1, sequence: 1, linear: initialLinear, turn: 0 }],
+    ["drive.intent", { gesture: 1, sequence: 2, linear: 0, turn: 0 }],
+  ]);
+  await vi.advanceTimersByTimeAsync(100);
+  pointer("pointermove", push);
+  fireEvent.click(screen.getByRole("button", { name: "高速" }));
+  await vi.advanceTimersByTimeAsync(100);
+  await act(async () => pointer("pointerup"));
+  await vi.advanceTimersByTimeAsync(300);
+  expect(sent.slice(3)).toMatchObject([
+    ["drive.intent", { gesture: 1, sequence: 3, linear: 0, turn: 0 }],
+    ["drive.intent", { gesture: 2, sequence: 4, ...resumed, gear: "low" }],
+    ["drive.intent", { gesture: 2, sequence: 5, ...resumed, gear: "high" }],
+    ["drive.intent", { gesture: 2, sequence: 6, ...resumed, gear: "high" }],
+    ["drive.stop", { authority_id: "a", gesture: 2 }],
+  ]);
+});
+
 it("actual controls stop on key release and restart with the same authority on a fresh press", async () => {
   const sent: [string, unknown][] = [];
   const port = testPort(async (type, value) => {
