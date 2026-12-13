@@ -74,6 +74,7 @@ interface MapCatalogProps {
   activeId: string | null;
   status: MapPhase;
   busy: boolean;
+  switchBlocked?: boolean;
   onCreate: (name: string) => Promise<boolean>;
   onActivate: (id: string) => void;
   onDelete: (id: string) => void;
@@ -89,6 +90,7 @@ export function MapCatalog({
   activeId,
   status,
   busy,
+  switchBlocked = busy,
   onCreate,
   onActivate,
   onDelete,
@@ -110,7 +112,7 @@ export function MapCatalog({
     idle: "尚无活动地图",
     unavailable: "车端建图运行时未就绪",
     failed: "建图状态异常",
-    matching: "正在匹配车辆位置",
+    matching: "正在自动匹配车辆位置",
     pending_calibration: "等待校准车辆位置",
   };
   const current = entries.find((entry) => entry.map_id === activeId);
@@ -130,7 +132,7 @@ export function MapCatalog({
       )}
       {!statusManaged && status === "pending_calibration" && (
         <p className={ui.warning}>
-          车辆尚未匹配目标地图。Home 仅作为待校准参考，建图与导航尚未恢复。
+          自动匹配失败，请在「导航定位」中点选车辆位置并拖动设置车头朝向。Home 保持不变。
         </p>
       )}
       {current && (
@@ -168,7 +170,7 @@ export function MapCatalog({
           </p>
           <div className={ui.actions}>
             <Button
-              disabled={busy || entry.saved_at === null}
+              disabled={switchBlocked || entry.saved_at === null}
               onClick={() => onActivate(entry.map_id)}
             >
               切换

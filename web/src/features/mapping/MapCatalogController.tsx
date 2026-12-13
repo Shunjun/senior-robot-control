@@ -98,14 +98,15 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
   const fresh = result?.revision === readRevision.current && readFailure === null;
   function reload(): void { readRevision.current += 1; setRefresh(value => value + 1); }
   const pending = operation !== null && !FINISHED.has(operation.status);
-  const busy = !live || !fresh || data === null || !data.runtime_available || pending || (data.phase === "matching" || data.phase === "loading");
+  const switchBlocked = !live || !fresh || data === null || !data.runtime_available || pending || data.phase === "loading";
+  const busy = switchBlocked || data.phase === "matching";
 
   async function mutate(...args:
     | [kind: "map.create", fields: Pick<RequestPayloads['map.create']['body'], 'name'>]
     | [kind: "map.activate" | "map.delete" | "map.clear", fields: Pick<RequestPayloads['map.activate']['body'], 'map_id' | 'reference_revision'>]
   ): Promise<boolean> {
     const [kind, fields] = args;
-    if (busy || data === null || inFlight.current !== null || (kind === "map.clear" && !canClear)) return false;
+    if ((kind === "map.activate" ? switchBlocked : busy) || data === null || inFlight.current !== null || (kind === "map.clear" && !canClear)) return false;
     const token = Symbol(), owner = scope.current, id = newId();
     inFlight.current = token;
     setOperation({ id, kind, status: "accepted" });
@@ -155,11 +156,21 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
     if (entry !== undefined) void mutate(kind, { ...entry.map_ref });
   }
   const labels: Record<MapCommand, string> = { "map.clear": "清空当前地图", "map.create": "新建地图", "map.activate": "切换地图", "map.delete": "删除地图", "map.calibrate": "车辆局部匹配", "map.home": "Home 坐标更新" };
-  const phaseTitles: Record<string, string> = { idle: "尚无活动地图", loading: "正在切换地图，请等待…", matching: "正在匹配车辆位置", pending_calibration: "等待校准车辆位置", failed: "建图状态异常", unavailable: "车端建图运行时未就绪" };
+  const phaseTitles: Record<string, string> = { idle: "尚无活动地图", loading: "正在切换地图，请等待…", matching: "正在自动匹配车辆位置", pending_calibration: "等待校准车辆位置", failed: "建图状态异常", unavailable: "车端建图运行时未就绪" };
   const items: ControlStatusItem[] = [];
   if (!data && !readError) items.push({ id: "catalog-loading", source: "mapping", causeKey: live ? "mapping:catalog-loading" : MAP_CAUSE, severity: live ? "progress" : "warning", title: live ? "正在读取地图目录…" : "车辆未实时连接" });
   if (readError) items.push({ id: "catalog-read", source: "mapping", causeKey: "mapping:catalog-read", severity: "error", title: `目录更新失败：${readError}` });
-  else if (data && data.phase !== "mapping" && data.phase !== "saving") items.push({ id: "catalog-phase", source: "mapping", causeKey: data.phase === "idle" ? MAP_CAUSE : data.phase === "matching" || data.phase === "pending_calibration" ? LOCALIZATION_CAUSE : "mapping:phase", severity: data.phase === "failed" || data.phase === "unavailable" ? "error" : data.phase === "idle" || data.phase === "pending_calibration" ? "warning" : "progress", title: phaseTitles[data.phase]! });
+  else if (data && data.phase !== "mapping" && data.phase !== "saving") {
+    const { phase } = data;
+    const calibration = phase === "pending_calibration";
+    items.push({
+      id: "catalog-phase", source: "mapping",
+      causeKey: phase === "idle" ? MAP_CAUSE : phase === "matching" || calibration ? LOCALIZATION_CAUSE : "mapping:phase",
+      severity: phase === "failed" || phase === "unavailable" ? "error" : phase === "idle" || calibration ? "warning" : "progress",
+      title: phaseTitles[phase]!,
+      ...(calibration ? { suggestion: "自动匹配失败，请在「导航定位」中选择「校准车辆位置」，点选地图位置并拖动设置车头朝向。" } : {}),
+    });
+  }
   for (const item of Object.values(feedbackOperations ?? {})) items.push({ id: item.id, source: "mapping", causeKey: `${item.kind}:${item.id}`, ...operationFeedback(item.kind, labels[item.kind], item.id, item.status, item.errorCode) });
   const aggregated = useControlStatusSource("mapping", items, live);
   return (
@@ -181,6 +192,7 @@ export function MapCatalogController({ robotId, link, live, onExport, onImport, 
           activeId={data.selection.map_ref?.map_id ?? null}
           status={readError === null ? data.phase : "unavailable"}
           busy={busy}
+          switchBlocked={switchBlocked}
           onCreate={(name) => mutate("map.create", { name })}
           onActivate={(id) => target("map.activate", id)}
           onDelete={(id) => target("map.delete", id)}

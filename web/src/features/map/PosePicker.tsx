@@ -219,6 +219,7 @@ export function PosePicker({
               ? "再点击地图，设置朝向"
               : draft
               ? `${mode === "home" ? "Home" : mode === "hint" ? "校准位置" : "导航目标"}已选定`
+              : mode === "hint" ? "点选车辆位置，拖动或再点击设置车头朝向"
               : "先点击位置，再点击设置朝向"}
           </span>
           {orientationReady && (draft || fields.x !== "" || fields.y !== "") && (
