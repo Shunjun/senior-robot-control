@@ -79,6 +79,7 @@ class JournalWriter:
     awaiting_verification: str | None = None
     awaiting_collection: str | None = None
     sync_failed: bool = False
+    expedited: bool = False
     next_source: int | None = None
 
 
@@ -609,6 +610,11 @@ class Mapping:
             await asyncio.to_thread(writer.log.append, batch.first, batch.records)
             writer.last_batch = batch
             writer.next_source = None
+            if self._journal is writer and writer.log.checkpoint_due and not writer.expedited:
+                # Expedite once per cut without defeating retry backoff.
+                writer.expedited = True
+                self._cancel_save_timer()
+                self._save_not_before = 0.0
             if self._journal is writer:
                 self._changed.set()
         if self._journal is writer and writer.session.alive:
@@ -787,6 +793,7 @@ class Mapping:
                         self._retry_delay = 1.0
                     if writer:
                         writer.committed_w, writer.context = cut.watermark, context
+                        writer.expedited = False
                         writer.awaiting_verification = self._catalog.entries[map_id].checkpoint_id
                         try:
                             async with self._journal_lock:

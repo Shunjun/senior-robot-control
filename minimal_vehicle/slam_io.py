@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
@@ -43,6 +44,30 @@ if TYPE_CHECKING:
     from std_msgs.msg import String
 
 
+# Match the native ledger capacity. Each record adds a sequence and JSON framing.
+MAX_DRAIN_RECORDS = 4096
+MAX_DRAIN_BYTES = 16 << 20
+MAX_DRAIN_MESSAGE = 2 * MAX_DRAIN_BYTES + 80 * MAX_DRAIN_RECORDS + 1024
+
+
+def _replay_chunks(
+    batches: tuple[tuple[JournalRecord, ...], ...],
+) -> Iterator[tuple[JournalRecord, ...]]:
+    """Keep one durable drain per file while respecting the native replay request limit."""
+    for batch in batches:
+        start = size = 0
+        for index, record in enumerate(batch):
+            length = len(record.payload)
+            if length > MAX_RECORD:
+                raise SlamError("oversized observation record")
+            if index - start >= 128 or size + length > MAX_RECORD:
+                yield batch[start:index]
+                start, size = index, 0
+            size += length
+        if start < len(batch):
+            yield batch[start:]
+
+
 @dataclass(frozen=True)
 class SealedObservations:
     owner: str
@@ -55,7 +80,7 @@ class SealedObservations:
 
     @classmethod
     def decode(cls, message: str) -> SealedObservations:
-        if len(message) > 2 * MAX_RECORD + 32768:
+        if len(message) > MAX_DRAIN_MESSAGE:
             raise ValueError("oversized journal drain")
         data = json.loads(message)
         if not isinstance(data, dict):
@@ -66,7 +91,7 @@ class SealedObservations:
             type(data.get("version")) is not int
             or data["version"] != 1
             or not isinstance(entries, list)
-            or len(entries) > 128
+            or len(entries) > MAX_DRAIN_RECORDS
             or not isinstance(owner, str)
             or str(UUID(owner)) != owner
             or type(first) is not int
@@ -109,9 +134,9 @@ class SealedObservations:
             proof.update(pack("<QI", source, len(payload)))
             proof.update(payload)
             records.append(payload)
-        if (
-            len(records) > 1 and sum(map(len, records)) > 256 << 10
-        ) or proof.hexdigest() != data.get("batch_sha256"):
+        if (sum(map(len, records)) > MAX_DRAIN_BYTES) or proof.hexdigest() != data.get(
+            "batch_sha256"
+        ):
             raise ValueError("sealed batch size or checksum differs")
         return cls(
             owner, first, last, proof.hexdigest(), tuple(records), poisoned, content_identity
@@ -622,7 +647,6 @@ class SlamSession:
     _accepted_anchor: GraphAnchor | None = None
     _recovering_pose = False
     _attempt = ""
-    _evidence_timer: asyncio.TimerHandle | None = None
     localization_lost: Callable[[SlamSession], None] | None = None
 
     def __init__(self, io: SlamIO, changed: Callable[[], None]) -> None:
@@ -1008,7 +1032,7 @@ class SlamSession:
             if restored.fixed.format_version != 3:
                 raise SlamError("private journal restore requires a five-state cut")
             self.restored_fixed = restored
-        for records in batches:
+        for records in _replay_chunks(batches):
             proof = sha256()
             encoded = []
             for record in records:
@@ -1046,9 +1070,11 @@ class SlamSession:
             state = await self._journal_command(
                 "replay", dict(records=encoded, batch_sha256=proof.hexdigest())
             )
-            through = records[-1].sequence
+            # A file spanning the checkpoint may start with a fully covered chunk.
+            if records[-1].sequence > through:
+                through = records[-1].sequence
+                last_record = records[-1].payload
             verify(state, "replay", through, owner, reference)
-            last_record = records[-1].payload
         owner = owner or state["owner_id"]
         self.require_clean_journal()
         self.cell_owner = True
@@ -1091,15 +1117,8 @@ class SlamSession:
             and attempt == self._attempt
             and not self._recovering_pose
         ):
+            logging.getLogger(__name__).warning("Localization lost: tracking or session failure")
             self.localization_lost(self)
-
-    def _watch_evidence(self, stamp_ns: int) -> None:
-        if self.localization_lost is None:
-            return
-        if self._evidence_timer is not None:
-            self._evidence_timer.cancel()
-        remaining = 1 - abs(time.time_ns() - stamp_ns) / 1e9
-        self._evidence_timer = self._io.loop.call_later(remaining, self._lose, self._attempt)
 
     async def match(
         self, attempt: str, seed: RobotPosePayload | None, confirming: Callable[[], None]
@@ -1141,6 +1160,7 @@ class SlamSession:
             except asyncio.TimeoutError:
                 break
             if self._match_sample is None:
+                logging.getLogger(__name__).warning("Localization stopped: no sweep")
                 return False
             projection, payload = self._match_sample
             stamp = _stamp_ns(projection.header.stamp)
@@ -1157,6 +1177,7 @@ class SlamSession:
                 confirming()
                 continue
             if status != "confirmed":
+                logging.getLogger(__name__).warning("Localization stopped: native match rejected")
                 return False
             pose = state.get("map_from_odom")
             if (
@@ -1169,6 +1190,9 @@ class SlamSession:
                 raise SlamError("inconsistent native localization result")
             base = self._io.odom_transform(self._io.config.base_frame, projection.header.stamp)
             if base is None or abs(time.time_ns() - stamp) >= 1_000_000_000:
+                logging.getLogger(__name__).warning(
+                    "Localization stopped: missing odometry or late sample"
+                )
                 return False
             anchor = RobotPosePayload(x=pose[0], y=pose[1], yaw=pose[2])
             position = _map_pose(anchor, base)
@@ -1178,6 +1202,9 @@ class SlamSession:
                 or active["completed"] != start["completed"]
                 or abs(time.time_ns() - stamp) >= 1_000_000_000
             ):
+                logging.getLogger(__name__).warning(
+                    "Localization stopped: activation mismatch or late sample"
+                )
                 return False
             # Commands and cell grids use different DDS channels. Never
             # publish a cached pre-activation preview under a new anchor.
@@ -1191,6 +1218,9 @@ class SlamSession:
                 try:
                     await asyncio.wait_for(self._cell_seen.wait(), remaining)
                 except asyncio.TimeoutError:
+                    logging.getLogger(__name__).warning(
+                        "Localization stopped: waiting for matching display"
+                    )
                     return False
             if (
                 self._attempt != attempt
@@ -1198,6 +1228,9 @@ class SlamSession:
                 or not self.alive
                 or abs(time.time_ns() - stamp) >= 1_000_000_000
             ):
+                logging.getLogger(__name__).warning(
+                    "Localization stopped: session changed or late display"
+                )
                 return False
             self._match_sample = None
             self._live_after_ns = stamp
@@ -1207,12 +1240,14 @@ class SlamSession:
             self.observation = MappedObservation(self._source_id, position)
             self._recovering_pose = False
             self._forwarding = True
-            self._watch_evidence(stamp)
             self._publish_cells(self.stable_grid)
             if self._navigation:
                 self._navigation.publish_anchor(projection.header.stamp, anchor)
             return True
         await command("release_match")
+        logging.getLogger(__name__).warning(
+            "Localization stopped: no eligible sweep before deadline"
+        )
         return False
 
     def _journal_status(self, owner: str, poisoned: bool) -> None:
@@ -1339,9 +1374,6 @@ class SlamSession:
             self.update_active_observation()
 
     def stop_navigation_map(self) -> None:
-        if self._evidence_timer is not None:
-            self._evidence_timer.cancel()
-            self._evidence_timer = None
         if self._navigation is not None:
             self._navigation.close()
             self._navigation = None
@@ -1493,7 +1525,6 @@ class SlamSession:
                 return
             self._pending_anchor = None
             self._accepted_anchor = pending
-            self._watch_evidence(pending.stamp_ns)
             self._map_from_odom = pending.pose
             pose = _map_pose(pending.pose, base)
             self.observation = MappedObservation(self._source_id, pose)

@@ -272,7 +272,8 @@ struct CrossingContext {
     const GeometryProfile* profile;
 };
 void stage_crossings(const CrossingContext& context, const std::vector<Cell>& measured,
-                     const FixedRaster& raster, const Supports& originals, Supports& supports, RasterBatch& batch) {
+                     const FixedRaster& raster, const Supports& originals, Supports& supports,
+                     std::set<std::string>& removed) {
     const auto profile = context.profile;
     const auto& graph = context.graph;
     const auto& anchor = context.anchor;
@@ -323,9 +324,8 @@ void stage_crossings(const CrossingContext& context, const std::vector<Cell>& me
             }
             if (geometry.local_cells.size() != original.local_cells.size()) {
                 if (geometry.local_cells.empty()) {
-                    batch.supports.push_back({id, std::nullopt});
+                    removed.insert(id);
                 } else {
-                    batch.supports.push_back({id, replacement.member});
                     supports.emplace(id, std::move(replacement));
                 }
             }
@@ -596,22 +596,11 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         add_tiles(qualified.inferred_cells, FreeLayer::inferred);
         mark(&CellFrameTiming::free_ms);
 
-        stage_crossings({s.size, s.projection, anchor, odom, graph, scan, profile}, qualified.measured,
-                        s.raster, s.supports, supports, batch);
-        mark(&CellFrameTiming::crossing_ms);
-
         std::set<std::string> removed(geometry.moved_support_ids.begin(), geometry.moved_support_ids.end());
-        for (const auto& edit : batch.supports) {
-            if (!edit.replacement) removed.insert(edit.id);
-        }
-        for (const auto& id : removed) {
-            const auto existing = std::find_if(batch.supports.begin(), batch.supports.end(), [&](const auto& edit) {
-                return edit.id == id;
-            });
-            if (existing == batch.supports.end()) batch.supports.push_back({id, std::nullopt});
-            else existing->replacement.reset();
-            supports.erase(id);
-        }
+        stage_crossings({s.size, s.projection, anchor, odom, graph, scan, profile}, qualified.measured,
+                        s.raster, s.supports, supports, removed);
+        mark(&CellFrameTiming::crossing_ms);
+        for (const auto& id : removed) supports.erase(id);
         for (auto& [track, candidate] : candidates) {
             (void)track;
             for (auto& cell : candidate.cells) {
@@ -816,7 +805,6 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                 support.local_endpoints.push_back(cell.local_point);
                 changed_supports.insert(support_id);
             }
-            for (const auto& id : changed_supports) batch.supports.push_back({id, supports.at(id).member});
             for (const auto& [owner, id] : candidate.support_ids) {
                 (void)owner;
                 bound.insert(id);
@@ -841,6 +829,11 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         }
         if (count > 100'000) throw std::length_error("cell candidate capacity");
         const bool candidate_change = candidate_world != s.candidate_world;
+        // A crossing can trim the same support that gains new cells in this scan.
+        // Publish its final geometry once, after both operations have completed.
+        batch.supports.reserve(removed.size() + supports.size());
+        for (const auto& id : removed) batch.supports.push_back({id, std::nullopt});
+        for (const auto& [id, support] : supports) batch.supports.push_back({id, support.member});
         mark(&CellFrameTiming::candidates_ms);
         if (!s.raster.commit(batch)) return {StableFrameStatus::stale_cut, geometry.status, unresolved};
         mark(&CellFrameTiming::raster_ms);

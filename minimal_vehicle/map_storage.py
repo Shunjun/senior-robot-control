@@ -347,7 +347,7 @@ class MapStorage:
         if row is None:
             raise ValueError("missing journal map")
         return ObservationJournal(
-            self._root, map_id, row[0], max_bytes=64 << 20, committed_baseline=baseline
+            self._root, map_id, row[0], max_bytes=96 << 20, committed_baseline=baseline
         )
 
     def extract_graph(self, map_id: str, prefix: Path) -> None:

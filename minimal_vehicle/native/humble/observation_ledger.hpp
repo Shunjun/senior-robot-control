@@ -73,7 +73,7 @@ inline void encode_observation(ObservationBytes& out, std::uint64_t sequence,
 class ObservationLedger {
 public:
     static constexpr std::size_t max_records = 4096, max_bytes = 16 * 1024 * 1024;
-    static constexpr std::size_t max_record_bytes = observation_limit, batch_bytes = 256 * 1024;
+    static constexpr std::size_t max_record_bytes = observation_limit;
     explicit ObservationLedger(std::string owner) : owner_(std::move(owner)) {}
     struct Entry { std::uint64_t sequence; ObservationBytes payload; bool ready = false; };
 
@@ -121,11 +121,12 @@ public:
         if (!sealed_.empty()) return sealed_;
         std::ostringstream records;
         ObservationBytes proof;
-        std::size_t count = 0, size = 0;
+        // Seal the complete ready prefix under the owner lock. New observations
+        // remain queued until this exact snapshot has been acknowledged.
+        std::size_t count = 0;
         std::uint64_t first = 0, last = 0;
         for (const auto& entry : entries_) {
             if (!entry.ready) break;
-            if (count && (count >= 128 || entry.payload.size() > batch_bytes - size)) break;
             if (count++) records << ',';
             if (!first) first = entry.sequence;
             last = entry.sequence;
@@ -134,14 +135,16 @@ public:
             observation_integer(proof, entry.sequence, 8);
             observation_integer(proof, entry.payload.size(), 4);
             proof.insert(proof.end(), entry.payload.begin(), entry.payload.end());
-            size += entry.payload.size();
-            if (size >= batch_bytes) break;
         }
         std::ostringstream out;
         out << "{\"version\":1,\"owner_id\":" << observation_text(owner_)
             << ",\"first_sequence\":" << first << ",\"last_sequence\":" << last
             << ",\"batch_sha256\":\"" << observation_digest(proof) << "\",\"records\":[" << records.str() << "]}";
-        if (count) { sealed_ = out.str(); sealed_last_ = last; }
+        if (count) {
+            sealed_ = out.str();
+            sealed_last_ = last;
+            return sealed_;
+        }
         return out.str();
     }
     bool acknowledge(std::uint64_t sequence) {

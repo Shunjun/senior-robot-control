@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import zlib
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -29,7 +30,9 @@ from minimal_vehicle.checkpoint_files import sync_directory
 
 _UINT64_MAX = (1 << 64) - 1
 _MAGIC = b"MVOBS\0\0\0"
-_VERSION = 1
+_VERSION = 1  # //Compatible: uncompressed journal batches.
+_DEFLATE = 2
+_MAX_BODY = (16 << 20) + 4096 * 8  # Native outbox plus record lengths.
 _PREFIX = Struct("<8sI32sQQQQ")
 _LENGTH = Struct("<Q")
 _HEADER_SIZE = _PREFIX.size + 32
@@ -127,6 +130,17 @@ def _write_synced(stream: BinaryIO, content: bytes) -> None:
     os.fsync(stream.fileno())
 
 
+def _inflate(data: bytes) -> bytes:
+    decoder = zlib.decompressobj()
+    try:
+        body = decoder.decompress(data, _MAX_BODY + 1)
+    except zlib.error as exc:
+        raise JournalCorruption("invalid compressed journal") from exc
+    if len(body) > _MAX_BODY or not decoder.eof or decoder.unused_data:
+        raise JournalCorruption("invalid compressed journal boundary")
+    return body
+
+
 class ObservationJournal:
     """Single-owner POSIX journal below an existing control root.
 
@@ -162,6 +176,7 @@ class ObservationJournal:
         if type(max_bytes) is not int or max_bytes <= 0:
             raise ValueError("journal budget must be a positive integer")
         self._max_bytes = max_bytes
+        self.checkpoint_due = False
         self._owner = b"minimal-vehicle-observation-v1\0" + _LENGTH.pack(generation)
         self._owner += map_id.encode("utf-8")
         self._identity = sha256(self._owner).digest()
@@ -286,13 +301,14 @@ class ObservationJournal:
             )
             if (
                 magic != _MAGIC
-                or version != _VERSION
+                or version not in (_VERSION, _DEFLATE)
                 or identity != self._identity
                 or first != named_first
                 or last != named_last
                 or not 1 <= first <= last <= _UINT64_MAX
                 or count != last - first + 1
-                or count > length // _LENGTH.size
+                or (version == _VERSION and count > length // _LENGTH.size)
+                or (version == _DEFLATE and length > _MAX_BODY)
                 or length != os.fstat(stream.fileno()).st_size - _HEADER_SIZE
             ):
                 raise JournalCorruption("invalid published journal metadata")
@@ -301,6 +317,8 @@ class ObservationJournal:
                 raise JournalCorruption("incomplete published journal body")
             if sha256(header[: _PREFIX.size] + body).digest() != header[_PREFIX.size :]:
                 raise JournalCorruption("journal checksum differs")
+            if version == _DEFLATE:
+                body = _inflate(body)
             records = []
             offset = 0
             for sequence in range(first, last + 1):
@@ -357,12 +375,21 @@ class ObservationJournal:
             raise JournalConflict("append must follow the confirmed sequence prefix")
         used = sum(path.lstat().st_size for path in self.directory.iterdir())
         used += sum(path.lstat().st_size for path in self._initial_stages())
-        required = _HEADER_SIZE + len(payloads) * _LENGTH.size + sum(map(len, payloads))
-        if used + required > self._max_bytes:
+        # Reject oversized input before allocating a second copy for compression.
+        raw_size = _LENGTH.size * len(payloads) + sum(map(len, payloads))
+        if _HEADER_SIZE + raw_size > self._max_bytes:
             raise JournalCapacityError("journal byte budget exhausted")
         values = tuple(payloads)
         body = b"".join(_LENGTH.pack(len(payload)) + payload for payload in values)
-        prefix = _PREFIX.pack(_MAGIC, _VERSION, self._identity, first, last, len(values), len(body))
+        version = _VERSION
+        if 4096 <= len(body) <= _MAX_BODY:
+            packed = zlib.compress(body, level=1)
+            if len(packed) < len(body):
+                version, body = _DEFLATE, packed
+        required = _HEADER_SIZE + len(body)
+        if used + required > self._max_bytes:
+            raise JournalCapacityError("journal byte budget exhausted")
+        prefix = _PREFIX.pack(_MAGIC, version, self._identity, first, last, len(values), len(body))
         content = prefix + sha256(prefix + body).digest() + body
         pending = self.directory / (".pending-" + uuid4().hex)
         descriptor = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -387,6 +414,9 @@ class ObservationJournal:
             raise
         self._committed_through = last
         self._uncertain = None
+        # Include retained batches from earlier runs. Reserve space for the
+        # terminal drain and new arrivals while the checkpoint is being written.
+        self.checkpoint_due = used + required >= self._max_bytes // 2
         return AppendResult(first, last, True)
 
     def read_after(self, committed_baseline: int | None = None) -> tuple[JournalRecord, ...]:

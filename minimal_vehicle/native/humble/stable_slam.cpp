@@ -545,6 +545,8 @@ private:
             map.cells.reserve(pixels.size());
             for(auto cell:pixels)
                 map.cells.push_back(cell==4 ? loc::Cell::StableObstacle : loc::Cell::Unknown);
+            RCLCPP_INFO(get_logger(), "Localization target: stable=%zu total=%zu",
+                static_cast<std::size_t>(std::count(pixels.begin(), pixels.end(), 4)), pixels.size());
             match_index_=loc::StableIndex::build(std::move(map),terminal_digest_);
         }
         std::optional<loc::Seed> seed;
@@ -600,6 +602,10 @@ private:
         }
         const auto deadline=Steady::now()+std::chrono::seconds(3);
         const auto result=matcher_->add(frame,[&] {return !rclcpp::ok() || Steady::now()>deadline;});
+        RCLCPP_INFO(get_logger(),
+            "Localization result: status=%d frames=%zu hits=%zu support=%zu score=%.5f separation=%.5f nodes=%zu age=%.3f",
+            static_cast<int>(result.status), result.frames, frame.hits.size(), result.support,
+            result.score, result.separation, result.nodes, (now()-stamp).seconds());
         if(result.status!=loc::Status::Confirming && result.status!=loc::Status::Confirmed &&
            result.status!=loc::Status::Ambiguous) {
             match_status_="failed";

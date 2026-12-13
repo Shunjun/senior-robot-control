@@ -202,7 +202,7 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         io.now = 1
         return io, publishers
 
-    async def test_reanchor_waits_for_fresh_confirmation_and_loses_old_tf(self):
+    async def test_reanchor_keeps_pose_during_gap_until_native_loss(self):
         io, publishers = self.navigation_io()
         io.native = True
         io.config.service_timeout = 2
@@ -293,20 +293,24 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
             session._receive_fixed(NS(data=json.dumps(event)))
             await asyncio.sleep(0)
             self.assertEqual(session.observation.pose.x, 2.2)
-            timer = session._evidence_timer
             event.update(hit_count=0, map_from_odom=[99, 0, 0])
             for i in range(5):
-                # Even a previous owner that attached a pose to an occluded
-                # scan or its subsequent correction cannot extend the deadline.
+                # Occluded scans and corrections cannot replace the accepted anchor.
                 event.update(evidence_revision=25 + i, stamp_ns=5_900_000_000 + i)
                 for kind in ("scan", "graph_correction"):
                     event["kind"] = kind
                     session._receive_fixed(NS(data=json.dumps(event)))
                 await asyncio.sleep(0)
-                self.assertIs(session._evidence_timer, timer)
                 self.assertEqual(session.observation.pose.x, 2.2)
             self.assertEqual(len(publishers["/tf"].messages), 2)
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(1.1)
+        self.assertEqual(lost, [])
+        self.assertTrue(session._forwarding)
+        self.assertEqual(session.observation.pose.x, 2.2)
+        self.assertIsNotNone(session._map_from_odom)
+        loss = dict(kind="localization_lost", attempt=attempt)
+        session._receive_fixed(NS(data=json.dumps(loss)))
+        await asyncio.sleep(0)
         self.assertEqual(lost, [session])
         self.assertFalse(session._forwarding)
         self.assertIsNone(session.observation)

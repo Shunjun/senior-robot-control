@@ -25,6 +25,27 @@ struct Circle {
     std::vector<Result> beams;
 };
 
+void trim_and_extend_wall() {
+    Episode e;
+    for (int i = 0; i < 8; ++i) e.wall({0, 0});
+    require(e.core.cell({133, 3}).stable, "missing initial wall edge");
+    require(!e.core.cell({133, 104}).stable && !e.core.cell({133, 105}).stable,
+            "extension already present before the scan");
+    // The through-ray qualifies as the opposite end reaches its third hit.
+    for (int frame = 0; frame <= 10; ++frame) {
+        std::vector<GeometryBeam> beams{{0, BeamKind::hit, {0, .105}, Point{5, .105}}};
+        const unsigned end = frame < 8 ? 68 : 71;
+        for (unsigned i = 7; i < end; ++i)
+            beams.push_back({i, BeamKind::hit, {0, 0}, Point{4.005, .015 + .045 * i}});
+        require(e.send(std::move(beams), &n10plus_geometry_profile) == StableFrameStatus::applied,
+                "same-frame wall update rejected");
+    }
+    require(!e.core.cell({133, 3}).stable, "crossed wall edge retained");
+    require(e.core.cell({133, 45}).stable, "unchanged wall segment removed");
+    require(e.core.cell({133, 104}).stable && e.core.cell({133, 105}).stable,
+            "confirmed extension missing");
+}
+
 void no_return() {
     Circle pair;
     namespace deskew = lslidar_driver::deskew;
@@ -179,6 +200,7 @@ void compensated_wall() {
 
 int main(int argc,char** argv) {
     try {
+        trim_and_extend_wall();
         no_return();
         compensated_wall();
         if(argc==2) {
