@@ -1,5 +1,6 @@
 """Real isolated process groups; fake only ROS/hardware and the cloud Agent."""
 
+import importlib.util
 import json
 import os
 import signal
@@ -9,8 +10,264 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import ModuleType
+from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
+
+
+class StartupGateTest(unittest.TestCase):
+    def test_first_valid_inputs_release_in_order(self):
+        from minimal_vehicle.startup import Startup
+
+        gate = Startup("current", 100)
+        for name in ("wheel", "imu", "installation", "raw"):
+            gate.observe(name, 99)
+        self.assertFalse(gate.raw_ready)
+        gate.observe("raw", 101, valid=False)
+        for name in ("wheel", "imu", "installation"):
+            gate.observe(name, 101)
+        self.assertTrue(gate.chassis_ready)
+        self.assertFalse(gate.raw_ready)
+        gate.observe("raw", 101)
+        self.assertTrue(gate.raw_ready)
+        self.assertFalse(gate.fusion.is_set())
+        for name in ("fused_odom", "fused_tf", "compensated"):
+            gate.observe(name, 102)
+        self.assertTrue(gate.fusion.is_set())
+
+    def test_missing_lidar_keeps_management_and_stop_available(self):
+        spec = importlib.util.spec_from_file_location("supervise", DEPLOY / "vehicle-supervise.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertTrue(module.stage_ready("agent", {}, "run"))
+        self.assertFalse(module.stage_ready("localization", {"run_id": "run", "inputs": []}, "run"))
+        self.assertFalse(
+            module.stage_ready(
+                "lidar", {"run_id": "old", "inputs": ["wheel", "imu", "installation"]}, "run"
+            )
+        )
+
+    def test_direct_lidar_parameters_match_launch(self):
+        spec = importlib.util.spec_from_file_location("supervise", DEPLOY / "vehicle-supervise.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        command = module.lidar_command(Path("/selected overlay"), "/dev/custom")
+        self.assertIn("serial_port:=/dev/custom", command)
+        self.assertIn("/selected overlay/live-n10plus.yaml", command)
+        self.assertIn("__ns:=/x10", command)
+        self.assertIn("__node:=lslidar_driver_node", command)
+        self.assertNotIn("launch", command)
+
+    def test_preflight_release_is_deferred_and_idempotent(self):
+        import asyncio
+        from unittest.mock import patch
+
+        from minimal_vehicle.nav2 import Nav2Action
+
+        async def check():
+            with patch("minimal_vehicle.nav2.navigation_preflight", return_value=None) as preflight:
+                action = Nav2Action(
+                    None, None, None, dimensions=None, overlay=None, defer_preflight=True
+                )
+                self.assertIsNone(action.check_task)
+                action.initial_matching_complete()
+                first = action.check_task
+                action.initial_matching_complete()
+                self.assertIs(action.check_task, first)
+                await first
+                preflight.assert_called_once()
+                self.assertIsNone(action.block_reason)
+
+        asyncio.run(check())
+
+
+class StartupObserverTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        modules = {}
+        for name, types in {
+            "lslidar_msgs.msg": ("CompensatedSweep", "TimedSweep"),
+            "nav_msgs.msg": ("Odometry",),
+            "sensor_msgs.msg": ("Imu",),
+            "tf2_msgs.msg": ("TFMessage",),
+        }.items():
+            modules[name] = ModuleType(name)
+            for kind in types:
+                setattr(modules[name], kind, type(kind, (), {}))
+        qos = ModuleType("rclpy.qos")
+        qos.DurabilityPolicy = NS(TRANSIENT_LOCAL=1)
+        qos.QoSProfile = lambda **options: options
+        qos.qos_profile_sensor_data = object()
+        modules["rclpy.qos"] = qos
+        self.addCleanup(patch.stopall)
+        patch.dict(sys.modules, modules).start()
+        patch.dict(
+            os.environ,
+            {
+                "SENIOR_STARTUP_RUN": "run",
+                "SENIOR_STARTUP_TIME": "100",
+                "SENIOR_STARTUP_RECEIPT": str(Path(self.temp.name) / "ready.json"),
+            },
+        ).start()
+        self.callbacks = {}
+        self.destroyed = []
+
+        def subscribe(kind, topic, callback, qos):
+            self.callbacks[topic] = callback
+            return topic
+
+        def destroy(topic):
+            self.assertNotIn(topic, self.destroyed)
+            self.destroyed.append(topic)
+
+        self.node = NS(create_subscription=subscribe, destroy_subscription=destroy)
+        from minimal_vehicle.startup_ros import StartupObserver
+
+        self.observer = StartupObserver(self.node, {})
+        self.addCleanup(self.observer.close)
+
+    def tf(self, parent, child, *, valid=True):
+        return NS(
+            header=NS(frame_id=parent, stamp=NS(sec=0, nanosec=0)),
+            child_frame_id=child,
+            transform=NS(
+                translation=NS(x=0.0, y=0.0, z=0.0),
+                rotation=NS(x=0.0, y=0.0, z=0.0, w=1.0 if valid else 0.0),
+            ),
+        )
+
+    def raw(self, source="reconnected", end=102):
+        return NS(
+            source=source,
+            frame_id="laser",
+            circle=1,
+            projection_bins=1000,
+            end_time=end,
+            beams=[
+                NS(
+                    time=end - 0.01,
+                    received_at=end,
+                    angle=0.0,
+                    time_uncertainty=0.0,
+                    state=1,
+                    raw_mm=1000,
+                )
+            ],
+        )
+
+    def test_static_chain_accepts_zero_stamps_and_releases_subscription(self):
+        callback = self.callbacks["/tf_static"]
+        callback(NS(transforms=[self.tf("base_footprint", "mount")]))
+        self.assertNotIn("installation", self.observer.gate.inputs)
+        callback(NS(transforms=[self.tf("mount", "laser", valid=False)]))
+        self.assertNotIn("installation", self.observer.gate.inputs)
+        callback(NS(transforms=[self.tf("mount", "laser")]))
+        self.assertIn("installation", self.observer.gate.inputs)
+        self.assertIn("/tf_static", self.destroyed)
+
+    def test_each_input_releases_and_close_is_idempotent(self):
+        wheel = NS(
+            header=NS(stamp=NS(sec=101, nanosec=0)),
+            child_frame_id="base_footprint",
+            twist=NS(twist=NS(linear=NS(x=0.0, y=0.0), angular=NS(z=0.0))),
+        )
+        self.callbacks["/odom"](wheel)
+        self.assertIn("/odom", self.destroyed)
+        self.callbacks["/lidar/timed_sweep"](self.raw())
+        self.assertIn("/lidar/timed_sweep", self.destroyed)
+        self.callbacks["/lidar/timed_sweep"](self.raw("late-callback"))
+        self.assertEqual(self.destroyed.count("/lidar/timed_sweep"), 1)
+        self.observer.close()
+        self.observer.close()
+        self.assertEqual(set(self.destroyed), set(self.callbacks))
+        # Already queued callbacks cannot change the closed observer.
+        before = self.observer.gate.snapshot()
+        self.callbacks["/tf_static"](NS(transforms=[self.tf("base_footprint", "laser")]))
+        self.assertEqual(before, self.observer.gate.snapshot())
+
+    def test_reconnected_source_can_finish_without_raw_subscription(self):
+        self.callbacks["/lidar/timed_sweep"](self.raw("first"))
+        raw = self.raw("after-reenumeration", end=103)
+        beam = NS(
+            geometry_valid=True,
+            state=1,
+            origin_x=0.0,
+            origin_y=0.0,
+            origin_yaw=0.0,
+            endpoint_x=1.0,
+            endpoint_y=0.0,
+            position_uncertainty=0.0,
+            yaw_uncertainty=0.0,
+        )
+        message = NS(
+            raw=raw,
+            header=NS(frame_id="base_footprint", stamp=NS(sec=103, nanosec=0)),
+            beams=[beam],
+            prediction_source="current-predictor",
+        )
+        raw.end_time = 99
+        self.callbacks["/lidar/compensated_sweep"](message)
+        self.assertNotIn("compensated", self.observer.gate.inputs)
+        raw.end_time = 103
+        beam.geometry_valid = False
+        self.callbacks["/lidar/compensated_sweep"](message)
+        self.assertNotIn("compensated", self.observer.gate.inputs)
+        beam.geometry_valid = True
+        self.callbacks["/lidar/compensated_sweep"](message)
+        self.assertIn("compensated", self.observer.gate.inputs)
+        self.assertIn("/lidar/compensated_sweep", self.destroyed)
+
+    def test_invalid_data_keeps_waiting_with_diagnostics_then_recovers(self):
+        raw = self.raw(end=99)
+        self.callbacks["/lidar/timed_sweep"](raw)
+        self.assertNotIn("raw", self.observer.gate.inputs)
+        raw = self.raw()
+        raw.beams[0].time = float("nan")
+        self.callbacks["/lidar/timed_sweep"](raw)
+        receipt = json.loads(self.observer.path.read_text())
+        self.assertIn("raw", receipt["missing"])
+        self.assertIn("raw", receipt["rejected"])
+        self.callbacks["/lidar/timed_sweep"](self.raw())
+        self.assertIn("raw", self.observer.gate.inputs)
+
+    def test_all_ready_releases_every_probe(self):
+        self.test_reconnected_source_can_finish_without_raw_subscription()
+        wheel = NS(
+            header=NS(frame_id="odom_combined", stamp=NS(sec=104, nanosec=0)),
+            child_frame_id="base_footprint",
+            twist=NS(twist=NS(linear=NS(x=0.0, y=0.0), angular=NS(z=0.0))),
+        )
+        self.callbacks["/odom"](wheel)
+        self.callbacks["/odom_combined"](wheel)
+        imu = NS(
+            header=wheel.header,
+            angular_velocity=NS(x=0.0, y=0.0, z=0.0),
+            linear_acceleration=NS(x=0.0, y=0.0, z=9.8),
+        )
+        self.callbacks["/imu/data_raw"](imu)
+        self.callbacks["/tf_static"](NS(transforms=[self.tf("base_footprint", "laser")]))
+        fused = self.tf("odom_combined", "base_footprint")
+        fused.header.stamp.sec = 104
+        self.callbacks["/tf"](NS(transforms=[fused]))
+        self.assertTrue(self.observer.gate.fusion.is_set())
+        self.assertTrue(self.observer.closed)
+        self.assertEqual(self.observer.subscriptions, {})
+        self.assertEqual(set(self.destroyed), set(self.callbacks))
+        self.assertEqual(json.loads(self.observer.path.read_text())["missing"], [])
+
+    def test_driver_parameters_determine_sensor_frame(self):
+        from minimal_vehicle.startup_ros import lidar_frame
+
+        path = Path(self.temp.name) / "live-n10plus.yaml"
+        path.write_text(
+            "x10:\n  lslidar_driver_node:\n    ros__parameters:\n      frame_id: roof_laser\n"
+        )
+        with patch.dict(os.environ, {"SENIOR_STARTUP_LIDAR_PARAMETERS": str(path)}):
+            self.assertEqual(lidar_frame({"lidar_frame": "ignored"}), "roof_laser")
+
 
 HELPER = """import json, os, signal, subprocess, sys, time
 from pathlib import Path
@@ -50,6 +307,14 @@ def stop(*_):
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
 record("started")
+if role == "agent":
+    receipt = Path(os.environ["SENIOR_STARTUP_RECEIPT"])
+    pending = receipt.with_suffix(".pending")
+    inputs = ["wheel", "imu", "installation"]
+    if not os.environ.get("TEST_NO_RAW"):
+        inputs.append("raw")
+    pending.write_text(json.dumps({"run_id": os.environ["SENIOR_STARTUP_RUN"], "inputs": inputs}))
+    pending.replace(receipt)
 if role == "lidar" and os.environ.get("TEST_LEADER_EXIT"):
     subprocess.Popen([sys.executable, "-c", "import signal,time; "
         "signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(120)"])
@@ -103,6 +368,16 @@ class RuntimeIntegrationTest(unittest.TestCase):
         (package / "chassis.py").write_text(HELPER)
         self.overlay = self.live / "installed-overlay"
         self.overlay.mkdir()
+        self.lidar_binary = self.overlay / "lib/lslidar_driver/lslidar_driver_node"
+        self.lidar_binary.parent.mkdir(parents=True)
+        self.lidar_binary.write_text(
+            f"#!{Path(sys._base_executable).resolve()}\n"
+            + HELPER.replace(
+                '"lidar" if "lslidar_driver" in sys.argv else "chassis"',
+                '"lidar" if "lslidar_driver_node" in sys.argv[0] else "chassis"',
+            )
+        )
+        self.lidar_binary.chmod(0o700)
         self.overlay_python = self.overlay / "python"
         self.overlay_python.mkdir()
         (self.overlay / "live-n10plus.yaml").write_text("existing parameters")
@@ -227,9 +502,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertEqual({row["ros_home"] for row in rows}, {str(self.control / "ros-home")})
         self.assertEqual({row["ros_log"] for row in rows}, {str(self.control / "ros-log")})
         self.assert_sdk_paths(rows, self.live)
-        self.assertIn(
-            "params_file:=" + str(self.overlay / "live-n10plus.yaml"), started["lidar"]["argv"]
-        )
+        self.assertIn(str(self.overlay / "live-n10plus.yaml"), started["lidar"]["argv"])
         self.assertEqual(Path(started["chassis"]["argv"][0]).name, "chassis.py")
         self.assertNotIn("--calibrated-imu", started["chassis"]["argv"])
         self.assertIn("--config", started["chassis"]["argv"])
@@ -242,6 +515,17 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertEqual(set(stopped), {"agent", "lidar", "chassis", "telemetry"})
         self.assertEqual(self.state("stopped.json")["run_id"], current["run_id"])
         self.assertEqual((self.live / "maps/sentinel").read_text(), "production-data")
+
+    def test_missing_raw_lidar_keeps_agent_running_and_can_stop(self):
+        self.start(TEST_NO_RAW="1")
+        wait_until(lambda: len(self.events()) >= 3)
+        self.assertEqual({row["role"] for row in self.events()}, {"chassis", "agent", "lidar"})
+        self.assertIsNone(self.process.poll())
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        stopped = [row["role"] for row in self.events() if row["event"] == "stopped"]
+        self.assertEqual(stopped[0], "agent")
+        self.assertEqual(stopped[-1], "chassis")
 
     def test_single_localization_is_required_and_reclaimed_without_mapping(self):
         config_path = self.control / "config.json"

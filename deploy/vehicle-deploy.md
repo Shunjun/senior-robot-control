@@ -10,11 +10,12 @@ config、device、ROS 域、overlay、项目代码、Python、ros_setup 和厂�
 包源码保留 `minimal_vehicle` 名称，正式入口和运行环境不使用该历史公共前缀。
 Python 搜索路径按同版本项目/契约/manager → 所选驱动 overlay → 厂商 → ROS 拼接；启动时不继承调用者源码。
 
-三个子组使用同一 ROS_DOMAIN_ID：
+四个子组使用同一 ROS_DOMAIN_ID：
 
-1. 原 `senior-vehicle-chassis --config` 入口，组合项目 chassis overlay 的串口、车型描述和单个原厂参数 EKF。
-2. 指定 overlay 的 N10Plus launch，显式 params_file 指向同安装的 live-n10plus.yaml。
-3. 同版本 `minimal_vehicle.agent`，读取同一 control/config.json。
+1. `minimal_vehicle.chassis --config`，组合项目 chassis overlay 的串口和车型安装 TF。
+2. 同版本 `minimal_vehicle.agent` 尽早提供管理和观测，读取同一 control/config.json。
+3. 轮速、原始 IMU 和安装 TF 到齐后直接 exec 所选 overlay 的 lslidar_driver_node，保留 /x10、节点名和 live-n10plus.yaml；lidar_serial_port 可覆盖默认串口。
+4. 完整原始 TimedSweep 到齐后启动同版本 vehicle_telemetry_node 融合；融合里程计、TF 和补偿圈到齐后才恢复已选地图。
 
 token 从原 device.json 私有文件读取，只进入 Agent 环境；unit/env 文件和硬件子组
 没有 token。IMU 校准沿已有配置和数据库生效，不增加操作开关、导航或第二个硬件 owner。
@@ -26,7 +27,7 @@ token 从原 device.json 私有文件读取，只进入 Agent 环境；unit/env 
 
 私有 `.runtime` 有 owner.lock、随机 run_id、current/request/stopped.json。
 停止请求必须匹配当前 run_id 和组清单；旧请求、旧回执不能确认新运行。
-先停止 Agent（保留其发零速机会），再雷达、底盘；各组依次升级信号，最长 10 秒。
+先停止 Agent（保留其发零速机会），再融合、雷达、底盘；各组依次升级信号，最长 10 秒。
 supervisor stop 最长45秒，unit 55秒，CLI 60秒；失败不会继续 restart。
 保留已退出 leader 的 PGID，核对全部 live members，zombie 不算运行资源持有者。
 只在组停机边界读进程表，正常运行不扫描进程表。
