@@ -1,6 +1,8 @@
 #include "n10plus_geometry_profile.hpp"
 #include "observation_ledger.hpp"
 #include "sweep_geometry.hpp"
+#include "relocalization_index.hpp"
+#include "tracking_consistency.hpp"
 #include <lslidar_msgs/msg/compensated_sweep.hpp>
 #include <lslidar_driver/scan_builder_geometry.hpp>
 #include "stable_evidence.hpp"
@@ -44,6 +46,7 @@
 
 namespace minimal_vehicle::native {
 namespace {
+namespace loc = minimal_vehicle::relocalization;
 
 constexpr double no_return_clear_distance_m = 5.0;
 
@@ -344,12 +347,15 @@ private:
     using Transform = geometry_msgs::msg::TransformStamped;
     struct Bridge {
         Pose pose;
-        std::string id, parent, previous, witness_hash;
+        std::string id, parent, previous, proof_hash;
         std::uint64_t through, stamp;
+        bool reanchor = false;
         std::string json() const {
             std::ostringstream out;out.imbue(std::locale::classic());out.precision(17);
             out<<"{\"id\":"<<observation_text(id)<<",\"parent\":"<<observation_text(parent)
-               <<",\"previous\":"<<observation_text(previous)<<",\"witness_sha256\":"<<observation_text(witness_hash)<<",\"through\":"<<through
+               <<",\"previous\":"<<observation_text(previous)
+               <<(reanchor ? ",\"frames\":3,\"evidence_sha256\":" : ",\"witness_sha256\":")
+               <<observation_text(proof_hash)<<",\"through\":"<<through
                <<",\"stamp_ns\":"<<stamp<<",\"pose\":["<<pose.x<<','<<pose.y<<','<<pose.yaw<<"]}";
             return out.str();
         }
@@ -386,12 +392,23 @@ private:
     }
     Pose canonical(Pose p) const {return bridge_?compose(bridge_->pose,p):p;}
     static std::optional<Bridge> saved_bridge(const Json& metadata) {
-        const auto b=metadata.get_child_optional("continuation.bridge");
+        auto b=metadata.get_child_optional("continuation.reanchor");
+        const bool reanchor=bool(b);
+        if(reanchor) {
+            if(metadata.count("algorithm_version")==0 || metadata.get_child_optional("continuation.bridge")
+                || b->count("witness_sha256") || json_u64(*b,"frames")!=3
+                || b->get<std::string>("id")!=metadata.get<std::string>("evidence_epoch_id"))
+                throw std::invalid_argument("invalid reanchor proof");
+        } else {
+            //Compatible: original stationary handoffs do not start a clock epoch.
+            b=metadata.get_child_optional("continuation.bridge");
+        }
         if(!b) return {};
         Bridge value{pose3(b->get_child("pose")),b->get<std::string>("id"),b->get<std::string>("parent"),
-                     b->get<std::string>("previous"),b->get<std::string>("witness_sha256"),json_u64(*b,"through"),json_u64(*b,"stamp_ns")};
+                     b->get<std::string>("previous"),b->get<std::string>(reanchor?"evidence_sha256":"witness_sha256"),
+                     json_u64(*b,"through"),json_u64(*b,"stamp_ns"),reanchor};
         if(!hex_id(value.id,32) || !hex_id(value.parent,64) || (!value.previous.empty()&&!hex_id(value.previous,32))
-           || !hex_id(value.witness_hash,64) || !value.through || !value.stamp) throw std::invalid_argument("invalid stored bridge identity");
+           || !hex_id(value.proof_hash,64) || !value.through || !value.stamp) throw std::invalid_argument("invalid stored bridge identity");
         return value;
     }
     void install_bridge(const Bridge& next) {
@@ -419,6 +436,8 @@ private:
         return {rclcpp::Time(s.header.stamp).seconds(),s.angle_min,s.angle_increment,s.range_min,s.range_max,
                 std::vector<double>(s.ranges.begin(),s.ranges.end())};
     }
+    //Compatible: the old stationary fixture protocol remains distinct from
+    // a matcher-confirmed reanchor and cannot reset a source clock.
     void qualify_handoff(const Json& c, const std::string& id) {
         using namespace senior_motion_estimation::scan_matching;
         qualified_.reset();
@@ -484,6 +503,160 @@ private:
         }
     }
 
+    std::shared_ptr<const loc::StableIndex> match_index_;
+    std::unique_ptr<loc::Matcher> matcher_;
+    std::string attempt_, match_status_, match_source_, match_prediction_;
+    Bytes match_proof_;
+    unsigned conflicts_ = 0;
+    std::uint64_t last_checked_stamp_ = 0;
+
+    Pose map_from_logical() const {
+        const auto corrected = pose3(graph_->anchors.at(std::to_string(basis_->anchor_id)));
+        return compose(corrected, inverse(pose3(basis_->raw_odom)));
+    }
+
+    void begin_match(const Json& command) {
+        const auto id = command.get<std::string>("attempt");
+        if (command.get<std::string>("owner_id")!=journal_.owner() ||
+            command.get<std::string>("map_id")!=map_id_ ||
+            json_u64(command,"content_generation")!=content_generation_ ||
+            !managed_restore_ || !hex_id(id,32) || !journal_.cut_ready() || !graph_ || !basis_ ||
+            !journal_.completed() || !hex_id(terminal_digest_,64) || !evidence_->cell_mode() ||
+            (mode_!="live" && mode_!="replay" && mode_!="matching" && mode_!="lost"))
+            throw std::logic_error("no verified localization target");
+        mode_="matching";
+        scan_filter_->clear();
+        pending_sweeps_.clear();
+        qualified_.reset();
+        matcher_.reset();
+        attempt_=id;
+        match_status_="waiting";
+        match_source_.clear();
+        match_proof_.clear();
+        // The owner is frozen until activation. Manual retries share only
+        // this immutable index, never surviving candidates or odometry.
+        if (!match_index_) {
+            const auto& grid=*evidence_->raster().grid;
+            const auto pixels=evidence_->persistent_pixels();
+            loc::Map map{static_cast<int>(grid.extent.upper.x-grid.extent.lower.x),
+                         static_cast<int>(grid.extent.upper.y-grid.extent.lower.y),
+                         evidence_->resolution(),grid.origin.x,grid.origin.y,{}};
+            map.cells.reserve(pixels.size());
+            for(auto cell:pixels)
+                map.cells.push_back(cell==4 ? loc::Cell::StableObstacle : loc::Cell::Unknown);
+            match_index_=loc::StableIndex::build(std::move(map),terminal_digest_);
+        }
+        std::optional<loc::Seed> seed;
+        if(const auto hint=command.get_child_optional("seed")) {
+            const auto pose=pose3(*hint);
+            seed=loc::Seed{{pose.x,pose.y,pose.yaw},1.0,M_PI/4};
+        }
+        // Use only the last authenticated pose in this graph. A second loss
+        // before the first live sample has no new durable parent.
+        const auto terminal=parse_json(last_context_);
+        const auto previous=saved_bridge(terminal);
+        auto raw=pose3(terminal.get_child("raw_odom"));
+        if(previous) raw=compose(previous->pose,raw);
+        const auto prior=compose(map_from_logical(),raw);
+        matcher_=std::make_unique<loc::Matcher>(match_index_,loc::Config{},seed,
+                                                loc::Pose{prior.x,prior.y,prior.yaw});
+    }
+
+    void match_sweep(const Json& command) {
+        if(mode_!="matching" || !matcher_ || command.get<std::string>("attempt")!=attempt_)
+            throw std::logic_error("inactive localization attempt");
+        const auto bytes=observation_unhex(command.get<std::string>("sweep"),observation_limit);
+        const auto sweep=uncdr<Sweep>(bytes);
+        validate_sweep(sweep);
+        check_continuity(sweep,true);
+        const rclcpp::Time stamp(sweep.header.stamp,get_clock()->get_clock_type());
+        const auto age=(now()-stamp).seconds();
+        match_status_="waiting";
+        const auto wait=rclcpp::Duration::from_seconds(.15);
+        if(age<0 || age>=1 || !tf_->canTransform(odom_frame_,base_frame_,stamp,wait) ||
+            !tf_->canTransform(base_frame_,sweep.header.frame_id,stamp,wait)) return;
+        const auto odom=tf_->lookupTransform(odom_frame_,base_frame_,stamp);
+        const auto mount=tf_->lookupTransform(base_frame_,sweep.header.frame_id,stamp);
+        planar(odom);
+        check_projection_mount(sweep,mount);
+        if(odom.header.stamp!=sweep.header.stamp || mount.header.stamp!=sweep.header.stamp)
+            throw std::invalid_argument("missing exact localization TF");
+        if(!match_source_.empty() && (match_source_!=sweep.raw.source || match_prediction_!=sweep.prediction_source))
+            throw std::invalid_argument("localization source changed");
+        match_source_=sweep.raw.source;
+        match_prediction_=sweep.prediction_source;
+        const auto raw=physical_pose(odom);
+        loc::Frame frame{sweep.raw.circle,stamp.seconds(),{raw.x,raw.y,raw.yaw},{}};
+        tf2::Transform body;
+        tf2::fromMsg(mount.transform,body);
+        const auto rays=sweep_geometry(sweep,[&](double x,double y) {
+            const auto p=body*tf2::Vector3(x,y,0);
+            return Point{p.x(),p.y()};
+        });
+        for(const auto& ray:rays) if(ray.kind==BeamKind::hit) {
+            const auto& p=*ray.endpoint_odom;
+            frame.hits.push_back({p.x,p.y});
+        }
+        const auto deadline=Steady::now()+std::chrono::seconds(3);
+        const auto result=matcher_->add(frame,[&] {return !rclcpp::ok() || Steady::now()>deadline;});
+        if(result.status!=loc::Status::Confirming && result.status!=loc::Status::Confirmed &&
+           result.status!=loc::Status::Ambiguous) {
+            match_status_="failed";
+            matcher_.reset();
+            return;
+        }
+        auto proof=bytes;
+        for(const auto& tf:{cdr(odom),cdr(mount)}) proof.insert(proof.end(),tf.begin(),tf.end());
+        const auto digest=hash_bytes(proof);
+        match_proof_.insert(match_proof_.end(),digest.begin(),digest.end());
+        if(result.frames<3) { match_status_="confirming"; return; }
+        matcher_.reset();
+        if(result.status!=loc::Status::Confirmed || (now()-stamp).seconds()>=1) {
+            match_status_="failed";
+            return;
+        }
+        const auto& p=result.candidate;
+        qualified_map_odom_=compose(Pose{p.x,p.y,p.yaw},inverse(raw));
+        const auto logical_from_odom=compose(inverse(map_from_logical()),qualified_map_odom_);
+        const auto previous=saved_bridge(parse_json(last_context_));
+        qualified_=Bridge{logical_from_odom,attempt_,terminal_digest_,previous?previous->id:"",
+                          observation_digest(match_proof_),journal_.completed(),
+                          static_cast<std::uint64_t>(stamp.nanoseconds()),true};
+        match_status_="confirmed";
+    }
+
+    void release_match(const Json& command) {
+        if(mode_!="matching" || command.get<std::string>("attempt")!=attempt_)
+            throw std::logic_error("inactive localization attempt");
+        matcher_.reset();
+        qualified_.reset();
+        match_status_="failed";
+    }
+
+    void activate_match(const Json& command) {
+        if(mode_!="matching" || !qualified_ || !qualified_->reanchor ||
+           command.get<std::string>("attempt")!=qualified_->id ||
+           journal_.completed()!=qualified_->through || !journal_.cut_ready() ||
+           std::abs(now().nanoseconds()-static_cast<std::int64_t>(qualified_->stamp))>=1'000'000'000)
+            throw std::logic_error("stale localization confirmation");
+        end_historical_tf();
+        install_bridge(*qualified_);
+        evidence_->begin_epoch();
+        // Retiring transient candidates may change the display revision.
+        // Publish that exact cut before the client enables Nav2 or live scans.
+        publish_raster(rclcpp::Time(static_cast<std::int64_t>(qualified_->stamp),get_clock()->get_clock_type()));
+        match_index_.reset();
+        evidence_epoch_=qualified_->id;
+        // Let the SDK initialize its predicate with the first real sample of
+        // this epoch, never by shifting the old clock or inventing a scan.
+        first_measurement_=true;
+        sdk_gate_calls_=sdk_gate_stamp_=0;
+        conflicts_=0;
+        last_checked_stamp_=0;
+        qualified_.reset();
+        mode_="live";
+    }
+
     std::string journal_state(bool include_result=true) const {
         std::ostringstream out;
         out.imbue(std::locale::classic());out.precision(17);
@@ -491,6 +664,10 @@ private:
             <<",\"handoff_stamp_ns\":"<<qualified_->stamp<<",\"map_from_odom\":["<<qualified_map_odom_.x<<','
             <<qualified_map_odom_.y<<','<<qualified_map_odom_.yaw<<"],";
         else out<<'{';
+        if(!attempt_.empty())
+            out << "\"graph\":" << published_graph_.value_or(0)
+                << ",\"display\":" << published_version_.value_or(0)
+                << ",\"attempt\":" << observation_text(attempt_) << ",\"match_status\":" << observation_text(match_status_) << ',';
         out << "\"version\":1,\"mode\":" << observation_text(mode_)
             << ",\"owner_id\":" << observation_text(journal_.owner()) << ",\"reference_generation\":" << observation_text(reference_) << ",\"map_id\":" << observation_text(map_id_)
             << ",\"content_generation\":" << content_generation_
@@ -543,7 +720,7 @@ private:
         Json context;std::uint64_t watermark=0;
         const auto& cut=command.get_child("cut");
         if(!prefix.empty()) {
-            if((cut.get<int>("version")!=3 && cut.get<int>("version")!=4) || cut.get<std::string>("map_id")!=map
+            if((cut.get<int>("version")!=3 && cut.get<int>("version")!=4 && cut.get<int>("version")!=5) || cut.get<std::string>("map_id")!=map
                 || json_u64(cut,"content_generation")!=generation || cut.get<bool>("poisoned"))
                 throw std::invalid_argument("cut map generation/version");
             watermark=json_u64(cut,"watermark");
@@ -589,7 +766,7 @@ private:
             if(persistent_state_digest()!=context.get<std::string>("persistent_state_sha256"))
                 throw std::invalid_argument("cut persistent state differs from continuation");
             const auto restored_bridge=saved_bridge(context);
-            if(bool(restored_bridge)!=(cut.get<int>("version")==4)) throw std::invalid_argument("cut bridge version");
+            if(cut.get<int>("version")!=(restored_bridge?(restored_bridge->reanchor?5:4):3)) throw std::invalid_argument("cut bridge version");
             if(restored_bridge && (restored_bridge->through>=watermark || restored_bridge->stamp>=json_u64(context,"source_stamp_ns")))
                 throw std::invalid_argument("cut bridge frontier");
             bridge_=restored_bridge;
@@ -650,8 +827,23 @@ private:
         if(journal_.completed()==std::numeric_limits<std::uint64_t>::max() || sequence!=journal_.completed()+1
             || replay_hashes_.size()>=ObservationLedger::max_records) throw std::invalid_argument("replay gap/capacity");
         const auto record_epoch=metadata.get<std::string>("evidence_epoch_id");
-        if(record_epoch.empty() || (sequence!=1 && record_epoch!=evidence_epoch_))
+        const auto next_bridge=saved_bridge(metadata);
+        const bool changed=next_bridge && (!bridge_ || next_bridge->id!=bridge_->id);
+        const bool reanchor=changed && next_bridge->reanchor;
+        if(record_epoch.empty() || (sequence!=1 && (record_epoch!=evidence_epoch_)!=reanchor))
             throw std::invalid_argument("unconfirmed evidence runtime epoch transition");
+        if((value.version!=3 && (bool(next_bridge)!=(value.version==2) || reanchor)) || (bridge_&&!next_bridge))
+            throw std::invalid_argument("journal bridge version");
+        if(changed) {
+            if(next_bridge->through!=sequence-1 || next_bridge->previous!=(bridge_?bridge_->id:"")
+                || next_bridge->parent!=terminal_digest_ || next_bridge->stamp>=json_u64(metadata,"source_stamp_ns"))
+                throw std::invalid_argument("journal bridge predecessor differs");
+            if(reanchor) {
+                begin_historical_tf();
+                evidence_->begin_epoch();
+            }
+            install_bridge(*next_bridge);
+        } else if(next_bridge && next_bridge->json()!=bridge_->json()) throw std::invalid_argument("journal bridge changed");
         evidence_epoch_=record_epoch;
         const auto sweep=stored_sweep(value,metadata);
         const auto scan=std::make_shared<Scan>(sweep ? projection(*sweep) : uncdr<Scan>(value.scan));
@@ -679,14 +871,6 @@ private:
             || !historical_tf_->setTransform(extrinsic,"observation-journal",true))
             throw std::runtime_error("record TF insertion failed");
         const auto sampled=json_u64(metadata,"sampled_steady_ns");
-        const auto next_bridge=saved_bridge(metadata);
-        if((value.version!=3 && bool(next_bridge)!=(value.version==2)) || (bridge_&&!next_bridge)) throw std::invalid_argument("journal bridge version");
-        if(next_bridge && (!bridge_ || bridge_->id!=next_bridge->id)) {
-            if(next_bridge->through!=sequence-1 || next_bridge->previous!=(bridge_?bridge_->id:"")
-                || next_bridge->parent!=terminal_digest_ || next_bridge->stamp>=json_u64(metadata,"source_stamp_ns"))
-                throw std::invalid_argument("journal bridge predecessor differs");
-            install_bridge(*next_bridge);
-        } else if(next_bridge && next_bridge->json()!=bridge_->json()) throw std::invalid_argument("journal bridge changed");
         processing_=prepare_observation(*scan,sampled,true,sweep);
         const auto same_physical_transform=[&](const auto& reconstructed,const auto& original) {
             if(reconstructed.header!=original.header || reconstructed.child_frame_id!=original.child_frame_id)
@@ -796,6 +980,10 @@ private:
             const auto op=command.get<std::string>("op");operation=op;
             if(op=="restore") restore_command(command);
             else if(op=="replay") { qualified_.reset();replay_command(command); }
+            else if(op=="begin_match") begin_match(command);
+            else if(op=="match_sweep") match_sweep(command);
+            else if(op=="activate_match") activate_match(command);
+            else if(op=="release_match") release_match(command);
             else if(op=="qualify_handoff" && command.get<int>("version")==2) qualify_handoff(command,id);
             else if(op=="start_live") {
                 if(mode_!="replay" || !journal_.cut_ready() || json_u64(command,"through")!=journal_.completed()
@@ -926,11 +1114,15 @@ private:
         return s;
     }
 
-    void check_continuity(const Sweep& s) const {
+    bool epoch_boundary() const {
+        return bridge_ && bridge_->reanchor && bridge_->through==journal_.completed();
+    }
+
+    void check_continuity(const Sweep& s, bool matching=false) const {
         if (last_context_ == "{}") return;
         const auto previous = parse_json(last_context_);
         const auto stamp = static_cast<std::uint64_t>(rclcpp::Time(s.header.stamp).nanoseconds());
-        if (stamp <= json_u64(previous,"source_stamp_ns"))
+        if (!matching && !epoch_boundary() && stamp <= json_u64(previous,"source_stamp_ns"))
             throw std::invalid_argument("non-increasing observation time");
         if (!previous.count("algorithm_version")) {
             //Compatible The old SDK sensor is physical. Keep its frame and
@@ -952,6 +1144,16 @@ private:
         if (mode_ != "live" || journal_.poisoned()) return;
         try {
             validate_sweep(*sweep);
+            if (managed_restore_ && graph_ && last_context_!="{}") {
+                const auto previous=parse_json(last_context_);
+                const auto prediction=epoch_boundary() ? match_prediction_ :
+                    previous.get<std::string>("prediction_source",sweep->prediction_source);
+                if (prediction!=sweep->prediction_source) {
+                    mode_="lost";
+                    publish_observation("localization_lost",0,false,0,0,nullptr);
+                    return;
+                }
+            }
             check_continuity(*sweep);
             const rclcpp::Time stamp(sweep->header.stamp, get_clock()->get_clock_type());
             auto mount = tf_->lookupTransform(base_frame_, sweep->header.frame_id, stamp);
@@ -1047,7 +1249,7 @@ private:
             << ",\"minimum_travel_distance\":" << smapper_->getMapper()->getParamMinimumTravelDistance()
             << ",\"reprocessing\":[" << reprocessing_transform_.getOrigin().x() << ','
             << reprocessing_transform_.getOrigin().y() << ',' << tf2::getYaw(reprocessing_transform_.getRotation()) << ']';
-        if (bridge_) out << ",\"bridge\":" << bridge_->json();
+        if (bridge_) out << (bridge_->reanchor ? ",\"reanchor\":" : ",\"bridge\":") << bridge_->json();
         if (basis_) out << ",\"basis\":{\"anchor_id\":" << basis_->anchor_id << ",\"raw_odom\":["
                         << basis_->raw_odom.translation.x << ',' << basis_->raw_odom.translation.y << ',' << basis_->raw_odom.yaw << "]}";
         if (processing_) out << ",\"source_stamp_ns\":" << processing_->stamp
@@ -1108,7 +1310,7 @@ private:
     void write_journal_cut(const std::string& prefix, std::uint64_t watermark) {
         std::ostringstream out;
         out << '{';if(bridge_ || parse_json(last_context_).count("algorithm_version")) out << "\"record_sha256\":"<<observation_text(terminal_digest_)<<',';
-        out << "\"version\":" << (map_id_.empty()?2:(bridge_?4:3)) << ",\"owner_id\":" << observation_text(journal_.owner())
+        out << "\"version\":" << (map_id_.empty()?2:(bridge_?(bridge_->reanchor?5:4):3)) << ",\"owner_id\":" << observation_text(journal_.owner())
             << ",\"map_id\":" << observation_text(map_id_) << ",\"content_generation\":" << content_generation_
             << ",\"context_hex\":" << observation_text(observation_hex(reinterpret_cast<const unsigned char*>(last_context_.data()),last_context_.size()))
             << ",\"context_sha256\":" << observation_text(observation_digest(Bytes(last_context_.begin(),last_context_.end())))
@@ -1191,7 +1393,7 @@ private:
         std::lock_guard<OwnerGate> lock(gate_);
         std::error_code receipt_error;
         std::filesystem::remove(request->filename + ".journal-cut", receipt_error);
-        if (receipt_error || (bridge_ && journal_.completed()<=bridge_->through) || (evidence_->cell_mode() && !journal_.cut_ready())) {
+        if (receipt_error || mode_=="matching" || mode_=="lost" || (bridge_ && journal_.completed()<=bridge_->through) || (evidence_->cell_mode() && !journal_.cut_ready())) {
             response->result = response->RESULT_FAILED_TO_WRITE_FILE;
             return true;
         }
@@ -1394,10 +1596,26 @@ private:
             if(managed_restore_ && last_context_!="{}") {
                 const auto previous=parse_json(last_context_);
                 if (bridge_ && input.stamp <= bridge_->stamp) { processing_.reset(); return; }
-                if(input.stamp<=json_u64(previous,"source_stamp_ns") || input.sampled<json_u64(previous,"sampled_steady_ns")) {
+                if(!epoch_boundary() && (input.stamp<=json_u64(previous,"source_stamp_ns") || input.sampled<json_u64(previous,"sampled_steady_ns"))) {
                     journal_.poison();mode_="failed";
                     throw std::runtime_error("live source clock/steady epoch not confirmed");
                 }
+            }
+            if (managed_restore_ && input.sweep && basis_ && graph_) {
+                if(input.stamp<=last_checked_stamp_) { processing_.reset(); return; }
+                last_checked_stamp_=input.stamp;
+                const auto anchor=map_from_logical();
+                if (contradicts_map(*evidence_->preview_grid(),evidence_->resolution(),
+                                    {{anchor.x,anchor.y},anchor.yaw},input.rays)) {
+                    // Quarantine suspicious frames before either SDK or journal entry.
+                    if (++conflicts_ >= 3) {
+                        mode_="lost";
+                        publish_observation("localization_lost",input.stamp,false,0,0,nullptr);
+                    }
+                    processing_.reset();
+                    return;
+                }
+                conflicts_=0;
             }
             entry = &journal_.begin(input.scan.size() + input.odom.size() + input.laser.size() + 8192 + 36 + SHA256_DIGEST_LENGTH);
         } catch (const std::exception& error) {
@@ -1556,11 +1774,11 @@ private:
         // A separate SDK pose topic cannot identify equal-time corrections.
         if (evidence_->cell_mode() && mode_ == "live" && basis_ &&
             (result || std::string(kind) == "graph_correction")) {
-            const auto corrected = pose3(graph_->anchors.at(std::to_string(basis_->anchor_id)));
-            auto anchor = compose(corrected, inverse(pose3(basis_->raw_odom)));
+            auto anchor = map_from_logical();
             if (bridge_) anchor = compose(anchor, bridge_->pose);
             json << "\"map_from_odom\":[" << anchor.x << ',' << anchor.y << ',' << anchor.yaw << "],";
         }
+        json << "\"attempt\":" << observation_text(attempt_) << ',';
         json << "\"kind\":\"" << kind << "\",\"stamp_ns\":" << stamp
              << ",\"reference_generation\":\"" << reference_ << "\",\"anchor_digest\":\"" << graph_->anchor_digest
              << "\",\"graph_sequence\":" << graph_->sequence << ",\"anchor_count\":" << graph_->anchors.size()

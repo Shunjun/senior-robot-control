@@ -17,7 +17,7 @@ from secrets import token_hex
 from struct import pack
 from threading import Thread
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload
@@ -398,6 +398,7 @@ class SlamIO:
     def latest_transform(self, target: str, frame: str) -> Transform | None:
         return self._transform(target, frame, self._time_type())
 
+    # //Compatible Historical stationary witness validation for old capture fixtures.
     async def confirm_continuation(self, payload: bytes, sequence: int) -> int:
         """Qualify a stationary, same-host-clock handoff using passive scans and exact TF."""
         meta = observation_metadata(payload, sequence)
@@ -577,6 +578,7 @@ class SlamIO:
 
     def _receive_sweep(self, payload: bytes) -> None:
         owner = self.active
+        attempt = getattr(owner, "_attempt", "")
         received = time.monotonic_ns()
         if not 0 < len(payload) <= MAX_RECORD:
             self.node.get_logger().warning("Compensated sweep outside observation record bounds")
@@ -594,13 +596,13 @@ class SlamIO:
                 self.node.get_logger().warning("Full compensated sweep queue")
                 return
             self._pending_sweeps.append(
-                (owner, message.projection, payload if self.native else None)
+                (owner, attempt, message.projection, payload if self.native else None)
             )
             self.loop.call_soon_threadsafe(self._forward_sweep)
 
     def _forward_sweep(self) -> None:
-        owner, projection, payload = self._pending_sweeps.popleft()
-        if self.active is owner:
+        owner, attempt, projection, payload = self._pending_sweeps.popleft()
+        if self.active is owner and getattr(owner, "_attempt", "") == attempt:
             owner.forward_scan(projection, payload)
 
     async def close(self) -> None:
@@ -618,6 +620,10 @@ class SlamSession:
     _navigation: NavigationMap | None = None
     _pending_anchor: GraphAnchor | None = None
     _accepted_anchor: GraphAnchor | None = None
+    _recovering_pose = False
+    _attempt = ""
+    _evidence_timer: asyncio.TimerHandle | None = None
+    localization_lost: Callable[[SlamSession], None] | None = None
 
     def __init__(self, io: SlamIO, changed: Callable[[], None]) -> None:
         self._io = io
@@ -632,6 +638,9 @@ class SlamSession:
         self.journal_poisoned = False
         self._journal_identity: tuple[str, int] | None = None
         self.pending_serialization: asyncio.Future | None = None
+        self._match_input = asyncio.Event()
+        self._cell_seen = asyncio.Event()
+        self._match_sample: tuple[LaserScan, bytes] | None = None
         self._map_seen = asyncio.Event()
         self.latest: OccupancyGrid | None = None
         self.stable_grid: OccupancyGrid | CellDisplay | None = None
@@ -749,6 +758,9 @@ class SlamSession:
     async def _startup(self, graph: Path | None) -> None:
         await self._wait_ready(graph is not None and self._deserialize is None)
         if graph is not None and self._deserialize is not None:
+            # //Compatible Private Deserialize can authenticate a historical
+            # grid, but cannot authorize live writes without the journal.
+            self.suspend()
             await self._restore_native(graph)
 
     async def _wait_ready(self, restoring: bool) -> None:
@@ -785,6 +797,9 @@ class SlamSession:
     def _receive_fixed(self, message: String) -> None:
         try:
             event = json.loads(message.data)
+            if event.get("kind") == "localization_lost":
+                self._io.loop.call_soon_threadsafe(self._lose, event.get("attempt", ""))
+                return
             if event.get("kind") in ("journal_processed", "journal_failed"):
                 owner = event.get("journal_owner_id")
                 if isinstance(owner, str) and type(event.get("journal_poisoned")) is bool:
@@ -817,7 +832,9 @@ class SlamSession:
                     and all(type(v) in (int, float) and isfinite(v) for v in (x, y, yaw))
                 ):
                     anchor = GraphAnchor(*key, RobotPosePayload(x=x, y=y, yaw=yaw))
-                    self._io.loop.call_soon_threadsafe(self._queue_anchor, anchor)
+                    self._io.loop.call_soon_threadsafe(
+                        self._queue_anchor, anchor, event.get("attempt", "")
+                    )
             if event.get("fixed") is not True:
                 return
             identity = (
@@ -903,6 +920,12 @@ class SlamSession:
                 if result.get("success") is not True:
                     raise SlamError(f"native {op} rejected: {result.get('error')}")
                 current = dict(state, last_result=None)
+                if op in ("begin_match", "match_sweep", "activate_match", "release_match"):
+                    # A sealed batch from just before loss may be acknowledged
+                    # while matching. No other writer transition is admissible.
+                    prior_ack = result["state"]["acked"]
+                    if prior_ack <= current["acked"] <= current["completed"]:
+                        current["acked"] = prior_ack
                 if current != result.get("state"):
                     raise SlamError("native state changed after the recovery acknowledgement")
                 if op == "qualify_handoff" and current.get("handoff_id") != request_id:
@@ -1019,69 +1042,170 @@ class SlamSession:
             verify(state, "replay", through, owner, reference)
             last_record = records[-1].payload
         owner = owner or state["owner_id"]
-        handoff_id = None
-        witnessed_display = None
-        if through:
-            if last_record is None:
-                raise SlamError("missing terminal source for live continuation")
-
-            async def qualify(witnesses, stamp, physical_base):
-                nonlocal handoff_id, witnessed_display
-                state = await self._journal_command(
-                    "qualify_handoff",
-                    dict(
-                        through=through,
-                        map_id=map_id,
-                        content_generation=generation,
-                        owner_id=owner,
-                        reference_generation=reference,
-                        terminal_hex=last_record.hex(),
-                        witnesses=witnesses,
-                    ),
-                )
-                verify(state, "replay", through, owner, reference)
-                pose = state.get("map_from_odom")
-                if (
-                    state.get("handoff_stamp_ns") != stamp
-                    or not isinstance(pose, list)
-                    or len(pose) != 3
-                    or not all(type(x) in (int, float) and isfinite(x) for x in pose)
-                ):
-                    raise SlamError("native witness pose or time differs")
-                anchor = RobotPosePayload(x=pose[0], y=pose[1], yaw=pose[2])
-                witnessed_display = anchor, _map_pose(anchor, physical_base)
-                handoff_id = state["handoff_id"]
-
-            # Only this private owner can receive the passive scan witnesses before activation.
-            if getattr(self._io, "_qualify_recovery", None) is not None:
-                raise SlamError("another owner is already qualifying this lidar stream")
-            self._io._qualify_recovery = qualify
-            try:
-                self._live_after_ns = await self._io.confirm_continuation(last_record, through)
-            finally:
-                self._io._qualify_recovery = None
         self.require_clean_journal()
-        # With an empty new generation there is no historical position to resume.
-        state = await self._journal_command(
-            "start_live",
-            dict(through=through, basis="continuous_odom_same_position", handoff_id=handoff_id),
-        )
-        verify(state, "live", through, owner, reference)
-        if handoff_id is not None and state.get("active_handoff") != handoff_id:
-            raise SlamError("activated bridge differs from the witnessed request")
         self.cell_owner = True
         self.journal_owner = owner
         self._journal_identity = (map_id, generation)
-        if witnessed_display is not None:
-            self._map_from_odom, pose = witnessed_display
-            self._sdk_pose = None
-            self.observation = MappedObservation(self._source_id, pose)
         if through:
+            if last_record is None:
+                raise SlamError("missing terminal source for localization")
             meta = observation_metadata(last_record, through)
+            if not isinstance(reference, str) or not reference:
+                raise SlamError("localization requires a verified reference")
             if meta.get("persistent_after", 0) > 0:
                 self.fixed_hint = (reference, meta["graph_after"], meta["persistent_after"])
+            # Authentication and replay are complete. Selection can display the
+            # verified grid but still cannot submit observations to the SDK.
+            return
+        state = await self._journal_command(
+            "start_live", dict(through=0, basis="continuous_odom_same_position")
+        )
+        verify(state, "live", 0, owner, reference)
         self._recovering_pose = False
         self._forwarding = True
+
+    def suspend(self) -> None:
+        self._forwarding = False
+        self._recovering_pose = True
+        self._attempt = ""
+        self._match_sample = None
+        self.stop_navigation_map()
+        self._pending_anchor = self._accepted_anchor = None
+        self._scan = None
+        self._sdk_pose = None
+        self._map_from_odom = None
+        self.observation = None
+
+    def _lose(self, attempt: str) -> None:
+        if (
+            self.localization_lost
+            and self._io.active is self
+            and attempt == self._attempt
+            and not self._recovering_pose
+        ):
+            self.localization_lost(self)
+
+    def _watch_evidence(self, stamp_ns: int) -> None:
+        if self.localization_lost is None:
+            return
+        if self._evidence_timer is not None:
+            self._evidence_timer.cancel()
+        remaining = 1 - abs(time.time_ns() - stamp_ns) / 1e9
+        self._evidence_timer = self._io.loop.call_later(remaining, self._lose, self._attempt)
+
+    async def match(
+        self, attempt: str, seed: RobotPosePayload | None, confirming: Callable[[], None]
+    ) -> bool:
+        self.require_clean_journal()
+        self._attempt = attempt
+        if self._journal_identity is None:
+            raise SlamError("missing localization target")
+        map_id, generation = self._journal_identity
+        fields = dict(map_id=map_id, content_generation=generation, owner_id=self.journal_owner)
+        if seed is not None:
+            fields["seed"] = [seed.x, seed.y, seed.yaw]
+
+        async def command(op: str, **args: object) -> dict[str, Any]:
+            state = await self._journal_command(op, dict(attempt=attempt, **args))
+            if (
+                self._io.active is not self
+                or self._attempt != attempt
+                or not self.alive
+                or state.get("attempt") != attempt
+                or state.get("mode") != ("live" if op == "activate_match" else "matching")
+                or state.get("poisoned") is not False
+                or state.get("owner_id") != self.journal_owner
+                or (state.get("map_id"), state.get("content_generation")) != self._journal_identity
+                or type(state.get("completed")) is not int
+                or not state["completed"]
+                or state.get("completed") != state.get("assigned")
+            ):
+                raise SlamError("localization owner or attempt changed")
+            return state
+
+        start = await command("begin_match", **fields)
+        deadline = monotonic() + min(12.0, self.service_timeout)
+        last_stamp = 0
+        while monotonic() < deadline:
+            self._match_input.clear()
+            try:
+                await asyncio.wait_for(self._match_input.wait(), max(0, deadline - monotonic()))
+            except asyncio.TimeoutError:
+                break
+            if self._match_sample is None:
+                return False
+            projection, payload = self._match_sample
+            stamp = _stamp_ns(projection.header.stamp)
+            if stamp <= last_stamp or abs(time.time_ns() - stamp) >= 1_000_000_000:
+                continue
+            last_stamp = stamp
+            state = await command("match_sweep", sweep=payload.hex())
+            if state["completed"] != start["completed"]:
+                raise SlamError("localization changed the read-only frontier")
+            status = state.get("match_status")
+            if status == "waiting":
+                continue
+            if status == "confirming":
+                confirming()
+                continue
+            if status != "confirmed":
+                return False
+            pose = state.get("map_from_odom")
+            if (
+                state.get("handoff_id") != attempt
+                or state.get("handoff_stamp_ns") != stamp
+                or not isinstance(pose, list)
+                or len(pose) != 3
+                or not all(type(x) in (float, int) and isfinite(x) for x in pose)
+            ):
+                raise SlamError("inconsistent native localization result")
+            base = self._io.odom_transform(self._io.config.base_frame, projection.header.stamp)
+            if base is None or abs(time.time_ns() - stamp) >= 1_000_000_000:
+                return False
+            anchor = RobotPosePayload(x=pose[0], y=pose[1], yaw=pose[2])
+            position = _map_pose(anchor, base)
+            active = await command("activate_match")
+            if (
+                active.get("active_handoff") != attempt
+                or active["completed"] != start["completed"]
+                or abs(time.time_ns() - stamp) >= 1_000_000_000
+            ):
+                return False
+            # Commands and cell grids use different DDS channels. Never
+            # publish a cached pre-activation preview under a new anchor.
+            while not (
+                isinstance(self.stable_grid, CellDisplay)
+                and self.stable_grid.graph_sequence == active["graph"]
+                and self.stable_grid.revision == active["display"]
+            ):
+                self._cell_seen.clear()
+                remaining = 1 - abs(time.time_ns() - stamp) / 1e9
+                try:
+                    await asyncio.wait_for(self._cell_seen.wait(), remaining)
+                except asyncio.TimeoutError:
+                    return False
+            if (
+                self._attempt != attempt
+                or self._io.active is not self
+                or not self.alive
+                or abs(time.time_ns() - stamp) >= 1_000_000_000
+            ):
+                return False
+            self._match_sample = None
+            self._live_after_ns = stamp
+            self._map_from_odom = anchor
+            self._source_id = token_hex(32)
+            self._scan = None
+            self.observation = MappedObservation(self._source_id, position)
+            self._recovering_pose = False
+            self._forwarding = True
+            self._watch_evidence(stamp)
+            self._publish_cells(self.stable_grid)
+            if self._navigation:
+                self._navigation.publish_anchor(projection.header.stamp, anchor)
+            return True
+        await command("release_match")
+        return False
 
     def _journal_status(self, owner: str, poisoned: bool) -> None:
         if not self.alive:
@@ -1090,6 +1214,7 @@ class SlamSession:
             self.journal_owner = owner
         if (poisoned or owner != self.journal_owner) and not self.journal_poisoned:
             self.journal_poisoned = True
+            self._lose(self._attempt)
             self._changed()
 
     @property
@@ -1137,6 +1262,8 @@ class SlamSession:
 
     async def _watch_exit(self) -> None:
         await self._process.wait()
+        if not self._closed:
+            self._lose(self._attempt)
         self.stop_navigation_map()
         if self.pending_serialization is not None and not self.pending_serialization.done():
             self.pending_serialization.set_exception(SlamError("SLAM exited during capture"))
@@ -1183,12 +1310,19 @@ class SlamSession:
             return
         self.cell_owner = True
         self.stable_grid = display
+        if self._recovering_pose:
+            self._cell_seen.set()
         self._publish_cells(display)
         if self.display_changed is not None:
             self.display_changed()
 
     def _publish_cells(self, display: CellDisplay) -> None:
-        if not self.alive or self._io.active is not self or not self.cell_owner:
+        if (
+            not self.alive
+            or self._io.active is not self
+            or not self.cell_owner
+            or self._recovering_pose
+        ):
             return
         if self._navigation is None:
             self._navigation = NavigationMap(self._io)
@@ -1197,6 +1331,9 @@ class SlamSession:
             self.update_active_observation()
 
     def stop_navigation_map(self) -> None:
+        if self._evidence_timer is not None:
+            self._evidence_timer.cancel()
+            self._evidence_timer = None
         if self._navigation is not None:
             self._navigation.close()
             self._navigation = None
@@ -1210,6 +1347,17 @@ class SlamSession:
 
     def forward_scan(self, message: LaserScan, sweep: bytes | None = None) -> None:
         if self.alive:
+            if self._recovering_pose and sweep is not None:
+                if not self._attempt:
+                    return
+                self._match_sample = (message, sweep)
+                self._match_input.set()
+                return
+            if (
+                self.localization_lost
+                and abs(time.time_ns() - _stamp_ns(message.header.stamp)) >= 1_000_000_000
+            ):
+                return
             if self._forwarding and self._live_after_ns is not None:
                 if _stamp_ns(message.header.stamp) <= self._live_after_ns:
                     return
@@ -1235,9 +1383,10 @@ class SlamSession:
                 # Capture before the next SDK message can replace this first valid pose.
                 self.update_observation()
 
-    def _queue_anchor(self, anchor: GraphAnchor) -> None:
+    def _queue_anchor(self, anchor: GraphAnchor, attempt: str = "") -> None:
         if (
-            not self.alive
+            attempt != self._attempt
+            or not self.alive
             or self._io.active is not self
             or self._recovering_pose
             or (self._live_after_ns is not None and anchor.stamp_ns <= self._live_after_ns)
@@ -1249,6 +1398,8 @@ class SlamSession:
             or anchor.revision < previous.revision
             or (anchor.stamp_ns == previous.stamp_ns and anchor.revision == previous.revision)
         ):
+            return
+        if self.localization_lost and abs(time.time_ns() - anchor.stamp_ns) >= 1_000_000_000:
             return
         self._pending_anchor = anchor
         self.update_active_observation()
@@ -1311,6 +1462,9 @@ class SlamSession:
     def _update_anchor(self) -> None:
         pending = self._pending_anchor
         if pending is not None:
+            if self.localization_lost and abs(time.time_ns() - pending.stamp_ns) >= 1_000_000_000:
+                self._pending_anchor = None
+                return
             display = self.stable_grid
             if not isinstance(display, CellDisplay) or (
                 display.graph_sequence,
@@ -1323,6 +1477,7 @@ class SlamSession:
                 return
             self._pending_anchor = None
             self._accepted_anchor = pending
+            self._watch_evidence(pending.stamp_ns)
             self._map_from_odom = pending.pose
             pose = _map_pose(pending.pose, base)
             self.observation = MappedObservation(self._source_id, pose)

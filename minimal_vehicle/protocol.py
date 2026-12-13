@@ -547,7 +547,8 @@ class ControlSession:
                 else "idle",
                 collected_at=now,
                 navigation_ready=self._navigation.ready if self._navigation else False,
-                navigation_block_reason=self._navigation.block_reason if self._navigation else None,
+                navigation_block_reason=getattr(mapping, "localization_block_reason", None)
+                or (self._navigation.block_reason if self._navigation else None),
                 robot_pose=observation.pose if observation is not None else None,
                 vehicle_dimensions=self._vehicle_dimensions,
                 scan_layer=scan_layer,

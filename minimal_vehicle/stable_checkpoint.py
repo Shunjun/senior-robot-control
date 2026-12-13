@@ -159,15 +159,27 @@ MAX_RECEIPT = 32 << 10
 MAX_RUNTIME = 32 << 20
 
 
-def _bridge_valid(meta: dict, sequence: int, modern: bool) -> bool:
+def _anchor_valid(meta: dict[str, object], sequence: int, version: int) -> bool:
     continuation = meta.get("continuation")
-    bridge = continuation.get("bridge") if isinstance(continuation, dict) else None
-    if not modern:
-        return bridge is None
-    if not isinstance(bridge, dict):
+    if not isinstance(continuation, dict):
+        return version < 4
+    # //Compatible v4 carries the stationary witness, v5 a new odometry epoch.
+    if version < 4:
+        return "bridge" not in continuation and "reanchor" not in continuation
+    key = "reanchor" if version == 5 else "bridge"
+    bridge = continuation.get(key)
+    if not isinstance(bridge, dict) or {"bridge", "reanchor"} <= continuation.keys():
+        return False
+    if version == 5 and (
+        "witness_sha256" in bridge
+        or bridge.get("id") != meta.get("evidence_epoch_id")
+        or type(bridge.get("frames")) is not int
+        or bridge["frames"] != 3
+        or meta.get("algorithm_version") != 1
+    ):
         return False
 
-    def digest(text, size):
+    def digest(text: object, size: int) -> bool:
         return (
             isinstance(text, str)
             and len(text) == size
@@ -175,16 +187,17 @@ def _bridge_valid(meta: dict, sequence: int, modern: bool) -> bool:
         )
 
     pose = bridge.get("pose")
+    stamp = meta.get("source_stamp_ns")
     return (
         digest(bridge.get("id"), 32)
         and digest(bridge.get("parent"), 64)
-        and digest(bridge.get("witness_sha256"), 64)
+        and digest(bridge.get("evidence_sha256" if version == 5 else "witness_sha256"), 64)
         and (bridge.get("previous") == "" or digest(bridge.get("previous"), 32))
         and type(bridge.get("through")) is int
         and 0 < bridge["through"] < sequence
-        and type(meta.get("source_stamp_ns")) is int
+        and type(stamp) is int
         and type(bridge.get("stamp_ns")) is int
-        and 0 < bridge["stamp_ns"] < meta["source_stamp_ns"]
+        and 0 < bridge["stamp_ns"] < stamp
         and isinstance(pose, list)
         and len(pose) == 3
         and all(type(n) in (int, float) and isfinite(n) for n in pose)
@@ -210,7 +223,7 @@ def observation_metadata(payload: bytes, sequence: int) -> dict:
     if not isinstance(metadata, dict):
         raise ValueError("missing observation metadata")
     # //Compatible v1/v2 encode bridge presence in the record version.
-    bridged = version == 2
+    cut_version = 4 if version == 2 else 3
     if version == 3:
         continuation = metadata.get("continuation")
         if (
@@ -235,10 +248,10 @@ def observation_metadata(payload: bytes, sequence: int) -> dict:
             )
         ):
             raise ValueError("invalid compensated observation identity or digest")
-        bridged = "bridge" in continuation
+        cut_version = 5 if "reanchor" in continuation else 4 if "bridge" in continuation else 3
     elif "algorithm_version" in metadata:
         raise ValueError("compensated observation requires v3")
-    if not _bridge_valid(metadata, sequence, bridged):
+    if not _anchor_valid(metadata, sequence, cut_version):
         raise ValueError("missing observation metadata")
     return metadata
 
@@ -283,7 +296,7 @@ class NativeJournalCut:
             fixed_grid=grid_digest.hex(),
         )
         runtime = None
-        if data.get("version") in (3, 4):
+        if data.get("version") in (3, 4, 5):
             hashes = data.get("proof_sha256")
             digest = hashes.get("runtime") if isinstance(hashes, dict) else None
             if not isinstance(digest, str) or len(digest) != 64 or fixed.format_version != 3:
@@ -292,9 +305,11 @@ class NativeJournalCut:
             expected["runtime"] = runtime.digest.hex()
         if (
             type(data.get("version")) is not int
-            or data["version"] not in (1, 2, 3, 4)
+            or data["version"] not in (1, 2, 3, 4, 5)
             or data.get("poisoned") is not False
-            or any(type(n) is not int for n in (w, assigned, ack))
+            or type(w) is not int
+            or type(assigned) is not int
+            or type(ack) is not int
             or not 0 <= ack <= w == assigned < 1 << 64
             or w == 0
             or not isinstance(owner, str)
@@ -319,7 +334,7 @@ class NativeJournalCut:
             meta = json.loads(bytes.fromhex(context_hex))
             if (
                 not isinstance(meta, dict)
-                or not _bridge_valid(meta, w, data["version"] == 4)
+                or not _anchor_valid(meta, w, data["version"])
                 or (
                     runtime is not None
                     and (
@@ -362,10 +377,8 @@ class NativeJournalCut:
         ):
             raise ValueError("journal cut differs from its terminal observation")
         source_version = RECORD_HEADER.unpack_from(record)[1]
-        bridged = "bridge" in meta["continuation"] if source_version == 3 else source_version == 2
-        if bridged != (cut["version"] == 4) or (
-            (bridged or source_version == 3)
-            and sha256(record).hexdigest() != cut.get("record_sha256")
+        if not _anchor_valid(meta, self.watermark, cut["version"]) or (
+            (source_version in (2, 3)) and sha256(record).hexdigest() != cut.get("record_sha256")
         ):
             raise ValueError("bridge cut differs from its exact terminal observation")
         if cut["version"] >= 2:

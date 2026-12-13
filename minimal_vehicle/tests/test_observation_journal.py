@@ -1,4 +1,5 @@
 import errno
+import json
 import os
 import stat
 import tempfile
@@ -31,6 +32,64 @@ class ObservationJournalTests(unittest.TestCase):
 
     def records(self, journal, watermark=0):
         return [(record.sequence, record.payload) for record in journal.read_after(watermark)]
+
+    def test_reanchor_survives_clock_and_odometry_reset_and_reopen(self):
+        from minimal_vehicle.stable_checkpoint import RECORD_HEADER, observation_metadata
+
+        def record(n, epoch, stamp, continuation, x):
+            meta = json.dumps(
+                dict(
+                    algorithm_version=1,
+                    laser_frame="mv_circle_end_projection",
+                    projection_bins=900,
+                    source=epoch,
+                    circle=n,
+                    prediction_source="ekf",
+                    prediction_version=1,
+                    body_frame="body",
+                    sensor_frame="lidar",
+                    installation_hex="00",
+                    evidence_epoch_id=epoch,
+                    continuation=continuation,
+                    source_stamp_ns=stamp,
+                    sampled_steady_ns=stamp,
+                    raw_odom=[x, 0.0, 0.0],
+                )
+            ).encode()
+            raw = RECORD_HEADER.pack(b"MVOBSRC\0", 3, n, len(meta), 1, 1, 1) + meta + b"xyz"
+            return raw + sha256(raw).digest()
+
+        old = record(1, "old", 9000, {}, 4.0)
+        anchor = dict(
+            id="f" * 32,
+            through=1,
+            parent=sha256(old).hexdigest(),
+            previous="",
+            stamp_ns=42,
+            pose=[8.0, 6.0, 3.1],
+            frames=3,
+            evidence_sha256="e" * 64,
+        )
+        moved = record(2, anchor["id"], 50, dict(reanchor=anchor), 0.0)
+        log = self.journal()
+        log.append(1, [old])
+        log.append(2, [moved])
+        recovered = self.journal()
+        previous, new = (batch[0] for batch in recovered.replay_batches())
+        meta = observation_metadata(new.payload, 2)
+        self.assertEqual(
+            meta["continuation"]["reanchor"]["parent"], sha256(previous.payload).hexdigest()
+        )
+        self.assertEqual(meta["raw_odom"], [0.0, 0.0, 0.0])
+        self.assertEqual(meta["sampled_steady_ns"], 50)
+        for bad in (
+            dict(frames=2),
+            dict(through=2),
+            dict(stamp_ns=51),
+            dict(witness_sha256="a" * 64),
+        ):
+            with self.assertRaises(ValueError):
+                observation_metadata(record(2, anchor["id"], 50, dict(reanchor=anchor | bad), 0), 2)
 
     def test_normal_append_has_constant_syncs_and_no_historical_body_reads(self):
         journal = self.journal()
