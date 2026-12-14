@@ -1,3 +1,4 @@
+import type { SpeedUnit } from "../../display/speedUnits";
 import { LogOut, RefreshCw } from "lucide-react";
 import { newId } from "../../ids";
 import { memo, useEffect, useRef, useState, type ReactElement } from "react";
@@ -11,6 +12,7 @@ import type {
   VehiclePort,
 } from "../../api/vehicleState";
 import { useSpeedUnit, speedScale } from "../../display/speedUnits";
+import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { Switch } from "../../components/ui/Switch";
 import { VehicleStateView } from "../devices/VehicleStateView";
 import { Button } from "../../components/ui/Button";
@@ -86,8 +88,7 @@ export interface VehicleSettingsProps {
   // Compatible: existing standalone settings mounts have no session action.
   onLogout?: (() => void) | undefined;
   loggingOut?: boolean | undefined;
-  cameraOn?: boolean;
-  onCameraChange?: ((value: boolean) => void) | undefined;
+  onUnitChange?: ((unit: SpeedUnit) => void) | undefined;
   port?: VehiclePort;
   enabled: boolean;
   onBack?: (() => void) | undefined;
@@ -337,10 +338,10 @@ export const VehicleSettings = memo(function VehicleSettings({
   loggingOut = false,
   port,
   enabled,
-  cameraOn = false,
   onBack,
-  onCameraChange,
+  onUnitChange,
 }: VehicleSettingsProps): ReactElement {
+  const unit = useSpeedUnit();
   const [category, setCategory] = useState("driving");
   const available = enabled && port !== undefined;
   const [data, setData] = useState<SettingsData | null>(null),
@@ -568,12 +569,6 @@ export const VehicleSettings = memo(function VehicleSettings({
           </div>
           <section hidden={category !== "camera"} className={ui.section}>
             <h2>摄像头与预览</h2>
-            <p>与控制页共用摄像头开关。</p>
-            <Switch
-              label="显示摄像头预览"
-              checked={cameraOn}
-              onChange={(value) => onCameraChange?.(value)}
-            />
             <div className={ui.fields}>
               <label>
                 画质
@@ -590,6 +585,18 @@ export const VehicleSettings = memo(function VehicleSettings({
             className={ui.section}
           >
             <h2>状态与性能</h2>
+            <div className="flex items-center justify-between border-b border-line-soft py-4 text-xs">
+              <span>速度单位</span>
+              <SegmentedControl<SpeedUnit>
+                label="速度单位"
+                value={unit}
+                onChange={(next) => onUnitChange?.(next)}
+                options={[
+                  { value: "m/s", label: "m/s" },
+                  { value: "km/h", label: "km/h" },
+                ]}
+              />
+            </div>
             <div className={ui.fields}>
               <label>
                 状态采样间隔

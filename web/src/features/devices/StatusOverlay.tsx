@@ -7,7 +7,7 @@ import { X, Navigation2, Gauge } from "lucide-react";
 import { FloatingCard } from "../../components/ui/FloatingCard";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { PerformancePanel } from "./PerformancePanel";
-import { useMeasuredSpeed, useVehicleDisplayLive, useVehicleView } from "./useVehicleView";
+import { useMeasuredMotion, useVehicleView } from "./useVehicleView";
 import { init, chartTheme } from "./charts";
 
 // Complete utility strings keep the finite presentation states visible to Tailwind.
@@ -92,13 +92,9 @@ export function StatusOverlay({
   const view = useVehicleView(port);
   const unit = useSpeedUnit();
   const body = view.frame?.body_reference;
-  const measured = useMeasuredSpeed(view);
-  const live = useVehicleDisplayLive(view);
+  const { speed: measured, turn, telemetry, live } = useMeasuredMotion(view);
   //Compatible: omitted display extensions retain the previous speed/chart path.
   const native = view.frame !== null && 'vehicle_telemetry' in view.frame;
-  const telemetry = live ? view.frame?.vehicle_telemetry : null;
-  const turn = native ? telemetry?.wz_rad_s ?? null :
-    measured !== null && body && !body.stale ? body.average.wz : null;
   const pitch = telemetry?.pitch_rad ?? null;
   const roll = telemetry?.roll_rad ?? null;
   const yaw = snapshot.connected && !snapshot.stale ? telemetry?.imu_yaw?.rad : undefined;

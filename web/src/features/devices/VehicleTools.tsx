@@ -1,3 +1,4 @@
+import type { SpeedUnit } from "../../display/speedUnits";
 import type { ModuleRecoveryPort } from "../../api/client";
 import type { RecoveryTarget } from "./controlStatus";
 import type { ReactElement } from "react";
@@ -18,8 +19,7 @@ interface VehicleToolsProps {
   managementConnected?: boolean;
   page?: WorkspacePage;
   onBack?: () => void;
-  cameraOn?: boolean;
-  onCameraChange?: (value: boolean) => void;
+  onUnitChange?: ((unit: SpeedUnit) => void) | undefined;
 }
 export function VehicleTools({
   onLogout,
@@ -27,8 +27,7 @@ export function VehicleTools({
   port, recovery, scopeKey, target, managementConnected = false,
   page = "control",
   onBack,
-  cameraOn = false,
-  onCameraChange,
+  onUnitChange,
 }: VehicleToolsProps): ReactElement {
   const view = useVehicleView(port);
   return (
@@ -38,8 +37,7 @@ export function VehicleTools({
           onBack={onBack}
           onLogout={onLogout}
           loggingOut={loggingOut}
-          cameraOn={cameraOn}
-          onCameraChange={onCameraChange}
+          onUnitChange={onUnitChange}
           {...(port ? { port } : {})}
           enabled={
             view.available &&

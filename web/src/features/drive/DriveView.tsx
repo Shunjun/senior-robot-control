@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import type { RobotLink } from "../../api/client";
 import type { RobotSnapshot } from "../../api/protocol";
-import { useMeasuredSpeed, useVehicleView } from "../devices/useVehicleView";
+import { useMeasuredMotion, useVehicleView } from "../devices/useVehicleView";
 import type { ReleaseReason } from "./Joystick";
 import { DriveJoystick } from "./DriveJoystick";
 import { ManualController, type ManualPhase } from "./ManualController";
@@ -86,13 +86,7 @@ export function DriveView({
         : null,
     [link, robotId],
   );
-  const measured = useMeasuredSpeed(view);
-  const turn =
-    measured !== null &&
-    view.frame?.body_reference &&
-    !view.frame.body_reference.stale
-      ? view.frame.body_reference.average.wz
-      : null;
+  const { speed: measured, turn } = useMeasuredMotion(view);
   const enabled = active && view.manual_connected;
   useEffect(() => {
     if (!enabled) {

@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { runtime, testPort } from '../../api/vehicleState.testUtils';
-import { useMeasuredSpeed, useVehicleView } from './useVehicleView';
+import { useMeasuredMotion, useVehicleView } from './useVehicleView';
 import { DriveJoystick } from '../drive/DriveJoystick';
 afterEach(() => { cleanup();vi.unstubAllGlobals();vi.useRealTimers(); });
 it('normalizes both axes, snaps with hysteresis and returns to zero in one press', () => {
@@ -35,7 +35,7 @@ it('expires an unchanged runtime speed sample and accepts only a newer sequence 
   vi.useFakeTimers();
   const port=testPort();
   port.update(runtime({sequence:2,wheel_linear_mps:.5}),true);
-  const reading=renderHook(()=>useMeasuredSpeed(useVehicleView(port)));
+  const reading=renderHook(()=>useMeasuredMotion(useVehicleView(port)).speed);
   expect(reading.result.current).toBe(.5);
   act(()=>vi.advanceTimersByTime(5001));
   expect(reading.result.current).toBeNull();

@@ -258,6 +258,8 @@ for (const viewport of [
         page.getByRole("button", { name: "释放控制权", exact: true }),
       ).toHaveCount(0);
       const camera = page.getByRole("switch", { name: "摄像头" });
+      await expect(camera).toHaveAttribute("aria-checked", "false");
+      await camera.click();
       await expect(camera).toHaveAttribute("aria-checked", "true");
       await camera.click();
       await expect(page.getByRole("region", { name: "实时视频" })).toHaveCount(0);
@@ -450,17 +452,20 @@ for (const viewport of [
         0,
       );
       await page.getByRole("button", { name: "更多图层", exact: true }).click();
-      await page.getByRole("button", { name: "状态", exact: true }).click();
+      await page.getByRole("switch", { name: "状态", exact: true }).click();
       await expect(page.getByText("Roll 横滚")).toBeVisible();
       await clearOfStatus(page.locator(".workspace-status"));
       await expect(page.getByText("Pitch 俯仰")).toBeVisible();
-      await page.getByRole("button", { name: "切换速度单位" }).click();
+      await page.getByRole("button", { name: "设置", exact: true }).click();
+      await page.getByRole("button", { name: "状态与性能", exact: true }).click();
+      await page.getByRole("button", { name: "km/h", exact: true }).click();
+      await page.getByRole("button", { name: "控制", exact: true }).click();
       await expect(
         page
           .getByRole("region", { name: "手动驾驶" })
           .getByTestId("measured-speed").getByText("1.80", { exact: false }),
       ).toBeVisible();
-      await page.getByRole("button", { name: "状态", exact: true }).click();
+      await page.getByRole("switch", { name: "状态", exact: true }).click();
       const footer = page.getByRole("region", { name: "视图底部工具" });
       await footer.scrollIntoViewIfNeeded();
       const geometry = await page.evaluate(() => {
@@ -583,9 +588,7 @@ for (const viewport of [
       await page
         .getByRole("button", { name: "摄像头与预览", exact: true })
         .click();
-      await page
-        .getByRole("switch", { name: "显示摄像头预览", exact: true })
-        .click();
+      await expect(page.getByRole("switch", { name: "显示摄像头预览", exact: true })).toHaveCount(0);
       await capture("settings-camera");
       await page
         .getByRole("button", { name: "状态与性能", exact: true })
@@ -599,12 +602,16 @@ for (const viewport of [
       await capture("settings-logging");
       await page.getByRole("button", { name: "驾驶与操控", exact: true }).click();
       await expect(page.getByLabel("低速线速度上限")).toHaveValue("2.16");
-      await page.getByRole("button", { name: "切换速度单位" }).click();
+      await page.getByRole("button", { name: "状态与性能", exact: true }).click();
+      await page.getByRole("button", { name: "m/s", exact: true }).click();
+      await page.getByRole("button", { name: "驾驶与操控", exact: true }).click();
       await expect(page.getByLabel("低速线速度上限")).toHaveValue("0.6");
       await page.getByRole("button", { name: "保存驾驶设置" }).click();
       await expect(page.getByText(/车端已确认配置生效/)).toBeVisible();
       await page.getByRole("button", { name: "控制", exact: true }).click();
       await expect(map).toBeVisible();
+      await expect(camera).toHaveAttribute("aria-checked", "false");
+      await camera.click();
       await expect(camera).toHaveAttribute("aria-checked", "true");
       await page.getByRole("button", { name: "任务管理", exact: true }).click();
       const taskCard = page.getByRole("region", { name: "任务管理", exact:true });

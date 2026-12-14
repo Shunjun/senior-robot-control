@@ -1,3 +1,4 @@
+import type { SpeedUnit } from "../../display/speedUnits";
 import { useControlConnected } from "./useVehicleView";
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactElement } from "react";
 
@@ -42,7 +43,8 @@ export interface RobotPanelProps {
   page?: WorkspacePage;
   onPageChange?: (page: WorkspacePage) => void;
   statusOpen?: boolean;
-  onStatusClose?: () => void;
+  onStatusChange?: (open: boolean) => void;
+  onUnitChange?: (unit: SpeedUnit) => void;
 }
 
 type LinkState = "connecting" | "open" | "closed";
@@ -58,7 +60,8 @@ export function RobotPanel({
   page = "control",
   statusOpen = false,
   onPageChange,
-  onStatusClose,
+  onStatusChange,
+  onUnitChange,
 }: RobotPanelProps): ReactElement {
   const [snapshot, setSnapshot] = useState<RobotSnapshot | null>(null);
   const [linkState, setLinkState] = useState<LinkState>("connecting");
@@ -159,7 +162,7 @@ export function RobotPanel({
             snapshot={displaySnapshot ?? snapshot}
             active={page === "control"}
             statusOpen={statusOpen}
-            onStatusClose={onStatusClose}
+            onStatusChange={onStatusChange}
             controlConnected={controlConnected}
             cameraOn={cameraOn}
             onCameraChange={setCameraOn}
@@ -192,8 +195,7 @@ export function RobotPanel({
         onLogout={onLogout}
         loggingOut={loggingOut}
         onBack={() => onPageChange?.("control")}
-        cameraOn={cameraOn}
-        onCameraChange={setCameraOn}
+        onUnitChange={onUnitChange}
       />
     </div>
   );

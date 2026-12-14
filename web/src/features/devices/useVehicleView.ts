@@ -28,11 +28,17 @@ export function useVehicleDisplayLive(view: VehicleView): boolean {
   return view.connected && view.available && !expired;
 }
 
-export function useMeasuredSpeed(view: VehicleView): number | null {
+export function useMeasuredMotion(view: VehicleView) {
   const live = useVehicleDisplayLive(view);
-  if (!live) return null;
-  //Compatible: keep the previous body/odometry path only for previous Agent payloads.
-  if (view.frame && 'vehicle_telemetry' in view.frame) return view.frame.vehicle_telemetry?.vx_mps ?? null;
-  const body=view.frame?.body_reference;
-  return body && !body.stale ? body.average.vx : view.frame?.wheel_linear_mps ?? null;
+  const frame = live ? view.frame : null;
+  const telemetry = frame?.vehicle_telemetry;
+  const body = frame?.body_reference;
+  const native = frame != null && 'vehicle_telemetry' in frame;
+  const average = body && !body.stale ? body.average : null;
+  return {
+    live,
+    telemetry,
+    speed: native ? telemetry?.vx_mps ?? null : average?.vx ?? frame?.wheel_linear_mps ?? null,
+    turn: native ? telemetry?.wz_rad_s ?? null : average?.wz ?? null,
+  };
 }
