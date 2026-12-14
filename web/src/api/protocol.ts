@@ -247,10 +247,18 @@ function parseVehicleDimensions(value: unknown) {
   return { length_m: length, width_m: width };
 }
 
-function parseScanPoints(value: unknown): MapPoint[] | null {
+type ScanPoints = NonNullable<OutputSnapshotPayload["scan_points"]>;
+
+function parseScanPoints(value: unknown): ScanPoints | null {
   //Compatible: legacy snapshots may omit or null the scan overlay.
   if (value === undefined || value === null) return [];
-  if (!Array.isArray(value) || value.length > MAX_LIDAR_PREVIEW_POINTS) return null;
+  if (!Array.isArray(value)) return null;
+  if (typeof value[0] === "number") {
+    return value.length % 2 === 0 && value.length <= 2 * MAX_LIDAR_PREVIEW_POINTS &&
+      value.every(isFiniteNumber) ? value : null;
+  }
+  //Compatible: older vehicles publish a list of {x,y} objects.
+  if (value.length > MAX_LIDAR_PREVIEW_POINTS) return null;
   const points: MapPoint[] = [];
   for (const point of value) {
     if (!isRecord(point) || !isFiniteNumber(point["x"]) || !isFiniteNumber(point["y"])) return null;
@@ -341,7 +349,8 @@ function parseSnapshotPayload(value: unknown): SnapshotPayload | null {
   const scanPoints = parseScanPoints(value["scan_points"]);
   const vehicleDimensions = parseVehicleDimensions(value["vehicle_dimensions"]);
   if (robotPose === undefined || scanPoints === null) return null;
-  const scanLayer = parseScanLayer(value["scan_layer"], scanPoints.length);
+  const pointCount = typeof scanPoints[0] === "number" ? scanPoints.length / 2 : scanPoints.length;
+  const scanLayer = parseScanLayer(value["scan_layer"], pointCount);
   if (scanLayer === null) return null;
   const localObservations = parseLocalObservations(value["local_observations"]);
   const tasks = parseTasks(value["tasks"]);

@@ -2,10 +2,10 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 
 from senior_contracts.navigation import RouteProgress
-from senior_contracts.snapshot import LocalObservations, VehicleUI
+from senior_contracts.snapshot import LocalObservations, ScanCoordinates, VehicleUI
 from senior_contracts.wire import (
     HomePayload,
     MapRefPayload,
@@ -91,7 +91,7 @@ class RobotSnapshot:
     # //Compatible: older sources do not supply live geometry.
     robot_pose: RobotPosePayload | None = None
     navigation_block_reason: str | None = None
-    scan_points: tuple[ScanPointPayload, ...] = ()
+    scan_points: tuple[float, ...] | tuple[ScanPointPayload, ...] = ()
     scan_layer: ScanLayerPayload | None = None
     vehicle_ui: VehicleUI | None = None
     manual_controller_generation: int | None = None
@@ -198,7 +198,7 @@ def snapshot_envelope(
                 and snapshot.map_generation is not None
                 else None
             ),
-            scan_points=list(snapshot.scan_points)
+            scan_points=cast(ScanCoordinates, list(snapshot.scan_points))
             if not stale
             and snapshot.connected
             and snapshot.localized
@@ -250,7 +250,9 @@ def snapshot_from_envelope(
         navigation_ready=readiness,
         robot_pose=payload.robot_pose,
         navigation_block_reason=payload.navigation_block_reason,
-        scan_points=tuple(payload.scan_points),
+        scan_points=cast(
+            tuple[float, ...] | tuple[ScanPointPayload, ...], tuple(payload.scan_points)
+        ),
         scan_layer=payload.scan_layer,
         local_observations=payload.local_observations,
         vehicle_ui=payload.vehicle_ui,

@@ -453,6 +453,17 @@ def scan_snapshot(*, source="a", sequence=1, generation="R1", remaining=0.2, val
     )
 
 
+def test_flat_scan_relay_counts_pairs_and_preserves_coordinates():
+    from dataclasses import replace
+
+    rig = Rig()
+    frame = rig.frame(replace(scan_snapshot(), scan_points=(1.25, -2.5)))
+    received = validate_frame(frame, ROBOT)
+    cached = rig.hub.snapshots.store(received).snapshot
+    assert cached.scan_points == [1.25, -2.5]
+    assert cached.scan_layer.preview_count == 1
+
+
 def test_scan_cache_duplicate_and_new_controller_deduct_residence():
     rig = Rig()
     steady = [100.0]

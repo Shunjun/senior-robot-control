@@ -361,6 +361,21 @@ export function worldToScreen(view: MapView, point: Point): Point {
   };
 }
 
+function isFlatScan(points: readonly Point[] | readonly number[]): points is readonly number[] {
+  return typeof points[0] === "number";
+}
+
+// Each closed subpath draws one 3px dot. Keep the radius fixed across zoom levels.
+function scanPath(view: MapView, points: readonly number[]): string {
+  let path = "";
+  for (let i = 0; i < points.length; i += 2) {
+    const x = view.width / 2 + (points[i]! - view.center.x) * view.zoom;
+    const y = view.height / 2 - (points[i + 1]! - view.center.y) * view.zoom;
+    path += `M${x - 3} ${y}a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z`;
+  }
+  return path;
+}
+
 export function screenToWorld(view: MapView, point: Point): Point {
   return {
     x: view.center.x + (point.x - view.width / 2) / view.zoom,
@@ -460,7 +475,7 @@ export interface MapCanvasProps {
   robot?: Pose | null;
   robotDimensions?: SnapshotPayload["vehicle_dimensions"];
   /** Fresh laser hits already transformed into the map frame. */
-  scanPoints?: readonly Point[];
+  scanPoints?: readonly Point[] | readonly number[];
   home?: Pose | null;
   goal?: Pose | null;
   /** The pose being edited, drawn dashed. */
@@ -1095,10 +1110,15 @@ export function MapCanvas({
           {!stale && scanPoints.length > 0 && (
             <g aria-label="当前扫描预览" className={ui.scanHits}>
               <title>当前扫描预览</title>
-              {scanPoints.map((point, index) => {
-                const at = worldToScreen(view, point);
-                return <circle key={index} cx={at.x} cy={at.y} r={3} />;
-              })}
+              {isFlatScan(scanPoints) ? (
+                <path d={scanPath(view, scanPoints)} />
+              ) : (
+                //Compatible: render earlier snapshots in their original point format.
+                scanPoints.map((point, index) => {
+                  const at = worldToScreen(view, point);
+                  return <circle key={index} cx={at.x} cy={at.y} r={3} />;
+                })
+              )}
             </g>
           )}
           {!stale && robot !== null && (

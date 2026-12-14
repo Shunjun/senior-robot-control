@@ -19,7 +19,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import numpy as np
-from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload, VehicleDimensions
+from senior_contracts.snapshot import RobotPosePayload, VehicleDimensions
 from senior_contracts.wire import serialize_envelope, validate_frame
 from test_agent import frame, intent
 from websockets.asyncio.server import serve
@@ -2568,7 +2568,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         with patch("minimal_vehicle.slam_io.monotonic", return_value=20.2):
             session.update_observation()
         self.assertEqual(session.observation.pose.x, 2)
-        self.assertEqual(session.observation.scan.points[0].x, 3.25)
+        self.assertEqual(session.observation.scan.points[0], 3.25)
         local_frame, local_points = SlamIO.project_local_scan(io, "laser", np.array([[1.0, 0.0]]))
         self.assertEqual(local_frame, "base")
         self.assertEqual(local_points[0, 0], 1.25)
@@ -2577,7 +2577,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         with patch("minimal_vehicle.slam_io.monotonic", return_value=20.49):
             session.update_observation()
         self.assertEqual(session.observation.pose.x, 4)
-        self.assertEqual(session.observation.scan.points[0].x, 5.25)
+        self.assertEqual(session.observation.scan.points[0], 5.25)
         self.assertEqual(session.observation.scan.expires_at, 20.5)
 
         # Compensated endpoints already include the physical laser offset.
@@ -2596,13 +2596,13 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
             io.odom_transform = at_stamp
             session.update_observation()
             self.assertEqual(session.observation.pose.x, 4)
-            self.assertEqual(session.observation.scan.points[0].x, 3)
+            self.assertEqual(session.observation.scan.points[0], 3)
             projected = session.observation.scan
             session.update_observation()
             self.assertIs(session.observation.scan, projected)
             session._map_from_odom = RobotPosePayload(x=1, y=0, yaw=0)
             session.update_observation()
-            self.assertEqual(session.observation.scan.points[0].x, 4)
+            self.assertEqual(session.observation.scan.points[0], 4)
             self.assertEqual(session.observation.scan.expires_at, 20.5)
             corrected = session.observation.scan
             session._scan = ReceivedScan(3, 20.48, scan, compensated=True)
@@ -2640,7 +2640,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         previous.observation = MappedObservation(
             "1" * 64,
             RobotPosePayload(x=1.0, y=2.0, yaw=1.0),
-            MappedScan(7, 10.0, 1, [ScanPointPayload(x=3.0, y=4.0)]),
+            MappedScan(7, 10.0, 1, [3.0, 4.0]),
         )
         with patch("minimal_vehicle.protocol.time.monotonic", return_value=10.0):
             first = self.session.snapshot().payload
@@ -2704,9 +2704,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
                 report = (await peer.receive("snapshot", timeout=0.24))["payload"]
                 self.assertLess(monotonic() - started, 0.24)
                 self.assertEqual(peer.heartbeats, 1)
-                self.assertEqual(
-                    report["local_observations"]["lidar"]["points"], [{"x": 1, "y": 0}]
-                )
+                self.assertEqual(report["local_observations"]["lidar"]["points"], [1, 0])
                 self.assertLessEqual(report["local_observations"]["lidar"]["remaining_s"], 0.5)
             finally:
                 running.cancel()
@@ -3033,8 +3031,8 @@ class HumbleMappingTests(unittest.IsolatedAsyncioTestCase):
                             self.assertAlmostEqual(
                                 payload["robot_pose"]["yaw"], math.pi / 2, places=5
                             )
-                            self.assertAlmostEqual(payload["scan_points"][0]["x"], -1.7, places=5)
-                            self.assertAlmostEqual(payload["scan_points"][0]["y"], 0.25, places=5)
+                            self.assertAlmostEqual(payload["scan_points"][0], -1.7, places=5)
+                            self.assertAlmostEqual(payload["scan_points"][1], 0.25, places=5)
                             self.assertLessEqual(payload["scan_layer"]["remaining_s"], 0.5)
                             samples.append(payload)
                         self.assertLess(

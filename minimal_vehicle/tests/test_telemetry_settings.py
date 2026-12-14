@@ -80,8 +80,8 @@ class TelemetryTests(unittest.TestCase):
         observe_scan(drive, telemetry, sectors, message)
         self.assertEqual((drive.front_m, drive.rear_m), (0.4, None))
         first = telemetry.snapshot().lidar
-        self.assertEqual(len(first.points), 1)
-        self.assertAlmostEqual(first.points[0].x, 0.4 * math.cos(math.tau / 540))
+        self.assertEqual(len(first.points), 2)
+        self.assertAlmostEqual(first.points[0], 0.4 * math.cos(math.tau / 540))
         message.ranges[271] = math.nan
         observe_scan(drive, telemetry, sectors, message)
         self.assertEqual((drive.front_m, drive.rear_m), (None, None))
@@ -163,8 +163,8 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual((stored.odometry.pose.x, stored.odometry.pose.y), (3.5, -2))
         self.assertEqual(stored.lidar.frame, "laser")
         self.assertEqual(stored.lidar.stamp_ns, "7000000654")
-        self.assertEqual(len(stored.lidar.points), 180)
-        self.assertAlmostEqual(stored.lidar.points[0].y, 4 * math.sin(-0.11 + math.tau / 540))
+        self.assertEqual(len(stored.lidar.points), 360)
+        self.assertAlmostEqual(stored.lidar.points[1], 4 * math.sin(-0.11 + math.tau / 540))
         self.assertNotEqual(stored.odometry.source_id, stored.lidar.source_id)
         self.assertEqual(stored.lidar.sampled_at, 10)
         self.assertEqual(stored.lidar.expires_at, 10.5)

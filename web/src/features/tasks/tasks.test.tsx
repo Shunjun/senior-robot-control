@@ -1308,8 +1308,9 @@ it("updates Q tail in the task map without rereading tiles and still reloads G",
       width: 1, height: 1, cells: [100] } };
     return { ok: true };
   });
+  const legacyPoints = Array.from({ length: 96 }, () => ({ x: .2, y: .4 }));
   const scan = projectScan({ ...snapshot, map_generation: "R1", map_grid_id: grid,
-    scan_points: Array.from({ length: 96 }, () => ({ x: .2, y: .4 })),
+    scan_points: legacyPoints,
     scan_layer: {
       map_ref: snapshot.map_ref!, map_generation: "R1", backend_boot: "boot",
       source_id: "a".repeat(64), sequence: 1, sampled_at: 10, expires_at: 10.5,
@@ -1326,7 +1327,7 @@ it("updates Q tail in the task map without rereading tiles and still reloads G",
   await screen.findByLabelText("当前扫描预览");
   const tail = () => screen.getByLabelText("当前扫描预览").querySelectorAll("circle")[95]!.getAttribute("cx");
   const first = tail();
-  const next = { ...scan, scan_points: [...scan.scan_points!.slice(0, 95), { x: .8, y: .4 }],
+  const next = { ...scan, scan_points: [...legacyPoints.slice(0, 95), { x: .8, y: .4 }],
     scan_layer: { ...scan.scan_layer!, sequence: 2 } };
   rerender(<TaskMap value={projectScan(next)} />);
   expect(tail()).not.toBe(first);

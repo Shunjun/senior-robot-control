@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, TypeVar
 
 import numpy as np
 from numpy.typing import NDArray
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 from senior_contracts.snapshot import (
     MAX_LIDAR_PREVIEW_POINTS,
     LocalLidar,
@@ -16,7 +16,6 @@ from senior_contracts.snapshot import (
     LocalOdometry,
     LocalSensorSample,
     RobotPosePayload,
-    ScanPointPayload,
     VehicleTelemetry,
 )
 
@@ -34,12 +33,11 @@ Sample = TypeVar("Sample", bound=LocalSensorSample)
 
 
 ScanPoints = NDArray[np.float64]
-_point_list = TypeAdapter(list[ScanPointPayload])
 
 
-def preview_payload(points: ScanPoints) -> list[ScanPointPayload]:
-    """Validate only the final coordinates sent to the display."""
-    return _point_list.validate_python([{"x": x, "y": y} for x, y in points.tolist()])
+def preview_payload(points: ScanPoints) -> list[float]:
+    """Flatten the full preview once in interleaved x/y order."""
+    return points.ravel().tolist()
 
 
 class Telemetry:

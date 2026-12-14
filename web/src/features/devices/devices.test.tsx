@@ -1903,6 +1903,7 @@ it("validates bounded finite live map telemetry and defaults legacy snapshots", 
     { robot_pose: { ...pose, yaw: null } },
     { scan_points: [...points, { x: 0, y: 0 }] },
     { scan_points: [{ x: 0, y: "1" }] },
+    { scan_points: [0, 1, 2] },
     { robot_pose: [] },
   ]) {
     expect(parse(invalid)).toBeNull();
@@ -1923,7 +1924,7 @@ it.each([false, true])(
     const current = snapshot("robot-alpha", {
       map_generation: "live-grid",
       robot_pose: { x: 0.2, y: 0.4, yaw: 0 },
-      scan_points: [{ x: 0.5, y: 0.5 }],
+      scan_points: [0.5, 0.5],
       scan_layer: {
         map_ref: { map_id: "map-1", reference_revision: 2 }, map_generation: "live-grid",
         backend_boot: "boot", source_id: "a".repeat(64), sequence: 1,
@@ -1931,6 +1932,10 @@ it.each([false, true])(
         hit_count: 1, preview_count: 1, display_mode: "preview", valid: true,
       },
     });
+    const parsed = parseInbound(JSON.stringify(frame("snapshot", "robot-alpha", {
+      ...wirePayload, scan_points: current.scan_points, scan_layer: current.scan_layer,
+    })));
+    expect(parsed?.payload).toMatchObject({ scan_points: [0.5, 0.5], scan_layer: { preview_count: 1 } });
     const identity = {
       robot_id: current.robot_id,
       map_ref: current.map_ref,
@@ -1976,6 +1981,8 @@ it.each([false, true])(
     await waitFor(() =>
       expect(screen.queryByLabelText("当前扫描预览")).not.toBeNull(),
     );
+    expect(screen.getByLabelText("当前扫描预览").querySelector("path")?.getAttribute("d"))
+      .toMatch(/^M.+a3 3 .+Z$/);
     const first = container
       .querySelector('[data-marker="robot"]')!
       .getAttribute("transform");
@@ -2602,12 +2609,13 @@ it("refreshes grid data within one reference without losing drafts or accepting 
   for (const invalid of [null, "", "x".repeat(129), 1])
     expect(parse(invalid)).toBeNull();
   const link = new FakeLink();
+  const legacyPoints = Array.from({ length: 96 }, () => ({ x: .2, y: .4 }));
   const current = snapshot("robot-alpha", {
     map_generation: "reference-1",
     map_grid_id: "grid-1",
     navigation_ready: true,
     robot_pose: { x: 0.2, y: 0.4, yaw: 0 },
-    scan_points: Array.from({ length: 96 }, () => ({ x: .2, y: .4 })),
+    scan_points: legacyPoints,
     scan_layer: {
       map_ref: { map_id: "map-1", reference_revision: 2 }, map_generation: "reference-1",
       backend_boot: "boot", source_id: "a".repeat(64), sequence: 1,
@@ -2676,7 +2684,7 @@ it("refreshes grid data within one reference without losing drafts or accepting 
   );
   const firstTail = screen.getByLabelText("当前扫描预览").querySelectorAll("circle")[95]!.getAttribute("cx");
   link.emit({ ...current,
-    scan_points: [...current.scan_points!.slice(0, 95), { x: .8, y: .4 }],
+    scan_points: [...legacyPoints.slice(0, 95), { x: .8, y: .4 }],
     scan_layer: { ...current.scan_layer!, sequence: 2 },
   });
   expect(screen.getByLabelText("当前扫描预览").querySelectorAll("circle")[95]!.getAttribute("cx")).not.toBe(firstTail);

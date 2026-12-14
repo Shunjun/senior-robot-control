@@ -20,7 +20,6 @@ import {
 import type {
   ResponsePayload,
   RobotSnapshot,
-  MapPoint,
   TaskSummary,
 } from "../../api/protocol";
 import {
@@ -245,7 +244,7 @@ export function TaskList({
   );
 }
 
-type TaskEditorProps = TaskListProps & { currentScan: readonly MapPoint[] };
+type TaskEditorProps = TaskListProps & { currentScan: ReturnType<typeof useCurrentScan> };
 
 function TaskEditor({
   snapshot,

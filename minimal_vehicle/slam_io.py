@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 import numpy as np
-from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload
+from senior_contracts.snapshot import RobotPosePayload
 
 from minimal_vehicle.nav2_map import NavigationMap
 from minimal_vehicle.observation_journal import JournalCorruption, JournalRecord
@@ -157,7 +157,7 @@ class MappedScan:
     sequence: int
     sampled_at: float
     hit_count: int
-    points: list[ScanPointPayload]
+    points: list[float]
 
     @property
     def expires_at(self) -> float:

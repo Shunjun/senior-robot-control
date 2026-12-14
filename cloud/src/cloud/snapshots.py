@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from senior_contracts.snapshot import LocalObservations, ScanLayerPayload
+from senior_contracts.snapshot import LocalObservations, ScanLayerPayload, scan_point_count
 from senior_contracts.wire import SnapshotEnvelope, SnapshotPayload
 
 _ScanScope = tuple[tuple[str, int, str], tuple[str, str]]
@@ -243,7 +243,7 @@ class SnapshotCache:
                 shown.scan_points = []
             layer.remaining_s = remaining if valid else 0.0
             layer.valid = valid
-            layer.preview_count = len(shown.scan_points)
+            layer.preview_count = scan_point_count(shown.scan_points)
         if "navigation_ready" in snapshot.model_fields_set:
             shown.navigation_ready = snapshot.navigation_ready and not stale
         return CloudSnapshot(shown, synced, stale, self._snapshot_sequence.get(robot_id, 0))

@@ -4,6 +4,12 @@ Python ≥3.10 / Pydantic 2 的 `contracts/src/senior_contracts` 是跨云车和
 
 固定字段由真实 producer 具名构造。请求 kind 与 payload、response.request_type 与成功 data 的配对由具体模型/判别联合约束；不能从调用者指定的泛型推断任意返回类型。数组长度、值范围、身份/代次/TTL、地图资格和权限仍由运行时 owner 检查。
 
+## 雷达预览
+
+车端在 `snapshot.payload.scan_points` 和 `local_observations.lidar.points` 中发送交错的米制坐标数组，如 `[1.25, -2.5, 0.5, 3.0]` 表示两个点。地图预览使用地图坐标，局部预览使用样本的 `frame`。坐标必须有限且成对，每帧最多 180 点。地图层的 `preview_count` 按点对计数。样本身份、截止时间和空帧规则不变。
+
+先更新云端和网页并刷新旧控制页，再更新车端。云端和网页仍接受旧的 `[{"x":1.25,"y":-2.5}]`，同一数组不能混用两种格式。云端保留收到的格式。
+
 ## 控制页相对转角
 
 `snapshot.payload.vehicle_ui.vehicle_telemetry.imu_yaw` 是可省略、可空的显示字段。对象中的 `rad` 是有符号累计弧度，`stamp_ns` 是最近接纳的陀螺仪采样时刻，以十进制正整数字符串保留纳秒精度。该时间戳独立于四元数姿态和扫描区间。重复上报同一来源与时间戳不会延长读数有效期。

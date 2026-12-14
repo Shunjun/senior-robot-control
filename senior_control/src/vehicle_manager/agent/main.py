@@ -109,7 +109,10 @@ def _snapshot_change_key(snapshot: RobotSnapshot) -> tuple[object, ...]:
         snapshot.execution_status,
         snapshot.runnable_task_ids,
         None if pose is None else (pose.x, pose.y, pose.yaw),
-        tuple((point.x, point.y) for point in snapshot.scan_points),
+        tuple(
+            point if isinstance(point, float) else (point.x, point.y)
+            for point in snapshot.scan_points
+        ),
         None
         if snapshot.scan_layer is None
         else (

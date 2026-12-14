@@ -489,7 +489,7 @@ class ControlSession:
                     expires_at=scan.expires_at,
                     remaining_s=min(scan.expires_at - steady, scan.expires_at - scan.sampled_at),
                     hit_count=scan.hit_count,
-                    preview_count=len(scan_points),
+                    preview_count=len(scan_points) // 2,
                     display_mode="preview",
                     valid=True,
                 )
