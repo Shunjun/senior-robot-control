@@ -5,7 +5,7 @@ import type { OutputLocalObservations, RequestPayloads, RequestResults } from '.
 import { ERROR_CODES, SIMPLE_REQUEST_TYPES, OPERATION_REQUEST_TYPES, WORKSPACE_REQUEST_TYPES, REQUEST_TYPES, RESPONSE_REQUEST_TYPES, ENVELOPE_FIELDS, SNAPSHOT_FIELDS, RESPONSE_STATUSES, VIDEO_SIGNAL_TYPES } from "./generated/messages";
 export { ERROR_CODES, SIMPLE_REQUEST_TYPES, OPERATION_REQUEST_TYPES, WORKSPACE_REQUEST_TYPES, REQUEST_TYPES, RESPONSE_REQUEST_TYPES, ENVELOPE_FIELDS, SNAPSHOT_FIELDS, RESPONSE_STATUSES, VIDEO_SIGNAL_TYPES };
 import { isTaskName, decodeLearningStart, decodeLearningStatus, decodeVehicleFrame, VEHICLE_REQUEST_TYPES, type VehicleFrame } from "./vehicleState";
-import type { InputControlAcquireRequest, InputFor, OutputMapRefPayload, OutputHomePayload, OutputTaskSummaryPayload, OutputRouteProgress, OutputScanPointPayload, OutputRobotPosePayload, OutputModulePerformance, OutputPerformancePayload, OutputSnapshotPayload, OutputScanLayerPayload, OutputRobotSummary, OutputTaskNavigationState, RequestKind } from "./generated/messages";
+import type { InputControlAcquireRequest, InputFor, OutputMapRefPayload, OutputHomePayload, OutputTaskSummaryPayload, OutputRouteProgress, OutputRobotPosePayload, OutputModulePerformance, OutputPerformancePayload, OutputSnapshotPayload, OutputScanLayerPayload, OutputRobotSummary, OutputTaskNavigationState, RequestKind } from "./generated/messages";
 // Wire DTOs are generated; the browser keeps only its normalized state projections.
 
 export const PROTOCOL_VERSION = 1;
@@ -109,7 +109,7 @@ const ROUTE_STATUSES = [
 
 export type RouteProgress = Pick<OutputRouteProgress, "execution_id" | "task_id" | "map_generation" | "status" | "active_waypoint_index">;
 
-export type MapPoint = OutputScanPointPayload;
+
 
 export type RobotPose = OutputRobotPosePayload;
 
@@ -250,21 +250,9 @@ function parseVehicleDimensions(value: unknown) {
 type ScanPoints = NonNullable<OutputSnapshotPayload["scan_points"]>;
 
 function parseScanPoints(value: unknown): ScanPoints | null {
-  //Compatible: legacy snapshots may omit or null the scan overlay.
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) return null;
-  if (typeof value[0] === "number") {
-    return value.length % 2 === 0 && value.length <= 2 * MAX_LIDAR_PREVIEW_POINTS &&
-      value.every(isFiniteNumber) ? value : null;
-  }
-  //Compatible: older vehicles publish a list of {x,y} objects.
-  if (value.length > MAX_LIDAR_PREVIEW_POINTS) return null;
-  const points: MapPoint[] = [];
-  for (const point of value) {
-    if (!isRecord(point) || !isFiniteNumber(point["x"]) || !isFiniteNumber(point["y"])) return null;
-    points.push({ x: point["x"], y: point["y"] });
-  }
-  return points;
+  if (value === undefined) return [];
+  return Array.isArray(value) && value.length % 2 === 0 &&
+    value.length <= 2 * MAX_LIDAR_PREVIEW_POINTS && value.every(isFiniteNumber) ? value : null;
 }
 
 function parseLocalSample(value: Json) {
@@ -349,7 +337,7 @@ function parseSnapshotPayload(value: unknown): SnapshotPayload | null {
   const scanPoints = parseScanPoints(value["scan_points"]);
   const vehicleDimensions = parseVehicleDimensions(value["vehicle_dimensions"]);
   if (robotPose === undefined || scanPoints === null) return null;
-  const pointCount = typeof scanPoints[0] === "number" ? scanPoints.length / 2 : scanPoints.length;
+  const pointCount = scanPoints.length / 2;
   const scanLayer = parseScanLayer(value["scan_layer"], pointCount);
   if (scanLayer === null) return null;
   const localObservations = parseLocalObservations(value["local_observations"]);

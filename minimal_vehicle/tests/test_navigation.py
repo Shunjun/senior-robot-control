@@ -48,10 +48,10 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         self.navigation = Navigation(self.mapping, self.drive, self.action)
         self.session = ControlSession("robot", 5, self.drive, navigation=self.navigation)
 
-    def goal(self, op="op", kind="navigation.goal"):
-        body = dict(map_id="map", reference_revision=1, grid_id="grid")
+    def goal(self, op="op", kind="navigation.goal", *, x=1.0, generation="map:1"):
+        body = dict(map_id="map", reference_revision=1, grid_id="grid", map_generation=generation)
         if kind == "navigation.goal":
-            body.update(x=1.0, y=1.0, yaw=0.0)
+            body.update(x=x, y=1.0, yaw=0.0)
         return self.session.receive(frame(kind, 1, dict(operation_id=op, body=body)))[0].payload
 
     async def asyncTearDown(self):
@@ -138,7 +138,15 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(self.navigation.worker)
             self.assertEqual(self.action.calls, [])
 
+    async def test_new_raster_and_target_outside_preview_do_not_block_submission(self):
+        self.mapping.raster.grid_id = "new-grid"
+        self.assertFalse(self.goal("wrong-selection", generation="map:0").ok)
+        self.assertTrue(self.goal(x=12.0).ok)
+        await asyncio.sleep(0)
+        self.assertEqual(self.action.calls[0].x, 12.0)
+
     async def test_return_home_captures_latest_value(self):
+        self.mapping.raster.grid_id = "new-grid"
         self.mapping.home = (RobotPosePayload(x=4.0, y=5.0, yaw=1.0), 2)
         self.assertTrue(self.goal(kind="navigation.return_home").ok)
         await asyncio.sleep(0)

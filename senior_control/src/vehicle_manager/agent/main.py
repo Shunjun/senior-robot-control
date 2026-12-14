@@ -109,10 +109,7 @@ def _snapshot_change_key(snapshot: RobotSnapshot) -> tuple[object, ...]:
         snapshot.execution_status,
         snapshot.runnable_task_ids,
         None if pose is None else (pose.x, pose.y, pose.yaw),
-        tuple(
-            point if isinstance(point, float) else (point.x, point.y)
-            for point in snapshot.scan_points
-        ),
+        snapshot.scan_points,
         None
         if snapshot.scan_layer is None
         else (
@@ -1653,7 +1650,7 @@ class Agent(Generic[ResultT]):
             navigation_ready=live.navigation_ready,
             robot_pose=live.robot_pose,
             navigation_block_reason=live.navigation_block_reason,
-            scan_points=points,
+            scan_points=tuple(coord for point in points for coord in (point.x, point.y)),
             scan_layer=layer,
             local_observations=live.local_observations.at(self._clock.monotonic())
             if live.local_observations is not None

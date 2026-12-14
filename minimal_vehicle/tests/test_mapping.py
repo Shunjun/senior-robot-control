@@ -26,7 +26,7 @@ from websockets.asyncio.server import serve
 
 from minimal_vehicle.agent import Agent, run_vehicle
 from minimal_vehicle.drive import Drive, DriveConfig, Velocity
-from minimal_vehicle.map_storage import MapStorage, Receipt, _observation_cut_bytes, graph_files
+from minimal_vehicle.map_storage import MapStorage, Receipt, graph_files
 from minimal_vehicle.mapping import Mapping
 from minimal_vehicle.navigation import Navigation
 from minimal_vehicle.observation_journal import JournalConflict, ObservationJournal
@@ -155,7 +155,7 @@ class CheckpointStorageTests(unittest.TestCase):
         self.graph, self.scan = graph_files(self.prefix)
         self.graph.write_bytes(b"old graph")
         self.scan.write_bytes(b"old scan data")
-        self.raster = occupancy_raster(sample(11))
+        self.raster = cell_raster(CellDisplay(1, 1, Geometry(1, 1, 0.03, 0, 0, 0), bytes(1)))
 
     def fixed(self, sequence):
         def string(value):
@@ -165,10 +165,10 @@ class CheckpointStorageTests(unittest.TestCase):
         name = b"reference"
         # Empty native record with a one-cell extent. The C++ replay separately
         # checks real serialized members and performs native reconstruction.
-        metadata = string(name) + string(digest) + pack("<d", 0.05)
-        body = pack("<ddqqqqQQQQI", 0.0, 0.0, 0, 0, 1, 1, 0, 0, 0, 0xAF64724C8602EB6E, 1)
+        metadata = string(name) + string(digest) + pack("<d", 0.03)
+        body = pack("<ddqqqqQQQQI", 0.0, 0.0, 0, 0, 1, 1, 0, 0, 0, 0xAF63BD4C8601B7DF, 1)
         body += string(b"a") + pack("<dddII", 0.0, 0.0, 0.0, 0, 0)
-        payload = pack("<8sIQQ", b"MVFIXED\0", 1, 28 + len(metadata) + len(body), sequence)
+        payload = pack("<8sIQQ", b"MVFIXED\0", 3, 28 + len(metadata) + len(body), sequence)
         payload += metadata + body
         proof = FixedCutProof(
             sequence,
@@ -234,31 +234,20 @@ class CheckpointStorageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             FixedCapture.read(self.prefix)
 
-    def test_v1_and_v2_receipts_keep_graph_and_payload_binding(self):
-        old = self.fixed(1)
+    def test_current_receipt_rejects_historical_format_or_wrong_graph(self):
+        fixed = self.fixed(1)
         for version in (1, 2):
-            with self.subTest(version=version):
-                payload = bytearray(old.payload)
-                payload[8:12] = pack("<I", version)
-                if version == 2:
-                    payload += pack("<I", 0)  # Empty inferred-source table.
-                    payload[12:20] = pack("<Q", len(payload))
-                fixed = FixedCheckpoint(
-                    bytes(payload), replace(old.proof, payload_sha256=sha256(payload).digest())
+            payload = fixed.payload[:8] + pack("<I", version) + fixed.payload[12:]
+            with self.assertRaisesRegex(ValueError, "unsupported version"):
+                replace(fixed, payload=payload).validate(
+                    self.graph.read_bytes(), self.scan.read_bytes()
                 )
-                fixed.stage_restore(self.prefix)
-                pixels = self.prefix.with_suffix(".fixed-grid")
-                pixels.write_bytes(b"\x00")
-                proof = self.prefix.with_suffix(".fixed-proof")
-                proof.write_bytes(proof.read_bytes() + sha256(pixels.read_bytes()).digest())
-                self.assertEqual(FixedCapture.read(self.prefix).fixed.payload, fixed.payload)
-                self.graph.write_bytes(b"wrong graph")
-                with self.assertRaises(ValueError):
-                    FixedCapture.read(self.prefix)
-                self.graph.write_bytes(b"old graph")
-                self.prefix.with_suffix(".fixed").write_bytes(fixed.payload[:-1] + b"!")
-                with self.assertRaises(ValueError):
-                    FixedCapture.read(self.prefix)
+        with self.assertRaisesRegex(ValueError, "graph files"):
+            fixed.validate(b"wrong graph", self.scan.read_bytes())
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            replace(fixed, payload=fixed.payload[:-1] + b"!").validate(
+                self.graph.read_bytes(), self.scan.read_bytes()
+            )
 
     def test_repeated_saves_keep_one_group_and_database_small(self):
         size = (self.root / "vehicle.db").stat().st_size
@@ -355,7 +344,7 @@ class CheckpointStorageTests(unittest.TestCase):
         stable_id = prior.checkpoint_id
         self.graph.write_bytes(b"next graph")
         next_fixed = self.fixed(2)
-        changed_raster = occupancy_raster(sample(22))
+        changed_raster = self.raster
         with self.assertRaises(ValueError):
             self.storage.save_fixed(
                 "a",
@@ -843,97 +832,6 @@ class JournalRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.pending_states)
                 self.assertFalse(session._forwarding)
 
-    @unittest.skipUnless(
-        os.getenv("MV_NATIVE_RESTORE_FIXTURE") and os.getenv("MV_NATIVE_JOURNAL_FIXTURE"),
-        "requires both historical native receipt versions",
-    )
-    async def test_historical_v1_and_v2_groups_render_without_reopening_live_or_collecting(self):
-        for version, directory, name, batch_name in (
-            (1, "MV_NATIVE_JOURNAL_FIXTURE", "normal-pending", "normal-batches.json"),
-            (2, "MV_NATIVE_RESTORE_FIXTURE", "A-baseline", "durable-batch.json"),
-        ):
-            with self.subTest(version=version):
-                fixture = Path(os.environ[directory])
-                source = fixture / name
-                frozen = FixedCapture.read(source, journal=True)
-                cut = frozen.journal_cut
-                self.assertEqual(json.loads(cut.receipt)["version"], version)
-                raw = json.loads((fixture / batch_name).read_bytes())
-                batch = SealedObservations.decode(json.dumps(raw[0] if version == 1 else raw))
-                context = cut.bind_record(batch.records[cut.watermark - 1])
-                root = self.root / str(version)
-                archive = MapStorage(root)
-                archive.open()
-                map_id, generation = batch.content_identity or ("historical", 0)
-                archive.change(map_id, Receipt("old", "create", 1), create=(map_id, "Old"))
-                with archive._connect(write=True) as db:
-                    db.execute("UPDATE maps SET generation=? WHERE id=?", (generation, map_id))
-                log = archive.open_journal(map_id)
-                log.append(batch.first, batch.records)
-                # Seed the pre-upgrade bytes and pointer from the historical writer.
-                key = "1" * 32
-                graph, scans = (path.read_bytes() for path in graph_files(source))
-                sidecar = _observation_cut_bytes(
-                    log.synced_cut(cut.watermark), graph, scans, frozen.fixed.payload, context
-                )
-                paths = archive._files.install(
-                    key,
-                    {
-                        "map.posegraph": graph,
-                        "map.data": scans,
-                        "map.fixed": frozen.fixed.payload,
-                        "map.observation-cut": sidecar,
-                    },
-                )
-                proof = frozen.fixed.proof
-                with archive._connect(write=True) as db:
-                    db.execute(
-                        """UPDATE maps SET checkpoint_key=?, posegraph_path=?, scan_data_path=?,
-                        grid_id=?, payload_sha256=?, posegraph_sha256=?, scan_data_sha256=?
-                        WHERE id=?""",
-                        (
-                            key,
-                            *paths,
-                            frozen.raster.grid_id,
-                            proof.payload_sha256,
-                            proof.posegraph_sha256,
-                            proof.scan_data_sha256,
-                            map_id,
-                        ),
-                    )
-                initial = archive.read_checkpoint(map_id)
-                self.assertIsNone(initial.runtime)
-                with self.assertRaisesRegex(ValueError, "read-only"):
-                    archive.save_fixed(
-                        map_id,
-                        frozen.raster,
-                        source,
-                        frozen.fixed,
-                        expected_checkpoint_id=key,
-                        expected_generation=1,
-                        observation_cut=log.synced_cut(cut.watermark),
-                        observation_context=context,
-                    )
-
-                async def render(prefix, _changed, root=root, source=source):
-                    self.assertNotIn(root, prefix.parents)
-                    self.assertFalse(prefix.with_suffix(".runtime").exists())
-                    for ext in (".fixed-proof", ".fixed-grid"):
-                        shutil.copyfile(source.with_suffix(ext), prefix.with_suffix(ext))
-                    return NS(
-                        restored_fixed=FixedCapture.read(prefix), close=lambda: asyncio.sleep(0)
-                    )
-
-                mapping = Mapping(
-                    archive, NS(native=True, active=None, start=render), archive.open()
-                )
-                with self.assertRaisesRegex(SlamError, "historical"):
-                    await mapping._start(map_id, True)
-                self.assertIsNone(mapping._slam.active)
-                self.assertEqual(mapping.raster.grid_id, initial.grid_id)
-                self.assertEqual(archive.read_checkpoint(map_id), initial)
-                self.assertEqual(tuple(r.payload for r in log.read_after()), batch.records)
-
     def test_runtime_requires_map_generation_and_byte_exact_terminal_metadata(self):
         cut = self.frozen.journal_cut
         for map_id, generation in (
@@ -997,6 +895,11 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         replies = self.session.receive(raw)
         if inspect.isawaitable(replies):
             replies = await replies
+        if isinstance(replies, bytes):
+            from senior_contracts.raster_binary import decode_batch
+
+            self.packet = replies
+            return decode_batch(replies, "robot").payload
         (result,) = replies
         return validate_frame(serialize_envelope(result), "robot").payload
 
@@ -2091,7 +1994,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
             "active_controllers": [1],
             "sequence": 1,
         }
-        pinned = (await self.reply(json.dumps(raw))).data.raster_page.read_id
+        pinned = (await self.reply(json.dumps(raw))).data.raster_batch.read_id
         request = operation("map.clear", 4, "clear", 1, **ref)
         self.assertTrue((await self.reply(request)).ok)
         clean = self.slam.active
@@ -2211,7 +2114,6 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.mapping.query("clear"))[0], "failed")
 
     async def test_create_switch_stale_callback_replay_and_delete(self):
-        self.slam.native = True
         create = operation("map.create", 2, "create-a", 0, name="A")
         self.assertEqual((await self.reply(create)).operation_id, "create-a")
         catalog = await self.catalog()
@@ -2230,7 +2132,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
             "active_controllers": [1],
             "sequence": 1,
         }
-        pinned = (await self.reply(json.dumps(read))).data.raster_page.read_id
+        pinned = (await self.reply(json.dumps(read))).data.raster_batch.read_id
         self.assertTrue((await self.reply(operation("map.create", 4, "create-b", 1, name="B"))).ok)
         self.assertFalse(old.alive)
         self.assertIsNone(self.session.snapshot().payload.map_grid_id)
@@ -2328,6 +2230,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         map_id = self.mapping.ref.map_id
         first = self.mapping._storage.read_checkpoint(map_id)
         captures = []
+        durable = cell_raster(CellDisplay(1, 1, Geometry(1, 1, 0.03, 0, 0, 0), bytes(1)))
 
         async def save_fixed(prefix):
             captures.append(session.fixed_hint)
@@ -2341,9 +2244,25 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
                 + b"ref"
                 + pack("<I", 64)
                 + digest.encode()
-                + pack("<ddd4q4Q3I", 0.05, 0, 0, 0, 0, 33, 2, revision, revision, 0, 0, 0, 0, 0)
+                + pack(
+                    "<ddd4q4Q3I",
+                    0.03,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    1,
+                    revision,
+                    revision,
+                    0,
+                    0xAF63BD4C8601B7DF,
+                    0,
+                    0,
+                    0,
+                )
             )
-            payload = pack("<8sIQQ", b"MVFIXED\0", 1, 28 + len(body), 1) + body
+            payload = pack("<8sIQQ", b"MVFIXED\0", 3, 28 + len(body), 1) + body
             fixed = FixedCheckpoint(
                 payload,
                 FixedCutProof(
@@ -2355,7 +2274,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
                     sha256(payload).digest(),
                 ),
             )
-            return FixedCapture(fixed, raster)
+            return FixedCapture(fixed, durable)
 
         session.checkpoint = save_fixed
         # Block the actual application storage seam, not a replacement save loop.
@@ -2392,22 +2311,8 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
             }
             manifest = (await self.reply(json.dumps(raw))).data
             self.assertEqual(manifest.grid_id, preview.grid_id)
-            pinned = manifest.raster_page.read_id
-            tile = json.loads(
-                frame(
-                    "map.tile",
-                    4,
-                    {
-                        "map_ref": ref,
-                        "grid_id": preview.grid_id,
-                        "tile_x": 1,
-                        "tile_y": 0,
-                        "read_id": pinned,
-                    },
-                )
-            )
-            tile["raster_owner"] = dict(raw["raster_owner"], sequence=2)
-            self.assertEqual((await self.reply(json.dumps(tile))).data.cells[-1], 67)
+            pinned = manifest.raster_batch.read_id
+            self.assertEqual(self.packet[-1], 67)
             session.stable_grid = sample(78)
             session.display_changed()
             await until(lambda: self.mapping.raster is not preview)
@@ -2430,7 +2335,7 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
             )
         saved = self.mapping._storage.read_checkpoint(map_id)
         self.assertIs(self.mapping.raster, preview)
-        self.assertEqual(saved.grid_id, raster.grid_id)
+        self.assertEqual(saved.grid_id, durable.grid_id)
         self.assertEqual(saved.fixed.identity, ("ref", 1, 2))
         count = len(captures)
         session._io = NS(loop=asyncio.get_running_loop())
@@ -2785,7 +2690,13 @@ class SocketPeer:
         self.socket = socket
         self.connected.set()
         async for message in socket:
-            payload = json.loads(message)
+            if isinstance(message, bytes):
+                from senior_contracts.raster_binary import decode_batch
+
+                self.packet = message
+                payload = decode_batch(message, "robot").model_dump(mode="json")
+            else:
+                payload = json.loads(message)
             if payload["type"] == "heartbeat.request":
                 payload["type"] = "heartbeat.reply"
                 payload["server_time"] = payload["sent_at"]
@@ -2996,20 +2907,19 @@ class HumbleMappingTests(unittest.IsolatedAsyncioTestCase):
                         )
                         self.assertFalse(manifest.get("display_only", False))
                         self.assertFalse(manifest.get("navigation_ready", False))
-                        await peer.send(
-                            frame(
-                                "map.tile",
-                                4,
-                                {
-                                    "map_ref": ref,
-                                    "grid_id": grid_id,
-                                    "tile_x": 0,
-                                    "tile_y": 0,
-                                },
-                            )
+                        request = json.loads(
+                            frame("map.manifest", 4, {"map_ref": ref, "raster_read": {}})
                         )
-                        tile = (await peer.receive("response"))["payload"]["data"]
-                        self.assertEqual(len(tile["cells"]), tile["width"] * tile["height"])
+                        request["raster_owner"] = {
+                            "epoch": request["connection_epoch"],
+                            "controller_generation": 1,
+                            "sequence": 1,
+                            "active_controllers": [1],
+                        }
+                        await peer.send(json.dumps(request))
+                        batch = (await peer.receive("response"))["payload"]["data"]
+                        self.assertEqual(batch["raster_batch"]["offset"], 0)
+                        self.assertLessEqual(len(peer.packet), 65536)
                         with sqlite3.connect(root / "vehicle.db") as db:
                             graph_path, scan_path = db.execute(
                                 "SELECT posegraph_path,scan_data_path FROM maps "

@@ -8,7 +8,7 @@ import { CONTRACT_NAMES, FRAME_TYPES, RESPONSE_REQUEST_TYPES, SIMPLE_REQUEST_TYP
 import { MAX_MESSAGE_BYTES, parseInbound, type RobotSnapshot } from './protocol';
 import { BrowserVehicleLogs } from './logs';
 import { record, type LogQuery } from './vehicleState';
-import { getMapManifest, getMapTile } from './workspace';
+import { getMapManifest } from './workspace';
 
 const root = resolve(import.meta.dirname, '../../..');
 const python = process.env.MESSAGE_CONTRACTS_PYTHON ?? 'python3';
@@ -120,7 +120,7 @@ for schema in ({}, {"type": "object", "additionalProperties": True}, {"type": "o
       const ui = record(payload.vehicle_ui);
       expect(record(ui.module_faults).camera).toMatchObject({ module: 'camera', phase: 'starting', lost: 0 });
       socket.receive({ ...raw, seq: 10 });
-      expect(received).toMatchObject({ robot_id: 'fixture-robot', home_revision: 3, map_grid_id: 'grid', scan_points: [{ x: 1, y: 2 }] });
+      expect(received).toMatchObject({ robot_id: 'fixture-robot', home_revision: 3, map_grid_id: 'grid', scan_points: [1, 2] });
       expect(received?.performance).toEqual(payload.performance);
       expect(received?.scan_layer).toEqual(payload.scan_layer);
       //Compatible: module_faults remains a tolerated display extension; the
@@ -136,31 +136,33 @@ for schema in ({}, {"type": "object", "additionalProperties": True}, {"type": "o
     } finally { client.disconnect(); }
   });
 
-  it('consumes actual WorkspaceReader manifest/tile output and keeps map and raster identity checks', async () => {
+  it('receives a Python binary batch and rejects a different map through the real client', async () => {
     const { client, socket } = await connect();
-    const workspace = record(examples.workspace);
     const reference = { map_id: 'fixture-map', reference_revision: 2 };
-    // Only the transport envelope is emulated here; data is exactly the real
-    // Python WorkspaceReader output, without supplementing absent DTO fields.
-    const respond = (data: unknown): void => {
-      const sent = socket.sent.at(-1);
-      if (!sent) throw new Error('request was not sent');
-      socket.receive({ ...sent, type: 'response', payload: { request_type: sent.type, ok: true, data } });
+    const respond = (mapId: string) => {
+      const sent = socket.sent.at(-1)!;
+      const encoded = runPython(['-c', `import sys,json,base64
+from senior_contracts.raster_binary import encode_batch
+from senior_contracts.wire import validate_frame
+request = json.loads(sys.argv[1])
+data = dict(robot_id=request['robot_id'], map_ref=dict(map_id=sys.argv[2], reference_revision=2),
+            grid_id='grid', origin=dict(x=0,y=0,yaw=0), resolution=.03,width=2,height=1,tile_size=32,
+            raster_version=2,raster_batch=dict(read_id='cut',offset=0,map_generation='map:1',base_grid_id=None))
+request.update(type='response',payload=dict(request_type='map.manifest',ok=True,data=data))
+frame = validate_frame(json.dumps(request).encode(),request['robot_id'])
+print(base64.b64encode(encode_batch(frame,(bytes([1,4]),),[0])).decode())`, JSON.stringify(sent), mapId]);
+      socket.onmessage?.({ data: Uint8Array.from(atob(encoded), c => c.charCodeAt(0)).buffer });
     };
     try {
-      const pending = getMapManifest(client, 'fixture-robot', reference);
+      const pending = getMapManifest(client, 'fixture-robot', reference, {});
       await Promise.resolve(); await Promise.resolve();
-      respond(workspace.manifest);
-      const manifest = await pending;
-      expect(manifest).toMatchObject(record(workspace.manifest));
-      expect(manifest.waypoint_writes).toBe(false);
-      const tile = getMapTile(client, 'fixture-robot', reference, manifest.grid_id, 0, 0);
+      respond(reference.map_id);
+      const batch = await pending;
+      expect(batch.batchEnd).toBe(1);
+      expect(batch.batchBytes).toEqual(new Int8Array([0,0,0,0,1,4]));
+      const changed = getMapManifest(client, 'fixture-robot', reference, {});
       await Promise.resolve(); await Promise.resolve();
-      respond(workspace.tile);
-      await expect(tile).resolves.toEqual(workspace.tile);
-      const changed = getMapTile(client, 'fixture-robot', reference, manifest.grid_id, 0, 0);
-      await Promise.resolve(); await Promise.resolve();
-      respond({ ...record(workspace.tile), grid_id: 'another-grid' });
+      respond('another-map');
       await expect(changed).rejects.toMatchObject({ code: 'conflict' });
     } finally { client.disconnect(); }
   });

@@ -473,30 +473,7 @@ def test_owned_stopped_upgrade_retains_identity_data_and_previous_files(control_
     assert new["ros_setup"] == "/custom/ros/setup.bash"
     assert "minimal_vehicle_config" not in new and "agent_url" not in new
     assert "storage_path" not in new["mapping"] and "output_path" not in new["imu_calibration"]
-    with sqlite3.connect(control_dir / "vehicle.db") as connection:
-        assert connection.execute("SELECT version FROM driving_settings").fetchall() == [(11,)]
-        assert connection.execute("SELECT map_id,generation FROM map_selection").fetchone() == (
-            "saved",
-            10,
-        )
-        assert connection.execute(
-            "SELECT checkpoint_key,posegraph_path,scan_data_path FROM maps"
-        ).fetchone() == (
-            None,
-            None,
-            None,
-        )
-        assert (
-            connection.execute(
-                "SELECT name FROM sqlite_master WHERE name='map_checkpoints'"
-            ).fetchone()
-            is None
-        )
-        assert connection.execute("SELECT operation_id FROM map_operations").fetchone() == (
-            "receipt",
-        )
-        assert connection.execute("SELECT count(*) FROM imu_calibrations").fetchone() == (1,)
-        assert connection.execute("SELECT state FROM imu_calibration_jobs").fetchone() == ("saved",)
+    assert not (control_dir / "vehicle.db").exists()
     assert all("start" not in argv for argv, _ in calls)
     # Recovery evidence is never overwritten by a second attempt.
     assert cli.main(["deploy", "--control-dir", str(control_dir)]) == 1
@@ -556,7 +533,7 @@ def test_upgrade_reload_failure_restores_old_files_without_restarting(control_di
     assert (control_dir / "config.json").read_bytes() == old_config
     assert profile.database.read_bytes() == old_database
     assert (control_dir / "config.json.previous").read_bytes() == old_config
-    assert (control_dir / "vehicle.db.previous").read_bytes() == old_database
+    assert not (control_dir / "vehicle.db.previous").exists()
     assert (control_dir / (unit + ".previous")).read_bytes() == old_unit
     assert all("start" not in argv for argv, _ in calls)
 
@@ -566,7 +543,6 @@ def test_actual_external_unit_upgrade_requires_its_stopped_owner(control_dir, mo
     import fcntl
     import os
     import shutil
-    import sqlite3
 
     from vehicle_manager import deployment_upgrade
 
@@ -662,11 +638,7 @@ def test_actual_external_unit_upgrade_requires_its_stopped_owner(control_dir, mo
         p.unlink()
     driving.write_text(json.dumps({"version": 12, "driving": vehicle["driving"]}))
     assert cli.main(["deploy", "--control-dir", str(control_dir)]) == 0
-    with sqlite3.connect(control_dir / "vehicle.db") as database:
-        assert database.execute("SELECT version FROM driving_settings").fetchall() == [(11,)]
-        assert database.execute(
-            "SELECT count(*) FROM schema_migrations WHERE migration_key='import:driving:v1'"
-        ).fetchone() == (1,)
+    assert not (control_dir / "vehicle.db").exists()
 
 
 @pytest.mark.parametrize("container", [None, "ros2"])
@@ -824,16 +796,17 @@ def test_transient_previous_project_root_rejects_invalid_input(control_dir, old_
         cli.load_profile(config, control_dir=control_dir)
 
 
-def test_import_failure_leaves_config_database_and_source_unchanged(control_dir, monkeypatch):
+def test_redeploy_ignores_old_data_and_preserves_current_database(control_dir, monkeypatch):
     from minimal_vehicle.database import Database
 
-    profile, _, _, calls = owned_installation(control_dir, monkeypatch)
+    profile, _, _, _ = owned_installation(control_dir, monkeypatch)
     Database(profile.database)
-    (control_dir / "vehicle-data/vehicle.json.driving.json").write_text("{broken")
-    before = {p: p.read_bytes() for p in control_dir.rglob("*") if p.is_file()}
-    assert cli.main(["deploy", "--control-dir", str(control_dir)]) == 1
-    assert before == {p: p.read_bytes() for p in control_dir.rglob("*") if p.is_file()}
-    assert not any(argv[:2] == ["systemctl", "daemon-reload"] for argv, _ in calls)
+    source = control_dir / "vehicle-data/vehicle.json.driving.json"
+    source.write_text("{broken")
+    before = profile.database.read_bytes()
+    assert cli.main(["deploy", "--control-dir", str(control_dir)]) == 0
+    assert profile.database.read_bytes() == before
+    assert source.read_text() == "{broken"
 
 
 def test_absolute_database_config_is_normalized_in_deployment_transaction(control_dir, monkeypatch):
@@ -979,7 +952,7 @@ def test_docker_owned_upgrade_and_inode_fenced_rollback(control_dir, monkeypatch
         == 0
     )
     receipt = json.loads(capsys.readouterr().out)
-    assert {entry["name"] for entry in receipt} == {unit, "agent.env", "config.json", "vehicle.db"}
+    assert {entry["name"] for entry in receipt} == {unit, "agent.env", "config.json"}
     current = (control_dir / unit).read_text()
     assert (
         f"ExecStart=/test/host/docker exec --env-file {control_dir}/agent.env ros2 /bin/bash"

@@ -21,7 +21,6 @@ class CaptureConfig:
     raw_topic: str
     output_path: Path
     expected_frame_id: str | None
-    legacy_profile: Path | None
 
     @classmethod
     def read(cls, path: Path) -> "CaptureConfig":
@@ -39,8 +38,7 @@ class CaptureConfig:
                 raise ValueError("robot_id, odom_topic and raw_topic must be nonempty strings")
         if frame_id is not None and (not isinstance(frame_id, str) or not frame_id.strip()):
             raise ValueError("expected_frame_id must be a nonempty string")
-        # //Compatible: output_path names the legacy import source only.
-        output = path.parent / options.get("output_path", path.name + ".imu-calibration.json")
+        output = database_path(config, path.parent)
         protected = [
             path,
             path.parent / config.get("driving_settings_path", path.name + ".driving.json"),
@@ -53,26 +51,12 @@ class CaptureConfig:
             robot_id,
             odom_topic,
             raw_topic,
-            database_path(config, path.parent),
+            output,
             frame_id,
-            None if config.get("kind") == "real" else output,
         )
 
     def prepare_database(self) -> Database:
-        """Import at a persistence boundary; parsing config remains read-only."""
-        from minimal_vehicle.data_import import import_legacy
-
-        database = Database(self.output_path)
-        if self.legacy_profile is None:
-            return database
-        import_legacy(
-            database,
-            robot_id=self.robot_id,
-            source_topic=self.raw_topic,
-            calibration=self.legacy_profile,
-            jobs=Path(str(self.legacy_profile.resolve()) + ".jobs.json"),
-        )
-        return database
+        return Database(self.output_path)
 
 
 def _stamp_ns(message) -> int:

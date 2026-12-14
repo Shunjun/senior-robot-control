@@ -726,7 +726,7 @@ void check_v3_same_cut_roundtrip_and_watermarks() {
     }
 }
 
-void check_product_owner_selects_new_cells_and_retains_legacy_scale() {
+void check_product_owner_rejects_historical_scale() {
     MappingEvidence fresh;
     require(fresh.cell_mode(), "fresh product owner did not select 3cm cells");
     const StableGraphCut graph{1, "map", std::string(64, 'a'), {{"a", {{0, 0}, 0}}}, {}};
@@ -739,9 +739,11 @@ void check_product_owner_selects_new_cells_and_retains_legacy_scale() {
         auto old = historical.capture_checkpoint();
         old.format_version = version;
         const auto bytes = encode_checkpoint(old);
-        auto loaded = MappingEvidence::restore_checkpoint(decode_checkpoint(bytes), graph);
-        require(!loaded->cell_mode() && loaded->resolution() == .05,
-                "historical 5cm graph was routed into a 3cm owner");
+        try {
+            MappingEvidence::restore_checkpoint(decode_checkpoint(bytes), graph);
+            throw std::runtime_error("historical checkpoint admitted");
+        } catch (const std::invalid_argument&) {
+        }
         require(encode_checkpoint(old) == bytes, "reading historical format rewrote its source bytes");
     }
 }
@@ -845,7 +847,7 @@ int main() {
         {"check_stable_reacquisition_does_not_duplicate_content", check_stable_reacquisition_does_not_duplicate_content},
         {"check_candidate_display_is_independent_of_durable_cut", check_candidate_display_is_independent_of_durable_cut},
         {"check_v3_same_cut_roundtrip_and_watermarks", check_v3_same_cut_roundtrip_and_watermarks},
-        {"check_product_owner_selects_new_cells_and_retains_legacy_scale", check_product_owner_selects_new_cells_and_retains_legacy_scale},
+        {"check_product_owner_rejects_historical_scale", check_product_owner_rejects_historical_scale},
         {"check_large_candidate_cut", check_large_candidate_cut},
         {"check_confirmation_gap", check_confirmation_gap},
         {"check_late_capacity_failure_keeps_staged_confirmation_out_of_archive", check_late_capacity_failure_keeps_staged_confirmation_out_of_archive},

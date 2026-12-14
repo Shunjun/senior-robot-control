@@ -7,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from dataclasses import asdict
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
@@ -31,7 +30,9 @@ def profile(directory):
         maximum_rad_s=0.0014,
         stddev_rad_s=0.0001,
     )
-    Path(str(config) + ".imu-calibration.json").write_text(json.dumps(asdict(record)))
+    from minimal_vehicle.imu_calibration import save_calibration
+
+    save_calibration(config.parent / "vehicle.db", record)
     return config
 
 

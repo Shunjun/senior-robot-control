@@ -589,6 +589,7 @@ _MANIFEST_DEFAULT_OMISSIONS: tuple[ConditionalOmission, ...] = (
     ConditionalOmission("data.waypoint_writes", "default", root="success"),
     ConditionalOmission("data.navigation_ready", "default", root="success"),
     ConditionalOmission("data.raster_version", "none", root="success"),
+    ConditionalOmission("data.raster_batch", "none", root="success"),
     ConditionalOmission("data.raster_page", "none", root="success"),
 )
 

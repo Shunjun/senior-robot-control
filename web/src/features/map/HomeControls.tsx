@@ -139,7 +139,7 @@ export function HomeControls({
   const vehicle = useVehicleView(link.vehicle);
   //Compatible: standalone links without a vehicle port supply their connection flag.
   const connected = link.vehicle ? vehicle.manual_connected : snapshot?.connected === true;
-  const identity = [link, snapshot?.robot_id, snapshot?.map_ref?.map_id, snapshot?.map_ref?.reference_revision, snapshot?.map_generation, snapshot?.map_grid_id, connected, snapshot?.display_order?.generation, snapshot?.display_order?.epoch];
+  const identity = [link, snapshot?.robot_id, snapshot?.map_ref?.map_id, snapshot?.map_ref?.reference_revision, snapshot?.map_generation, connected, snapshot?.display_order?.generation, snapshot?.display_order?.epoch];
   const [pending, setPending] = useState<ActionName | null>(null);
   const [outcome, setOutcome] = useControlFeedback<Outcome | null>(null, identity);
   const [confirmReplace, setConfirmReplace] = useState(false);

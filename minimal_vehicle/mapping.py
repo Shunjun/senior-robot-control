@@ -417,26 +417,12 @@ class Mapping:
                     context, saved.fixed, saved.observation_cut.watermark
                 )
                 if cut.runtime is None or saved.runtime is None:
-                    # //Compatible: render an authenticated historical group through its
-                    # private Deserialize prefix, without selecting it for live input.
-                    if self._slam.active is None and self._catalog.active_id == map_id:
-                        old, _, _ = await self._start_backend(prefix)
-                        try:
-                            restored = old.restored_fixed
-                            if (
-                                restored
-                                and restored.fixed == saved.fixed
-                                and restored.raster.grid_id == saved.grid_id
-                            ):
-                                self.raster = restored.raster
-                        finally:
-                            await old.close()
                     raise SlamError(
                         "historical observation cut requires native restore evidence with runtime"
                     )
                 last_record = context[4 + int.from_bytes(context[:4], "little") :]
-            elif saved.fixed is not None and saved.fixed.format_version == 3:
-                raise SlamError("five-state checkpoint lacks authenticated v2 live continuation")
+            else:
+                raise SlamError("saved map lacks a verified observation cut")
 
         # Creation precedes its INSERT; maps.generation starts at zero. For all
         # existing maps read the content generation from SQLite, never from the selection counter.
@@ -453,13 +439,6 @@ class Mapping:
                     )
                 if cut is not None:
                     cut.check_map(map_id, generation)
-        if saved is not None and cut is None:
-            if batches:
-                raise JournalCorruption(
-                    "historical graph cannot adopt an existing observation stream"
-                )
-            # //Compatible: stock and earlier fixed owners retain ordinary Deserialize.
-            return await self._start_backend(prefix)
         if batches:
             first = batches[0][0]
             try:

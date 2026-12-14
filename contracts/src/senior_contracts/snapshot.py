@@ -189,20 +189,15 @@ def _paired_coordinates(values: list[float]) -> list[float]:
     return values
 
 
-# //Compatible: accept legacy point objects without rebuilding them for flat scans.
 ScanCoordinates = Annotated[
-    Annotated[
-        list[FiniteFloat],
-        Field(max_length=2 * MAX_LIDAR_PREVIEW_POINTS),
-        AfterValidator(_paired_coordinates),
-    ]
-    | Annotated[list[ScanPointPayload], Field(max_length=MAX_LIDAR_PREVIEW_POINTS)],
-    Field(union_mode="left_to_right"),
+    list[FiniteFloat],
+    Field(max_length=2 * MAX_LIDAR_PREVIEW_POINTS),
+    AfterValidator(_paired_coordinates),
 ]
 
 
 def scan_point_count(points: ScanCoordinates) -> int:
-    return len(points) if points and isinstance(points[0], ScanPointPayload) else len(points) // 2
+    return len(points) // 2
 
 
 class ScanLayerPayload(StrictModel):
@@ -361,7 +356,6 @@ class SnapshotPayload(StrictModel):
     vehicle_dimensions: VehicleDimensions | None = None
     navigation_block_reason: str | None = Field(default=None, max_length=256)
     scan_points: ScanCoordinates = Field(default_factory=list)
-    # //Compatible: legacy points do not establish qualified current coverage.
     scan_layer: ScanLayerPayload | None = None
     # //Compatible: earlier vehicles report only qualified map overlays.
     local_observations: LocalObservations | None = None

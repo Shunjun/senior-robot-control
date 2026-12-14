@@ -671,6 +671,27 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SlamError):
             session.require_clean_journal()
 
+    @staticmethod
+    def sealed_source(sequence, **values):
+        data = dict(
+            source_stamp_ns=100,
+            source="driver",
+            circle=42,
+            prediction_source="ekf",
+            prediction_version=13,
+            algorithm_version=1,
+            sensor_frame="laser",
+            body_frame="body",
+            projection_bins=900,
+            installation_hex="00" * 60,
+            laser_frame="mv_circle_end_projection",
+            continuation={},
+        )
+        data.update(values)
+        meta = json.dumps(data).encode()
+        raw = RECORD_HEADER.pack(b"MVOBSRC\0", 3, sequence, len(meta), 1, 1, 1) + meta + b"abc"
+        return raw + sha256(raw).digest()
+
     def test_bridge_source_has_an_explicit_format_and_bounded_predecessor(self):
         bridge = dict(
             id="a" * 32,
@@ -682,27 +703,17 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
             pose=[0.12, -0.18, -0.036],
         )
 
-        def source(version, transform):
-            meta = json.dumps(dict(source_stamp_ns=100, continuation=transform)).encode()
-            return RECORD_HEADER.pack(b"MVOBSRC\0", version, 9, len(meta), 1, 1, 1) + meta + b"abc"
-
-        self.assertEqual(
-            observation_metadata(source(2, dict(bridge=bridge)), 9)["continuation"]["bridge"],
-            bridge,
-        )
-        for version, transform in [
-            (1, dict(bridge=bridge)),
-            (2, {}),
-            (2, dict(bridge=dict(bridge, through=9))),
-            (2, dict(bridge=dict(bridge, witness_sha256="wrong"))),
-        ]:
+        record = self.sealed_source(9, continuation=dict(bridge=bridge))
+        self.assertEqual(observation_metadata(record, 9)["continuation"]["bridge"], bridge)
+        with self.assertRaises(ValueError):
+            observation_metadata(record[:8] + pack("<I", 2) + record[12:], 9)
+        for invalid in (dict(bridge, through=9), dict(bridge, witness_sha256="wrong")):
             with self.assertRaises(ValueError):
-                observation_metadata(source(version, transform), 9)
+                observation_metadata(self.sealed_source(9, continuation=dict(bridge=invalid)), 9)
 
     def test_sealed_batch_validates_source_length_and_hash(self):
         owner = "00000000-0000-4000-8000-000000000001"
-        metadata = json.dumps({"owner_id": owner, "fixed_status": 0, "legacy": False}).encode()
-        payload = pack("<8sIQ4I", b"MVOBSRC\0", 1, 1, len(metadata), 1, 1, 1) + metadata + b"abc"
+        payload = self.sealed_source(1, owner_id=owner, fixed_status=0, legacy=False)
         digest = sha256(pack("<QI", 1, len(payload)) + payload).hexdigest()
         data = dict(
             version=1,

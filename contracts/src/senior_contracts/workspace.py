@@ -32,9 +32,12 @@ class RasterRead(StrictModel):
     read_id: ShortText | None = None
     offset: int = Field(default=0, ge=0)
     release: bool = False
+    base_grid_id: ShortText | None = None
 
     @model_validator(mode="after")
     def check_cursor(self) -> "RasterRead":
+        if self.release and self.base_grid_id is not None:
+            raise ValueError("invalid binary raster cursor")
         continuation = self.offset > 0 or self.release
         if (continuation and self.read_id is None) or (self.release and self.offset > 0):
             raise ValueError("invalid raster read cursor")
@@ -160,7 +163,15 @@ class MapOrigin(StrictModel):
     yaw: float
 
 
+class RasterBatch(StrictModel):
+    read_id: ShortText
+    map_generation: ShortText | None
+    base_grid_id: ShortText | None
+    offset: int = Field(ge=0)
+
+
 class MapManifestData(WorkspaceData):
+    raster_batch: RasterBatch | None = None
     width: int = Field(gt=0, le=65536)
     height: int = Field(gt=0, le=65536)
     resolution: float = Field(gt=0)
@@ -179,7 +190,7 @@ class MapManifestData(WorkspaceData):
         for name in ("display_only", "waypoint_writes", "navigation_ready"):
             if value.get(name) is False:
                 value.pop(name, None)
-        for name in ("raster_version", "raster_page"):
+        for name in ("raster_version", "raster_page", "raster_batch"):
             if value.get(name) is None:
                 value.pop(name, None)
         return value

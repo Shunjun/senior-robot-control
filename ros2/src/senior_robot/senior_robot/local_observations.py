@@ -11,7 +11,6 @@ from senior_contracts.snapshot import (
     LocalObservations,
     LocalOdometry,
     RobotPosePayload,
-    ScanPointPayload,
 )
 from senior_sensor_ingress.native_receipt import NativeReceiptInfo, received_sample
 
@@ -128,7 +127,7 @@ def _sample_fields(timing: SampleTime, source: tuple[str, ...], sequence: int) -
     )
 
 
-def _scan_points(message: Any) -> list[ScanPointPayload]:
+def _scan_points(message: Any) -> list[float]:
     # Keep the nearest finite return in each angular bucket, as in the map preview.
     ranges = message.ranges
     buckets: dict[int, tuple[int, float]] = {}
@@ -141,7 +140,7 @@ def _scan_points(message: Any) -> list[ScanPointPayload]:
     points = []
     for index, distance in buckets.values():
         angle = message.angle_min + index * message.angle_increment
-        points.append(ScanPointPayload(x=distance * math.cos(angle), y=distance * math.sin(angle)))
+        points.extend((distance * math.cos(angle), distance * math.sin(angle)))
     return points
 
 

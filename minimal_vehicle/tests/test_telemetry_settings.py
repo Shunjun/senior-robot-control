@@ -205,10 +205,14 @@ class TelemetryTests(unittest.TestCase):
 
 
 class SettingsTests(unittest.IsolatedAsyncioTestCase):
-    async def test_imported_version_advances_and_restart_reads_latest_with_sql_cas(self):
-        from minimal_vehicle.data_import import import_legacy
+    async def test_saved_version_advances_and_restart_reads_latest_with_sql_cas(self):
         from minimal_vehicle.database import Database
-        from minimal_vehicle.driving_settings import DrivingSettings, SavedDriving, VersionConflict
+        from minimal_vehicle.driving_settings import (
+            DrivingSettings,
+            SavedDriving,
+            VersionConflict,
+            insert_driving,
+        )
 
         defaults = DrivingValues(
             low_linear_mps=0.4,
@@ -219,11 +223,9 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "driving.json"
-            source.write_text(SavedDriving(version=12, driving=defaults).model_dump_json())
-            original = source.read_bytes()
             database = Database(root / "vehicle.sqlite3")
-            import_legacy(database, robot_id="robot", driving=source)
+            with database.connect(write=True) as db:
+                insert_driving(db, "robot", SavedDriving(version=12, driving=defaults))
             drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda value: None)
             settings = DrivingSettings(database.path, defaults, drive, robot_id="robot")
             stale = DrivingSettings(database.path, defaults, drive, robot_id="robot")
@@ -250,7 +252,6 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
                     db.execute("SELECT version FROM driving_settings ORDER BY version").fetchall(),
                     [(12,), (13,)],
                 )
-            self.assertEqual(source.read_bytes(), original)
 
     async def test_settings_on_wire_update_hold_and_restart(self):
         from minimal_vehicle.driving_settings import DrivingSettings

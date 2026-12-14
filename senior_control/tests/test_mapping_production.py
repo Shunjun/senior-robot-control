@@ -165,7 +165,7 @@ async def test_adapter_reads_independent_wheel_and_raw_scan_without_a_map(monkey
     assert both.local_observations.odometry.child_frame == "base_footprint"
     assert both.local_observations.odometry.pose.x == 1.25
     assert both.local_observations.lidar.frame == "laser"
-    assert len(both.local_observations.lidar.points) == 2
+    assert len(both.local_observations.lidar.points) == 4
     assert both.local_observations.lidar.stamp_ns == str(now)
     from vehicle_manager.agent.ipc_state import IpcState
 
@@ -239,7 +239,7 @@ async def test_adapter_fits_both_native_and_qualified_scan_previews_in_one_state
             sampled_at=10.0,
             expires_at=11.0,
             remaining_s=0.9,
-            points=scan_points,
+            points=[coord for point in points for coord in point],
         )
     )
 
@@ -303,16 +303,16 @@ async def test_adapter_fits_both_native_and_qualified_scan_previews_in_one_state
     assert (
         reply.scan_layer.valid and 0 < len(reply.scan_points) == reply.scan_layer.preview_count < 96
     )
-    assert 0 < len(reply.local_observations.lidar.points) < 96
+    assert 0 < len(reply.local_observations.lidar.points) // 2 < 96
     map_metadata = unbounded.scan_layer.model_dump(exclude={"preview_count"})
     assert reply.scan_layer.model_dump(exclude={"preview_count"}) == map_metadata
     lidar_metadata = local.lidar.model_dump(exclude={"points"})
     assert reply.local_observations.lidar.model_dump(exclude={"points"}) == lidar_metadata
-    local.lidar.points = scan_points[:1]
+    local.lidar.points = list(points[0])
     encoded.clear()
     reply = await core.handle(request)
     assert len(encoded) == 1
-    assert len(reply.scan_points) == 96 and len(reply.local_observations.lidar.points) == 1
+    assert len(reply.scan_points) == 96 and len(reply.local_observations.lidar.points) == 2
     assert len(_encode(reply)) - 4 <= MAX_FRAME
 
 

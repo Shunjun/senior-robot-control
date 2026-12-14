@@ -143,10 +143,6 @@ class MapStorage:
         return self.database.connect(write=write)
 
     def open(self) -> Catalog:
-        from minimal_vehicle.data_import import import_legacy
-
-        # //Compatible: import the previous catalog once, preserving its original file.
-        import_legacy(self.database, robot_id=self._robot_id, maps=self._root / "maps.sqlite3")
         if self._robot_id is not None:
             with self._connect(write=True) as db:
                 db.execute("UPDATE map_selection SET robot_id=? WHERE id=1", (self._robot_id,))

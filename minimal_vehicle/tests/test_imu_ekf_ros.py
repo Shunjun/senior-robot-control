@@ -167,7 +167,6 @@ class HumbleChassisTests(unittest.TestCase):
                         "/imu/data_raw",
                         Path(directory) / "vehicle.db",
                         "base_footprint",
-                        None,
                     )
                     config.prepare_database()
                     history = JobHistory(config.output_path, config.robot_id, config.raw_topic)

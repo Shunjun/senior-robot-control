@@ -16,6 +16,7 @@ from senior_contracts.imu_calibration import (
     ImuCalibrationStartEnvelope,
     ImuCalibrationStatusEnvelope,
 )
+from senior_contracts.raster_binary import MAGIC, decode_batch
 from senior_contracts.responses import Failure
 from senior_contracts.responses import TypedResponseEnvelope as ResponseEnvelope
 from senior_contracts.settings import SettingsApplyRequest as SettingsApplyEnvelope
@@ -528,7 +529,8 @@ class Hub:
             connection.outbox.close(CLOSE_TOO_BIG)
             return
         try:
-            data = json.loads(raw)
+            binary = raw.startswith(MAGIC)
+            data = None if binary else json.loads(raw)
             if isinstance(data, dict) and data.get("type") == "heartbeat.request":
                 heartbeat = HeartbeatRequest.model_validate(data)
                 if (
@@ -553,7 +555,11 @@ class Hub:
                 connection.heartbeat_at = now
                 link.reconnect_until = 0.0
                 return
-            envelope = validate_frame(raw, connection.robot_id)
+            envelope = (
+                decode_batch(raw, connection.robot_id)
+                if binary
+                else validate_frame(raw, connection.robot_id)
+            )
         except (ValueError, ValidationError):
             connection.outbox.close(CLOSE_BAD_FRAME)
             return
@@ -610,6 +616,14 @@ class Hub:
                 and envelope.session_id == pending.envelope.session_id
                 and envelope.seq == pending.envelope.seq
             ):
+                if binary:
+                    request = pending.envelope
+                    if (
+                        not isinstance(request, MapManifestRequest)
+                        or not request.payload.raster_read
+                        or request.payload.raster_read.release
+                    ):
+                        return
                 link.workspace_request = None
                 if time.monotonic() < pending.deadline:
                     pending.controller.outbox.put(raw, WORKSPACE)
@@ -959,6 +973,8 @@ class Hub:
 
 
 def _settings_frame(raw: bytes) -> bool:
+    if raw.startswith(MAGIC):
+        return False
     try:
         frame = json.loads(raw)
         kind = frame.get("type", "")
@@ -1010,7 +1026,10 @@ async def _pump_out(
         if valid is not None and _settings_frame(item) and not await valid():
             await websocket.close(code=CLOSE_POLICY)
             return
-        await websocket.send_text(item.decode())
+        if item.startswith(MAGIC):
+            await websocket.send_bytes(item)
+        else:
+            await websocket.send_text(item.decode())
 
 
 async def _watch_heartbeat(connection: Connection, hub: Hub) -> None:

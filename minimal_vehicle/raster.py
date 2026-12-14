@@ -1,28 +1,25 @@
 """Immutable occupancy raster versions and connection-local pinned reads."""
 
-from base64 import b64encode
-from dataclasses import dataclass
+from bisect import bisect_left
+from dataclasses import dataclass, field
 from hashlib import sha256
 from struct import Struct, pack
 from typing import Literal
 from uuid import uuid4
 
+import numpy as np
 from senior_contracts.errors import ErrorCode
 from senior_contracts.mapping import MapRefPayload
 from senior_contracts.workspace import (
     MapManifestData,
     MapManifestRequest,
     MapOrigin,
-    MapTileData,
-    MapTileRequest,
-    RasterPage,
+    RasterBatch,
+    RasterRead,
 )
 
 TILE_SIZE = 32
-PAGE_SIZE = 128
 CELL_VALUES = bytes(range(101)) + b"\xff"
-RasterRequest = MapManifestRequest | MapTileRequest
-RasterReply = tuple[MapManifestData | MapTileData | None, ErrorCode | None]
 _CELL_DISPLAY = Struct("<8sIQQIIdddd")
 
 
@@ -81,6 +78,7 @@ class Raster:
     tiles: tuple[bytes, ...]
     hashes: bytes
     version: Literal[1, 2] = 1
+    _cells: bytes = field(default=b"", repr=False, compare=False)
 
     @classmethod
     def build(
@@ -111,28 +109,43 @@ class Raster:
         grid_id = digest.hexdigest()
         if previous is not None and previous.grid_id == grid_id:
             return previous
-        # ROS uses -1 for unknown and 0..100 for occupancy probability.
-        if cells.translate(None, bytes(range(5)) if version == 2 else CELL_VALUES):
+        values = np.frombuffer(cells, dtype=np.uint8).reshape(height, width)
+        if (version == 2 and values.max() > 4) or (
+            version == 1 and cells.translate(None, CELL_VALUES)
+        ):
             raise ValueError("invalid occupancy grid cell")
-        tiles = []
-        for top in range(0, height, TILE_SIZE):
-            for left in range(0, width, TILE_SIZE):
-                right = min(left + TILE_SIZE, width)
-                bottom = min(top + TILE_SIZE, height)
-                tiles.append(
-                    b"".join(
-                        cells[row * width + left : row * width + right]
-                        for row in range(top, bottom)
-                    )
-                )
-        hashes = b"".join(sha256(tile).digest() for tile in tiles)
-        return cls(
-            geometry, grid_id, (width + TILE_SIZE - 1) // TILE_SIZE, tuple(tiles), hashes, version
-        )
 
-    def manifest(
-        self, robot_id: str, ref: MapRefPayload, page: RasterPage | None = None
-    ) -> MapManifestData:
+        columns = (width + TILE_SIZE - 1) // TILE_SIZE
+        count = columns * ((height + TILE_SIZE - 1) // TILE_SIZE)
+        if (
+            previous
+            and previous.geometry == geometry
+            and previous.version == version
+            and previous._cells
+        ):
+            # The SDK delivers a whole row-major image. Compare native bytes before
+            # copying any tiles, including partial right/bottom edges.
+            old = np.frombuffer(previous._cells, dtype=np.uint8).reshape(values.shape)
+            diff = values != old
+            rows = np.flatnonzero(diff.any(axis=1))
+            changed = np.logical_or.reduceat(diff[rows], np.arange(0, width, TILE_SIZE), axis=1)
+            row, col = np.nonzero(changed)
+            indices = np.unique((rows[row] // TILE_SIZE) * columns + col).tolist()
+            tiles = list(previous.tiles)
+            hashes = bytearray(previous.hashes)
+        else:
+            indices = range(count)
+            tiles = [b""] * count
+            hashes = bytearray(32 * count)
+        for index in indices:
+            row, column = divmod(index, columns)
+            top, left = row * TILE_SIZE, column * TILE_SIZE
+            tile = values[top : top + TILE_SIZE, left : left + TILE_SIZE].tobytes()
+            tiles[index] = tile
+            hashes[32 * index : 32 * (index + 1)] = sha256(tile).digest()
+        return cls(geometry, grid_id, columns, tuple(tiles), bytes(hashes), version, cells)
+
+    def manifest(self, robot_id: str, ref: MapRefPayload) -> MapManifestData:
         geometry = self.geometry
         return MapManifestData(
             robot_id=robot_id,
@@ -143,35 +156,34 @@ class Raster:
             height=geometry.height,
             resolution=geometry.resolution,
             origin=MapOrigin(x=geometry.x, y=geometry.y, yaw=geometry.yaw),
-            # //Compatible: advertise fixed reads on the initial manifest without attaching a page.
             raster_version=self.version,
-            raster_page=page,
         )
 
-    def tile(self, robot_id: str, request: MapTileRequest) -> MapTileData | None:
-        payload = request.payload
-        x, y = payload.tile_x, payload.tile_y
-        width = min(TILE_SIZE, self.geometry.width - x * TILE_SIZE)
-        height = min(TILE_SIZE, self.geometry.height - y * TILE_SIZE)
-        if width <= 0 or height <= 0:
-            return None
-        cells = self.tiles[y * self.columns + x]
-        return MapTileData(
-            robot_id=robot_id,
-            map_ref=payload.map_ref,
-            grid_id=self.grid_id,
-            tile_x=x,
-            tile_y=y,
-            width=width,
-            height=height,
-            cells=list(memoryview(cells).cast("b")),
-        )
+
+@dataclass(frozen=True)
+class Baseline:
+    grid_id: str
+    geometry: Geometry
+    version: int
+    hashes: bytes
 
 
 @dataclass(frozen=True)
 class PinnedRaster:
     source: tuple[int, str]
     raster: Raster
+    base_grid_id: str | None
+    changed: list[int]
+
+
+@dataclass(frozen=True)
+class BinaryTiles:
+    manifest: MapManifestData
+    tiles: tuple[bytes, ...]
+    indices: list[int]
+
+
+RasterReply = tuple[MapManifestData | BinaryTiles | None, ErrorCode | None]
 
 
 class RasterReads:
@@ -182,11 +194,14 @@ class RasterReads:
         self._sequence = 0
         self._generation: str | None = None
         self._reads: dict[str, PinnedRaster] = {}
+        self._bases: dict[int, Baseline] = {}
 
     def clear(self) -> None:
         self._reads.clear()
+        self._bases.clear()
 
     def disconnect(self, controller: int) -> None:
+        self._bases.pop(controller, None)
         self._reads = {
             key: read for key, read in self._reads.items() if read.source[0] != controller
         }
@@ -197,7 +212,7 @@ class RasterReads:
             self._generation = generation
 
     def read(
-        self, request: RasterRequest, ref: MapRefPayload | None, live: Raster | None
+        self, request: MapManifestRequest, ref: MapRefPayload | None, live: Raster | None
     ) -> RasterReply:
         owner = request.raster_owner
         source = None
@@ -206,6 +221,7 @@ class RasterReads:
                 return None, ErrorCode.CONFLICT
             self._sequence = owner.sequence
             active = set(owner.active_controllers)
+            self._bases = {k: v for k, v in self._bases.items() if k in active}
             self._reads = {
                 key: read for key, read in self._reads.items() if read.source[0] in active
             }
@@ -220,56 +236,64 @@ class RasterReads:
         if live is None:
             return None, ErrorCode.UNAVAILABLE
 
-        if isinstance(request, MapTileRequest):
-            # //Compatible: a tile without a read ID addresses the current grid.
-            read_id = request.payload.read_id
-            raster = live if read_id is None else self._pinned(read_id, source)
-            if raster is None or request.payload.grid_id != raster.grid_id:
-                return None, ErrorCode.CONFLICT
-            tile = raster.tile(request.robot_id, request)
-            return (tile, None) if tile is not None else (None, ErrorCode.VALIDATION)
-
         cursor = request.payload.raster_read
         if cursor is None:
-            # //Compatible: the legacy manifest has no fixed read or hash page.
             return live.manifest(request.robot_id, ref), None
         if source is None:
             return None, ErrorCode.CONFLICT
-        if cursor.read_id is None:
-            read_id = next(
-                (
-                    key
-                    for key, read in self._reads.items()
-                    if read.source == source and read.raster is live
-                ),
-                None,
-            )
-            if read_id is None:
-                read_id = uuid4().hex
-                self._reads[read_id] = PinnedRaster(source, live)
-            raster = live
-        else:
-            read_id = cursor.read_id
-            raster = self._pinned(read_id, source)
-            if raster is None:
-                return None, ErrorCode.CONFLICT
-        if cursor.release:
-            del self._reads[read_id]
-            return raster.manifest(request.robot_id, ref), None
+        if not cursor.release:
+            return self._batch(request.robot_id, ref, live, source, cursor)
+        read_id = cursor.read_id
+        pin = self._reads.get(read_id) if read_id else None
+        if pin is None or pin.source != source or read_id is None:
+            return None, ErrorCode.CONFLICT
+        raster = pin.raster
+        self._bases[source[0]] = Baseline(
+            raster.grid_id, raster.geometry, raster.version, raster.hashes
+        )
+        del self._reads[read_id]
+        return raster.manifest(request.robot_id, ref), None
 
-        offset = cursor.offset
-        if offset >= len(raster.tiles):
+    def _batch(
+        self,
+        robot: str,
+        ref: MapRefPayload,
+        live: Raster,
+        source: tuple[int, str],
+        cursor: RasterRead,
+    ) -> RasterReply:
+        read_id = cursor.read_id
+        if read_id is None:
+            base = self._bases.get(source[0])
+            if (
+                base is not None
+                and base.grid_id == cursor.base_grid_id
+                and base.geometry == live.geometry
+                and base.version == live.version
+            ):
+                # Each digest is a fixed 32-byte record. Diff all intervening revisions.
+                old = np.frombuffer(base.hashes, dtype="V32")
+                new = np.frombuffer(live.hashes, dtype="V32")
+                changed = np.flatnonzero(old != new).tolist()
+                base_id = base.grid_id
+            else:
+                changed = list(range(len(live.tiles)))
+                base_id = None
+            read_id = uuid4().hex
+            pin = PinnedRaster(source, live, base_id, changed)
+            self._reads[read_id] = pin
+        else:
+            pin = self._reads.get(read_id)
+            if pin is None or pin.source != source or pin.base_grid_id != cursor.base_grid_id:
+                return None, ErrorCode.CONFLICT
+        if cursor.offset >= len(pin.raster.tiles):
             return None, ErrorCode.VALIDATION
-        end = min(offset + PAGE_SIZE, len(raster.tiles))
-        page = RasterPage(
+        manifest = pin.raster.manifest(robot, ref)
+        manifest.raster_batch = RasterBatch(
             read_id=read_id,
             map_generation=self._generation,
-            offset=offset,
-            hashes=b64encode(raster.hashes[offset * 32 : end * 32]).decode("ascii"),
-            next_offset=end if end < len(raster.tiles) else None,
+            base_grid_id=pin.base_grid_id,
+            offset=cursor.offset,
         )
-        return raster.manifest(request.robot_id, ref, page), None
-
-    def _pinned(self, read_id: str, source: tuple[int, str] | None) -> Raster | None:
-        read = self._reads.get(read_id)
-        return read.raster if read is not None and read.source == source else None
+        start = bisect_left(pin.changed, cursor.offset)
+        return BinaryTiles(manifest, pin.raster.tiles, pin.changed[start:]), None

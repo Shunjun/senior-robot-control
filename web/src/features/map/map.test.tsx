@@ -147,8 +147,10 @@ it("drops the same-ID raster immediately on clear invalidation and a new selecti
     if (!available) return { ok: false, error: "unavailable" };
     const identity = { robot_id: "robot-alpha", map_ref: MAP_REF, grid_id: "old-grid" };
     if (type === "map.manifest") return { ok: true, data: { ...identity, width: 1, height: 1,
-      resolution: 1, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32 } };
-    return { ok: true, data: { ...identity, tile_x: 0, tile_y: 0, width: 1, height: 1, cells: [100] } };
+      resolution: 1, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32, raster_version: 1, batchEnd: 1,
+      batchBytes: new Int8Array([0,0,0,0,100]), raster_batch: {
+        read_id: "old", offset: 0, base_grid_id: null, map_generation: "a:1" } } };
+    return { ok: false };
   };
   const value = snapshot({ map_generation: "a:1", map_grid_id: "old-grid" });
   const { result, rerender } = renderHook(({ snap }) => useWorkspaceMap(link, snap,
@@ -852,11 +854,10 @@ describe("HomeControls", () => {
 // extra landscape layout, both contradicted by the approved final cascade.
 
 it("renders live scan hits in the map frame and hides all live overlays on cached maps", () => {
-  const live = { map: ROTATED, view: VIEW, robot: { x: 3.4, y: -1.6, yaw: Math.PI / 2 }, scanPoints: [{ x: 3.5, y: -1.5 }] };
+  const live = { map: ROTATED, view: VIEW, robot: { x: 3.4, y: -1.6, yaw: Math.PI / 2 }, scanPoints: [3.5, -1.5] };
   const { container, rerender } = render(<MapCanvas {...live} stale={false} />);
-  const hit = screen.getByLabelText("当前扫描预览").querySelector("circle")!;
-  expect(Number(hit.getAttribute("cx"))).toBeCloseTo(332);
-  expect(Number(hit.getAttribute("cy"))).toBeCloseTo(198);
+  const hit = screen.getByLabelText("当前扫描预览").querySelector("path")!;
+  expect(hit.getAttribute("d")).toMatch(/^M329 198a3 3/);
   expect(container.querySelector('[data-marker="robot"]')?.getAttribute("transform")).toContain("rotate(-90)");
   rerender(<MapCanvas {...live} stale />);
   expect(screen.queryByLabelText("当前扫描预览")).toBeNull();
@@ -959,38 +960,35 @@ it("pins v2 reads, isolates cached versions and fetches only the candidate tile 
   const link = new FakeLink();
   let version: 1 | 2 = 1, candidate = 3, rightHash = "a", invalid = false;
   const identity = { robot_id: "robot-alpha", map_ref: MAP_REF, grid_id: "same-grid" };
-  link.requestImpl = async (type, payload) => {
-    const body = payload as { tile_x?: number; raster_read?: { release?: boolean } };
-    if (type === "map.manifest") return { data: { ...identity, width: 33, height: 1, resolution: .03,
+  link.requestImpl = async () => {
+    const delta = rightHash !== "a";
+    return { data: { ...identity, width: 33, height: 1, resolution: .03,
       origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32, raster_version: version,
-      ...(body.raster_read && !body.raster_read.release ? { raster_page: {
-        read_id: "cut", map_generation: "reference", offset: 0,
-        hashes: btoa("a".repeat(32) + rightHash.repeat(32)), next_offset: null,
-      } } : {}),
+      raster_batch: { read_id: rightHash, map_generation: "reference", offset: 0,
+        base_grid_id: delta ? identity.grid_id : null },
+      batchBytes: new Int8Array([...(delta ? [] : Array(36).fill(0)),0,0,0,1,invalid ? 100 : candidate]),
+      batchEnd: 2,
     } };
-    const width = body.tile_x === 0 ? 32 : 1;
-    return { data: { ...identity, tile_x: body.tile_x, tile_y: 0, width, height: 1,
-      cells: Array(width).fill(invalid ? 100 : body.tile_x === 0 ? 0 : candidate) } };
   };
   const snap = snapshot({ map_generation: "reference", map_grid_id: "same-grid" });
   const { result, rerender } = renderHook(({ refresh }) => useWorkspaceMap(link, snap,
     { enabled: true, catalog: false, refresh }), { initialProps: { refresh: 0 } });
-  const tiles = () => link.sent.filter(entry => entry.type === "map.tile");
+  const tiles = () => link.sent.filter(entry => entry.type === "map.manifest" && !(entry.payload as { raster_read: { release?: boolean } }).raster_read.release);
   await waitFor(() => expect(result.current.availability).toBe("ready"));
   expect(result.current.map?.grid?.rasterVersion).toBe(1);
-  expect(tiles()).toHaveLength(2);
+  expect(tiles()).toHaveLength(1);
   version = 2;
   rerender({ refresh: 1 });
   await waitFor(() => expect(result.current.map?.grid?.rasterVersion).toBe(2));
-  expect(tiles()).toHaveLength(4);
+  expect(tiles()).toHaveLength(2);
   expect(result.current.map?.resolution).toBe(.03);
   const previous = result.current.map;
   candidate = 1; rightHash = "b";
   rerender({ refresh: 2 });
   await waitFor(() => expect(result.current.map?.grid?.values[32]).toBe(1));
   expect(previous?.grid?.values[32]).toBe(3);
-  expect(tiles()).toHaveLength(5);
-  expect(tiles().at(-1)?.payload).toMatchObject({ read_id: "cut", tile_x: 1 });
+  expect(tiles()).toHaveLength(3);
+  expect(tiles().at(-1)?.payload).toMatchObject({ raster_read: { base_grid_id: "same-grid" } });
   invalid = true; rightHash = "c";
   rerender({ refresh: 3 });
   await waitFor(() => expect(result.current.availability).toBe("raster_unavailable"));
@@ -999,18 +997,16 @@ it("pins v2 reads, isolates cached versions and fetches only the candidate tile 
     (entry.payload as { raster_read?: { release?: boolean } }).raster_read?.release)).toHaveLength(4);
 });
 
-it("rejects a raster version change between fixed-read manifest pages before reading any tile", async () => {
+it("rejects a raster version change between binary batches without caching the partial grid", async () => {
   const link = new FakeLink();
-  link.requestImpl = async (type, payload) => {
+  link.requestImpl = async (_type, payload) => {
     const body = payload as { raster_read?: { offset?: number; release?: boolean } };
     const offset = body.raster_read?.offset ?? 0;
     return { data: { robot_id: "robot-alpha", map_ref: MAP_REF, grid_id: "grid",
       width: 129 * 32, height: 1, resolution: .03, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32,
       raster_version: offset === 0 ? 2 : 1,
-      ...(type === "map.manifest" && body.raster_read && !body.raster_read.release ? { raster_page: {
-        read_id: "cut", map_generation: "reference", offset,
-        hashes: btoa("a".repeat(32 * (offset === 0 ? 128 : 1))), next_offset: offset === 0 ? 128 : null,
-      } } : {}),
+      raster_batch: { read_id: "cut", map_generation: "reference", offset, base_grid_id: null },
+      batchBytes: new Int8Array(36), batchEnd: offset + 1,
     } };
   };
   const { result } = renderHook(() => useWorkspaceMap(link,

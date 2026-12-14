@@ -198,30 +198,11 @@ void compensated_wall() {
 }
 }
 
-int main(int argc,char** argv) {
+int main() {
     try {
         trim_and_extend_wall();
         no_return();
         compensated_wall();
-        if(argc==2) {
-            const auto read=[&](const char* suffix) {
-                std::ifstream input(std::string(argv[1])+suffix,std::ios::binary);
-                if(!input)throw std::runtime_error("legacy fixture missing");
-                return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(input),{});
-            };
-            const auto cp=decode_checkpoint(read(".fixed"));
-            const CellRuntimeBinding binding{"map",1,18,std::string(64,'b'),"boot"};
-            auto old=CellEvidence::restore_checkpoint(cp,cp.graph,read(".runtime"),binding,16*1024*1024);
-            require(!old->cell({133,45}).candidate && !old->cell({133,45}).stable,"old votes became new evidence");
-            Episode source;
-            for(unsigned i=0;i<21;++i) {
-                source.wall({0,0});
-                if(i<18)continue;
-                require(old->consume(old->revision(),{1,"a",source.pose},source.scan,&n10plus_geometry_profile,
-                    source.scan.sample_steady_ns).status==StableFrameStatus::applied,"old runtime continuation rejected");
-                require(old->cell({133,45}).stable==(i==20),"old runtime bypassed fresh three-vote rule");
-            }
-        }
         Episode window;
         window.wall({0,0});window.wall({0,0});
         const auto cut=window.core.capture_checkpoint();

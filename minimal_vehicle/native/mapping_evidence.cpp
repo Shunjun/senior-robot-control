@@ -13,9 +13,8 @@ std::unique_ptr<MappingEvidence> MappingEvidence::historical_empty() {
         std::make_unique<StableEvidence>(Point{0, 0}, RasterExtent{{0, 0}, {1, 1}})));
 }
 std::unique_ptr<MappingEvidence> MappingEvidence::restore_checkpoint(const StableCheckpoint& cp, const StableGraphCut& loaded) {
-    if (cp.format_version == 3)
-        return std::unique_ptr<MappingEvidence>(new MappingEvidence(CellEvidence::restore_checkpoint(cp, loaded)));
-    return std::unique_ptr<MappingEvidence>(new MappingEvidence(StableEvidence::restore_checkpoint(cp, loaded)));
+    if (cp.format_version != 3) throw std::invalid_argument("unsupported fixed checkpoint version");
+    return std::unique_ptr<MappingEvidence>(new MappingEvidence(CellEvidence::restore_checkpoint(cp, loaded)));
 }
 void MappingEvidence::interrupt_confirmation() {
     std::get<std::unique_ptr<CellEvidence>>(owner_)->interrupt_confirmation();

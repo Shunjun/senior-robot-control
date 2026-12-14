@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
@@ -46,7 +46,6 @@ def config_file(root):
     config.write_text(
         json.dumps({"robot_id": "robot", "odom_topic": "/odom", "imu_calibration": {}})
     )
-    target = Path(str(config) + ".imu-calibration.json")
     record = Calibration(
         robot_id="robot",
         source_topic="/imu/data_raw",
@@ -60,9 +59,8 @@ def config_file(root):
         maximum_rad_s=0.0009,
         stddev_rad_s=0,
     )
-    target.write_text(json.dumps(asdict(record)))
     prepared = CaptureConfig.read(config)
-    prepared.prepare_database()
+    save_calibration(prepared.output_path, record)
     return config, prepared.output_path
 
 
@@ -139,52 +137,6 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await ImuJobs(config).start("storage-failure"), outcome)
             finally:
                 await jobs.close()
-
-    async def test_legacy_profile_and_summary_job_migrate_without_resampling(self):
-        from minimal_vehicle.database import Database
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            config, target = config_file(root)
-            legacy = Path(str(config) + ".imu-calibration.json")
-            journal = Path(str(legacy) + ".jobs.json")
-            saved = {
-                "job_id": "old",
-                "state": "saved",
-                "summary": {
-                    "sample_count": 200,
-                    "bias_z_rad_s": 0.0009,
-                },
-            }
-            journal.write_text(
-                json.dumps(
-                    {
-                        "version": 1,
-                        "robot_id": "robot",
-                        "source_topic": "/imu/data_raw",
-                        "latest": "old",
-                        "jobs": {"old": {"status": saved}},
-                    }
-                )
-            )
-            before = legacy.read_bytes(), journal.read_bytes()
-            jobs = ImuJobs(config)
-            with patch(
-                "minimal_vehicle.imu_jobs.worker_command", side_effect=AssertionError("resampled")
-            ):
-                self.assertEqual((await jobs.start("old")).state, "saved")
-                self.assertEqual((await ImuJobs(config).status()).job_id, "old")
-            with Database(target).connect() as db:
-                self.assertEqual(
-                    db.execute("SELECT count(*) FROM imu_calibrations").fetchone()[0], 1
-                )
-                self.assertEqual(
-                    db.execute(
-                        "SELECT calibration_id,summary_sample_count FROM imu_calibration_jobs"
-                    ).fetchone(),
-                    (None, 200),
-                )
-            self.assertEqual((legacy.read_bytes(), journal.read_bytes()), before)
 
     async def test_real_workers_save_or_preserve_existing_profile_and_never_repeat_ids(self):
         for rejected in (False, True):

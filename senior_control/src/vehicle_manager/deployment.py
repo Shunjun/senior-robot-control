@@ -478,24 +478,17 @@ def install_artifacts(
             confirm_stopped(legacy)
         else:
             vehicle_runtime.stopped(runtime_profile(profile, runtime_root), require_legacy=legacy)
-    staged = None
     config = root / "config.json"
     if profile is not None and profile._upgrade is not None:
         if not all(exists):
-            raise ValueError("legacy import requires an exact owned stopped deployment")
+            raise ValueError("config replacement requires an exact owned stopped deployment")
         runtime = runtime_profile(profile, runtime_root or root)
-        database = runtime.database
-        if database is None:
-            raise ValueError("legacy import requires a database")
-        for target in (config, database):
-            if os.path.lexists(target.with_name(target.name + ".previous")):
-                raise ValueError("previous config/database evidence exists; review before retry")
-            if os.path.lexists(target):
-                info = target.lstat()
-                if not stat.S_ISREG(info.st_mode) or info.st_uid not in {0, root.stat().st_uid}:
-                    raise ValueError("config/database is not an owned regular file")
-        staged = upgrade.stage_database(runtime)
-        files = [(database, staged, 0o600), (config, upgrade.configuration(runtime), 0o600), *files]
+        if os.path.lexists(config.with_name(config.name + ".previous")):
+            raise ValueError("previous config evidence exists; review before retry")
+        info = config.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid not in {0, root.stat().st_uid}:
+            raise ValueError("config is not an owned regular file")
+        files = [(config, upgrade.configuration(runtime), 0o600), *files]
     elif profile is not None:
         raw = json.loads(config.read_bytes())
         # The shared config must remain portable across host/container control roots.
@@ -533,9 +526,6 @@ def install_artifacts(
             if not os.path.lexists(file):
                 os.link(file.with_name(file.name + ".previous"), file)
         raise
-    finally:
-        if staged is not None:
-            staged.unlink(missing_ok=True)
     return written
 
 

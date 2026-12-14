@@ -113,18 +113,7 @@ unconfirmed_cleanup 为空的 module-recovery.json。已有外部 supervisor 必
 随后仍执行同一个 deploy。读取旧 vehicle.json 的实际 `agent_url` 作为唯一
 `cloud_url`，保留原话题/速度/帧和指定 `ros_setup`；仅旧配置完全没有 ros_setup 时
 沿用旧 wrapper 当时使用的 Humble underlay 默认值。来源只读，路径相对原 vehicle.json
-解析；地图 SQLite、驾驶 JSON、IMU profile/jobs 经 Stage 1 importer 进入控制目录内
-暂存 DB。地图仅导入 ID、名称、版本、选择与操作回执，丢弃旧图内容并推进地图及选择代次；
-选中地图下次从空图重建，不导出、不迁移旧 checkpoint。驾驶和 IMU 数据仍完整导入。
-import 数据和迁移标记同事务提交；不存在的来源不记作已导入。
-
-安装 DB、内联 config、agent.env 和 unit 属于同一部署事务。旧存在的文件以
-`.previous` 保留；原 config 和 unit 可逐字核查，旧数据文件和 agent.db 从不改写。
-该既有部署流程对受支持的目标 DB先通过 SQLite backup 复制到暂存 DB，导入只修改暂存副本。
-它不是旧大库瘦身入口：含 `map_checkpoints` 的 `schema:1` 必须先执行下面的离线重建，
-不得让部署或运行时对旧大库做通用 backup/VACUUM。
-导入/安装/reload 失败恢复原 config/DB/环境/unit/链接，不启动旧或新硬件。
-成功后再次部署只使用内联 config，不再读旧数据根，import marker 防止重入。
+解析。部署只更新配置、环境文件和服务单元，不创建、替换或导入业务数据库。安装失败时回滚这些文件。旧地图目录、驾驶设置和 IMU 文件保留在磁盘上，不再自动导入。
 
 已有 `.previous` 会阻止覆盖回滚证据。失败后检查原文件已恢复，保留并审查备份，
 不要直接重试覆盖；成功后在维护验收完成前也保留这些文件。进程中断/断电可能留下
@@ -172,7 +161,6 @@ import 数据和迁移标记同事务提交；不存在的来源不记作已导�
    核对无进程持有它且空间已释放。不对目录做通配删除，不动旧 journal、凭据或其他 DB。
 7. 使用原有部署/启动入口。确认保留的地图仍选中且从空图建图，首次完整保存生成文件组，
    重复保存只保留当前完整组；检查回执、驾驶设置、IMU 校准/任务和配对仍可用，再结束维护。
-   原 `maps.sqlite3` 的导入标记保留，因此旧图不会在启动时重新导入。
 
 ## 状态与验证边界
 

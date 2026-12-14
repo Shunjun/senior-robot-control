@@ -429,7 +429,7 @@ it('fences snapshot publication order before projecting trusted scan metadata', 
   const ordered = (seq: number, generation: string) => ({
     ...snapshot(), seq, payload: { ...snapshot().payload,
       map_ref: { map_id: 'map', reference_revision: 1 }, map_generation: generation,
-      scan_points: [{ x: 1, y: 2 }], scan_layer: {
+      scan_points: [1, 2], scan_layer: {
         map_ref: { map_id: 'map', reference_revision: 1 }, map_generation: generation,
         backend_boot: 'boot', source_id: 'a'.repeat(64), sequence: 1,
         sampled_at: 10, expires_at: 10.5, remaining_s: .4,
