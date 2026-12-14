@@ -174,7 +174,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
             async def close(self):
                 closed.put_nowait(self.sdp)
-                if self.sdp == "first":
+                if self.sdp in {"first", "second"}:
                     await release_first.wait()
 
         def handshake(_connection, request, response):
@@ -232,8 +232,6 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     await first.send(frame("control.acquire", 5))
                     reply = await receive(first, "response")
                     self.assertTrue(reply["payload"]["ok"])
-                    self.assertTrue(opened.empty())
-                    release_first.set()
                     self.assertEqual(await queue_get(opened), "second")
                     self.assertEqual(
                         (await receive(first, "video.answer"))["request_id"], "browser-4"
@@ -259,6 +257,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     )
                     await second.send(frame("video.close", 9, epoch=6))
                     self.assertEqual(await queue_get(closed), "current")
+                    release_first.set()
                 finally:
                     release_first.set()
                     task.cancel()

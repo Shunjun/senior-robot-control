@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactElement } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactElement } from "react";
 import type { RobotLink } from "../../api/client";
 import { DetectionOverlay, type Detection } from "./DetectionOverlay";
 import { useControlStatusSource } from "../devices/ControlStatusRegion";
@@ -31,8 +31,17 @@ const ui = {
 } as const;
 
 const MAX_PENDING_CANDIDATES = 64;
+// Allow for signaling and ICE gathering. The media watchdog tolerates transient gaps
+// beyond the vehicle's two-second frame freshness window.
+const NEGOTIATION_TIMEOUT_MS = 12_000;
+const FRAME_TIMEOUT_MS = 4_000;
+const RETRY_DELAY_MS = 1_000;
 
-function useVideoFrame(stream: MediaStream | null, scopeKey: string) {
+function useVideoFrame(
+  stream: MediaStream | null,
+  scopeKey: string,
+  onFrame?: (stream: MediaStream) => void,
+) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [presentedStream, setPresentedStream] = useState<MediaStream | null>(null);
 
@@ -44,9 +53,11 @@ function useVideoFrame(stream: MediaStream | null, scopeKey: string) {
     }
 
     const video = element;
-    const tracks = stream.getVideoTracks();
+    const media = stream;
+    const tracks = media.getVideoTracks();
     const hasFrameCallback = typeof video.requestVideoFrameCallback === "function";
     let pendingFrame: number | null = null;
+    let ready = false;
 
     function cancelFrame() {
       if (pendingFrame === null) return;
@@ -57,24 +68,38 @@ function useVideoFrame(stream: MediaStream | null, scopeKey: string) {
 
     function clearFrame() {
       cancelFrame();
+      ready = false;
       setPresentedStream(null);
     }
 
-    function waitForFrame() {
-      clearFrame();
+    function presentFrame() {
+      if (!ready) {
+        ready = true;
+        setPresentedStream(media);
+      }
+      onFrame?.(media);
+    }
+
+    function watchFrame() {
       if (!hasFrameCallback) return;
       const request = video.requestVideoFrameCallback(() => {
         if (pendingFrame !== request) return;
         pendingFrame = null;
-        setPresentedStream(stream);
+        presentFrame();
+        if (onFrame) watchFrame();
       });
       pendingFrame = request;
+    }
+
+    function waitForFrame() {
+      clearFrame();
+      watchFrame();
     }
 
     //Compatible: use decoded-image readiness when the compositor callback is unavailable.
     function decodedFrame() {
       if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) {
-        setPresentedStream(stream);
+        presentFrame();
       }
     }
 
@@ -106,13 +131,13 @@ function useVideoFrame(stream: MediaStream | null, scopeKey: string) {
       video.removeEventListener("playing", decodedFrame);
       video.srcObject = null;
     };
-  }, [stream, scopeKey]);
+  }, [stream, scopeKey, onFrame]);
 
   return { videoRef, hasFrame: stream !== null && presentedStream === stream };
 }
 
 interface VideoPanelProps {
-  link?: Pick<RobotLink, "sendVideoSignal" | "subscribeVideo">;
+  link?: Pick<RobotLink, "beginVideoSession" | "sendVideoSignal" | "subscribeVideo">;
   live?: boolean;
   enabled?: boolean;
   scopeKey?: string;
@@ -133,15 +158,25 @@ export function VideoPanel({
   detections = [],
 }: VideoPanelProps): ReactElement {
   const [intent, setIntent] = useState(() => ({ scope: scopeKey, enabled }));
-  const requested = intent.scope === scopeKey && intent.enabled && !blocked;
+  const enabledForScope = intent.scope === scopeKey && intent.enabled;
+  const requested = enabledForScope && !blocked;
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [phase, setPhase] = useState<"connecting" | "unavailable">("connecting");
   const [page, setPage] = useState(() => ({ visible: document.visibilityState === "visible", generation: 0 }));
   //Compatible: supplied streams can play without starting a signaling session.
   const stream = suppliedStream ?? (requested && live && page.visible ? remoteStream : null);
-  const { videoRef, hasFrame } = useVideoFrame(stream, scopeKey);
+  const frameObserver = useRef<((stream: MediaStream) => void) | null>(null);
+  const observeFrame = useCallback((presented: MediaStream) => frameObserver.current?.(presented), []);
+  const { videoRef, hasFrame } = useVideoFrame(
+    stream, scopeKey, suppliedStream === null ? observeFrame : undefined,
+  );
 
   useEffect(() => { if (!live) setIntent({ scope: scopeKey, enabled: false }); }, [live, scopeKey]);
+
+  useEffect(() => {
+    //Compatible: injected links can handle their own video session scope.
+    if (enabledForScope) link?.beginVideoSession?.();
+  }, [enabledForScope, link, scopeKey]);
 
   useEffect(() => {
     const update = (visible: boolean) => setPage((previous) => previous.visible === visible
@@ -165,88 +200,183 @@ export function VideoPanel({
       link.subscribeVideo === undefined ||
       typeof RTCPeerConnection === "undefined"
     ) return;
-    const peer = new RTCPeerConnection();
-    setPhase("connecting");
-    let active = true;
-    let offered = false;
-    const pendingCandidates: string[] = [];
+    const send = link.sendVideoSignal.bind(link);
+    const subscribe = link.subscribeVideo.bind(link);
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopAttempt: (() => void) | undefined;
 
-    function finish() {
-      if (!active) return;
-      active = false;
-      peer.close();
-      setPhase("unavailable");
-      setRemoteStream(null);
-      if (offered) {
-        try {
-          link?.sendVideoSignal?.("video.close", {});
-        } catch {
-          // The control socket may already be gone; media cleanup remains local.
+    function clearTimer() {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+
+    function schedule(delay: number, action: () => void) {
+      clearTimer();
+      timer = setTimeout(action, delay);
+    }
+
+    function startAttempt() {
+      if (disposed || document.visibilityState !== "visible") return;
+      setPhase("connecting");
+      let peer: RTCPeerConnection;
+      try {
+        peer = new RTCPeerConnection();
+      } catch {
+        setPhase("unavailable");
+        schedule(RETRY_DELAY_MS, startAttempt);
+        return;
+      }
+      let active = true;
+      let offered = false;
+      let remoteReady = false;
+      let currentStream: MediaStream | null = null;
+      let lastFrameAt: number | null = null;
+      let playbackTime = 0;
+      let unsubscribe = () => {};
+      const localCandidates: string[] = [];
+      const remoteCandidates: string[] = [];
+
+      function finish(retry: boolean) {
+        if (!active) return;
+        active = false;
+        stopAttempt = undefined;
+        frameObserver.current = null;
+        clearTimer();
+        unsubscribe();
+        peer.ontrack = peer.onicecandidate = peer.onconnectionstatechange = null;
+        peer.close();
+        setPhase("unavailable");
+        setRemoteStream(null);
+        if (offered) {
+          try {
+            send("video.close", {});
+          } catch {
+            // The socket may already have gone away.
+          }
+        }
+        if (retry && !disposed) schedule(RETRY_DELAY_MS, startAttempt);
+      }
+
+      function checkFrames() {
+        const video = videoRef.current;
+        const now = performance.now();
+        //Compatible: when frame callbacks are unavailable, playback progress keeps a decoded stream live.
+        if (video && typeof video.requestVideoFrameCallback !== "function" &&
+            video.srcObject === currentStream && video.currentTime > playbackTime) {
+          playbackTime = video.currentTime;
+          lastFrameAt = now;
+        }
+        if (lastFrameAt === null || now - lastFrameAt >= FRAME_TIMEOUT_MS) {
+          finish(true);
+        } else {
+          schedule(FRAME_TIMEOUT_MS - (now - lastFrameAt), checkFrames);
         }
       }
-    }
 
-    function sendCandidate(candidate: string) {
-      try {
-        link?.sendVideoSignal?.("video.candidate", { candidate });
-      } catch {
-        finish();
+      function addCandidate(candidate: string) {
+        return peer.addIceCandidate({ candidate, sdpMLineIndex: 0 });
       }
+
+      function sendCandidate(candidate: string) {
+        try {
+          send("video.candidate", { candidate });
+        } catch {
+          finish(true);
+        }
+      }
+
+      async function offer() {
+        try {
+          peer.addTransceiver("video", { direction: "recvonly" });
+          const description = await peer.createOffer();
+          if (!active) return;
+          await peer.setLocalDescription(description);
+          if (!active) return;
+          if (!description.sdp) {
+            finish(true);
+            return;
+          }
+          send("video.offer", { sdp: description.sdp });
+          offered = true;
+          for (const candidate of localCandidates) {
+            if (!active) break;
+            sendCandidate(candidate);
+          }
+        } catch {
+          finish(true);
+        }
+      }
+
+      stopAttempt = () => finish(false);
+      frameObserver.current = (presented) => {
+        if (!active || presented !== currentStream) return;
+        const firstFrame = lastFrameAt === null;
+        lastFrameAt = performance.now();
+        playbackTime = videoRef.current?.currentTime ?? 0;
+        if (firstFrame) schedule(FRAME_TIMEOUT_MS, checkFrames);
+      };
+      peer.ontrack = (event) => {
+        if (!active) return;
+        currentStream = event.streams[0] ?? new MediaStream([event.track]);
+        setRemoteStream(currentStream);
+      };
+      peer.onconnectionstatechange = () => {
+        if (peer.connectionState === "failed") finish(true);
+      };
+      peer.onicecandidate = (event) => {
+        if (!active || event.candidate === null) return;
+        const candidate = event.candidate.candidate;
+        if (offered) sendCandidate(candidate);
+        else if (localCandidates.length < MAX_PENDING_CANDIDATES) localCandidates.push(candidate);
+      };
+      unsubscribe = subscribe(async (frame) => {
+        if (!active) return;
+        try {
+          if (frame.type === "video.answer") {
+            await peer.setRemoteDescription({ type: "answer", sdp: frame.payload.sdp });
+            while (active && remoteCandidates.length > 0) {
+              await addCandidate(remoteCandidates.shift()!);
+            }
+            if (!active) return;
+            remoteReady = true;
+            if (lastFrameAt === null) schedule(NEGOTIATION_TIMEOUT_MS, () => finish(true));
+          } else if (frame.type === "video.candidate") {
+            if (remoteReady) await addCandidate(frame.payload.candidate);
+            else if (remoteCandidates.length < MAX_PENDING_CANDIDATES) {
+              remoteCandidates.push(frame.payload.candidate);
+            }
+          } else if (frame.type === "video.close") {
+            offered = false;
+            const retired = frame.seq === 0;
+            if (retired) setIntent({ scope: scopeKey, enabled: false });
+            finish(!retired);
+          }
+        } catch {
+          finish(true);
+        }
+      });
+      schedule(NEGOTIATION_TIMEOUT_MS, () => finish(true));
+      void offer();
     }
 
-    const onVisibility = () => { if (document.visibilityState !== "visible") finish(); };
+    function pause() {
+      clearTimer();
+      stopAttempt?.();
+    }
+
+    const onVisibility = () => { if (document.visibilityState !== "visible") pause(); };
     // Release synchronously before a hidden page can be frozen in the back-forward cache.
     document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("pagehide", finish);
-
-    peer.addTransceiver("video", { direction: "recvonly" });
-    peer.ontrack = (event) => {
-      if (active) setRemoteStream(event.streams[0] ?? new MediaStream([event.track]));
-    };
-    peer.onconnectionstatechange = () => {
-      if (peer.connectionState === "failed") finish();
-    };
-    peer.onicecandidate = (event) => {
-      if (!active || event.candidate === null) return;
-      const candidate = event.candidate.candidate;
-      if (offered) sendCandidate(candidate);
-      else if (pendingCandidates.length < MAX_PENDING_CANDIDATES) pendingCandidates.push(candidate);
-    };
-    const off = link.subscribeVideo(async (frame) => {
-      if (!active) return;
-      try {
-        if (frame.type === "video.answer") {
-          await peer.setRemoteDescription({ type: "answer", sdp: frame.payload.sdp });
-        } else if (frame.type === "video.candidate") {
-          await peer.addIceCandidate({ candidate: frame.payload.candidate, sdpMLineIndex: 0 });
-        } else if (frame.type === "video.close") {
-          offered = false;
-          finish();
-        }
-      } catch {
-        finish();
-      }
-    });
-    void peer.createOffer()
-      .then(async (offer) => {
-        if (!active) return;
-        await peer.setLocalDescription(offer);
-        if (!active || !offer.sdp) return;
-        link.sendVideoSignal?.("video.offer", { sdp: offer.sdp });
-        offered = true;
-        for (const candidate of pendingCandidates.splice(0)) {
-          if (!active) break;
-          sendCandidate(candidate);
-        }
-      })
-      .catch(finish);
+    window.addEventListener("pagehide", pause);
+    startAttempt();
     return () => {
+      disposed = true;
       document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("pagehide", finish);
-      off();
-      finish();
+      window.removeEventListener("pagehide", pause);
+      pause();
     };
-  }, [link, live, page, requested, scopeKey]);
+  }, [link, live, page, requested, scopeKey, videoRef]);
 
   const connecting = phase === "connecting" && link?.sendVideoSignal !== undefined &&
     link.subscribeVideo !== undefined && typeof RTCPeerConnection !== "undefined";

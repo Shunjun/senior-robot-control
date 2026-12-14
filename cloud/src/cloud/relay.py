@@ -144,6 +144,30 @@ class Outbox:
         self._event.set()
         return True
 
+    def _queued_video(self, session_id: str, epoch: int) -> list[int]:
+        indices = []
+        for index, (kind, raw) in enumerate(self._items):
+            if kind == VIDEO:
+                frame = json.loads(raw)
+                if frame["session_id"] == session_id and frame["connection_epoch"] == epoch:
+                    indices.append(index)
+        return indices
+
+    def discard_video(self, session_id: str, epoch: int) -> None:
+        for index in reversed(self._queued_video(session_id, epoch)):
+            self._drop(index, overwritten=True)
+
+    def replace_video(self, session_id: str, epoch: int, retirement: bytes, offer: bytes) -> bool:
+        """Admit the ordered pair without evicting control work or partially retiring a route."""
+        obsolete = self._queued_video(session_id, epoch)
+        if self.closed or self.pending - len(obsolete) + 2 > self._limit:
+            return False
+        for index in reversed(obsolete):
+            self._drop(index, overwritten=True)
+        self.put(retirement, VIDEO_CLOSE)
+        self.put(offer, VIDEO)
+        return True
+
     def _discard_stopped_intent(self, stop: SimpleEnvelope) -> None:
         for index, (kind, raw) in enumerate(self._items):
             if kind != "drive.intent":
@@ -229,6 +253,7 @@ class Connection:
     video_offer_request_id: str | None = None
     video_offer_epoch: int = 0
     video_offer_seq: int = -1
+    retired_video_session_id: str | None = None
     heartbeat_at: float | None = None
     started_at: float = 0.0
     highest_seq: int = 0
@@ -279,29 +304,34 @@ class Hub:
 
     def _stop_viewer_video(self, connection: Connection) -> None:
         """Tell the agent that this viewer's video is over; the media does not pass through here."""
-        session_id, connection.video_session_id = connection.video_session_id, None
-        offer_id, connection.video_offer_request_id = connection.video_offer_request_id, None
-        if connection.role != "control" or session_id is None or offer_id is None:
+        frame = self._video_retirement(connection)
+        connection.video_offer_request_id = None
+        if frame is None:
             return
         link = self._links.get(connection.robot_id)
         agent = link.agent if link is not None else None
         if agent is None or connection.video_offer_epoch != agent.epoch:
             return
-        frame = serialize_envelope(
+        if not agent.outbox.put(frame, VIDEO_CLOSE):
+            logger.warning("video close could not be queued for robot %s", connection.robot_id)
+
+    @staticmethod
+    def _video_retirement(connection: Connection) -> bytes | None:
+        if connection.video_session_id is None or connection.video_offer_request_id is None:
+            return None
+        return serialize_envelope(
             VideoCloseEnvelope(
                 v=1,
                 robot_id=connection.robot_id,
-                session_id=session_id,
-                connection_epoch=agent.epoch,
-                request_id=offer_id,
+                session_id=connection.video_session_id,
+                connection_epoch=connection.video_offer_epoch,
+                request_id=connection.video_offer_request_id,
                 seq=0,
                 expires_at=time.time() + VIDEO_CLOSE_TTL_SECONDS,
                 type="video.close",
                 payload=EmptyPayload(),
             )
         )
-        if not agent.outbox.put(frame, VIDEO_CLOSE):
-            logger.warning("video close could not be queued for robot %s", connection.robot_id)
 
     def _link(self, robot_id: str) -> _Link:
         link = self._links.get(robot_id)
@@ -590,14 +620,10 @@ class Hub:
                 if (
                     controller.video_session_id == envelope.session_id
                     and controller.video_offer_epoch == connection.epoch
-                    and (
-                        isinstance(envelope, VideoCandidateEnvelope)
-                        or controller.video_offer_request_id == envelope.request_id
-                    )
+                    and controller.video_offer_request_id == envelope.request_id
                 ):
                     controller.outbox.put(raw, VIDEO_CLOSE if ending else VIDEO)
                     if ending:
-                        controller.video_session_id = None
                         controller.video_offer_request_id = None
             return
         if not isinstance(envelope, ResponseEnvelope):
@@ -881,13 +907,8 @@ class Hub:
             raw = serialize_envelope(envelope)
         kind: str = envelope.type
         if isinstance(envelope, (VideoSdpEnvelope, VideoCandidateEnvelope, VideoCloseEnvelope)):
-            kind = VIDEO_CLOSE if envelope.type == "video.close" else VIDEO
-            if envelope.connection_epoch != agent.epoch:
-                self._reject(connection, envelope, ErrorCode.CONFLICT)
-                return
-            if not self._valid_video_scope(connection, link, envelope):
-                self._reject(connection, envelope, ErrorCode.VALIDATION)
-                return
+            self._handle_video_offer_or_signal(connection, link, agent, envelope, raw)
+            return
         if not agent.outbox.put(raw, kind):
             self._reject(connection, envelope, ErrorCode.CONFLICT)
         elif isinstance(
@@ -910,37 +931,103 @@ class Hub:
                 envelope.seq,
                 envelope.type,
             )
-        elif envelope.type == "video.offer":
-            connection.video_session_id = envelope.session_id
-            connection.video_offer_request_id = envelope.request_id
-            connection.video_offer_epoch = envelope.connection_epoch
-            connection.video_offer_seq = envelope.seq
-        elif kind == VIDEO_CLOSE:
-            connection.video_session_id = None
-            connection.video_offer_request_id = None
 
-    @staticmethod
-    def _valid_video_scope(
+    def _handle_video_offer_or_signal(
+        self,
         connection: Connection,
-        link: _Link | None,
+        link: _Link,
+        agent: Connection,
         envelope: VideoSdpEnvelope | VideoCandidateEnvelope | VideoCloseEnvelope,
-    ) -> bool:
-        """Only the current offer can receive candidates and closes on this socket."""
+        raw: bytes,
+    ) -> None:
+        if envelope.connection_epoch != agent.epoch:
+            self._reject(connection, envelope, ErrorCode.CONFLICT)
+            return
+        if connection.retired_video_session_id == envelope.session_id:
+            self._reject(connection, envelope, ErrorCode.UNAVAILABLE)
+            return
         same_epoch = connection.video_offer_epoch == envelope.connection_epoch
         if envelope.type == "video.offer":
             if same_epoch and envelope.seq <= connection.video_offer_seq:
-                return False
-            return link is None or not any(
-                other is not connection
-                and other.video_offer_epoch == envelope.connection_epoch
-                and other.video_session_id == envelope.session_id
-                for other in link.controllers
+                self._reject(connection, envelope, ErrorCode.VALIDATION)
+                return
+            self._open_video(connection, link, agent, envelope, raw)
+            return
+        # //Compatible: legacy browser sessions may use a different request ID per frame.
+        if (
+            not same_epoch
+            or connection.video_session_id != envelope.session_id
+            or connection.video_offer_request_id is None
+            or envelope.seq < connection.video_offer_seq
+            or (
+                envelope.session_id.startswith("video-")
+                and connection.video_offer_request_id != envelope.request_id
             )
-        return (
-            same_epoch
-            and connection.video_session_id == envelope.session_id
-            and envelope.seq >= connection.video_offer_seq
+        ):
+            self._reject(connection, envelope, ErrorCode.VALIDATION)
+            return
+        ending = envelope.type == "video.close"
+        if not agent.outbox.put(raw, VIDEO_CLOSE if ending else VIDEO):
+            self._reject(connection, envelope, ErrorCode.CONFLICT)
+        elif ending:
+            connection.video_offer_request_id = None
+
+    def _open_video(
+        self,
+        connection: Connection,
+        link: _Link,
+        agent: Connection,
+        offer: VideoSdpEnvelope,
+        raw: bytes,
+    ) -> None:
+        owner = next(
+            (
+                controller
+                for controller in link.controllers
+                if controller.video_offer_epoch == agent.epoch
+                and controller.video_offer_request_id is not None
+            ),
+            None,
         )
+        if (
+            owner is not None
+            and owner is not connection
+            and connection.session_hash != owner.session_hash
+        ):
+            self._reject(connection, offer, ErrorCode.UNAVAILABLE)
+            return
+
+        if owner is not None and (
+            owner is not connection or owner.video_session_id != offer.session_id
+        ):
+            previous_session = owner.video_session_id
+            retirement = self._video_retirement(owner)
+            assert previous_session is not None and retirement is not None
+            if not agent.outbox.replace_video(previous_session, agent.epoch, retirement, raw):
+                self._reject(connection, offer, ErrorCode.CONFLICT)
+                return
+            owner.video_offer_request_id = None
+            if owner is not connection:
+                owner.retired_video_session_id = previous_session
+                owner.outbox.discard_video(previous_session, agent.epoch)
+                owner.outbox.put(retirement, VIDEO_CLOSE)
+        elif not agent.outbox.put(raw, VIDEO):
+            self._reject(connection, offer, ErrorCode.CONFLICT)
+            return
+
+        # A refreshed page can open video even if the older socket's close already arrived.
+        # Its older attempts cannot reclaim the slot later, even if the notification is lost.
+        for earlier in link.controllers:
+            if (
+                earlier.session_hash == connection.session_hash
+                and earlier.controller_generation < connection.controller_generation
+                and earlier.video_session_id is not None
+            ):
+                earlier.retired_video_session_id = earlier.video_session_id
+        connection.video_session_id = offer.session_id
+        connection.video_offer_request_id = offer.request_id
+        connection.video_offer_epoch = offer.connection_epoch
+        connection.video_offer_seq = offer.seq
 
     def _reject(
         self, connection: Connection, envelope: Envelope | VideoEnvelope, error: ErrorCode
@@ -968,6 +1055,8 @@ class Hub:
         )
         if isinstance(envelope, (WorkspaceReadRequest, MapCatalogEnvelope)):
             connection.outbox.put(serialize_envelope(reply), WORKSPACE)
+        elif isinstance(envelope, (VideoSdpEnvelope, VideoCandidateEnvelope, VideoCloseEnvelope)):
+            connection.outbox.put(serialize_envelope(reply), VIDEO)
         elif not connection.outbox.put(serialize_envelope(reply), "response"):
             connection.outbox.close(CLOSE_OVERLOAD)
 

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DetectionOverlay, type Detection } from "./DetectionOverlay";
 import { VideoPanel } from "./VideoPanel";
+import type { VideoSignalEnvelope } from "../../api/protocol";
 import { createRef } from "react";
 import { ControlStatusOutlet, ControlStatusProvider } from "../devices/ControlStatusRegion";
 
@@ -150,10 +151,19 @@ it('cancels explicit video intent on real epoch or service run replacement', asy
 });
 
 describe("preview frame presentation", () => {
+  const attempt = {
+    v: 1, robot_id: "robot", session_id: "viewer", connection_epoch: 1,
+    request_id: "offer", seq: 1, expires_at: 100,
+  } as const;
+
   function mediaFixture(hasFrameCallback = true) {
     const peers: Peer[] = [];
     class Peer {
       ontrack: ((event: { streams: MediaStream[] }) => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      connectionState: RTCPeerConnectionState = "new";
+      setRemoteDescription = vi.fn(async () => {});
+      addIceCandidate = vi.fn(async (_candidate: RTCIceCandidateInit) => {});
       constructor() { peers.push(this); }
       addTransceiver() {}
       close() {}
@@ -206,9 +216,17 @@ describe("preview frame presentation", () => {
       requests.delete(video);
       act(() => request!.callback(0, {} as VideoFrameCallbackMetadata));
     }
+    let receive: ((frame: VideoSignalEnvelope) => void) | null = null;
     return {
       peers, media, requests, restore, present,
-      link: { sendVideoSignal: vi.fn(), subscribeVideo: () => () => {} },
+      receive: (frame: VideoSignalEnvelope) => receive?.(frame),
+      link: {
+        sendVideoSignal: vi.fn(),
+        subscribeVideo(listener: (frame: VideoSignalEnvelope) => void) {
+          receive = listener;
+          return () => { receive = null; };
+        },
+      },
     };
   }
 
@@ -228,6 +246,123 @@ describe("preview frame presentation", () => {
       expect(screen.queryByText("等待可用视频帧")).toBeNull();
     } finally {
       fixture.restore();
+    }
+  });
+
+  it.each(["no answer", "no first frame"])("retries with %s and stops on close", async (failure) => {
+    vi.useFakeTimers();
+    const fixture = mediaFixture();
+    try {
+      render(<VideoPanel link={fixture.link} />);
+      fireEvent.click(screen.getByRole("button", { name: "开启视频" }));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(fixture.link.sendVideoSignal).toHaveBeenCalledTimes(1);
+      if (failure === "no first frame") {
+        await act(async () => {
+          await fixture.receive({ ...attempt, type: "video.answer", payload: { sdp: "answer" } });
+        });
+      }
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      expect(fixture.peers).toHaveLength(2);
+      expect(fixture.link.sendVideoSignal.mock.calls.map(([type]) => type)).toEqual([
+        "video.offer", "video.close", "video.offer",
+      ]);
+      fireEvent.click(screen.getByRole("button", { name: "关闭视频" }));
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(fixture.peers).toHaveLength(2);
+    } finally {
+      fixture.restore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a scheduled retry when the page is left", async () => {
+    vi.useFakeTimers();
+    const fixture = mediaFixture();
+    try {
+      render(<VideoPanel enabled link={fixture.link} />);
+      await act(() => vi.advanceTimersByTimeAsync(12_000));
+      expect(fixture.link.sendVideoSignal.mock.calls.map(([type]) => type)).toEqual([
+        "video.offer", "video.close",
+      ]);
+      act(() => { window.dispatchEvent(new Event("pagehide")); });
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(fixture.peers).toHaveLength(1);
+    } finally {
+      fixture.restore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("recovers a silent stall, ignores retired frames and waits for the next presented frame", async () => {
+    vi.useFakeTimers();
+    const fixture = mediaFixture();
+    try {
+      const { container } = render(<VideoPanel enabled link={fixture.link} />);
+      const old = fixture.media("old");
+      act(() => fixture.peers[0]!.ontrack?.({ streams: [old.stream] }));
+      const oldVideo = container.querySelector("video")!;
+      const lateFrame = fixture.requests.get(oldVideo)!.callback;
+      fixture.present(oldVideo);
+      await act(() => vi.advanceTimersByTimeAsync(3_000));
+      fixture.present(oldVideo);
+      await act(() => vi.advanceTimersByTimeAsync(3_000));
+      expect(fixture.peers).toHaveLength(1);
+      await act(() => vi.advanceTimersByTimeAsync(3_000));
+      expect(fixture.peers).toHaveLength(2);
+      const current = fixture.media("current");
+      act(() => fixture.peers[1]!.ontrack?.({ streams: [current.stream] }));
+      act(() => lateFrame(0, {} as VideoFrameCallbackMetadata));
+      const video = container.querySelector("video")!;
+      expect(video.srcObject).toBe(current.stream);
+      expect(screen.getByText("等待可用视频帧")).toBeTruthy();
+      fixture.present(video);
+      expect(screen.queryByText("等待可用视频帧")).toBeNull();
+    } finally {
+      fixture.restore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("queues ICE until the current answer is applied and stops after relay retirement", async () => {
+    vi.useFakeTimers();
+    const fixture = mediaFixture();
+    try {
+      render(<VideoPanel enabled link={fixture.link} />);
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      const first = fixture.peers[0]!;
+      let completeAnswer!: () => void;
+      first.setRemoteDescription.mockImplementationOnce(() => new Promise<void>((resolve) => {
+        completeAnswer = resolve;
+      }));
+      act(() => {
+        fixture.receive({ ...attempt, type: "video.answer", payload: { sdp: "first" } });
+        fixture.receive({ ...attempt, type: "video.candidate", payload: { candidate: "candidate:old" } });
+      });
+      expect(first.addIceCandidate).not.toHaveBeenCalled();
+      act(() => {
+        first.connectionState = "failed";
+        first.onconnectionstatechange?.();
+      });
+      await act(() => vi.advanceTimersByTimeAsync(2_000));
+      await act(async () => completeAnswer());
+      expect(first.addIceCandidate).not.toHaveBeenCalled();
+      const current = fixture.peers[1]!;
+      await act(async () => {
+        fixture.receive({ ...attempt, type: "video.candidate", payload: { candidate: "candidate:new" } });
+        fixture.receive({ ...attempt, type: "video.answer", payload: { sdp: "new" } });
+      });
+      expect(current.addIceCandidate.mock.calls).toEqual([[{
+        candidate: "candidate:new", sdpMLineIndex: 0,
+      }]]);
+      await act(async () => {
+        await fixture.receive({ ...attempt, type: "video.close", seq: 0, payload: {} });
+      });
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(fixture.peers).toHaveLength(2);
+    } finally {
+      fixture.restore();
+      vi.useRealTimers();
     }
   });
 

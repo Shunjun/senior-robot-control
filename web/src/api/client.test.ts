@@ -549,13 +549,24 @@ it('keeps a late video answer from a retired offer out of the new peer', async (
   client.subscribeVideo(received);
   client.sendVideoSignal('video.offer',{sdp:'first'});
   const first=socket.sent.at(-1)!;
+  client.sendVideoSignal('video.candidate',{candidate:'candidate:old'});
+  expect(socket.sent.at(-1)).toMatchObject({request_id:first.request_id,session_id:first.session_id});
   client.sendVideoSignal('video.close',{});
+  expect(socket.sent.at(-1)).toMatchObject({request_id:first.request_id,session_id:first.session_id});
   client.sendVideoSignal('video.offer',{sdp:'second'});
   const second=socket.sent.at(-1)!;
+  expect(second.session_id).toBe(first.session_id);
   socket.receive({...first,type:'video.answer',payload:{sdp:'old-answer'}});
+  socket.receive({...first,type:'video.close',seq:0,payload:{}});
+  socket.receive({...first,type:'video.candidate',payload:{candidate:'candidate:old'}});
   expect(received).not.toHaveBeenCalled();
   socket.receive({...second,type:'video.answer',payload:{sdp:'current-answer'}});
   expect(received).toHaveBeenCalledOnce();
+  socket.receive({...second,type:'response',payload:{request_type:'video.offer',ok:false,error:'unavailable'}});
+  expect(received).toHaveBeenLastCalledWith(expect.objectContaining({type:'video.close',seq:0}));
+  client.beginVideoSession();
+  client.sendVideoSignal('video.offer',{sdp:'explicit reopen'});
+  expect(socket.sent.at(-1)?.session_id).not.toBe(second.session_id);
   client.disconnect();
 });
 

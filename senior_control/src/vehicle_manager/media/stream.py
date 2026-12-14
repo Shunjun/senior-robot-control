@@ -133,6 +133,10 @@ class CameraSource(Protocol):
 
 
 class PeerConnection(Protocol):
+    def retire(self) -> None:
+        """Immediately stop admitting frames while the transport is released."""
+        ...
+
     async def accept_offer(self, offer: SessionDescription) -> SessionDescription: ...
 
     async def add_remote_candidate(self, candidate: str) -> None: ...
@@ -212,6 +216,7 @@ class VideoSession:
         self._now = now
         self._relay_only = relay_only
         self._peer: PeerConnection | None = None
+        self._peer_cleanup: asyncio.Task[None] | None = None
         self._codec: str | None = None
         self._opening = False
         self._holding = False
@@ -266,6 +271,8 @@ class VideoSession:
             request = PeerRequest(codec, self._limits.max_bitrate_bps, ice, self._relay_only)
             peer = await self._factory.open(request)
             self._peer = peer
+            if self._closed:
+                raise VideoDenied("video session is closed")
             answer = await peer.accept_offer(offer)
             if self._closed:
                 raise VideoDenied("video session is closed")
@@ -362,29 +369,52 @@ class VideoSession:
             return None
         return int((total - mark[1]) * 8 / (now - mark[0]))
 
-    async def close(self) -> None:
+    def retire(self) -> None:
+        if self._closed:
+            return
         self._closed = True
+        self._latest = None
+        if self._peer is not None:
+            self._peer.retire()
+        for task in self._tasks:
+            task.cancel()
+        self._release_slot()
+
+    async def close(self) -> None:
+        self.retire()
         await self._release_peer()
 
     async def _release_peer(self) -> None:
         tasks, self._tasks = self._tasks, []
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        self._latest = None
         peer, self._peer = self._peer, None
-        holding, self._holding = self._holding, False
         try:
-            if peer is not None:
-                await peer.close()
+            if tasks:
+                # Give the pumps one cancellation, even if their current await is unwinding.
+                await asyncio.gather(*tasks, return_exceptions=True)
         finally:
-            if holding and self._budget is not None:
-                self._budget.release()
+            try:
+                if peer is not None:
+                    peer.retire()
+                    self._peer_cleanup = asyncio.create_task(peer.close())
+                if self._peer_cleanup is not None:
+                    # Replacing a failed offer may cancel its negotiation while this is running.
+                    # The session's final close still joins the peer's cleanup.
+                    await asyncio.shield(self._peer_cleanup)
+            finally:
+                self._release_slot()
+
+    def _release_slot(self) -> None:
+        if self._holding:
+            self._holding = False
+            assert self._budget is not None
+            self._budget.release()
 
     async def _read_loop(self, source: CameraSource) -> None:
         limits = self._limits
-        while True:
+        while not self._closed:
             frame = await source.next_frame(limits.frame_poll_ms / 1000)
+            if self._closed:
+                return
             if frame is None:
                 continue
             self._last_stamp = frame.stamp
@@ -399,7 +429,7 @@ class VideoSession:
     async def _send_loop(self, peer: PeerConnection) -> None:
         loop = asyncio.get_running_loop()
         next_push = 0.0
-        while True:
+        while not self._closed:
             await self._wake.wait()
             # Wait before consuming the slot so capture can replace obsolete frames.
             await asyncio.sleep(max(0.0, next_push - loop.time()))
@@ -488,19 +518,27 @@ def _make_track(aiortc: Any) -> Any:
             self._arrived = asyncio.Event()
             self._start_stamp: float | None = None
             self._last_pts = -1
+            self._retired = threading.Event()
 
         def push(self, image: ImageReading) -> None:
+            if self._retired.is_set():
+                return
             self._image = image
             self._arrived.set()
 
+        def retire(self) -> None:
+            self._retired.set()
+
         def stop(self) -> None:
+            self.retire()
+            self._image = None
             super().stop()
             self._arrived.set()
 
         async def recv(self) -> Any:
             while True:
                 await self._arrived.wait()
-                if self.readyState == "ended":
+                if self._retired.is_set() or self.readyState == "ended":
                     raise ended()
                 image, self._image = self._image, None
                 self._arrived.clear()
@@ -512,6 +550,8 @@ def _make_track(aiortc: Any) -> Any:
                 # A repeated or backwards source clock must not reverse RTP timestamps.
                 pts = max(self._last_pts + 1, round((image.stamp - self._start_stamp) * 90000))
                 frame = await asyncio.to_thread(_to_av_frame, av, image)
+                if self._retired.is_set():
+                    raise ended()
                 frame.pts = pts
                 frame.time_base = Fraction(1, 90000)
                 self._last_pts = pts
@@ -526,6 +566,9 @@ class _AiortcPeer:
         self._pc = pc
         self._track = track
         self._request = request
+
+    def retire(self) -> None:
+        self._track.retire()
 
     async def accept_offer(self, offer: SessionDescription) -> SessionDescription:
         aiortc, pc = self._aiortc, self._pc
@@ -611,6 +654,9 @@ class _OffLoopPeer:
         self._loop = loop
         self._peer = peer
 
+    def retire(self) -> None:
+        self._peer.retire()
+
     async def accept_offer(self, offer: SessionDescription) -> SessionDescription:
         answer: SessionDescription = await self._loop.submit(self._peer.accept_offer(offer))
         return answer
@@ -639,7 +685,15 @@ class AiortcPeerFactory:
         self._encode.close()
 
     async def open(self, request: PeerRequest) -> PeerConnection:
-        peer = await self._encode.submit(self._open(request))
+        opening = self._encode.submit(self._open(request))
+        try:
+            peer = await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            # The encoder thread may already be constructing this peer.
+            peer = await opening
+            peer.retire()
+            await self._encode.submit(peer.close())
+            raise
         return _OffLoopPeer(self._encode, peer)
 
     async def _open(self, request: PeerRequest) -> _AiortcPeer:
@@ -654,5 +708,6 @@ class AiortcPeerFactory:
                     credential=request.ice.credential,
                 )
             )
+        track = _make_track(aiortc)
         pc = aiortc.RTCPeerConnection(aiortc.RTCConfiguration(iceServers=servers))
-        return _AiortcPeer(aiortc, pc, _make_track(aiortc), request)
+        return _AiortcPeer(aiortc, pc, track, request)

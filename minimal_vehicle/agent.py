@@ -82,7 +82,7 @@ class Agent:
         self._vehicle_dimensions = vehicle_dimensions
         self._make_video = make_video
         self._reply_tasks: set[asyncio.Task[None]] = set()
-        self._video_cleanup: asyncio.Task[None] | None = None
+        self._video_cleanups: set[asyncio.Task[None]] = set()
 
     async def run(self) -> None:
         """Keep one agent connection active until cancelled or authentication fails."""
@@ -91,6 +91,8 @@ class Agent:
         finally:
             # An admitted update can already be committing when the transport closes.
             await asyncio.gather(*self._reply_tasks, return_exceptions=True)
+            if self._video_cleanups:
+                await asyncio.wait(self._video_cleanups)
 
     async def _reconnect(self) -> None:
         delay = INITIAL_RETRY_SECONDS
@@ -139,14 +141,12 @@ class Agent:
         async def send_video(frame: VideoEnvelope) -> None:
             await socket.send(serialize_envelope(frame).decode())
 
-        previous_video = self._video_cleanup
         video = VideoSignaling(
             self.robot_id,
             epoch,
             send=send_video,
             make_session=self._make_video or (lambda: None),
             queue_factory=lambda _name, limit: asyncio.Queue(limit),
-            previous_cleanup=previous_video,
         )
         control = ControlSession(
             self.robot_id,
@@ -277,14 +277,9 @@ class Agent:
             control.close()
             video.retire()
 
-            async def cleanup_video() -> None:
-                await video.close()
-                if previous_video is not None:
-                    await asyncio.wait({previous_video})
-
-            cleanup = self._video_cleanup = asyncio.create_task(cleanup_video())
-            self._reply_tasks.add(cleanup)
-            cleanup.add_done_callback(reply_finished)
+            cleanup = asyncio.create_task(video.close())
+            self._video_cleanups.add(cleanup)
+            cleanup.add_done_callback(self._video_cleanups.discard)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
