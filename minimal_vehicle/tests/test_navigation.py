@@ -12,16 +12,40 @@ from test_agent import frame
 from minimal_vehicle.drive import Drive, DriveConfig
 from minimal_vehicle.navigation import Navigation
 from minimal_vehicle.protocol import ControlSession
+from minimal_vehicle.raster import Geometry, Raster
+
+
+def grid(width=100, *, unknown=False):
+    geometry = Geometry(width, 100, 0.1, 0, 0, 0)
+    return Raster.build(geometry, bytes([0 if unknown else 1]) * (width * 100), version=2)
 
 
 class Action:
     def __init__(self):
         self.calls = []
+        self.moves = asyncio.Queue()
+        self.plans = []
+        self.planning = asyncio.Event()
+        self.release_plan = asyncio.Event()
+        self.release_plan.set()
+        self.dimensions = NS(length_m=0.5, width_m=0.5)
+        self.outcome = True
         self.accept = asyncio.Event()
         self.finish = asyncio.Event()
 
-    async def execute(self, target, stopped, accepted):
+    async def plan(self, target):
+        self.plans.append(target)
+        self.planning.set()
+        await self.release_plan.wait()
+        return [self.mapping.observation.pose, target]
+
+    async def execute(self, target, stopped, accepted, *, select=None):
+        if select:
+            target = await select(self.plan, 0.25, 0.25)
+            if target is None or stopped():
+                return False
         self.calls.append(target)
+        self.moves.put_nowait(target)
         while not self.accept.is_set() and not stopped():
             await asyncio.sleep(0)
         if stopped():
@@ -29,7 +53,8 @@ class Action:
         accepted()
         while not self.finish.is_set() and not stopped():
             await asyncio.sleep(0)
-        return not stopped()
+        self.finish.clear()
+        return self.outcome and not stopped()
 
 
 class NavigationTests(unittest.IsolatedAsyncioTestCase):
@@ -38,20 +63,19 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         self.mapping = NS(
             ref=MapRefPayload(map_id="map", reference_revision=1),
             generation="map:1",
-            raster=NS(
-                grid_id="grid", geometry=NS(x=0, y=0, yaw=0, width=100, height=100, resolution=0.1)
-            ),
-            observation=NS(source_id="slam"),
+            raster=grid(),
+            observation=NS(source_id="slam", pose=RobotPosePayload(x=5.0, y=1.0, yaw=0.0)),
             home=(RobotPosePayload(x=2.0, y=3.0, yaw=0.0), 1),
         )
         self.action = Action()
+        self.action.mapping = self.mapping
         self.navigation = Navigation(self.mapping, self.drive, self.action)
         self.session = ControlSession("robot", 5, self.drive, navigation=self.navigation)
 
-    def goal(self, op="op", kind="navigation.goal", *, x=1.0, generation="map:1"):
+    def goal(self, op="op", kind="navigation.goal", *, x=1.0, generation="map:1", yaw=0.0):
         body = dict(map_id="map", reference_revision=1, grid_id="grid", map_generation=generation)
         if kind == "navigation.goal":
-            body.update(x=x, y=1.0, yaw=0.0)
+            body.update(x=x, y=1.0, yaw=yaw)
         return self.session.receive(frame(kind, 1, dict(operation_id=op, body=body)))[0].payload
 
     async def asyncTearDown(self):
@@ -139,14 +163,101 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.action.calls, [])
 
     async def test_new_raster_and_target_outside_preview_do_not_block_submission(self):
-        self.mapping.raster.grid_id = "new-grid"
+        self.assertNotEqual(self.mapping.raster.grid_id, "grid")
         self.assertFalse(self.goal("wrong-selection", generation="map:0").ok)
         self.assertTrue(self.goal(x=12.0).ok)
+        self.action.accept.set()
+        first = await self.next_move()
+        self.assertLess(first.x, 10)
+        self.mapping.observation.pose = first
+        self.mapping.raster = grid(110)
+        self.action.finish.set()
+        second = await self.next_move()
+        self.assertTrue(first.x < second.x < 11)
+        self.assertEqual(self.navigation.query("op")["completed"], [])
+        self.mapping.raster = grid(130)
+        final = await self.next_move()
+        self.assertEqual(final.x, 12)
+        self.action.finish.set()
+        await self.navigation.worker
+        self.assertEqual(self.navigation.query("op")["completed"], ["goal"])
+        self.assertEqual(self.navigation.state.epoch, 1)
+        self.assertEqual(self.navigation.status("op"), "succeeded")
+
+    async def next_move(self):
+        return await asyncio.wait_for(self.action.moves.get(), 2)
+
+    async def test_unknown_in_grid_skips_planning(self):
+        self.mapping.raster = grid(unknown=True)
+        self.assertTrue(self.goal(yaw=0.75).ok)
+        self.assertEqual(await self.next_move(), RobotPosePayload(x=1.0, y=1.0, yaw=0.75))
+        self.assertFalse(self.action.plans)
+
+    async def test_growth_during_motion_preserves_final_orientation(self):
+        self.action.accept.set()
+        self.goal(x=12.0, yaw=1.25)
+        first = await self.next_move()
+        self.mapping.raster = grid(110)
         await asyncio.sleep(0)
-        self.assertEqual(self.action.calls[0].x, 12.0)
+        self.assertEqual(self.action.calls, [first])
+        self.mapping.raster = grid(130)
+        self.assertEqual(await self.next_move(), RobotPosePayload(x=12.0, y=1.0, yaw=1.25))
+        self.assertEqual(self.navigation.state.phase, "running")
+
+    async def test_growth_during_plan_discards_late_path(self):
+        self.action.release_plan.clear()
+        self.goal(x=12.0, yaw=0.75)
+        await asyncio.wait_for(self.action.planning.wait(), 2)
+        self.mapping.raster = grid(130)
+        self.action.release_plan.set()
+        self.assertEqual(await self.next_move(), RobotPosePayload(x=12.0, y=1.0, yaw=0.75))
+        self.assertEqual(len(self.action.plans), 1)
+        self.assertEqual(len(self.action.calls), 1)
+
+    async def test_unreachable_and_visited_openings_exhaust_without_oscillation(self):
+        cells = bytearray([4]) * 10000
+        for row in range(5, 15):
+            cells[row * 100 : (row + 1) * 100] = bytes([1]) * 100
+
+        def publish():
+            self.mapping.raster = Raster.build(
+                self.mapping.raster.geometry, bytes(cells), version=2
+            )
+
+        publish()
+        self.action.accept.set()
+        self.goal(x=12.0)
+        a = await self.next_move()
+        self.action.outcome = False
+        cells[-1] = 0
+        publish()
+        self.action.finish.set()
+        b = await self.next_move()
+        self.assertLess(b.x, a.x)
+        self.mapping.observation.pose = b
+        cells[-2] = 0
+        publish()
+        self.action.outcome = True
+        self.action.finish.set()
+        await asyncio.wait_for(self.navigation.worker, 2)
+        self.assertEqual(self.action.calls, [a, b])
+        self.assertEqual(self.navigation.status("op"), "failed")
+        self.assertIsNone(self.drive.navigation)
+
+    async def test_loss_while_planning_fences_late_result(self):
+        self.action.release_plan.clear()
+        self.goal(x=12.0)
+        await asyncio.wait_for(self.action.planning.wait(), 2)
+        self.mapping.localization_block_reason = "localization_matching"
+        self.navigation.map_changed()
+        self.action.release_plan.set()
+        await self.navigation.worker
+        self.assertFalse(self.action.calls)
+        self.assertIsNone(self.drive.navigation)
+        self.assertEqual(self.navigation.state.phase, "canceled")
 
     async def test_return_home_captures_latest_value(self):
-        self.mapping.raster.grid_id = "new-grid"
+        self.assertNotEqual(self.mapping.raster.grid_id, "grid")
         self.mapping.home = (RobotPosePayload(x=4.0, y=5.0, yaw=1.0), 2)
         self.assertTrue(self.goal(kind="navigation.return_home").ok)
         await asyncio.sleep(0)
@@ -186,7 +297,7 @@ class Nav2BoundaryTests(unittest.IsolatedAsyncioTestCase):
 
         @contextmanager
         def session(*args, **kwargs):
-            yield NS(pid=123), "/private"
+            yield NS(pid=123), "/private", None
 
         @contextmanager
         def output(*args):
@@ -210,6 +321,7 @@ class Nav2BoundaryTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.dict("sys.modules", modules),
             patch("minimal_vehicle.nav2.navigation_session", session),
+            patch.object(action, "_active", return_value=True),
             patch("minimal_vehicle.nav2._leader_exited", return_value=False),
         ):
             task = asyncio.create_task(

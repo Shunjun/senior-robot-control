@@ -1,40 +1,48 @@
-"""One Nav2 process group per selected SLAM map, never a chassis publisher."""
+"""One Nav2 process group per motion segment, never a chassis publisher."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import secrets
 import signal
 import subprocess
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
+from math import atan2, cos, isfinite, sin
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
+from senior_contracts.snapshot import RobotPosePayload
+
+from minimal_vehicle.frontier import half_extents
 from minimal_vehicle.nav2_map import MAP_TOPIC
+
+# action_msgs/GoalStatus terminal values; ROS imports stay inside the adapter.
+_SUCCEEDED, _CANCELED, _ABORTED = 4, 5, 6
+# Existing discovery/acceptance budget per request. No deadline on the route.
+_ACTION_TIMEOUT = 30.0
 
 if TYPE_CHECKING:
     from minimal_vehicle.slam_io import SlamConfig
 
 
 def _footprint(dimensions) -> str:
-    if dimensions is None:
-        raise ValueError("vehicle_dimensions_missing")
-    length, width = dimensions.length_m, dimensions.width_m
-    x, y = length * 1.10 / 2, width * 1.10 / 2
+    x, y = half_extents(dimensions)
     return json.dumps([[-x, -y], [x, -y], [x, y], [-x, y]])
 
 
 @contextmanager
 def navigation_session(
     config: SlamConfig, *, scan_topic: str, odom_topic: str, dimensions
-) -> Iterator[tuple[subprocess.Popen, str]]:
+) -> Iterator[tuple[subprocess.Popen, str, tuple[float, float]]]:
     """Enter after selecting the map, exit before replacing its publisher.
 
-    Yields the launch process and private Twist topic. Process creation does
+    Yields process, private Twist topic and the two independent tolerances. Process creation does
     not imply action readiness. Wait for the navigator before sending goals.
     """
     from senior_navigation.parameters import prepare_vehicle_parameters, vehicle_velocity_topic
@@ -57,6 +65,16 @@ def navigation_session(
             base_frame=config.base_frame,
             footprint=_footprint(dimensions),
         )
+        # Read exactly the file passed to this launch, including overlay changes.
+        import yaml
+
+        data = yaml.safe_load(params.read_text())
+        planning = data["planner_server"]["ros__parameters"]["GridBased"]["tolerance"]
+        arrival = data["controller_server"]["ros__parameters"]["general_goal_checker"][
+            "xy_goal_tolerance"
+        ]
+        if not all(isfinite(value) and value >= 0 for value in (planning, arrival)):
+            raise ValueError("invalid Nav2 tolerances")
         process = subprocess.Popen(
             [
                 "ros2",
@@ -69,7 +87,7 @@ def navigation_session(
             start_new_session=True,
         )
         try:
-            yield process, vehicle_velocity_topic(run)
+            yield process, vehicle_velocity_topic(run), (planning, arrival)
         finally:
             _close_group(process)
 
@@ -228,8 +246,30 @@ def _close_group(process):
         raise Nav2CleanupError("Nav2 leader could not be reaped") from exc
 
 
+class Nav2Canceled(RuntimeError):
+    """The server canceled an action without a local stop request."""
+
+
+def _path_poses(path, frame):
+    if path.header.frame_id != frame or not path.poses:
+        raise ValueError("Nav2 returned an empty path or invalid map frame")
+    poses = []
+    for point in path.poses:
+        p, q = point.pose.position, point.pose.orientation
+        if point.header.frame_id not in ("", frame) or not all(
+            isfinite(v) for v in (p.x, p.y, p.z, q.x, q.y, q.z, q.w)
+        ):
+            raise ValueError("invalid Nav2 path pose")
+        norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+        if not norm or not isfinite(norm):
+            raise ValueError("invalid Nav2 path orientation")
+        yaw = atan2(2 * (q.w * q.z + q.x * q.y), norm - 2 * (q.y * q.y + q.z * q.z))
+        poses.append(RobotPosePayload(x=p.x, y=p.y, yaw=yaw))
+    return poses
+
+
 class Nav2Action:
-    """One private process and action goal; exit fences every Twist from this run."""
+    """One private group for candidate plans and at most one motion goal."""
 
     def __init__(self, ros, drive, config, *, dimensions, overlay, defer_preflight=False):
         self.ros, self.drive, self.config = ros, drive, config
@@ -237,6 +277,7 @@ class Nav2Action:
             scan_topic="/lidar/body_scan", odom_topic="/odom_combined", dimensions=dimensions
         )
 
+        self.dimensions = dimensions
         self.overlay = overlay
         self.block_reason = "navigation_preflight_pending"
 
@@ -251,96 +292,162 @@ class Nav2Action:
         Stage C may call this when its first matching attempt releases compute,
         including manual-required. Repeated notifications are harmless.
         """
-        import asyncio
-
         if self.check_task is None:
             self.check_task = asyncio.create_task(self._check())
 
     async def _check(self):
-        import asyncio
-
         self.block_reason = await asyncio.to_thread(
             navigation_preflight, self.config, self.options["dimensions"], self.overlay
         )
 
-    async def execute(self, target, stopped, accepted):
-        import asyncio
-        from math import cos, sin
+    async def _active(self, process, stopped, deadline):
+        # Action discovery can precede activation. This launch activates the
+        # navigator last, after the controller and GridBased planner.
+        from lifecycle_msgs.msg import State
+        from lifecycle_msgs.srv import GetState
 
+        node = self.ros._node
+        state = node.create_client(GetState, "/bt_navigator/get_state")
+        try:
+            pending = None
+            while not stopped():
+                if _leader_exited(process) or asyncio.get_running_loop().time() >= deadline:
+                    raise RuntimeError("Nav2 did not activate")
+                if pending is None and state.service_is_ready():
+                    pending = state.call_async(GetState.Request())
+                if pending is not None and pending.done():
+                    if pending.result().current_state.id == State.PRIMARY_STATE_ACTIVE:
+                        return True
+                    pending = None
+                await asyncio.sleep(0.05)
+            return False
+        finally:
+            node.destroy_client(state)
+
+    def _stamp(self, pose, target):
+        pose.header.frame_id = self.config.map_frame
+        pose.header.stamp = self.ros._node.get_clock().now().to_msg()
+        pose.pose.position.x, pose.pose.position.y = target.x, target.y
+        pose.pose.orientation.z = sin(target.yaw / 2)
+        pose.pose.orientation.w = cos(target.yaw / 2)
+
+    async def execute(self, target, stopped, accepted, *, select=None):
+        """Share a planner across proposals, never a Twist publisher across moves."""
         from nav2_msgs.action import NavigateToPose
         from rclpy.action import ActionClient
 
         context = navigation_session(self.config, **self.options)
-        process, topic = await asyncio.to_thread(context.__enter__)
-        client = None
+        process, topic, tolerances = await asyncio.to_thread(context.__enter__)
         try:
-            client = ActionClient(self.ros._node, NavigateToPose, "/navigate_to_pose")
-            deadline = asyncio.get_running_loop().time() + 30
-            while not client.server_is_ready():
-                if stopped() or _leader_exited(process):
+            deadline = asyncio.get_running_loop().time() + _ACTION_TIMEOUT
+            with ExitStack() as stack:
+                stack.callback(self.drive.revoke_navigation)
+                if not await self._active(process, stopped, deadline) or stopped():
                     return False
-                if asyncio.get_running_loop().time() >= deadline:
-                    raise TimeoutError("Nav2 action server unavailable")
-                await asyncio.sleep(0.05)
-            if stopped():
-                return False
-            goal = NavigateToPose.Goal()
-            goal.pose.header.frame_id = self.config.map_frame
-            goal.pose.header.stamp = self.ros._node.get_clock().now().to_msg()
-            goal.pose.pose.position.x, goal.pose.pose.position.y = target.x, target.y
-            goal.pose.pose.orientation.z = sin(target.yaw / 2)
-            goal.pose.pose.orientation.w = cos(target.yaw / 2)
-            sending = client.send_goal_async(goal)
-            # A stopped send is retained briefly to cancel a late acceptance.
-            # Its run never receives a velocity grant; group teardown is the
-            # definitive retirement boundary if action replies do not arrive.
-            stop_deadline = None
-            while not sending.done():
-                now = asyncio.get_running_loop().time()
-                if stopped() and stop_deadline is None:
-                    self.drive.revoke_navigation()
-                    stop_deadline = now + 1.0
-                if _leader_exited(process):
-                    return False
-                if stop_deadline is not None and now >= stop_deadline:
-                    return False
-                if now >= deadline:
-                    raise TimeoutError("Nav2 goal acceptance timed out")
-                await asyncio.sleep(0.02)
-            handle = sending.result()
-            if not handle.accepted:
-                return False
-            result = handle.get_result_async()
-            if stopped():
-                await self._cancel(handle, result)
-                return False
-            # The event loop cannot interleave stop between this check and
-            # acquisition. Every later stop synchronously revokes this grant.
-            with self.ros.navigation_output(self.drive, topic):
-                accepted()
-                while not result.done():
-                    if stopped():
-                        self.drive.revoke_navigation()
-                        await self._cancel(handle, result)
-                        return False
-                    if _leader_exited(process):
-                        return False
-                    await asyncio.sleep(0.02)
-                return result.result().status == 4 and not stopped()
+                if select is not None:
+                    from nav2_msgs.action import ComputePathToPose
 
+                    planner = ActionClient(
+                        self.ros._node, ComputePathToPose, "/compute_path_to_pose"
+                    )
+                    stack.callback(planner.destroy)
+
+                    async def plan(proposal):
+                        return await self._plan(process, planner, proposal, stopped)
+
+                    target = await select(plan, *tolerances)
+                    if stopped() or target is None:
+                        return False
+                    deadline = asyncio.get_running_loop().time() + _ACTION_TIMEOUT
+
+                client = ActionClient(self.ros._node, NavigateToPose, "/navigate_to_pose")
+                stack.callback(client.destroy)
+                goal = NavigateToPose.Goal()
+                response = await self._request(
+                    process, client, goal, target, stopped, deadline, topic, accepted
+                )
+                return response is not None and response.status == _SUCCEEDED
         finally:
             try:
-                if client is not None:
-                    client.destroy()
-            finally:
-                try:
-                    await asyncio.to_thread(context.__exit__, None, None, None)
-                except Exception as exc:
-                    raise Nav2CleanupError("Nav2 process cleanup failed") from exc
+                await asyncio.to_thread(context.__exit__, None, None, None)
+            except Exception as exc:
+                raise Nav2CleanupError("Nav2 process cleanup failed") from exc
+
+    async def _plan(self, process, client, target, stopped):
+        from nav2_msgs.action import ComputePathToPose
+
+        goal = ComputePathToPose.Goal()
+        goal.planner_id = "GridBased"
+        goal.use_start = False
+        deadline = asyncio.get_running_loop().time() + _ACTION_TIMEOUT
+        response = await self._request(process, client, goal, target, stopped, deadline)
+        if response is None or response.status == _ABORTED:
+            return None
+        try:
+            return await asyncio.to_thread(_path_poses, response.result.path, self.config.map_frame)
+        except ValueError:
+            logging.getLogger(__name__).exception("Discarded invalid Nav2 candidate path")
+            return None
+
+    async def _request(
+        self, process, client, goal, target, stopped, deadline, topic=None, accepted=None
+    ):
+        clock = asyncio.get_running_loop().time
+        while not client.server_is_ready():
+            if stopped():
+                return None
+            if _leader_exited(process) or clock() >= deadline:
+                raise RuntimeError("Nav2 action server unavailable")
+            await asyncio.sleep(0.05)
+        if stopped():
+            return None
+        if _leader_exited(process):
+            raise RuntimeError("Nav2 process exited")
+        self._stamp(goal.pose if topic else goal.goal, target)
+        sending = client.send_goal_async(goal)
+        stop_deadline = None
+        while not sending.done():
+            now = clock()
+            if stopped() and stop_deadline is None:
+                self.drive.revoke_navigation()
+                stop_deadline = now + 1.0
+            if stop_deadline is not None and now >= stop_deadline:
+                return None
+            if _leader_exited(process) or now >= deadline:
+                raise RuntimeError("Nav2 goal acceptance unavailable")
+            await asyncio.sleep(0.02)
+        handle = sending.result()
+        if not handle.accepted:
+            if stopped():
+                return None
+            raise RuntimeError("Nav2 action rejected")
+        result = handle.get_result_async()
+        if not stopped() and not _leader_exited(process):
+            # No await between the ownership check and acquisition. Planning
+            # never creates a subscription, even after server acceptance.
+            output = self.ros.navigation_output(self.drive, topic) if topic else nullcontext()
+            with output:
+                if accepted is not None:
+                    accepted()
+                while not result.done() and not stopped():
+                    if _leader_exited(process):
+                        raise RuntimeError("Nav2 exited during action")
+                    await asyncio.sleep(0.02)
+        # Drop the grant and subscription before asynchronous cancellation.
+        if stopped():
+            if not result.done():
+                await self._cancel(handle, result)
+            return None
+        if _leader_exited(process):
+            raise RuntimeError("Nav2 exited before settlement")
+        response = result.result()
+        if response.status == _CANCELED:
+            raise Nav2Canceled("Nav2 canceled action")
+        if response.status not in (_SUCCEEDED, _ABORTED):
+            raise RuntimeError(f"unexpected Nav2 status {response.status}")
+        return response
 
     async def _cancel(self, handle, result):
-        import asyncio
-
         self.drive.revoke_navigation()
         cancel = handle.cancel_goal_async()
         deadline = asyncio.get_running_loop().time() + 1.0
