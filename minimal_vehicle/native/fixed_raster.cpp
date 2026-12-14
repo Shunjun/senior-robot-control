@@ -155,6 +155,42 @@ bool empty(const FreeMask& mask) {
     return std::all_of(mask.begin(), mask.end(), [](auto byte) { return byte == 0; });
 }
 
+// World-space masks include partial overlaps, even under measured or occupied cells.
+using WorldMasks = std::map<Cell, FreeMask, CellOrder>;
+
+Cell world_tile(Cell cell) {
+    return {tile_axis(cell.x), tile_axis(cell.y)};
+}
+
+void set_bit(FreeMask& mask, std::size_t bit, bool value = true) {
+    const auto flag = static_cast<std::uint8_t>(1u << (bit % 8));
+    if (value) mask[bit / 8] |= flag;
+    else mask[bit / 8] &= static_cast<std::uint8_t>(~flag);
+}
+
+WorldMasks invalidation_masks(const std::vector<Cell>& cells) {
+    WorldMasks targets;
+    Cell previous{};
+    FreeMask* mask = nullptr;
+    for (const auto cell : cells) {
+        const auto tile = world_tile(cell);
+        // Consecutive steps of a ray usually share the same tile.
+        if (!mask || !(tile == previous)) {
+            mask = &targets[tile];
+            previous = tile;
+        }
+        set_bit(*mask, local_bit(tile, cell));
+    }
+    return targets;
+}
+
+bool contains_cell(const WorldMasks& masks, Cell cell) {
+    const auto tile = world_tile(cell);
+    const auto found = masks.find(tile);
+    const auto bit = local_bit(tile, cell);
+    return found != masks.end() && (found->second[bit / 8] & (1u << (bit % 8)));
+}
+
 bool same_pose(AnchorPose2D left, AnchorPose2D right) {
     return left.translation.x == right.translation.x && left.translation.y == right.translation.y
         && left.yaw == right.yaw;
@@ -378,7 +414,7 @@ struct FixedRaster::State {
         }
     }
 
-    BitReverse stage_bits(const Members& edits) const {
+    BitReverse stage_bits(const Members& edits, WorldMasks& coverage) const {
         BitReverse changed;
         using Overlap = FreeBitOverlap;
         const std::vector<Overlap> empty;
@@ -401,27 +437,45 @@ struct FixedRaster::State {
                     Bit bit{add ? record->identity : old->identity, local_bit(*key.tile, overlap.local_cell)};
                     if (add) bits.insert(std::move(bit));
                     else bits.erase(bit);
+                    if (mode == Mode::cells && key.layer == FreeLayer::inferred) {
+                        // A removal can leave another anchor or local bit on the same cell.
+                        const bool present = add || std::any_of(bits.begin(), bits.end(), [](const Bit& other) {
+                            return other.first->layer == FreeLayer::inferred;
+                        });
+                        const auto tile = world_tile(overlap.target_cell);
+                        auto& mask = stage_value(coverage, inferred_coverage, tile);
+                        set_bit(mask, local_bit(tile, overlap.target_cell), present);
+                    }
                 });
         }
         return changed;
     }
 
     void revoke_cell_inferred(Members& edits, const Anchors& poses, const std::vector<Cell>& cells) const {
-        std::unordered_set<Cell, CellHash> targets;
-        targets.reserve(cells.size());
-        targets.insert(cells.begin(), cells.end());
-        std::map<MemberKey, std::set<std::size_t>> cleared;
-        for (const auto cell : targets) {
-            if (const auto old = bit_reverse.find(cell); old != bit_reverse.end()) {
-                for (const auto& [key, bit] : old->second)
-                    if (key->layer == FreeLayer::inferred && edits.find(*key) == edits.end())
-                        cleared[*key].insert(bit);
+        if (cells.empty()) return;
+        const auto targets = invalidation_masks(cells);
+        std::map<MemberKey, FreeMask> cleared;
+        for (const auto& [tile, mask] : targets) {
+            const auto covered = inferred_coverage.find(tile);
+            if (covered == inferred_coverage.end()) continue;
+            for (std::size_t i = 0; i < mask.size(); ++i) {
+                auto hits = mask[i] & covered->second[i];
+                for (auto bit = i * 8; hits; ++bit, hits >>= 1) {
+                    if (!(hits & 1)) continue;
+                    const Cell cell{tile.x * free_tile_side + static_cast<std::int64_t>(bit % free_tile_side),
+                                    tile.y * free_tile_side + static_cast<std::int64_t>(bit / free_tile_side)};
+                    for (const auto& [key, local] : bit_reverse.at(cell)) {
+                        if (key->layer == FreeLayer::inferred && !edits.count(*key))
+                            set_bit(cleared[*key], local);
+                    }
+                }
             }
         }
+        // A moved or newly added tile must use its staged projection, never the old index.
         for (const auto& [key, record] : edits) {
             if (record && key.tile && key.layer == FreeLayer::inferred) {
                 for (const auto& [world, local] : record->free.overlaps)
-                    if (targets.count(world)) cleared[key].insert(local_bit(*key.tile, local));
+                    if (contains_cell(targets, world)) set_bit(cleared[key], local_bit(*key.tile, local));
             }
         }
         for (const auto& [key, bits] : cleared) {
@@ -431,7 +485,7 @@ struct FixedRaster::State {
                 record = std::make_unique<Record>(Record{old.anchor, old.geometry, {}, {}});
             }
             auto& mask = std::get<FreeTileGeometry>(record->geometry).active_mask;
-            for (const auto bit : bits) mask[bit / 8] &= static_cast<std::uint8_t>(~(1u << (bit % 8)));
+            for (std::size_t i = 0; i < mask.size(); ++i) mask[i] &= static_cast<std::uint8_t>(~bits[i]);
             if (empty(mask)) {
                 if (members.count(key)) record.reset();
                 else edits.erase(key);
@@ -618,6 +672,7 @@ struct FixedRaster::State {
     Reverse reverse;
     OccupiedColumns occupied_columns;
     BitReverse bit_reverse;
+    WorldMasks inferred_coverage;
     std::map<std::string, InferredRay> inferred;
     std::map<std::string, std::set<MemberKey>> inferred_members;
 };
@@ -724,13 +779,15 @@ bool FixedRaster::commit_impl(const RasterBatch& batch, bool defer_new_inferred)
         || std::any_of(edits.begin(), edits.end(), [&](const auto& entry) {
             return entry.second || state.members.count(entry.first);
         });
-    auto bits = state.stage_bits(edits);
+    WorldMasks coverage;
+    auto bits = state.stage_bits(edits, coverage);
     auto occupied = state.stage_occupied(reverse);
 
     publish(state.anchors, poses, [](const Anchor&) { return false; });
     publish(state.members, edits, [](const auto& record) { return !record; });
     publish(state.reverse, reverse, [](const auto& counts) { return counts.empty(); });
     publish(state.bit_reverse, bits, [](const auto& indexed) { return indexed.empty(); });
+    publish(state.inferred_coverage, coverage, [](const FreeMask& mask) { return empty(mask); });
     publish(state.occupied_columns, occupied, [](const auto& rows) { return rows.empty(); });
     state.inferred.merge(inferred);
     publish(state.inferred_members, inferred_members, [](const auto&) { return false; });

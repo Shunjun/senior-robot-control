@@ -15,6 +15,47 @@ namespace {
 using namespace minimal_vehicle::native;
 using TileKey = std::tuple<std::string, std::int64_t, std::int64_t>;
 
+void check_inferred_revocation() {
+    FixedRaster raster(.03, {0, 0}, {{-64, -64}, {64, 64}}, FixedRaster::Mode::cells);
+    const Cell tile{-1, -1};
+    FreeMask mask{};
+    mask.back() = 0xc0;  // World (-2,-1) and (-1,-1) before correction.
+    RasterBatch batch;
+    const auto commit = [&] {
+        batch.expected_revision = raster.current().revision;
+        if (!raster.commit(batch)) throw std::runtime_error("revocation fixture commit failed");
+        batch = {};
+    };
+    for (const auto* anchor : {"a", "b"}) {
+        batch.anchor_poses.emplace(anchor, AnchorPose2D{{0, 0}, 0});
+        batch.free_tiles.push_back({anchor, tile, mask, FreeLayer::inferred});
+    }
+    batch.free_tiles.push_back({"a", tile, mask, FreeLayer::measured});
+    commit();
+
+    // Move one contributor across the tile boundary. Invalidate at both the
+    // new and old projections in this cut, including a repeated ray step.
+    batch.anchor_poses.emplace("b", AnchorPose2D{{.96, 0}, 0});
+    batch.inferred_invalidations = {{-1, -1}, {-1, -1}, {30, -1}};
+    commit();
+    FreeMask left{}, right{};
+    left.back() = 0x40;
+    right.back() = 0x80;
+    if (raster.free_mask("a", tile, FreeLayer::inferred) != left
+        || raster.free_mask("b", tile, FreeLayer::inferred) != right)
+        throw std::runtime_error("revocation used the wrong projection");
+
+    // Removing b from the old cells must not hide a from subsequent rays.
+    batch.inferred_invalidations = {{-2, -1}, {31, -1}};
+    commit();
+    batch.anchor_poses.emplace("b", AnchorPose2D{{0, 0}, 0});
+    commit();
+    if (raster.free_mask("a", tile, FreeLayer::inferred)
+        || raster.free_mask("b", tile, FreeLayer::inferred)
+        || raster.free_mask("a", tile, FreeLayer::measured) != mask)
+        throw std::runtime_error("revoked evidence returned or measured evidence was lost");
+}
+
 void check_sparse_support_queries() {
     FixedRaster raster(0.05, {0, 0}, {{-4, -4}, {100, 100}});
     const RasterExtent huge{{-1'000'000'000, -1'000'000'000}, {1'000'000'000, 1'000'000'000}};
@@ -232,6 +273,7 @@ int main(int argc, char** argv) {
         if (!input) {
             throw std::runtime_error("could not open raster trace");
         }
+        check_inferred_revocation();
         check_sparse_support_queries();
         replay(input);
     } catch (const std::exception& error) {
