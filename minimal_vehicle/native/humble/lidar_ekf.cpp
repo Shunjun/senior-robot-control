@@ -92,21 +92,17 @@ bool stationary(const Rates& rates) {
            std::abs(rates.wz) < stationary_turn;
 }
 
-bool Stillness::suppress(double residual, bool stationary) {
-    if (!stationary || std::abs(residual) >= .5*degree) active_ = false;
-    else if (std::abs(residual) <= .3*degree) active_ = true;
-    return active_;
-}
-
 void StationaryBias::interrupt() {
-    quiet = false;
+    tracking_ = false;
     duration_ = 0;
     sum_ = 0;
 }
 
 void StationaryBias::observe(int64_t duration, double mean, double low, double high) {
-    low_ = duration_ ? std::min(low_, low) : low;
-    high_ = duration_ ? std::max(high_, high) : high;
+    // Include the previous interval when tracking, even for one sample per scan.
+    const bool continuing = tracking_ || duration_ > 0;
+    low_ = continuing ? std::min(low_, low) : low;
+    high_ = continuing ? std::max(high_, high) : high;
     // Compare variation, never absolute offset. Use the existing gyro noise
     // scale for the allowed spread within one settling window.
     if (high_-low_ > std::sqrt(gyro_variance)) {
@@ -115,21 +111,23 @@ void StationaryBias::observe(int64_t duration, double mean, double low, double h
     }
     sum_ += duration*mean;
     duration_ += duration;
-    if (duration_ < settling) return;
-    // imu_tools-style stationary mean tracking. Seed directly, then smooth
-    // in confirmed stationary time only. Each window is consumed once.
+    if (!tracking_ && duration_ < settling) return;
+    // Seed from a full quiet window, then update once per stationary scan.
+    // Smooth raw gyro means, never the deadbanded rate used for prediction.
     const double gain = initialized_ ? -std::expm1(-double(duration_)/settling) : 1.;
     value += gain*(sum_/duration_-value);
     const double dt = duration_*1e-9;
     variance = (1-gain)*(1-gain)*(variance+2e-9*dt)+gain*gain*1e-6/dt;
-    initialized_ = quiet = true;
+    initialized_ = true;
+    tracking_ = true;
+    low_ = low;
+    high_ = high;
     duration_ = 0;
     sum_ = 0;
 }
 
 void LidarEkf::missing() {
     bias_.interrupt();
-    gate_.suppress(0, false);
 }
 
 void LidarEkf::wheel(int64_t stamp, double vx, double vy, double wz) {
@@ -240,7 +238,7 @@ bool LidarEkf::gyro(int64_t stamp, double raw) {
                          previous >= wheel_veto_;
     if (!stopped || stamp-last_scan_ > fresh) missing();
     const double residual = raw-bias_.value;
-    const bool suppress = gate_.suppress(residual, bias_.quiet);
+    const bool suppress = std::abs(residual) < .3*degree;
     const bool wheel_valid = wheel_stamp_ && std::abs(stamp-wheel_stamp_) <= second;
     rates = {wheel_valid ? vx_ : 0, wheel_valid ? vy_ : 0, suppress ? 0 : residual};
     // Initial noise values for offline evaluation. Missing wheels carry no precision.
@@ -272,7 +270,7 @@ bool LidarEkf::gyro(int64_t stamp, double raw) {
     return true;
 }
 
-bool LidarEkf::scan(const ScanMotion& scan, std::optional<Pose> raw_delta) {
+bool LidarEkf::scan(const ScanMotion& scan) {
     if (scan.end <= last_scan_) return false;
     const auto prior = last_scan_;
     last_scan_ = scan.end;
@@ -289,8 +287,7 @@ bool LidarEkf::scan(const ScanMotion& scan, std::optional<Pose> raw_delta) {
     Rates mean{};
     double raw = 0, later_x = 0, later_y = 0;
     double low = INFINITY, high = -INFINITY;
-    bool stopped = raw_delta && scan.start >= wheel_veto_ && stationary(scan.rates) &&
-                   stationary({raw_delta->x/dt, raw_delta->y/dt, raw_delta->yaw/dt});
+    bool stopped = scan.start >= wheel_veto_ && stationary(scan.rates);
     Covariance cross{}, innovation = scan.cov;
     // Sum each independent input error once. Transport its Jacobian through
     // later motion to relate current pose to the delayed interval average.

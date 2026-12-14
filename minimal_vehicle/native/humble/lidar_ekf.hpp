@@ -16,21 +16,13 @@ ScanMotion observation(int64_t start, int64_t end, Pose delta, Pose from, Pose t
 
 bool stationary(const Rates& rates);
 
-class Stillness {
-public:
-    bool suppress(double residual, bool stationary);
-private:
-    bool active_ = false;
-};
-
 class StationaryBias {
 public:
     void interrupt();
     void observe(int64_t duration, double mean, double low, double high);
-    bool quiet = false;
     double value = 0, variance = 1e-6;
 private:
-    bool initialized_ = false;
+    bool initialized_ = false, tracking_ = false;
     int64_t duration_ = 0;
     double sum_ = 0, low_ = 0, high_ = 0;
 };
@@ -39,7 +31,7 @@ class LidarEkf {
 public:
     void wheel(int64_t stamp, double vx, double vy, double wz);
     bool gyro(int64_t stamp, double raw);
-    bool scan(const ScanMotion&, std::optional<Pose> raw_delta);
+    bool scan(const ScanMotion&);
     void missing();
     // ROS seconds, same domain as TimedSweep. Missing older samples remain unknown.
     // The reference defaults to the window end for sweeps with no later receipts.
@@ -72,6 +64,5 @@ private:
     double vx_ = 0, vy_ = 0;
     bool wheels_still_ = false;
     StationaryBias bias_;
-    Stillness gate_;
 };
 }

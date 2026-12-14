@@ -18,26 +18,29 @@ void test_observation() {
 }
 
 void test_deadband() {
-    Stillness gate;
-    for (auto [input, expected] : {std::pair{.4, false}, {.3, true}, {.4, true}, {.5, false},
-                                  {-.4, false}, {-.3, true}, {-.4, true}, {-.5, false}})
-        check(gate.suppress(input*degree, true) == expected);
+    LidarEkf filter;
+    int64_t t = 0;
+    for (double input : {.29, .3, .4, -.29, -.3, -.4}) {
+        t += 10000000;
+        check(filter.gyro(t, input*degree));
+        check(filter.rates.wz == (std::abs(input) < .3 ? 0 : input*degree));
+    }
 }
 
 void test_delayed_measurement() {
     LidarEkf filter;
-    check(!filter.scan({1, 100000001, {0, 0, 0}, {}}, Pose{}));
+    check(!filter.scan({1, 100000001, {0, 0, 0}, {}}));
     for (int i = 1; i <= 25; ++i) {
         int64_t t = i*10000000;
         filter.wheel(t, 1, 0, 0);
         check(filter.gyro(t, 0));
     }
     const double prior = filter.covariance[0];
-    check(filter.scan({110000000, 210000000, {.5, 0, 0}, {}}, Pose{}));
+    check(filter.scan({110000000, 210000000, {.5, 0, 0}, {}}));
     check(std::abs(filter.pose.x-.19) < 1e-10);
     check(filter.covariance[0] >= 0 && filter.covariance[0] < prior);
     const double posterior = filter.pose.x;
-    check(!filter.scan({210000000, 250000000, {10, 0, 0}, {}}, Pose{}));
+    check(!filter.scan({210000000, 250000000, {10, 0, 0}, {}}));
     check(filter.pose.x == posterior);
     check(filter.bias() == 0);
 }
@@ -52,7 +55,7 @@ void test_display_yaw_ignores_scan_correction() {
         display.observe(stamp, filter.rates.wz, now);
     }
     const auto prior = filter.pose.yaw;
-    check(filter.scan({100000000, 200000000, {0, 0, -.5}, {}}, Pose{}));
+    check(filter.scan({100000000, 200000000, {0, 0, -.5}, {}}));
     check(std::abs(filter.pose.yaw-prior) > .01);
     check(std::abs(display.read(300000000, now).value().rad-.1) < 1e-12);
     check(filter.gyro(400000000, -.25));
@@ -75,11 +78,11 @@ void test_stationary_and_reverse() {
         double raw = (.15+.05*i/12000)*degree;
         baseline += raw*.01;
         tick(raw);
-        if (i == 1) check(filter.rates.wz == raw);
+        if (i == 1) check(filter.rates.wz == 0);
         if (i%10 == 0) {
             ScanMotion scan{t-100000000, t, {0, 0, 0}, {}};
-            check(filter.scan(scan, Pose{}) == (i%20 == 10));
-            check(!filter.scan(scan, Pose{}));
+            check(filter.scan(scan) == (i%20 == 10));
+            check(!filter.scan(scan));
         }
         if (i == 1000 || i == 6000 || i == 12000)
             std::cerr<<i/100<<"s raw yaw "<<baseline/degree<<" filtered "<<filter.pose.yaw/degree
@@ -93,13 +96,13 @@ void test_stationary_and_reverse() {
         const int64_t now = t+i*10000000LL;
         degraded.wheel(now, 0, 0, 0);
         check(degraded.gyro(now, .25*degree));
-        check(degraded.bias() == learned && degraded.rates.wz > 0);
+        check(degraded.bias() == learned && degraded.rates.wz == 0);
     }
     for (double direction : {1., -1.}) {
         for (int i = 0; i < 10; ++i) tick(learned+direction*.15*degree);
-        filter.scan({t-100000000, t, {0, 0, direction*.15*degree}, {}}, Pose{});
+        filter.scan({t-100000000, t, {0, 0, direction*.15*degree}, {}});
         tick(learned+direction*.15*degree);
-        check(direction*filter.rates.wz > 0 && learned == filter.bias());
+        check(filter.rates.wz == 0 && learned == filter.bias());
     }
 }
 
@@ -198,7 +201,7 @@ void test_recorded_history() {
     check(before && before->points.size() == 11);
     check(std::abs(before->points[2].pose.x-.02) < 1e-10);
     check(std::abs(before->points[8].pose.x-.05) < 1e-10);
-    check(filter.scan({epoch, epoch+100000000, {.1, 0, 0}, {}}, Pose{}));
+    check(filter.scan({epoch, epoch+100000000, {.1, 0, 0}, {}}));
     const auto next = filter.freeze_prediction(1700000000., 1700000000.1);
     check(next && next->version > before->version);
     check(std::abs(before->points.back().pose.x-.05) < 1e-10);
@@ -327,7 +330,7 @@ void test_stationary_sweep_uncertainty() {
         const int64_t t = i*10000000LL;
         filter.wheel(t, 0, 0, 0);
         check(filter.gyro(t, 0));
-        if (i > 10 && i%10 == 0) filter.scan({t-100000000, t, {0, 0, 0}, {}}, Pose{});
+        if (i > 10 && i%10 == 0) filter.scan({t-100000000, t, {0, 0, 0}, {}});
         if (i != 100 && i != 6000 && i != 12000 && i != 60000 && i != 360000) continue;
         const double end = i*.01;
         const auto prediction = filter.freeze_prediction(end-.13, end);
@@ -377,28 +380,6 @@ deskew::Sweep room_sweep(int index, double yaw, double turn, deskew::Pose mount)
     return sweep;
 }
 
-void test_yaw_residual_support() {
-    const deskew::Pose mount{.15699, .00201, 0};
-    const deskew::Prediction still{1, {{.75, {}}, {1., {}}}};
-    auto hits = [&](double yaw, HitBins& selected) {
-        const auto result = deskew::compensate(room_sweep(0, yaw, 0, mount), still, mount);
-        return project_hits(*result, 675, &selected);
-    };
-    HitBins reference, rotated;
-    const auto scan = hits(0, reference);
-    hits(.008, rotated);
-    // Both acquisitions have zero angular velocity. Only the geometry
-    // differentiates a turn between scans from no motion at all.
-    check(yaw_residual(reference, reference, scan, {}) == 0);
-    check(std::abs(yaw_residual(reference, rotated, scan, {})-.008) < .0002);
-    check(std::abs(yaw_residual(reference, reference, scan, {.01, -.01, 0})) < .0002);
-    check(std::abs(yaw_residual(reference, rotated, scan, {.01, -.01, 0})-.008) < .0002);
-    check(yaw_residual(reference, rotated, scan, {0, 0, -.02}) == 0);
-    for (size_t i = 0; i < reference.size(); i += 3) reference[i].valid = false;
-    check(!local_fit(reference, rotated, scan, {}));
-    check(yaw_residual(reference, rotated, scan, {}) == 0);
-}
-
 void test_qualified_yaw_steps() {
     // Recorded qualified Karto increments from the Humble run. No Karto
     // dependency in this test; replay its output at the matcher boundary.
@@ -437,11 +418,8 @@ void test_qualified_yaw_steps() {
         if (index == 1) return;
         check(frame->motion && frame->match.sensor_delta.yaw == matched);
         const auto& motion = *frame->motion;
-        std::cerr << "room " << index << " matched " << matched/.125
-                  << " observed " << motion.rates.wz << " expected " << turn/.125 << '\n';
-        check(std::abs(motion.rates.wz-turn/.125) < .05);
-        if (!turn) check(std::abs(motion.rates.wz) < .05*degree);
-        check(motion.cov[8] >= 1e-4/(.125*.125)-1e-10);
+        check(std::abs(motion.rates.wz-matched/.125) < 1e-10);
+        check(std::abs(motion.cov[8]-1e-4/(.125*.125)) < 1e-10);
     };
     for (double rate : {0., .08, .08, .08, 0., .08, .04, .08, .08, .08, .08, 0., .08})
         step(.008, rate*.125);
@@ -494,18 +472,17 @@ void test_high_bias() {
     check(index == 113 && matcher.calls == index);
     check(first > 0 && first <= 1 && std::abs(filter.bias()/degree-mean) < .01);
     check(angle == settled);
-    // Roll the body slowly with zero wheel rates and a zero matcher grid step.
+    // A new stationary scan updates the raw bias even inside the deadband.
     const double learned = filter.bias();
-    for (int k = 1; k <= 16; ++k) {
-        const double turn = .15*degree*.125;
-        const auto sweep = room_sweep(index++, k*turn, turn, mount);
-        const auto w = *window(sweep, 675);
-        filter.wheel(w.end_ns, 0, 0, 0);
-        check(filter.gyro(w.end_ns, learned+.15*degree));
-        check(fusion.process(filter, matcher, sweep, w, mount).has_value());
-        check(filter.bias() == learned);
-        if (k > 1) check(std::abs(filter.rates.wz/degree-.15) < 1e-9);
-    }
+    const auto sweep = room_sweep(index, 0, 0, mount);
+    const auto w = *window(sweep, 675);
+    filter.wheel(w.end_ns, 0, 0, 0);
+    check(filter.gyro(w.end_ns, learned+.1*degree));
+    check(filter.rates.wz == 0);
+    check(fusion.process(filter, matcher, sweep, w, mount).has_value());
+    check(filter.bias() > learned && filter.bias() < learned+.1*degree);
+    check(filter.gyro(w.end_ns+10000000, filter.bias()+.4*degree));
+    check(std::abs(filter.rates.wz/degree-.4) < 1e-9);
 }
 
 void test_bias_evidence() {
@@ -513,53 +490,55 @@ void test_bias_evidence() {
     int64_t t = 1000000000;
     filter.wheel(t, 0, 0, 0);
     check(filter.gyro(t, .6*degree));
-    auto step = [&](double raw, std::optional<Rates> wheel, std::optional<Pose> delta) {
+    auto step = [&](double raw, std::optional<Rates> wheel, std::optional<Rates> lidar = Rates{}) {
         t += 100000000;
         if (wheel) filter.wheel(t, wheel->vx, wheel->vy, wheel->wz);
         check(filter.gyro(t, raw*degree));
-        const ScanMotion scan{t-100000000, t, {}, {}};
-        filter.scan(scan, delta);
+        if (!lidar) {
+            filter.missing();
+            return;
+        }
+        const ScanMotion scan{t-100000000, t, *lidar, {}};
+        filter.scan(scan);
         const double saved = filter.bias();
-        check(!filter.scan(scan, delta) && filter.bias() == saved);
+        check(!filter.scan(scan) && filter.bias() == saved);
     };
-    for (int i = 0; i < 15; ++i) step(.6, std::nullopt, Pose{});
+    for (int i = 0; i < 15; ++i) step(.6, std::nullopt);
     check(filter.bias() == 0);
-    for (int i = 0; i < 10; ++i) step(.6, Rates{}, Pose{});
+    for (int i = 0; i < 10; ++i) step(.6, Rates{});
     const double saved = filter.bias();
     check(std::abs(saved/degree-.6) < 1e-9);
     for (int i = 0; i < 10; ++i) {
-        step(.75, Rates{0, 0, .15*degree}, Pose{});
-        check(std::abs(filter.rates.wz/degree-.15) < 1e-9);
+        step(.75, Rates{0, 0, .15*degree});
+        check(filter.rates.wz == 0);
     }
-    for (int i = 0; i < 10; ++i) step(.75, Rates{0, .01, 0}, Pose{});
-    for (int i = 0; i < 10; ++i) step(.75, Rates{}, Pose{0, 0, .015*degree});
-    for (int i = 0; i < 10; ++i) step(.75, Rates{}, Pose{.001, 0, 0});
+    for (int i = 0; i < 10; ++i) step(.75, Rates{0, .01, 0});
+    for (int i = 0; i < 10; ++i) step(.75, Rates{}, Rates{0, 0, .15*degree});
+    for (int i = 0; i < 10; ++i) step(.75, Rates{}, Rates{.01, 0, 0});
     for (int i = 0; i < 10; ++i) step(.75, Rates{}, std::nullopt);
-    for (int i = 0; i < 10; ++i) step(.75, Rates{0, 0, NAN}, Pose{});
-    for (int i = 0; i < 15; ++i) step(.75, std::nullopt, Pose{});
-    for (int i = 0; i < 10; ++i) step(i%2 ? 1.5 : .75, Rates{}, Pose{});
+    for (int i = 0; i < 10; ++i) step(.75, Rates{0, 0, NAN});
+    for (int i = 0; i < 15; ++i) step(.75, std::nullopt);
+    for (int i = 0; i < 10; ++i) step(i%2 ? 1.5 : .75, Rates{});
     check(filter.bias() == saved);
-    for (int i = 0; i < 30; ++i) step(.75, Rates{}, Pose{});
+    for (int i = 0; i < 30; ++i) step(.75, Rates{});
     check(std::abs(filter.bias()/degree-.75) < .001 && filter.rates.wz == 0);
-    // A delayed fifth interval cannot finish learning after wheels start moving.
+    // A delayed interval cannot update the bias after wheels start moving.
     const auto parked = filter.bias();
-    for (int i = 0; i < 4; ++i) step(.6, Rates{}, Pose{});
     check(filter.gyro(t+100000000, .6*degree));
     filter.wheel(t+150000000, 0, 0, -.15*degree);
-    filter.scan({t, t+100000000, {}, {}}, Pose{});
+    filter.scan({t, t+100000000, {}, {}});
     check(filter.bias() == parked);
     t += 200000000;
     for (int i = 0; i < 10; ++i) {
         filter.wheel(t+10000000, 0, 0, -.15*degree);
-        step(.6, Rates{}, Pose{});
-        check(filter.bias() == parked && filter.rates.wz < 0);
+        step(.6, Rates{});
+        check(filter.bias() == parked && filter.rates.wz == 0);
     }
 }
 
 int main() {
     test_bias_evidence();
     test_high_bias();
-    test_yaw_residual_support();
     test_qualified_yaw_steps();
     test_split_reference_noise();
     test_stationary_sweep_uncertainty();
