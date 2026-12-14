@@ -216,7 +216,11 @@ def main() -> None:
         for row in valid:
             assert int(row["interval_end_ns"]) - int(row["interval_start_ns"]) == PERIOD_NS
             assert abs(row["vx_mps"]) < 0.05, row
-            assert abs(row["wz_rad_s"] - YAW_RATE) < 0.05, row
+        # Karto may repeat a heading between quantized steps. Check the net turn.
+        assert len(valid) == 11
+        elapsed = len(valid) * PERIOD_NS * 1e-9
+        turn = sum(row["wz_rad_s"] for row in valid) * PERIOD_NS * 1e-9
+        assert abs(turn - YAW_RATE * elapsed) <= 0.005, valid
         assert rows[0]["reason"] == "initializing" and rows[0]["vx_mps"] is None
         assert rows[-1]["pitch_rad"] is None and rows[-1]["roll_rad"] is None
         # Stop in the same room and inject a body-Z offset through the tilted IMU.
