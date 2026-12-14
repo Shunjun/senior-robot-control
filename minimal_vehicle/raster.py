@@ -145,6 +145,12 @@ class Raster:
             hashes[32 * index : 32 * (index + 1)] = sha256(tile).digest()
         return cls(geometry, grid_id, columns, tuple(tiles), bytes(hashes), version, cells)
 
+    def cells_view(self) -> np.ndarray:
+        """Read-only row-major view backed by the original immutable bytes."""
+        return np.frombuffer(self._cells, dtype=np.uint8).reshape(
+            self.geometry.height, self.geometry.width
+        )
+
     def manifest(self, robot_id: str, ref: MapRefPayload) -> MapManifestData:
         geometry = self.geometry
         return MapManifestData(
