@@ -1,12 +1,14 @@
 """Independent, display-only local sensor observations."""
 
 from collections.abc import Callable
-from math import atan2, cos, floor, hypot, isfinite, nextafter, sin, tau
+from math import atan2, floor, hypot, isfinite, nextafter, tau
 from secrets import token_hex
 from time import monotonic
 from typing import TYPE_CHECKING, TypeVar
 
-from pydantic import ValidationError
+import numpy as np
+from numpy.typing import NDArray
+from pydantic import TypeAdapter, ValidationError
 from senior_contracts.snapshot import (
     MAX_LIDAR_PREVIEW_POINTS,
     LocalLidar,
@@ -31,15 +33,21 @@ YAW_DISPLAY_SECONDS = 1.0
 Sample = TypeVar("Sample", bound=LocalSensorSample)
 
 
+ScanPoints = NDArray[np.float64]
+_point_list = TypeAdapter(list[ScanPointPayload])
+
+
+def preview_payload(points: ScanPoints) -> list[ScanPointPayload]:
+    """Validate only the final coordinates sent to the display."""
+    return _point_list.validate_python([{"x": x, "y": y} for x, y in points.tolist()])
+
+
 class Telemetry:
     """Retain independent sensor samples and lazily build the latest scan preview."""
 
     def __init__(
         self,
-        project_scan: Callable[
-            [str, list[ScanPointPayload]], tuple[str, list[ScanPointPayload]] | None
-        ]
-        | None = None,
+        project_scan: Callable[[str, ScanPoints], tuple[str, ScanPoints] | None] | None = None,
     ) -> None:
         self._project_scan = project_scan
         self._odom_source = token_hex(32)
@@ -120,7 +128,7 @@ class Telemetry:
             projected = self._project_scan(sample.frame, points) if self._project_scan else None
             frame, points = projected or (sample.frame, points)
             self._lidar = LocalLidar(
-                **sample.model_dump(exclude={"frame"}), frame=frame, points=points
+                **sample.model_dump(exclude={"frame"}), frame=frame, points=preview_payload(points)
             )
         if self._odometry is None and self._lidar is None:
             return None
@@ -132,7 +140,7 @@ class Telemetry:
         )
 
 
-def scan_preview(message: "LaserScan") -> tuple[int, list[ScanPointPayload]]:
+def scan_preview(message: "LaserScan") -> tuple[int, ScanPoints]:
     """Select the return nearest the center of each 2° bin in the laser frame."""
     bin_width = tau / MAX_LIDAR_PREVIEW_POINTS
     bins: dict[int, tuple[float, float, float]] = {}
@@ -145,10 +153,12 @@ def scan_preview(message: "LaserScan") -> tuple[int, list[ScanPointPayload]]:
         previous = bins.get(index)
         if previous is None or center_distance < previous[0]:
             bins[index] = (center_distance, angle, distance)
-    return count, [
-        ScanPointPayload(x=distance * cos(angle), y=distance * sin(angle))
-        for _, angle, distance in bins.values()
-    ]
+    if not bins:
+        return count, np.empty((0, 2))
+    _, angles, distances = np.asarray(list(bins.values()), dtype=np.float64).T
+    points = np.column_stack((np.cos(angles), np.sin(angles)))
+    points *= distances[:, None]
+    return count, points
 
 
 def _with_remaining(sample: Sample | None, now: float) -> Sample | None:

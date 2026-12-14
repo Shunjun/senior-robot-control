@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace as Message
 from unittest.mock import patch
 
+import numpy as np
 from senior_contracts.settings import DrivingValues
 from senior_contracts.snapshot import VehicleDimensions
 from senior_contracts.wire import serialize_envelope, validate_frame
@@ -121,18 +122,18 @@ class TelemetryTests(unittest.TestCase):
         message.ranges = [4.0] * 540
         first_hits, first_points = scan_preview(message)
         self.assertEqual((first_hits, len(first_points)), (540, 180))
-        self.assertAlmostEqual(first_points[0].x, -4.0)
+        self.assertAlmostEqual(first_points[0, 0], -4.0)
 
         message.ranges[0] = math.inf
         next_hits, next_points = scan_preview(message)
         self.assertEqual(next_hits, 539)
-        self.assertNotEqual(next_points[0], first_points[0])
-        self.assertEqual(next_points[1:], first_points[1:])
+        self.assertFalse(np.array_equal(next_points[0], first_points[0]))
+        np.testing.assert_array_equal(next_points[1:], first_points[1:])
 
         message.ranges[1] = message.ranges[-1] = math.inf
         empty_hits, empty_points = scan_preview(message)
         self.assertEqual(empty_hits, 537)
-        self.assertEqual(empty_points, first_points[1:])
+        np.testing.assert_array_equal(empty_points, first_points[1:])
 
     def test_independent_samples_keep_identity_and_deadline(self):
         from minimal_vehicle.telemetry import Telemetry

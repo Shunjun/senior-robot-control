@@ -21,11 +21,13 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
+import numpy as np
 from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload
 
 from minimal_vehicle.nav2_map import NavigationMap
 from minimal_vehicle.observation_journal import JournalCorruption, JournalRecord
 from minimal_vehicle.raster import CellDisplay, Geometry, Raster, decode_cell_display
+from minimal_vehicle.ros_io import scan_returns
 from minimal_vehicle.stable_checkpoint import (
     MAX_RECORD,
     RECORD_HEADER,
@@ -34,7 +36,12 @@ from minimal_vehicle.stable_checkpoint import (
     observation_metadata,
     replayable_fixed,
 )
-from minimal_vehicle.telemetry import LIDAR_DISPLAY_SECONDS, scan_preview
+from minimal_vehicle.telemetry import (
+    LIDAR_DISPLAY_SECONDS,
+    ScanPoints,
+    preview_payload,
+    scan_preview,
+)
 
 if TYPE_CHECKING:
     from builtin_interfaces.msg import Time as TimeMessage
@@ -265,8 +272,8 @@ def _map_pose(anchor: RobotPosePayload, base: Transform) -> RobotPosePayload:
 
 
 def _project_scan_points(
-    points: list[ScanPointPayload], pose: RobotPosePayload, laser: Transform
-) -> list[ScanPointPayload]:
+    points: ScanPoints, pose: RobotPosePayload, laser: Transform
+) -> ScanPoints:
     x, y, z, w = _rotation(laser.rotation)
     # Transform the laser plane using its full rotation, including inverted mounting.
     xx, xy = 1 - 2 * (y * y + z * z), 2 * (x * y - w * z)
@@ -276,10 +283,7 @@ def _project_scan_points(
     oy = pose.y + s * laser.translation.x + c * laser.translation.y
     a, b = c * xx - s * yx, c * xy - s * yy
     d, e = s * xx + c * yx, s * xy + c * yy
-    return [
-        ScanPointPayload(x=ox + a * point.x + b * point.y, y=oy + d * point.x + e * point.y)
-        for point in points
-    ]
+    return points @ np.array(((a, d), (b, e))) + (ox, oy)
 
 
 def _stamp_ns(stamp) -> int:
@@ -578,9 +582,7 @@ class SlamIO:
             await asyncio.sleep(0.02)
         raise SlamError("no two fresh stamped scans with exact TF to confirm stationary handoff")
 
-    def project_local_scan(
-        self, frame: str, points: list[ScanPointPayload]
-    ) -> tuple[str, list[ScanPointPayload]] | None:
+    def project_local_scan(self, frame: str, points: ScanPoints) -> tuple[str, ScanPoints] | None:
         base_frame = self.config.base_frame
         mount = self.latest_transform(base_frame, frame)
         if mount is None:
@@ -1515,12 +1517,28 @@ class SlamSession:
         self, pose: RobotPosePayload, previous: MappedObservation
     ) -> MappedScan | None:
         sample = self._scan
-        if sample is None or monotonic() - sample.sampled_at >= LIDAR_DISPLAY_SECONDS:
+        now = monotonic()
+        if sample is None or now - sample.sampled_at >= LIDAR_DISPLAY_SECONDS:
             return None
         if sample.compensated:
             header = sample.message.header
             body = self._io.odom_transform(header.frame_id, header.stamp)
-            if body is None or self._map_from_odom is None:
+            if self._map_from_odom is None:
+                return None
+            if body is None:
+                # A scan can arrive before its exact TF. Keep the previous
+                # projection only under its original anchor and deadline.
+                scan = previous.scan
+                if (
+                    scan is not None
+                    and previous.source_id == self._source_id
+                    and now < scan.expires_at
+                    and self._preview_key is not None
+                    and self._preview_key[:3]
+                    == (scan.sequence, scan.sampled_at, self._map_from_odom)
+                    and next(scan_returns(sample.message), None) is not None
+                ):
+                    return scan
                 return None
             # The live marker can move between display ticks. The scan is
             # fixed to its own acquisition transform, including corrections.
@@ -1532,7 +1550,7 @@ class SlamSession:
                 sample.sequence,
                 sample.sampled_at,
                 hits,
-                _project_scan_points(points, self._map_from_odom, body),
+                preview_payload(_project_scan_points(points, self._map_from_odom, body)),
             )
             self._preview_key = key
             return projected
@@ -1547,7 +1565,10 @@ class SlamSession:
             return None
         hits, points = scan_preview(sample.message)
         return MappedScan(
-            sample.sequence, sample.sampled_at, hits, _project_scan_points(points, pose, laser)
+            sample.sequence,
+            sample.sampled_at,
+            hits,
+            preview_payload(_project_scan_points(points, pose, laser)),
         )
 
     def _update_anchor(self) -> None:

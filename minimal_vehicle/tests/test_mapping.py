@@ -18,6 +18,7 @@ from time import monotonic
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
+import numpy as np
 from senior_contracts.snapshot import RobotPosePayload, ScanPointPayload, VehicleDimensions
 from senior_contracts.wire import serialize_envelope, validate_frame
 from test_agent import frame, intent
@@ -2568,11 +2569,9 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
             session.update_observation()
         self.assertEqual(session.observation.pose.x, 2)
         self.assertEqual(session.observation.scan.points[0].x, 3.25)
-        local_frame, local_points = SlamIO.project_local_scan(
-            io, "laser", [ScanPointPayload(x=1, y=0)]
-        )
+        local_frame, local_points = SlamIO.project_local_scan(io, "laser", np.array([[1.0, 0.0]]))
         self.assertEqual(local_frame, "base")
-        self.assertEqual(local_points[0].x, 1.25)
+        self.assertEqual(local_points[0, 0], 1.25)
 
         base.translation.x = 4
         with patch("minimal_vehicle.slam_io.monotonic", return_value=20.49):
@@ -2605,12 +2604,33 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
             session.update_observation()
             self.assertEqual(session.observation.scan.points[0].x, 4)
             self.assertEqual(session.observation.scan.expires_at, 20.5)
-            session._map_from_odom = origin
+            corrected = session.observation.scan
+            session._scan = ReceivedScan(3, 20.48, scan, compensated=True)
+            io.odom_transform = lambda *_: None
+            session.update_observation()
+            self.assertIs(session.observation.scan, corrected)
 
         with patch("minimal_vehicle.slam_io.monotonic", return_value=20.5):
             session.update_observation()
-        self.assertEqual(session.observation.pose.x, 4)
+        self.assertEqual(session.observation.pose.x, 5)
         self.assertIsNone(session.observation.scan)
+        with patch("minimal_vehicle.slam_io.monotonic", return_value=20.51):
+            io.odom_transform = at_stamp
+            session.update_observation()
+            self.assertEqual(session.observation.scan.sequence, 3)
+            io.odom_transform = lambda *_: None
+            session._map_from_odom = origin
+            session.update_observation()
+            self.assertIsNone(session.observation.scan)
+
+            io.odom_transform = at_stamp
+            session.update_observation()
+            self.assertEqual(session.observation.scan.sequence, 3)
+            io.odom_transform = lambda *_: None
+            scan.ranges = [float("inf")]
+            session._scan = ReceivedScan(4, 20.51, scan, compensated=True)
+            session.update_observation()
+            self.assertIsNone(session.observation.scan)
 
     async def test_snapshot_reuses_fixed_map_scan_deadline_until_switch(self):
         self.assertTrue((await self.reply(operation("map.create", 1, "first", 0, name="First"))).ok)
