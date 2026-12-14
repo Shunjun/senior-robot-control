@@ -36,17 +36,19 @@ def test_child_abort_fails_even_after_successful_launch_exit():
 
 
 @installed_only
-@pytest.mark.parametrize("barrier", ["map_detour", "scan_block"])
+@pytest.mark.parametrize("barrier", ["map_detour", "scan_block", "frontier"])
 def test_navigate_unknown_channel(barrier, capfd):
     assert os.environ.get("ROS_LOCALHOST_ONLY") == "1"
     assert int(os.environ["ROS_DOMAIN_ID"]) > 0
+
+    import asyncio
 
     import rclpy
     from action_msgs.msg import GoalStatus
     from geometry_msgs.msg import TransformStamped, Twist
     from lifecycle_msgs.msg import State
     from lifecycle_msgs.srv import GetState
-    from nav2_msgs.action import NavigateToPose
+    from nav2_msgs.action import ComputePathToPose, NavigateToPose
     from nav_msgs.msg import OccupancyGrid, Odometry
     from nav_msgs.msg import Path as Plan
     from rclpy.action import ActionClient
@@ -57,9 +59,10 @@ def test_navigate_unknown_channel(barrier, capfd):
     from tf2_msgs.msg import TFMessage
     from tf2_ros import TransformBroadcaster
 
-    from minimal_vehicle.nav2 import _leader_exited, navigation_session
+    from minimal_vehicle.frontier import Frontier, distance
+    from minimal_vehicle.nav2 import Nav2Action, _leader_exited, navigation_session
     from minimal_vehicle.nav2_map import MAP_TOPIC, NavigationMap
-    from minimal_vehicle.raster import CellDisplay, Geometry
+    from minimal_vehicle.raster import CellDisplay, Geometry, cell_raster
     from minimal_vehicle.slam_io import SlamConfig
     from vehicle_core.values import Pose2D
 
@@ -84,6 +87,11 @@ def test_navigate_unknown_channel(barrier, capfd):
         for row in range(100)
         for col in range(120)
     )
+    if barrier == "frontier":
+        for row in range(11, 90):
+            cells[row * 120 + 30 : row * 120 + 90] = bytes([2]) * 60
+        for row in range(39, 62):
+            cells[row * 120 + 58 : row * 120 + 62] = bytes([4]) * 4
     # The only initial full grid precedes both StaticLayer subscriptions.
     source.publish_cells(CellDisplay(1, 1, geometry, bytes(cells)))
     pose = Pose2D(0, 0, 0)
@@ -167,7 +175,7 @@ def test_navigate_unknown_channel(barrier, capfd):
             scan_topic="/lidar/body_scan",
             odom_topic="/odom_combined",
             dimensions=VehicleDimensions(length_m=0.55, width_m=0.55),
-        ) as (process, topic):
+        ) as (process, topic, tolerances):
             node.create_subscription(
                 Twist,
                 topic,
@@ -194,16 +202,57 @@ def test_navigate_unknown_channel(barrier, capfd):
                     and cost("global", -0.95, 0) == 100
                 )
             )
+            if barrier == "frontier":
+                dims = VehicleDimensions(length_m=0.55, width_m=0.55)
+                front = Frontier(cell_raster(CellDisplay(1, 1, geometry, bytes(cells))), dims)
+                final = RobotPosePayload(x=7.0, y=0.0, yaw=0.0)
+                proposal = front.candidates(origin, final)[0]
+                planner = ActionClient(node, ComputePathToPose, "/compute_path_to_pose")
+                adapter = Nav2Action(
+                    SimpleNamespace(_node=node),
+                    None,
+                    config,
+                    dimensions=dims,
+                    overlay=None,
+                    defer_preflight=True,
+                )
+
+                async def probe():
+                    task = asyncio.create_task(
+                        adapter._plan(process, planner, proposal, lambda: False)
+                    )
+                    while not task.done():
+                        rclpy.spin_once(node, timeout_sec=0.01)
+                        await asyncio.sleep(0)
+                    return await task
+
+                try:
+                    path = asyncio.run(asyncio.wait_for(probe(), 40))
+                    assert path and distance(path[-1], proposal) <= tolerances[0]
+                    assert front.score(path, proposal, final, tolerances[0]) is not None
+                    assert any(abs(p.y) > 0.8 for p in path)
+                    assert not any(v or w for _, v, w in commands)
+                finally:
+                    planner.destroy()
             goal = NavigateToPose.Goal()
             goal.pose.header.frame_id = "map"
-            goal.pose.pose.position.x = 3.8
-            goal.pose.pose.orientation.w = 1.0
+            if barrier == "frontier":
+                adapter._stamp(goal.pose, proposal)
+                plans.clear()
+            else:
+                goal.pose.pose.position.x = 3.8
+                goal.pose.pose.orientation.w = 1.0
             handle = complete(client.send_goal_async(goal))
             assert handle.accepted
             result = handle.get_result_async()
             until(lambda: plans and any(v > 0.01 for _, v, _ in commands))
-            assert plans[-1].poses[-1].pose.position.x > 3.5
-            assert all(abs(p.pose.position.y) < 0.4 for p in plans[-1].poses)
+            if barrier == "frontier":
+                assert complete(result, 60).status == GoalStatus.STATUS_SUCCEEDED
+                end = plans[-1].poses[-1].pose.position
+                assert math.hypot(pose.x - end.x, pose.y - end.y) <= tolerances[1]
+            else:
+                assert plans[-1].poses[-1].pose.position.x > 3.5
+                assert all(abs(p.pose.position.y) < 0.4 for p in plans[-1].poses)
             plans.clear()
             if narrow:
                 blocked = True
@@ -211,7 +260,7 @@ def test_navigate_unknown_channel(barrier, capfd):
                 assert complete(result, 35).status == GoalStatus.STATUS_ABORTED
                 until(lambda: commands[-1][1:] == (0.0, 0.0))
                 assert max(p.x for p in trajectory) + 0.3025 < 1.1
-            else:
+            elif barrier == "map_detour":
                 for row in range(39, 62):
                     cells[row * 120 + 58 : row * 120 + 62] = bytes([4]) * 4
                 source.publish_cells(CellDisplay(2, 2, geometry, bytes(cells)))
@@ -234,6 +283,127 @@ def test_navigate_unknown_channel(barrier, capfd):
         source.close()
         node.destroy_node()
         rclpy.shutdown()
+
+
+async def test_planning_has_no_grant_and_motion_sessions_fence_late_twist(monkeypatch):
+    import asyncio
+    import sys
+    from contextlib import contextmanager
+    from unittest.mock import Mock
+
+    from senior_contracts.snapshot import RobotPosePayload
+
+    from minimal_vehicle.drive import Drive, DriveConfig
+    from minimal_vehicle.nav2 import Nav2Action
+    from minimal_vehicle.ros_io import RosIO
+
+    ns = SimpleNamespace
+    ros = RosIO.__new__(RosIO)
+    ros._node = Mock()
+    ros._twist_type = object
+    drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda _: None)
+    action = Nav2Action(
+        ros, drive, ns(map_frame="map"), dimensions=None, overlay=None, defer_preflight=True
+    )
+    history = []
+    callbacks = []
+    requests = []
+
+    def subscribe(_, topic, callback, depth):
+        assert drive.navigation is not None
+        callbacks.append(callback)
+        history.append(("sub", topic))
+        if len(callbacks) > 1:
+            callbacks[0](ns(linear=ns(x=0.4), angular=ns(z=0.1)))
+            assert drive.navigation.velocity.linear == 0
+        callback(ns(linear=ns(x=0.2), angular=ns(z=0.1)))
+        assert drive.navigation.velocity.linear == 0.2
+        return topic
+
+    ros._node.create_subscription.side_effect = subscribe
+    ros._node.destroy_subscription.side_effect = lambda topic: history.append(("unsub", topic))
+
+    @contextmanager
+    def session(*args, **kwargs):
+        topic = "/minimal_vehicle/nav2/run_" + str(len(callbacks)) * 32 + "/cmd_vel"
+        history.append(("start", topic))
+        yield ns(pid=123), topic, (0.25, 0.25)
+        assert drive.navigation is None
+        history.append(("exit", topic))
+
+    def future(value):
+        f = asyncio.get_running_loop().create_future()
+        f.set_result(value)
+        return f
+
+    def stamped():
+        return ns(
+            header=ns(frame_id="map"), pose=ns(position=ns(z=0.0), orientation=ns(x=0.0, y=0.0))
+        )
+
+    def send(goal):
+        assert drive.navigation is None
+        if hasattr(goal, "goal"):
+            assert not goal.use_start and goal.planner_id == "GridBased"
+            assert goal.goal.header.frame_id == "map"
+            requests.append(goal.goal.pose.position.x)
+            path = ns(header=ns(frame_id="map"), poses=[goal.goal])
+            response = ns(status=6 if len(requests) == 1 else 4, result=ns(path=path))
+        else:
+            assert goal.pose.pose.position.x == 2.0
+            if not callbacks:
+                result = asyncio.get_running_loop().create_future()
+
+                def cancel():
+                    assert drive.navigation is None
+                    assert history[-1][0] == "unsub"
+                    history.append(("cancel", history[-1][1]))
+                    result.set_result(ns(status=5))
+                    return future(ns())
+
+                return future(
+                    ns(accepted=True, get_result_async=lambda: result, cancel_goal_async=cancel)
+                )
+            response = ns(status=4)
+        return future(ns(accepted=True, get_result_async=lambda: future(response)))
+
+    modules = ns(
+        ComputePathToPose=ns(Goal=lambda: ns(goal=stamped())),
+        NavigateToPose=ns(Goal=lambda: ns(pose=stamped())),
+    )
+    client = ns(server_is_ready=lambda: True, send_goal_async=send, destroy=lambda: None)
+    monkeypatch.setitem(sys.modules, "nav2_msgs.action", modules)
+    monkeypatch.setitem(sys.modules, "rclpy.action", ns(ActionClient=lambda *args: client))
+    monkeypatch.setitem(sys.modules, "lifecycle_msgs.msg", ns(State=ns(PRIMARY_STATE_ACTIVE=3)))
+    monkeypatch.setitem(sys.modules, "lifecycle_msgs.srv", ns(GetState=ns(Request=ns)))
+    ros._node.create_client.return_value.call_async.side_effect = lambda request: future(
+        ns(current_state=ns(id=3))
+    )
+    monkeypatch.setattr("minimal_vehicle.nav2.navigation_session", session)
+    monkeypatch.setattr("minimal_vehicle.nav2._leader_exited", lambda process: False)
+    target = RobotPosePayload(x=2.0, y=1.0, yaw=0.5)
+
+    async def select(plan, tolerance, arrival):
+        assert await plan(RobotPosePayload(x=1.0, y=1.0, yaw=0.5)) is None
+        assert (await plan(target))[-1].x == 2.0
+        assert not callbacks
+        return target
+
+    assert not await action.execute(target, lambda: bool(callbacks), lambda: None, select=select)
+    assert await action.execute(target, lambda: False, lambda: None)
+    assert requests == [1.0, 2.0]
+    assert [name for name, _ in history] == [
+        "start",
+        "sub",
+        "unsub",
+        "cancel",
+        "exit",
+        "start",
+        "sub",
+        "unsub",
+        "exit",
+    ]
+    assert history[1][1] != history[6][1]
 
 
 def test_dimensions_and_fused_frame_gate_before_dependency_probe():
