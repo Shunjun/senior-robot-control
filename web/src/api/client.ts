@@ -283,6 +283,7 @@ export interface RobotLink {
   connect(robotId: string): Promise<void>;
   disconnect(): void;
   request<A extends RequestArgs>(...args: A): Promise<RequestReplies[A[0]]>;
+  beginVideoSession?(): void;
   sendVideoSignal?(...args: VideoSignalArgs): void;
   subscribeVideo?(listener: (frame: VideoSignalEnvelope) => void): () => void;
   subscribe(listener: (snapshot: RobotSnapshot) => void): () => void;
@@ -384,7 +385,8 @@ export class RobotClient implements RobotLink {
   private readonly displayClient = {};
   private snapshotSequence = 0;
   private snapshotFromRelayCache = false;
-  private videoOfferId: string | null = null;
+  private videoSessionId: string | null = null;
+  private videoOffer: { sessionId: string; requestId: string } | null = null;
   private generation = 0;
   private socket: SocketLike | null = null;
   private robotId: string | null = null;
@@ -624,6 +626,10 @@ export class RobotClient implements RobotLink {
     //Compatible: a current managed service verifies its own run ID; independent vehicles use the socket epoch.
     return run === null ? { sdp: payload.sdp } : { sdp: payload.sdp, service_run_id: run };
   }
+  beginVideoSession(): void {
+    this.videoSessionId = `video-${newId()}`;
+  }
+
   sendVideoSignal(...args: VideoSignalArgs): void {
     const socket = this.socket;
     const robotId = this.robotId;
@@ -631,6 +637,10 @@ export class RobotClient implements RobotLink {
       throw new CommandError("offline", "control socket is not open for video signaling");
     }
     const [type, payload] = args;
+    const offer = type === "video.offer"
+      ? { sessionId: this.videoSessionId ??= `video-${newId()}`, requestId: newId() }
+      : this.videoOffer;
+    if (offer === null && (type === "video.candidate" || type === "video.close")) return;
     const signal = type === 'video.offer' ? { type, payload: this.videoOfferPayload(payload, robotId) }
       : type === 'video.answer' ? { type, payload }
       : type === 'video.candidate' ? { type, payload }
@@ -638,9 +648,9 @@ export class RobotClient implements RobotLink {
     const base: EnvelopeBase = {
       v: PROTOCOL_VERSION,
       robot_id: robotId,
-      session_id: this.sessionId,
+      session_id: offer?.sessionId ?? this.sessionId,
       connection_epoch: this.epoch,
-      request_id: newId(),
+      request_id: offer?.requestId ?? newId(),
       seq: ++this.seq,
       expires_at: Date.now() / 1000 + COMMAND_TTL_SECONDS,
     };
@@ -649,12 +659,12 @@ export class RobotClient implements RobotLink {
     if (text.length > MAX_MESSAGE_BYTES) {
       throw new CommandError("validation", "video signaling frame is too large");
     }
-    if (type === "video.offer") this.videoOfferId = envelope.request_id;
-    if (type === "video.close") this.videoOfferId = null;
+    if (type === "video.offer") this.videoOffer = offer;
+    if (type === "video.close") this.videoOffer = null;
     try {
       socket.send(text);
     } catch {
-      this.videoOfferId = null;
+      this.videoOffer = null;
       // A media signaling failure must not tear down the control socket or its drive slot.
       throw new CommandError("offline", "control socket rejected the video signaling frame");
     }
@@ -674,7 +684,8 @@ export class RobotClient implements RobotLink {
     return () => this.statusListeners.delete(listener);
   }
   private teardown(): void {
-    this.videoOfferId = null;
+    this.videoOffer = null;
+    this.videoSessionId = null;
     this.browserLogs.close();
     this.generation++;
     this.vehicle.fenceManual();
@@ -702,7 +713,7 @@ export class RobotClient implements RobotLink {
     }
   }
   private onClosed(code: number): void {
-    this.videoOfferId = null;
+    this.videoOffer = null;
     this.publishRecovery(null, false);
     this.vehicle.fenceManual();
     this.vehicle.reset();
@@ -719,12 +730,18 @@ export class RobotClient implements RobotLink {
     const envelope = raw instanceof ArrayBuffer ? decodeRasterFrame(raw) : parseInbound(raw);
     if (envelope === null) {
       const video = parseVideoInbound(raw);
-      if (video && video.robot_id === this.robotId && video.connection_epoch === this.epoch && video.session_id === this.sessionId && video.request_id === this.videoOfferId) this.videoListeners.forEach(l => l(video));
+      if (video && this.matchesVideoOffer(video)) this.receiveVideo(video);
       return;
     }
     if (envelope.robot_id !== this.robotId) return;
     if (envelope.type === "snapshot") {
       this.onSnapshot(envelope);
+      return;
+    }
+    if (envelope.payload.request_type === "video.offer" && !envelope.payload.ok &&
+        envelope.payload.error === "unavailable" && this.matchesVideoOffer(envelope)) {
+      // A denial from the relay ends the viewing attempt even if the socket stays open.
+      this.receiveVideo({ ...envelope, type: "video.close", seq: 0, payload: {} });
       return;
     }
     const entry = this.pending.get(envelope.request_id);
@@ -741,13 +758,24 @@ export class RobotClient implements RobotLink {
     if (envelope.payload.ok) entry.resolve(envelope.payload);
     else entry.reject(new CommandError(envelope.payload.error ?? "validation", describeCommandError(envelope.payload.error ?? "validation")));
   }
+  private matchesVideoOffer(frame: EnvelopeBase): boolean {
+    const offer = this.videoOffer;
+    return offer !== null && frame.robot_id === this.robotId && frame.connection_epoch === this.epoch &&
+      frame.session_id === offer.sessionId && frame.request_id === offer.requestId;
+  }
+
+  private receiveVideo(frame: VideoSignalEnvelope): void {
+    if (frame.type === "video.close") this.videoOffer = null;
+    this.videoListeners.forEach(listener => listener(frame));
+  }
+
   private onConnection(incomingEpoch: number): void {
     if (incomingEpoch > 0 && (incomingEpoch < this.epochFrontier || incomingEpoch <= this.retiredEpoch)) return;
     if (incomingEpoch === 0) this.retiredEpoch = Math.max(this.retiredEpoch, this.epochFrontier);
     else this.epochFrontier = Math.max(this.epochFrontier, incomingEpoch);
     const changed = incomingEpoch !== this.epoch;
     if (changed) {
-      this.videoOfferId = null;
+      this.videoOffer = null;
       this.vehicle.fenceManual();
       this.failPending(true);
       this.vehicle.reset();

@@ -110,6 +110,10 @@ class FakePeer:
         self.connection_state = "connected"
         self.bytes_sent = 0
         self.open = True
+        self.retired = False
+
+    def retire(self) -> None:
+        self.retired = True
 
     async def accept_offer(self, offer: SessionDescription) -> SessionDescription:
         return SessionDescription("answer", f"answer-for-{self.request.codec}")
@@ -677,7 +681,7 @@ async def test_aiortc_loopback_delivers_a_real_frame() -> None:
         source=Camera(),
         factory=factory,
     )
-    client = aiortc.RTCPeerConnection()
+    client = aiortc.RTCPeerConnection(aiortc.RTCConfiguration(iceServers=[]))
     client.addTransceiver("video", direction="recvonly")
     arrived: asyncio.Future[tuple[int, int]] = asyncio.get_running_loop().create_future()
 
@@ -880,9 +884,10 @@ async def test_video_offer_on_control_connection_is_accepted_not_closed() -> Non
 
     answer = answer_frame(offer, "answer-for-VP8")
     rig.hub.handle_agent_frame(rig.agent, answer)
-    rig.hub.handle_agent_frame(rig.agent, candidate_frame(connection_epoch=1))
+    candidate = candidate_frame(connection_epoch=1, request_id="video.offer-1")
+    rig.hub.handle_agent_frame(rig.agent, candidate)
     assert not rig.agent.outbox.closed
-    assert drain_outbox(rig.controller) == [answer, candidate_frame(connection_epoch=1)]
+    assert drain_outbox(rig.controller) == [answer, candidate]
 
 
 async def test_video_answer_reaches_only_the_viewer_that_offered() -> None:
@@ -901,6 +906,93 @@ async def test_video_answer_reaches_only_the_viewer_that_offered() -> None:
     assert len(drain_outbox(rig.controller)) == 1
     assert drain_outbox(bystander) == []
     assert not bystander.outbox.closed
+
+
+async def test_same_login_video_takeover_retires_the_old_socket_only_for_video() -> None:
+    pytest.importorskip("fastapi")
+    rig = WireRig()
+    replacement = rig.hub.attach_controller("robot-a", "session-hash")
+    bystander = rig.hub.attach_controller("robot-a", "different-login")
+    assert replacement is not None and bystander is not None
+    first = offer_frame(session_id="video-original", request_id="old", seq=10)
+    current = offer_frame(session_id="video-refreshed", request_id="new")
+    rig.hub.handle_control_frame(rig.controller, first)
+    assert await rig.agent.outbox.get() == first
+    rig.hub.handle_agent_frame(rig.agent, answer_frame(first, "queued before takeover"))
+
+    rig.hub.handle_control_frame(bystander, current)
+    assert rig.agent.outbox.pending == 0
+    assert not bystander.outbox.closed
+
+    rig.hub.handle_control_frame(replacement, current)
+    frames = drain_outbox(rig.agent)
+    assert len(frames) == 2
+    retirement = json.loads(frames[0])
+    assert (retirement["type"], retirement["request_id"], retirement["seq"]) == (
+        "video.close",
+        "old",
+        0,
+    )
+    assert frames[1] == current
+    assert drain_outbox(rig.controller) == [frames[0]]
+
+    rig.hub.handle_control_frame(
+        rig.controller, offer_frame(session_id="video-original", request_id="reclaim", seq=11)
+    )
+    rig.hub.handle_control_frame(
+        rig.controller, wire_frame("video.close", {}, session_id="video-original", seq=12)
+    )
+    rig.hub.handle_control_frame(replacement, candidate_frame(session_id="viewer-1", seq=12))
+    rig.hub.handle_control_frame(
+        replacement, candidate_frame(session_id="video-refreshed", request_id="old", seq=13)
+    )
+    rig.hub.handle_agent_frame(rig.agent, answer_frame(first, "late"))
+    rig.hub.handle_agent_frame(
+        rig.agent, candidate_frame(session_id="video-refreshed", request_id="old")
+    )
+    answer = answer_frame(current, "current")
+    rig.hub.handle_agent_frame(rig.agent, answer)
+    received = drain_outbox(replacement)
+    assert [json.loads(frame)["type"] for frame in received] == [
+        "response",
+        "response",
+        "video.answer",
+    ]
+    assert received[-1] == answer
+    assert not rig.controller.outbox.closed
+    rig.hub.detach(rig.controller)
+    assert drain_outbox(rig.agent) == frames
+
+
+async def test_takeover_queue_refusal_keeps_the_old_viewer() -> None:
+    pytest.importorskip("fastapi")
+    rig = WireRig(outbox_frames=2)
+    replacement = rig.hub.attach_controller("robot-a", "session-hash")
+    assert replacement is not None
+    first = offer_frame()
+    rig.hub.handle_control_frame(rig.controller, first)
+    assert await rig.agent.outbox.get() == first
+    assert rig.agent.outbox.put(b"heartbeat", "heartbeat")
+    current = offer_frame(session_id="refreshed", request_id="new")
+    rig.hub.handle_control_frame(replacement, current)
+    assert drain_outbox(rig.agent) == [b"heartbeat"]
+    assert not replacement.outbox.closed
+
+    answer = answer_frame(first, "still active")
+    rig.hub.handle_agent_frame(rig.agent, answer)
+    assert drain_outbox(rig.controller) == [answer]
+    assert await rig.agent.outbox.get() == b"heartbeat"
+    rig.hub.handle_control_frame(replacement, current)
+    assert json.loads(await rig.agent.outbox.get())["type"] == "video.close"
+    assert await rig.agent.outbox.get() == current
+
+    rig.hub.handle_control_frame(replacement, wire_frame("video.close", {}, session_id="refreshed"))
+    assert json.loads(await rig.agent.outbox.get())["type"] == "video.close"
+    rig.hub.handle_control_frame(rig.controller, offer_frame(seq=2, request_id="old-retry"))
+    assert rig.agent.outbox.pending == 0
+    reopened = offer_frame(session_id="video-reopened", seq=3, request_id="explicit-reopen")
+    rig.hub.handle_control_frame(rig.controller, reopened)
+    assert drain_outbox(rig.agent) == [reopened]
 
 
 async def test_late_video_signaling_cannot_remove_the_current_offer_route() -> None:
@@ -1127,10 +1219,12 @@ async def test_a_full_controller_queue_drops_video_and_keeps_the_socket() -> Non
     rig.hub.handle_control_frame(rig.controller, offer)
     answer = answer_frame(offer, "a")
     rig.hub.handle_agent_frame(rig.agent, answer)
-    rig.hub.handle_agent_frame(rig.agent, candidate_frame(connection_epoch=1))
+    rig.hub.handle_agent_frame(
+        rig.agent, candidate_frame(connection_epoch=1, request_id="video.offer-1")
+    )
     assert rig.controller.outbox.pending == 2  # the controller's queue is full of video
 
-    late = candidate_frame(connection_epoch=1, request_id="late")
+    late = candidate_frame(connection_epoch=1, request_id="video.offer-1", seq=2)
     rig.hub.handle_agent_frame(rig.agent, late)
     assert not rig.controller.outbox.closed  # a lost candidate must not drop the control socket
     assert not rig.agent.outbox.closed
@@ -1197,7 +1291,7 @@ async def test_preview_paces_latest_frame_before_peer_push() -> None:
         await session.close()
 
 
-async def test_close_then_reopen_waits_for_previous_session_cleanup() -> None:
+async def test_close_then_reopen_answers_before_previous_session_cleanup() -> None:
     from senior_contracts.wire import validate_frame
     from vehicle_manager.agent.runtime_bindings import VideoSignaling
 
@@ -1224,13 +1318,63 @@ async def test_close_then_reopen_waits_for_previous_session_cleanup() -> None:
         signaling.submit(validate_frame(json.dumps(close).encode(), "robot-a"))
         await asyncio.wait_for(closing.wait(), 1)
         signaling.submit(validate_frame(offer_frame(session_id="replacement"), "robot-a"))
-        await asyncio.sleep(0.01)
-        assert second_factory.opened == 0
-        release.set()
         answer = await asyncio.wait_for(sent.get(), 1)
         assert answer.type == "video.answer"
         assert answer.session_id == "replacement"
+        assert first_factory.peers[0].retired
+        assert not second_factory.peers[0].retired
+        assert first_factory.encoders == 1
+        assert second_factory.encoders == 1
+        release.set()
+        await settle(lambda: first_factory.encoders == 0)
         assert first_factory.encoders == 0
+        assert second_factory.encoders == 1
+    finally:
+        release.set()
+        await signaling.close()
+    assert second_factory.encoders == 0
+
+
+async def test_replacing_failed_negotiation_does_not_cancel_peer_cleanup() -> None:
+    from senior_contracts.wire import validate_frame
+    from vehicle_manager.agent.runtime_bindings import VideoSignaling
+
+    first, first_factory, _, _ = make_session()
+    second, second_factory, _, _ = make_session()
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    original_open = first_factory.open
+
+    async def fail_negotiation(_offer):
+        raise ValueError("negotiation failed")
+
+    async def open_failing_peer(request):
+        peer = await original_open(request)
+        original_close = peer.close
+
+        async def close():
+            closing.set()
+            await release.wait()
+            await original_close()
+
+        peer.accept_offer = fail_negotiation
+        peer.close = close
+        return peer
+
+    first_factory.open = open_failing_peer
+    sessions = iter([first, second])
+    sent = asyncio.Queue()
+    signaling = VideoSignaling("robot-a", 1, send=sent.put, make_session=lambda: next(sessions))
+    try:
+        signaling.submit(validate_frame(offer_frame(seq=1), "robot-a"))
+        await asyncio.wait_for(closing.wait(), 1)
+        signaling.submit(validate_frame(offer_frame(seq=2, request_id="current"), "robot-a"))
+        answer = await asyncio.wait_for(sent.get(), 1)
+        assert answer.type == "video.answer" and answer.request_id == "current"
+        release.set()
+        await settle(lambda: first_factory.encoders == 0)
+        assert first_factory.encoders == 0
+        assert sent.empty()
         assert second_factory.encoders == 1
     finally:
         release.set()

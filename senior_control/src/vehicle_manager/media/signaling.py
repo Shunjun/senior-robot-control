@@ -29,7 +29,6 @@ class VideoSignaling:
         send: Callable[[VideoEnvelope], Awaitable[None]],
         make_session: Callable[[], VideoSession | None],
         queue_factory: Callable[[str, int], asyncio.Queue[str]],
-        previous_cleanup: asyncio.Task[None] | None = None,
     ) -> None:
         self._queue_factory = queue_factory
         self._robot_id = robot_id
@@ -37,12 +36,12 @@ class VideoSignaling:
         self._send = send
         self._make_session = make_session
         self._offer: VideoSdpEnvelope | None = None
+        self._session: VideoSession | None = None
         self._task: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._refusal: asyncio.Task[None] | None = None
         self._candidates: asyncio.Queue[str] = self._new_queue()
         self._closed = False
-        self._previous_cleanup = previous_cleanup
 
     def _new_queue(self) -> asyncio.Queue[str]:
         return self._queue_factory("vision.signaling.candidates", VideoLimits().max_candidates)
@@ -67,18 +66,18 @@ class VideoSignaling:
                     return
                 # A newer offer supersedes the old one even if its close was lost.
                 self._cancel_offer()
-            previous = set(self._tasks)
-            if self._previous_cleanup is not None and not self._previous_cleanup.done():
-                previous.add(self._previous_cleanup)
             self._offer = frame
             self._candidates = self._new_queue()
-            self._task = asyncio.create_task(self._serve_after(previous, frame, self._candidates))
+            self._task = asyncio.create_task(self._serve(frame, self._candidates))
             self._tasks.add(self._task)
             self._task.add_done_callback(self._tasks.discard)
         elif self._offer is not None and frame.session_id == self._offer.session_id:
-            # //Compatible: the existing relay synthesizes a zero-sequence close on detach.
+            # //Compatible: the relay uses seq=0 on detach, and legacy browsers
+            # may use a different request ID for each normal frame.
             relay_close = isinstance(frame, VideoCloseEnvelope) and frame.seq == 0
-            if relay_close and frame.request_id not in (self._offer.request_id, "video-close"):
+            if (
+                relay_close or frame.session_id.startswith("video-")
+            ) and frame.request_id != self._offer.request_id:
                 return
             if not relay_close and frame.seq < self._offer.seq:
                 return
@@ -89,8 +88,14 @@ class VideoSignaling:
 
     def _cancel_offer(self) -> None:
         self._offer = None
-        if self._task is not None:
-            self._task.cancel()
+        session, self._session = self._session, None
+        # //Compatible: injected session implementations may expose only async close.
+        retire = getattr(session, "retire", None)
+        if retire is not None:
+            retire()
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
 
     def retire(self) -> None:
         """Stop accepting frames and cancel negotiation or media immediately."""
@@ -107,27 +112,18 @@ class VideoSignaling:
             # A caller's cleanup deadline must not send a second cancellation into peer.close().
             await asyncio.wait(tasks)
 
-    async def _serve_after(
-        self,
-        previous: set[asyncio.Task[None]],
-        offer: VideoSdpEnvelope,
-        candidates: asyncio.Queue[str],
-    ) -> None:
-        if previous:
-            # Do not propagate a second cancellation into the old peer's cleanup.
-            await asyncio.wait(previous)
-        await self._serve(offer, candidates)
-
     async def _serve(self, offer: VideoSdpEnvelope, candidates: asyncio.Queue[str]) -> None:
         session = None
         try:
-            session = self._make_session()
+            session = self._session = self._make_session()
             if session is None:
                 await self._notify_closed(offer)
                 return
             answer = await session.offer(
                 self._robot_id, SessionDescription("offer", offer.payload.sdp)
             )
+            if self._offer is not offer:
+                return
             await self._send(
                 VideoSdpEnvelope(
                     v=1,
@@ -141,17 +137,23 @@ class VideoSignaling:
                     payload=SdpPayload(sdp=answer.sdp),
                 )
             )
-            while True:
-                await session.add_ice_candidate(await candidates.get())
+            while self._offer is offer:
+                candidate = await candidates.get()
+                if self._offer is offer:
+                    await session.add_ice_candidate(candidate)
         except (VideoError, ValueError) as error:
             logger.info("video session refused: %s", error)
-            await self._notify_closed(offer)
+            if self._offer is offer:
+                await self._notify_closed(offer)
         except Exception:
             logger.warning("video signaling failed", exc_info=True)
-            await self._notify_closed(offer)
+            if self._offer is offer:
+                await self._notify_closed(offer)
         finally:
             if self._task is asyncio.current_task():
                 self._offer = None
+                self._task = None
+                self._session = None
             if session is not None:
                 try:
                     await session.close()
