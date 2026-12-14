@@ -8,7 +8,7 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { testPort } from "../../api/vehicleState.testUtils";
+import { runtime, testPort } from "../../api/vehicleState.testUtils";
 import { ManualController } from "./ManualController";
 import { DriveView } from "./DriveView";
 import { EmergencyStop } from "./EmergencyStop";
@@ -28,6 +28,27 @@ function link(port = testPort()): RobotLink {
     subscribeStatus: () => () => {},
   };
 }
+it("shows measured turn including zero without a body reference", () => {
+  const port = testPort();
+  render(<DriveView robotId="robot" link={link(port)} snapshot={null} />);
+  const sample = {
+    schema: 1, source_id: "laser", sequence: 1, body_frame: "base_footprint",
+    linear_unit: "m/s", angular_unit: "rad/s", attitude_unit: "rad",
+    interval_start_ns: "1700000000000000000", interval_end_ns: "1700000000127000003",
+    valid: true, reason: "qualified", vx_mps: 0, vy_mps: 0, wz_rad_s: 0,
+    imu_stamp_ns: null, imu_frame: null, pitch_rad: null, roll_rad: null,
+  } as const;
+  const turn = () => screen.getByText(/转向.*rad/).querySelector("b")?.textContent;
+  act(() => port.update(runtime({ sequence: 2, vehicle_telemetry: sample }), true));
+  expect(turn()).toBe("0.00");
+  act(() => port.update(runtime({
+    sequence: 3, vehicle_telemetry: { ...sample, sequence: 2, wz_rad_s: -0.12 },
+  }), true));
+  expect(turn()).toBe("-0.12");
+  act(() => port.update(runtime({ sequence: 4, vehicle_telemetry: null }), true));
+  expect(turn()).toBe("不可用");
+});
+
 describe("normalized manual ownership", () => {
   it("prepared authority stays still until a fresh press and sends normalized gear intent", async () => {
     vi.useFakeTimers();

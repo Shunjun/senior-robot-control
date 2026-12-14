@@ -142,7 +142,7 @@ export interface ControlSurfaceProps {
   snapshot: RobotSnapshot;
   active?: boolean;
   statusOpen?: boolean;
-  onStatusClose?: (() => void) | undefined;
+  onStatusChange?: ((open: boolean) => void) | undefined;
   controlConnected?: boolean;
   cameraOn?: boolean;
   onCameraChange?: (enabled: boolean) => void;
@@ -276,7 +276,7 @@ export function ControlSurface({
   snapshot,
   active = true,
   statusOpen = false,
-  onStatusClose,
+  onStatusChange,
   controlConnected: panelConnected,
   cameraOn: controlledCamera,
   onCameraChange, recoveryScope, onRecoveryLogs,
@@ -558,7 +558,7 @@ export function ControlSurface({
     setView("map");
     setDraft(null);
     setNavPick("hint");
-    onStatusClose?.();
+    onStatusChange?.(false);
   }
 
   async function editMappingPose(
@@ -710,7 +710,7 @@ export function ControlSurface({
     <TaskList
       snapshot={snapshot}
       link={link}
-      onPickStart={() => { setView("map"); onStatusClose?.(); }}
+      onPickStart={() => { setView("map"); onStatusChange?.(false); }}
       workspace={workspace}
       map={map}
       unavailable={message}
@@ -810,6 +810,11 @@ export function ControlSurface({
             </div>
             <div className={ui.grow} />
             <Switch
+              label="状态"
+              checked={statusOpen}
+              onChange={(open) => onStatusChange?.(open)}
+            />
+            <Switch
               label="摄像头"
               checked={cameraOn}
               disabled={!!cameraFailure || !connected}
@@ -829,7 +834,7 @@ export function ControlSurface({
               }
             >
               <StatusOverlay
-                onClose={onStatusClose}
+                onClose={() => onStatusChange?.(false)}
                 snapshot={snapshot}
                 port={link.vehicle}
                 tab={statusTab}
@@ -902,7 +907,7 @@ export function ControlSurface({
                     setView("map");
                     setDraft(null);
                     setNavPick("goal");
-                    onStatusClose?.();
+                    onStatusChange?.(false);
                   }}
                   onCalibrate={() => void startHint()}
                   {...(homeEdits
@@ -911,7 +916,7 @@ export function ControlSurface({
                           setView("map");
                           setDraft(null);
                           setNavPick("home");
-                        onStatusClose?.();
+                          onStatusChange?.(false);
                         },
                       }
                     : {})}

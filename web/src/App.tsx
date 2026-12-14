@@ -14,7 +14,7 @@ import {
   useParams,
 } from "react-router-dom";
 
-import { ChevronDown, CircleDot, ArrowLeftRight } from "lucide-react";
+import { ChevronDown } from "lucide-react";
 import vehicleMarker from "./assets/vehicle-marker.svg";
 import { Button } from "./components/ui/Button";
 import { SegmentedControl } from "./components/ui/SegmentedControl";
@@ -80,12 +80,9 @@ const ui = {
     "[&>div[role=group]]:bg-none [&>div[role=group]]:bg-transparent [&>div[role=group]]:pt-0 [&>div[role=group]]:pr-0 [&>div[role=group]]:pb-0 [&>div[role=group]]:pl-0 [&>div[role=group]]:w-[max-content] [&>div[role=group]]:justify-self-start",
     "[&>div[role=group]_button]:text-xs [&>div[role=group]_button]:pt-[9px] [&>div[role=group]_button]:pr-[13px] [&>div[role=group]_button]:pb-[9px] [&>div[role=group]_button]:pl-[13px] max-[760.001px]:gap-[7px] max-[760.001px]:flex-wrap max-[760.001px]:h-auto",
     "max-[760.001px]:min-h-[44px] max-[760.001px]:[&>button]:text-xs max-[460.001px]:grid max-[460.001px]:grid-cols-[auto_minmax(0,_1fr)_auto_auto] max-[460.001px]:gap-[7px] max-[460.001px]:[&>div[role=group]]:[grid-row:2] max-[460.001px]:[&>div[role=group]]:[grid-column:1/3] max-[460.001px]:[&>div[role=group]_button]:text-xs",
-    "max-[460.001px]:[&>div[role=group]_button]:min-h-0 max-[460.001px]:[&>div[role=group]_button]:pt-[7px] max-[460.001px]:[&>div[role=group]_button]:pr-[7px] max-[460.001px]:[&>div[role=group]_button]:pb-[7px] max-[460.001px]:[&>div[role=group]_button]:pl-[7px] max-[460.001px]:[&>.app-grow]:hidden max-[460.001px]:[&>button[aria-label=切换速度单位]]:[grid-row:1] max-[460.001px]:[&>button[aria-label=切换速度单位]]:[grid-column:3]",
-    "max-[460.001px]:[&>button[aria-label=切换速度单位]]:min-h-0 max-[460.001px]:[&>button[aria-label=切换速度单位]]:text-xs max-[460.001px]:[&>button[aria-label=切换速度单位]]:pt-[5px] max-[460.001px]:[&>button[aria-label=切换速度单位]]:pr-[9px] max-[460.001px]:[&>button[aria-label=切换速度单位]]:pb-[5px] max-[460.001px]:[&>button[aria-label=切换速度单位]]:pl-[9px] max-[460.001px]:[&>button[aria-label=切换速度单位]]:leading-[1.2] max-[460.001px]:[&>button[aria-expanded]]:[grid-row:2]",
-    "max-[460.001px]:[&>button[aria-expanded]]:[grid-column:3] max-[460.001px]:[&>button[aria-expanded]]:min-h-0 max-[460.001px]:[&>button[aria-expanded]]:text-xs max-[460.001px]:[&>button[aria-expanded]]:pt-1.5 max-[460.001px]:[&>button[aria-expanded]]:pr-2 max-[460.001px]:[&>button[aria-expanded]]:pb-1.5 max-[460.001px]:[&>button[aria-expanded]]:pl-2 max-[460.001px]:[&>div:has(>button[aria-label=急停])]:[grid-row:1/3]",
-    "max-[460.001px]:[&>div:has(>button[aria-label=急停])]:[grid-column:4] [&>button[aria-label=切换速度单位]]:text-xs [&>button[aria-label=切换速度单位]]:pt-2 [&>button[aria-label=切换速度单位]]:pr-2.5 [&>button[aria-label=切换速度单位]]:pb-2 [&>button[aria-label=切换速度单位]]:pl-2.5 [&>button[aria-label=切换速度单位]>span]:flex [&>button[aria-label=切换速度单位]>span]:items-center",
-    "[&>button[aria-label=切换速度单位]>span]:gap-1 [&>button[aria-label=切换速度单位]_small]:flex [&>button[aria-label=切换速度单位]_small]:items-center [&>button[aria-label=切换速度单位]_small]:gap-[3px] [&>button[aria-label=切换速度单位]_small]:text-app-header-color [&>button[aria-label=切换速度单位]_small]:text-xs [&>button[aria-expanded]]:text-sm max-[460.001px]:[&>button[aria-label=切换速度单位]>span]:block",
-    "max-[460.001px]:[&>button[aria-label=切换速度单位]_small]:mt-px max-[460.001px]:[&>button[aria-label=切换速度单位]_small]:text-xs [&>button[aria-label=切换速度单位]_small_svg]:w-[10px] [&>button[aria-label=切换速度单位]_small_svg]:h-[10px]"
+    "max-[460.001px]:[&>div[role=group]_button]:min-h-0 max-[460.001px]:[&>div[role=group]_button]:pt-[7px] max-[460.001px]:[&>div[role=group]_button]:pr-[7px] max-[460.001px]:[&>div[role=group]_button]:pb-[7px] max-[460.001px]:[&>div[role=group]_button]:pl-[7px] max-[460.001px]:[&>.app-grow]:hidden",
+    "max-[460.001px]:[&>div:has(>button[aria-label=急停])]:[grid-row:1/3]",
+    "max-[460.001px]:[&>div:has(>button[aria-label=急停])]:[grid-column:4]",
   ].join(" "),
   brand: [
     "app-brand flex items-center gap-[9px] whitespace-nowrap pr-5 border-r [border-right-style:solid]",
@@ -256,7 +253,8 @@ function Shell({
         page={workspace.page}
         onPageChange={workspace.setPage}
         statusOpen={workspace.statusOpen}
-        onStatusClose={() => workspace.setStatusOpen(false)}
+        onStatusChange={workspace.setStatusOpen}
+        onUnitChange={workspace.setUnit}
       />
     );
   } else if (list.status === "loading") {
@@ -279,6 +277,7 @@ function Shell({
       <section className="relative h-[var(--viewport-height)] min-h-[var(--viewport-min)]">
         <VehicleSettings
           enabled={false}
+          onUnitChange={workspace.setUnit}
           onBack={() => workspace.setPage("control")}
           onLogout={onLogout}
           loggingOut={loggingOut}
@@ -337,33 +336,6 @@ function Shell({
           )}
           {!selected && <Button onClick={() => workspace.setPage("settings")}>设置</Button>}
           <div className={ui.grow} />
-          {selected && (
-            <Button
-              aria-label="切换速度单位"
-              disabled={!selected}
-              onClick={() =>
-                workspace.setUnit(workspace.unit === "m/s" ? "km/h" : "m/s")
-              }
-            >
-              <span>
-                {workspace.unit}
-                <small>
-                  <ArrowLeftRight size={10} />
-                  {workspace.unit === "m/s" ? "km/h" : "m/s"}
-                </small>
-              </span>
-            </Button>
-          )}
-          {selected && (
-            <Button
-              disabled={!selected || workspace.page !== "control"}
-              aria-expanded={workspace.statusOpen}
-              onClick={() => workspace.setStatusOpen(!workspace.statusOpen)}
-            >
-              <CircleDot size={12} />
-              状态
-            </Button>
-          )}
           {selected && <EmergencyStop key={selected.id} link={link} compact />}
         </header>
         {notice !== null && (

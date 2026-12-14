@@ -2725,11 +2725,22 @@ it("V4/V6 keeps connection and first snapshot states in a single viewport withou
   link.emit(snapshot("robot-alpha"));
   expect(container.querySelector("[data-freshness]")).toBe(viewport);
   expect(container.querySelector("article[data-workspace]")).toBeNull();
+  const status = screen.getByRole("switch", { name: "状态" });
+  expect(status.nextElementSibling).toBe(screen.getByRole("switch", { name: "摄像头" }));
+  fireEvent.click(status);
+  expect(status.getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(screen.getByRole("button", { name: "关闭状态" }));
+  expect(status.getAttribute("aria-checked")).toBe("false");
+  expect(screen.queryByRole("group", { name: "速度单位" })).toBeNull();
   expect(screen.queryByText(/最后同步/)).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "设置" }));
   expect(screen.getByRole("navigation", { name: "设置分类" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "状态与性能" }));
   expect(screen.getByText("车辆诊断与固定回波校准")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "km/h" }));
+  expect(screen.getByRole("button", { name: "km/h" }).getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(screen.getByRole("button", { name: "摄像头与预览" }));
+  expect(screen.queryByRole("switch", { name: "显示摄像头预览" })).toBeNull();
 });
 
 it("keeps the approved login reveal, busy guard and successful device initialization on the real authentication chain", async () => {
