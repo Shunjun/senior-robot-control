@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import pytest
 from cloud.snapshots import SnapshotCache
-from senior_contracts.wire import RobotPosePayload, ScanPointPayload, SnapshotPayload
+from senior_contracts.wire import RobotPosePayload, SnapshotPayload
 from vehicle_manager.agent.local_adapters import IpcState
 from vehicle_manager.agent.local_clients import LocalClient
 from vehicle_manager.agent.snapshot_decode import snapshot_from_envelope
@@ -24,7 +24,7 @@ def test_live_geometry_round_trips_and_stale_or_offline_copies_clear_it():
         collected_at=10.0,
         map_generation="generation-1",
         robot_pose=RobotPosePayload(x=1.0, y=2.0, yaw=0.5),
-        scan_points=(ScanPointPayload(x=2.0, y=3.0),),
+        scan_points=(2.0, 3.0),
         navigation_block_reason="planner state unavailable",
     )
 
@@ -99,13 +99,15 @@ def test_snapshot_geometry_rejects_nonfinite_and_oversized_input():
     }
     from pydantic import ValidationError
 
-    points = [{"x": 0.0, "y": 0.0}] * 180
-    assert len(SnapshotPayload.model_validate({**base, "scan_points": points}).scan_points) == 180
-
+    flat = [1.0, -2.0] * 180
+    assert SnapshotPayload.model_validate({**base, "scan_points": flat}).scan_points == flat
     for geometry in (
+        {"scan_points": [1.0]},
+        {"scan_points": [1.0, float("nan")]},
+        {"scan_points": [*flat, 1.0, 2.0]},
         {"robot_pose": {"x": float("nan"), "y": 0.0, "yaw": 0.0}},
         {"scan_points": [{"x": 0.0, "y": float("inf")}]},
-        {"scan_points": [*points, {"x": 0.0, "y": 0.0}]},
+        {"scan_points": [{"x": 0.0, "y": 0.0}]},
     ):
         with pytest.raises(ValidationError):
             SnapshotPayload.model_validate({**base, **geometry})

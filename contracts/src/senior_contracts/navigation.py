@@ -8,6 +8,7 @@ from senior_contracts.mapping import MapRefPayload
 
 
 class NavigationReferenceBody(MapRefPayload):
+    map_generation: str | None = Field(default=None, min_length=1, max_length=128)
     grid_id: str = Field(min_length=1, max_length=128)
 
 
@@ -17,7 +18,11 @@ class NavigationGoalBody(NavigationReferenceBody):
     yaw: float
 
 
-class WaypointCreateBody(NavigationGoalBody):
+class WaypointCreateBody(MapRefPayload):
+    grid_id: str = Field(min_length=1, max_length=128)
+    x: float
+    y: float
+    yaw: float
     waypoint_id: str = Field(min_length=1, max_length=128)
 
 

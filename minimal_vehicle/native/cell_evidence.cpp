@@ -114,31 +114,6 @@ struct Candidate {
 };
 using Candidates = std::map<std::uint64_t, Candidate>;
 
-//Compatible: v1 temporary evidence is decoded for structural validation only;
-// its two-view counters must never become votes for the new five-frame rule.
-struct LegacyCandidateCell {
-    std::string anchor;
-    Cell local_cell;
-    Point local_point, odom_point;
-    Cell display_cell;
-    std::shared_ptr<const Transform> odom_anchor;
-    std::optional<View> first_view;
-    ViewRun run;
-    bool confirmed = false;
-    std::uint64_t last_hit = 0;
-
-    template<class A> void runtime_fields(A& a) {
-        a(anchor, local_cell, local_point, odom_point, display_cell, odom_anchor, first_view,
-          run, confirmed, last_hit);
-    }
-};
-struct LegacyCandidate {
-    std::vector<LegacyCandidateCell> cells;
-    std::map<std::string, std::string> support_ids;
-    std::size_t missing_frames = 0;
-    template<class A> void runtime_fields(A& a) { a(cells, support_ids, missing_frames); }
-};
-
 Point unit(Point p) {
     const auto length = std::hypot(p.x, p.y);
     return length > 1e-9 ? Point{p.x / length, p.y / length} : Point{};
@@ -1036,19 +1011,16 @@ std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheck
     CellRuntimeCut::Data d;
     runtime::Bytes free, tracker;
     bool extent = false;
-    const bool legacy = bytes.size() >= 8 && std::equal(bytes.begin(), bytes.begin() + 8, "MVCELLRT");
-    std::map<std::uint64_t, LegacyCandidate> old_candidates;
-    runtime::decode(bytes, legacy ? "MVCELLRT" : "MVCEL2RT", budget, [&](auto& a) {
+    runtime::decode(bytes, "MVCEL2RT", budget, [&](auto& a) {
         a(binding, d.structural_checksum, free, tracker);
-        if (legacy) a(old_candidates);
-        else a(d.candidates);
+        a(d.candidates);
         a(d.candidate_world, d.last_stamp,
           d.persistent_revision, d.evidence_revision, d.identity, d.display_dirty, d.display, extent);
         if (extent) {
             d.minimum_extent.emplace();
             a(d.minimum_extent->lower, d.minimum_extent->upper);
         }
-        if (!legacy) a(d.independent_frame, d.last_sample, d.last_received, d.independent_source);
+        a(d.independent_frame, d.last_sample, d.last_received, d.independent_source);
     });
     if (binding.map_id != expected.map_id || binding.content_generation != expected.content_generation
         || binding.watermark != expected.watermark || binding.fixed_sha256 != expected.fixed_sha256
@@ -1063,25 +1035,9 @@ std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheck
         // A track can stay visible for max_frames after leaving the current set.
         || d.candidates.size() > GeometryLimits{}.max_tracks * (GeometryLimits{}.max_frames + 1))
         throw std::invalid_argument("runtime fixed-cut mismatch");
-    if (!legacy && (d.independent_frame > d.evidence_revision
-        || (d.independent_frame && (!d.independent_source || !d.last_stamp))))
+    if (d.independent_frame > d.evidence_revision
+        || (d.independent_frame && (!d.independent_source || !d.last_stamp)))
         throw std::invalid_argument("runtime independent scan frontier invalid");
-    if (legacy) {
-        for (const auto& [id, candidate] : old_candidates) {
-            if (!id || old_candidates.size() > GeometryLimits{}.max_tracks || candidate.missing_frames > GeometryLimits{}.max_frames)
-                throw std::invalid_argument("legacy runtime candidate bounds");
-            for (const auto& cell : candidate.cells) {
-                if (!cp.graph.anchors.count(cell.anchor) || !cell.odom_anchor || !d.last_stamp
-                   || cell.last_hit > *d.last_stamp || cell.run.first_stamp > *d.last_stamp
-                   || (cell.run.count && !cell.run.sample) || (cell.first_view && cell.first_view->error < 0))
-                    throw std::invalid_argument("legacy runtime candidate invalid");
-            }
-            for (const auto& [anchor, id] : candidate.support_ids) {
-                if (!cp.graph.anchors.count(anchor) || !cp.supports.count(id))
-                    throw std::invalid_argument("legacy runtime support invalid");
-            }
-        }
-    }
     for (const auto& [id, candidate] : d.candidates) {
         if (!id || candidate.missing_frames > GeometryLimits{}.max_frames)
             throw std::invalid_argument("runtime candidate bounds");
@@ -1118,16 +1074,6 @@ std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheck
     d.free = FreeEvidence::restore_runtime(free, budget);
     auto restored_tracker = GeometryTracker::restore_runtime(tracker, budget);
     d.tracker.swap(restored_tracker);
-    if (legacy) {
-        //Compatible: retain the durable cut and watermarks, discard legacy
-        // temporary windows and preview rather than inventing new-rule votes.
-        d.candidates.clear();
-        d.candidate_world.clear();
-        d.tracker.reset();
-        d.free = FreeEvidence(cp.resolution_m, FreeEvidence::Mode::cells);
-        d.display.reset();
-        d.display_dirty = true;
-    }
     auto result = restore_checkpoint(cp, loaded);
     auto& s = *result->state_;
     s.free = std::move(d.free);

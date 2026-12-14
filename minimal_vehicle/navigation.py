@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from math import cos, isfinite, sin
+from math import isfinite
 from uuid import uuid4
 
 from senior_contracts.errors import ErrorCode
@@ -110,7 +110,7 @@ class Navigation:
             or raster is None
             or body.map_id != ref.map_id
             or body.reference_revision != ref.reference_revision
-            or body.grid_id != raster.grid_id
+            or body.map_generation != self.mapping.generation
         ):
             error = ErrorCode.CONFLICT
         elif not self.ready or manual or target is None:
@@ -122,26 +122,21 @@ class Navigation:
             and not self.worker.done()
         ):
             error = ErrorCode.CONFLICT
+        elif not all(isfinite(v) for v in (target.x, target.y, target.yaw)):
+            error = ErrorCode.CONFLICT
         else:
-            g = raster.geometry
-            dx, dy = target.x - g.x, target.y - g.y
-            x, y = cos(g.yaw) * dx + sin(g.yaw) * dy, -sin(g.yaw) * dx + cos(g.yaw) * dy
-            if not all(isfinite(v) for v in (target.x, target.y, target.yaw)) or not (
-                0 <= x < g.width * g.resolution and 0 <= y < g.height * g.resolution
-            ):
-                error = ErrorCode.CONFLICT
-            else:
-                if self.state.task_id is not None:
-                    self.history[self.state.task_id] = self.state
-                state = tasks.Lifecycle(version=self.state.version)
-                transition = tasks.command(
-                    state,
-                    tasks.Command(operation, "submit", operation, actions=("goal",)),
-                    self.context(),
-                )
-                self.state = transition.state
-                self.target, self.selection = target, self.mapping.generation
-                self._start()
+            # Nav2 plans against the live costmap. The browser image may lag or grow.
+            if self.state.task_id is not None:
+                self.history[self.state.task_id] = self.state
+            state = tasks.Lifecycle(version=self.state.version)
+            transition = tasks.command(
+                state,
+                tasks.Command(operation, "submit", operation, actions=("goal",)),
+                self.context(),
+            )
+            self.state = transition.state
+            self.target, self.selection = target, self.mapping.generation
+            self._start()
         self.receipts[operation] = (fingerprint, error)
         return error
 

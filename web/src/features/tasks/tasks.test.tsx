@@ -429,7 +429,7 @@ it("assembles current occupancy tiles and catalog before allowing route edits", 
     map_ref: snapshot.map_ref,
     grid_id: "grid-1",
   };
-  robotLink.rawRequest.mockImplementation(async (type, payload) => {
+  robotLink.rawRequest.mockImplementation(async (type) => {
     if (type === "map.manifest")
       return {
         data: {
@@ -438,27 +438,11 @@ it("assembles current occupancy tiles and catalog before allowing route edits", 
           height: 2,
           resolution: 1,
           origin: map.origin,
-          tile_size: 32,
+          tile_size: 32, raster_version: 1, batchEnd: 2,
+          raster_batch: { read_id: "cut", map_generation: snapshot.map_generation ?? null, base_grid_id: null, offset: 0 },
+          batchBytes: new Int8Array([0,0,0,0,...Array(32).fill(0),...Array(32).fill(-1),0,0,0,1,5,75]),
         },
       };
-    if (type === "map.tile") {
-      const x = (
-        payload as {
-          tile_x: number;
-        }
-      ).tile_x;
-      return {
-        data: {
-          ...identity,
-          tile_x: x,
-          tile_y: 0,
-          width: x === 0 ? 32 : 1,
-          height: 2,
-          cells:
-            x === 0 ? [...Array(32).fill(0), ...Array(32).fill(-1)] : [5, 75],
-        },
-      };
-    }
     return {
       data: { ...identity, waypoints: workspace.waypoints, next_cursor: null },
     };
@@ -483,7 +467,7 @@ it("assembles current occupancy tiles and catalog before allowing route edits", 
     75,
   ]);
   expect(robotLink.rawRequest.mock.calls.map(([type]) => type)).toEqual(
-    ["map.manifest", "map.tile", "map.tile", "waypoint.list"],
+    ["map.manifest", "map.manifest", "waypoint.list"],
   );
 });
 
@@ -600,7 +584,7 @@ it("shows current vehicle and laser hits on task maps only for qualified live ge
     ...snapshot,
     map_generation: workspace.grid_id,
     robot_pose: { x: 1, y: 2, yaw: 0.2 },
-    scan_points: [{ x: 2, y: 3 }],
+    scan_points: [2, 3],
     scan_layer: {
       map_ref: snapshot.map_ref!, map_generation: workspace.grid_id,
       backend_boot: "boot", source_id: "a".repeat(64), sequence: 1,
@@ -1303,13 +1287,14 @@ it("updates Q tail in the task map without rereading tiles and still reloads G",
   robotLink.rawRequest.mockImplementation(async type => {
     const identity = { robot_id: snapshot.robot_id, map_ref: snapshot.map_ref!, grid_id: grid };
     if (type === "map.manifest") return { ok: true, data: { ...identity, width: 1, height: 1,
-      resolution: 1, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32 } };
-    if (type === "map.tile") return { ok: true, data: { ...identity, tile_x: 0, tile_y: 0,
-      width: 1, height: 1, cells: [100] } };
+      resolution: 1, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32, raster_version: 1,
+      batchEnd: 1, batchBytes: new Int8Array([0,0,0,0,100]),
+      raster_batch: { read_id: grid, map_generation: "R1", base_grid_id: null, offset: 0 } } };
     return { ok: true };
   });
+  const coordinates = Array.from({ length: 96 }, () => [.2, .4]).flat();
   const scan = projectScan({ ...snapshot, map_generation: "R1", map_grid_id: grid,
-    scan_points: Array.from({ length: 96 }, () => ({ x: .2, y: .4 })),
+    scan_points: coordinates,
     scan_layer: {
       map_ref: snapshot.map_ref!, map_generation: "R1", backend_boot: "boot",
       source_id: "a".repeat(64), sequence: 1, sampled_at: 10, expires_at: 10.5,
@@ -1324,24 +1309,23 @@ it("updates Q tail in the task map without rereading tiles and still reloads G",
   }
   const { rerender } = render(<TaskMap value={scan} />);
   await screen.findByLabelText("当前扫描预览");
-  const tail = () => screen.getByLabelText("当前扫描预览").querySelectorAll("circle")[95]!.getAttribute("cx");
+  const tail = () => screen.getByLabelText("当前扫描预览").querySelector("path")!.getAttribute("d");
   const first = tail();
-  const next = { ...scan, scan_points: [...scan.scan_points!.slice(0, 95), { x: .8, y: .4 }],
+  const next = { ...scan, scan_points: [...coordinates.slice(0, 190), .8, .4],
     scan_layer: { ...scan.scan_layer!, sequence: 2 } };
   rerender(<TaskMap value={projectScan(next)} />);
   expect(tail()).not.toBe(first);
-  expect(robotLink.rawRequest.mock.calls.filter(([type]) => type === "map.tile")).toHaveLength(1);
-  expect(robotLink.rawRequest.mock.calls.filter(([type]) => type === "map.manifest")).toHaveLength(1);
+  expect(robotLink.rawRequest.mock.calls.filter(([type]) => type === "map.manifest")).toHaveLength(2);
   grid = "grid-2";
   rerender(<TaskMap value={projectScan({ ...next, map_grid_id: grid })} />);
-  await waitFor(() => expect(robotLink.rawRequest.mock.calls.filter(([type]) => type === "map.tile")).toHaveLength(2));
+  await waitFor(() => expect(robotLink.rawRequest.mock.calls.filter(([type]) => type === "map.manifest")).toHaveLength(4));
   await screen.findByLabelText("当前扫描预览");
 });
 
 it("expires task scan points while retaining the loaded fixed wall and rejects legacy points", () => {
   vi.useFakeTimers();
   const current = projectScan({ ...snapshot, map_generation: workspace.grid_id,
-    scan_points: [{ x: 2, y: 3 }], scan_layer: {
+    scan_points: [2, 3], scan_layer: {
       map_ref: snapshot.map_ref!, map_generation: workspace.grid_id, backend_boot: "boot",
       source_id: "a".repeat(64), sequence: 1, sampled_at: 10, expires_at: 10.5,
       remaining_s: .2, hit_count: 1, preview_count: 1, display_mode: "preview" as const, valid: true,
@@ -1366,7 +1350,7 @@ it("expires task scan points while retaining the loaded fixed wall and rejects l
 
 it("keeps task Q revoked across the existing stale editor remount", () => {
   const current = projectScan({ ...snapshot, map_generation: workspace.grid_id,
-    scan_points: [{ x: 2, y: 3 }], scan_layer: {
+    scan_points: [2, 3], scan_layer: {
       map_ref: snapshot.map_ref!, map_generation: workspace.grid_id, backend_boot: "boot",
       source_id: "a".repeat(64), sequence: 1, sampled_at: 10, expires_at: 10.5,
       remaining_s: .2, hit_count: 1, preview_count: 1, display_mode: "preview" as const, valid: true,

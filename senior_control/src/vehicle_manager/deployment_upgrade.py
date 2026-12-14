@@ -3,12 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
-import sqlite3
-import tempfile
-from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -99,55 +95,6 @@ def configuration(profile: VehicleProfile) -> str:
         values.pop(key, None)
     values["database"] = str(profile.database.relative_to(profile.control_dir))
     return json.dumps(values, indent=2) + "\n"
-
-
-def stage_database(profile: VehicleProfile) -> Path:
-    """Build a disposable DB under control; an import failure never changes the installed DB."""
-    from minimal_vehicle.data_import import import_legacy
-    from minimal_vehicle.database import Database
-
-    upgrade = profile._upgrade
-    if upgrade is None or profile.database is None or profile.control_dir is None:
-        raise ValueError("legacy import requires upgrade data, database and control directory")
-    validate_assets(profile)
-    fd, name = tempfile.mkstemp(prefix=".vehicle-import-", dir=profile.control_dir)
-    os.close(fd)
-    staged = Path(name)
-    try:
-        if profile.database.exists():
-            with closing(sqlite3.connect(profile.database.as_uri() + "?mode=ro", uri=True)) as src:
-                with closing(sqlite3.connect(staged)) as target:
-                    src.backup(target)
-        database = Database(staged)
-        source = Path(upgrade["source"])
-        vehicle = upgrade["vehicle"]
-        options = vehicle.get("imu_calibration", {})
-        calibration = source.parent / options.get(
-            "output_path", source.name + ".imu-calibration.json"
-        )
-        import_legacy(
-            database,
-            robot_id=profile.robot_id,
-            source_topic=options.get("raw_topic", "/imu/data_raw"),
-            maps=source.parent / vehicle["mapping"]["storage_path"] / "maps.sqlite3"
-            if "mapping" in vehicle
-            else None,
-            driving=source.parent
-            / vehicle.get("driving_settings_path", source.name + ".driving.json"),
-            calibration=calibration if "imu_calibration" in vehicle else None,
-            jobs=Path(str(calibration.resolve()) + ".jobs.json")
-            if "imu_calibration" in vehicle
-            else None,
-        )
-        return staged
-    except sqlite3.Error:
-        staged.unlink(missing_ok=True)
-        raise ValueError(
-            "legacy data import failed; installed config and database are unchanged"
-        ) from None
-    except BaseException:
-        staged.unlink(missing_ok=True)
-        raise
 
 
 def old_paths(profile: VehicleProfile) -> tuple[Path, Path]:

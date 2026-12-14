@@ -125,7 +125,7 @@ def build(source, output, baseline=False):
         # Other historical executables require separately frozen oracle traces.
         names += ["cell_evidence_test", "grid_surface_test", "grid_free_pages_test"]
     else:
-        names += ["grid_legacy_runtime_fixture", "grid_free_pages_test"]
+        names += ["grid_free_pages_test"]
     for name in names:
         defines = ["-DMV_GRID_BASELINE"] if baseline else []
         run(
@@ -165,19 +165,11 @@ def main():
         instrument_baseline(before_source)
         before, _ = build(before_source, temp / "before", baseline=True)
         after, tests = build(NATIVE, temp / "after")
-        prefix = temp / "legacy"
-        run([str(before.parent / "grid_legacy_runtime_fixture"), str(prefix)])
         report["tests"] = {
             name: run(
                 [
                     str(after.parent / name),
-                    *(
-                        [str(prefix)]
-                        if name == "grid_surface_test"
-                        else [str(temp / "paged.bin")]
-                        if name == "grid_free_pages_test"
-                        else []
-                    ),
+                    *([str(temp / "paged.bin")] if name == "grid_free_pages_test" else []),
                 ]
             )
             for name in tests

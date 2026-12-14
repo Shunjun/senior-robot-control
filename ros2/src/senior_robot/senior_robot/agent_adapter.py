@@ -245,8 +245,12 @@ class AdapterCore:
         for kept in dict.fromkeys((budget, max(1, budget // 2), 1)):
             if resize_map is not None:
                 resize_map(state, kept)
-            if lidar is not None and len(lidar.points) > kept:
-                points = [lidar.points[i * len(lidar.points) // kept] for i in range(kept)]
+            if lidar is not None and len(lidar.points) > 2 * kept:
+                count = len(lidar.points) // 2
+                points = []
+                for i in range(kept):
+                    index = 2 * (i * count // kept)
+                    points.extend(lidar.points[index : index + 2])
                 state.local_observations = local.model_copy(
                     update={"lidar": lidar.model_copy(update={"points": points})}
                 )

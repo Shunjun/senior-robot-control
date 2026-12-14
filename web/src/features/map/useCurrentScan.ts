@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { MapPoint, RobotSnapshot } from "../../api/protocol";
+import type { RobotSnapshot } from "../../api/protocol";
 
 interface Lease {
   robot: string;
@@ -14,7 +14,7 @@ function lease(robot: string): Lease {
 }
 
 /** Display-only residence lease, after the original client fences transport and publication. */
-export function useCurrentScan(snapshot: RobotSnapshot): readonly MapPoint[] {
+export function useCurrentScan(snapshot: RobotSnapshot): NonNullable<RobotSnapshot["scan_points"]> {
   const current = useRef<Lease>(lease(snapshot.robot_id));
   const [, tick] = useState(0);
   if (current.current.robot !== snapshot.robot_id) current.current = lease(snapshot.robot_id);

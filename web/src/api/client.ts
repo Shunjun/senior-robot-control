@@ -2,7 +2,7 @@ import { newId } from "../ids";
 import { BrowserVehicleLogs } from "./logs";
 import { IntentBackpressureError, VehicleTransport, VEHICLE_REQUEST_TYPES, decodeLearningStart, decodeLearningStatus, decodeImuCalibrationStatus, settingsData, settingsReceipt, decodeAuthority, decodeTaskCommandReceipt, type VehiclePort, type VehicleLogPort } from "./vehicleState";
 import type { RequestArgs, RequestKind, RequestResults, RequestFailures, HttpContracts, InputFor } from "./generated/messages";
-import { decodeMapManifest, decodeMapTile, decodeTaskDetails, decodeWaypointPage, type TaskDetails } from "./workspace";
+import { decodeRasterFrame, decodeMapManifest, decodeMapTile, decodeTaskDetails, decodeWaypointPage, type TaskDetails } from "./workspace";
 import { decodeMappingCatalog } from "./mapping";
 import {
   RECOVERY_REQUEST_TYPES, decodeModuleRecoverySnapshot, decodeModuleRestartReceipt, decodeModuleRestartResult, recoveryId,
@@ -327,6 +327,7 @@ function decodeReply(value: ResponsePayload): DecodedReply {
   }
 }
 export interface SocketLike {
+  binaryType?: BinaryType;
   readyState: number;
   bufferedAmount: number;
   send(data: string): void;
@@ -510,6 +511,7 @@ export class RobotClient implements RobotLink {
         fail("control socket could not be opened");
         return;
       }
+      socket.binaryType = "arraybuffer";
       this.socket = socket;
       socket.onopen = () => {
         if (generation !== this.generation) return;
@@ -714,7 +716,7 @@ export class RobotClient implements RobotLink {
       if (connection.robot_id === this.robotId) this.onConnection(connection.connection_epoch);
       return;
     }
-    const envelope = parseInbound(raw);
+    const envelope = raw instanceof ArrayBuffer ? decodeRasterFrame(raw) : parseInbound(raw);
     if (envelope === null) {
       const video = parseVideoInbound(raw);
       if (video && video.robot_id === this.robotId && video.connection_epoch === this.epoch && video.session_id === this.sessionId && video.request_id === this.videoOfferId) this.videoListeners.forEach(l => l(video));

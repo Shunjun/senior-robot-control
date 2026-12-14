@@ -13,6 +13,7 @@ from senior_contracts.imu_calibration import (
 )
 from senior_contracts.json_types import JsonObject
 from senior_contracts.manual import ManualIntentEnvelope, RecoveryEnvelope, SimpleEnvelope
+from senior_contracts.raster_binary import encode_batch
 from senior_contracts.settings import (
     SettingsApplyRequest,
     SettingsGetEnvelope,
@@ -46,12 +47,13 @@ from senior_contracts.wire import (
     VideoSdpEnvelope,
     validate_frame,
 )
-from senior_contracts.workspace import MapManifestRequest, MapTileRequest
+from senior_contracts.workspace import MapManifestRequest
 
 from minimal_vehicle.drive import Drive
 from minimal_vehicle.driving_settings import DrivingSettings, SettingsRequest
 from minimal_vehicle.mapping import MAP_COMMANDS, MapCommand, MapOperationStatus, Mapping
 from minimal_vehicle.performance import Performance
+from minimal_vehicle.raster import BinaryTiles
 from minimal_vehicle.telemetry import Telemetry
 
 Outbound = ResponseEnvelope | SnapshotEnvelope
@@ -125,7 +127,7 @@ class ControlSession:
         if self._navigation is None or self.drive.navigation is None:
             self.drive.stop()
 
-    def receive(self, raw: str) -> list[Outbound] | DeferredReply:
+    def receive(self, raw: str) -> list[Outbound] | DeferredReply | bytes:
         """Process one frame and return its wire replies, if any."""
         if self._closed:
             return []
@@ -230,10 +232,11 @@ class ControlSession:
                         request, data=mapping.catalog(self.robot_id).model_dump(mode="json")
                     )
                 ]
-            if self._map_reads is not None and isinstance(
-                request, (MapManifestRequest, MapTileRequest)
-            ):
+            if self._map_reads is not None and isinstance(request, MapManifestRequest):
                 data, error = self._map_reads.read(request, mapping.ref, mapping.raster)
+                if isinstance(data, BinaryTiles):
+                    response = self._response(request, data=data.manifest.model_dump(mode="json"))
+                    return encode_batch(response, data.tiles, data.indices)
                 return [
                     self._response(
                         request,
@@ -489,7 +492,7 @@ class ControlSession:
                     expires_at=scan.expires_at,
                     remaining_s=min(scan.expires_at - steady, scan.expires_at - scan.sampled_at),
                     hit_count=scan.hit_count,
-                    preview_count=len(scan_points),
+                    preview_count=len(scan_points) // 2,
                     display_mode="preview",
                     valid=True,
                 )

@@ -342,7 +342,7 @@ export function ControlSurface({
     headingReady: boolean;
   }>({ refKey, pose: null, headingReady: false });
   const statusScope = useMemo(() => ({ mode, active }), [robotId, link, connected, snapshot.display_order?.client, snapshot.display_order?.epoch, snapshot.display_order?.generation, snapshot.map_ref?.map_id, snapshot.map_ref?.reference_revision, snapshot.map_generation, active, mode]);
-  const [feedbacks, publishFeedbacks] = useControlFeedback<Record<string, WorkspaceFeedback> | null>(null, [statusScope, snapshot.map_grid_id]);
+  const [feedbacks, publishFeedbacks] = useControlFeedback<Record<string, WorkspaceFeedback> | null>(null, [statusScope]);
   function setFeedback(value: WorkspaceFeedback | null): void {
     publishFeedbacks(previous => value === null ? null : { ...previous, [value.details?.operationKind ?? "workspace"]: value });
   }
@@ -381,7 +381,7 @@ export function ControlSurface({
 
   const map = occupancy ?? placeholder;
   const activeMap = occupancy !== undefined && displayOnly !== true;
-  const currentRaster = activeMap && availability === "ready";
+  const reportedGrid = snapshot.map_grid_id ?? gridId;
   const updatingRaster = activeMap && availability === "loading";
   const mappingEdits = snapshot.mapping_protocol_version === 2;
   const matching = snapshot.navigation_block_reason === "localization_matching";
@@ -429,7 +429,7 @@ export function ControlSurface({
   const readyToNavigate = snapshot.navigation_ready ?? navigationReady;
   //Compatible: pre-v2 vehicles can report navigation eligibility without a display pose.
   const positionReady = mappingEdits ? mappedRobot !== null : !locating && snapshot.localized;
-  const goalAvailable = currentRaster && positionReady && readyToNavigate !== false;
+  const goalAvailable = activeMap && positionReady && readyToNavigate !== false && reportedGrid !== undefined;
   const directNavigation = goalAvailable && readyToNavigate === true;
   const route = snapshot.route_progress;
   const routeActive =
@@ -464,7 +464,7 @@ export function ControlSurface({
     if (
       !connected ||
       !directNavigation ||
-      gridId === undefined ||
+      reportedGrid === undefined ||
       !snapshot.localized ||
       snapshot.map_ref === null ||
       navigationBusy ||
@@ -478,7 +478,10 @@ export function ControlSurface({
     setFeedback({ refKey, note: `等待车端确认${label}…`, severity: "progress", details });
     try {
       if (action === "goal" && pose === undefined) return;
-      const body = { ...snapshot.map_ref, grid_id: gridId };
+      const body = {
+        ...snapshot.map_ref, grid_id: reportedGrid,
+        ...(snapshot.map_generation === undefined ? {} : { map_generation: snapshot.map_generation }),
+      };
       const response = action === "goal" && pose !== undefined
         ? await link.request("navigation.goal", { operation_id: details.operationId, body: { ...body, ...pose } })
         : await link.request("navigation.return_home", { operation_id: details.operationId, body });

@@ -43,7 +43,6 @@ from senior_contracts.wire import (
     MapRefPayload,
     RobotPosePayload,
     ScanLayerPayload,
-    ScanPointPayload,
     serialize_envelope,
 )
 from senior_contracts.workspace import (
@@ -139,7 +138,7 @@ def snapshot_example() -> object:
         map_grid_id="grid",
         navigation_ready=True,
         robot_pose=RobotPosePayload(x=0.0, y=0.0, yaw=0.0),
-        scan_points=(ScanPointPayload(x=1.0, y=2.0),),
+        scan_points=(1.0, 2.0),
         scan_layer=ScanLayerPayload(
             map_ref=wire_ref,
             map_generation="generation",

@@ -112,6 +112,13 @@ function snapshot(
   return value.scan_layer === undefined ? value : projectScan(value);
 }
 
+function singleBatch(generation?: string | null, id = "cut") {
+  return {
+    raster_version: 1, batchEnd: 1, batchBytes: new Int8Array(5),
+    raster_batch: { read_id: id, offset: 0, map_generation: generation ?? null, base_grid_id: null },
+  };
+}
+
 class FakeLink implements RobotLink {
   readonly supportsMotionChallenges = true;
   connects: string[] = [];
@@ -1614,19 +1621,8 @@ it("keeps an exported map read-only and requires task runtime before cancellatio
           height: 1,
           resolution: 1,
           origin: { x: 0, y: 0, yaw: 0 },
-          tile_size: 32,
+          tile_size: 32, ...singleBatch(current.map_generation),
           display_only: true,
-        },
-      };
-    if (type === "map.tile")
-      return {
-        data: {
-          ...identity,
-          tile_x: 0,
-          tile_y: 0,
-          width: 1,
-          height: 1,
-          cells: [0],
         },
       };
     return { ok: true };
@@ -1683,20 +1679,9 @@ it("sends an eligible goal and return on a stale display with the current map fe
           height: 1,
           resolution: 1,
           origin: { x: 0, y: 0, yaw: 0 },
-          tile_size: 32,
+          tile_size: 32, ...singleBatch(current.map_generation),
           navigation_ready: true,
           waypoint_writes: true,
-        },
-      };
-    if (type === "map.tile")
-      return {
-        data: {
-          ...identity,
-          tile_x: 0,
-          tile_y: 0,
-          width: 1,
-          height: 1,
-          cells: [0],
         },
       };
     return { ok: true };
@@ -1802,19 +1787,8 @@ it("updates navigation readiness from snapshots without reloading the map or pro
           height: 1,
           resolution: 1,
           origin: { x: 0, y: 0, yaw: 0 },
-          tile_size: 32,
+          tile_size: 32, ...singleBatch(current.map_generation),
           navigation_ready: true,
-        },
-      };
-    if (type === "map.tile")
-      return {
-        data: {
-          ...identity,
-          tile_x: 0,
-          tile_y: 0,
-          width: 1,
-          height: 1,
-          cells: [0],
         },
       };
     return { ok: true };
@@ -1876,7 +1850,7 @@ it("updates navigation readiness from snapshots without reloading the map or pro
   expect(screen.getByRole("application", { name: "地图" }).getAttribute("data-picking")).toBe("false");
   expect(link.requests.map(({ type }) => type)).toEqual([
     "map.manifest",
-    "map.tile",
+    "map.manifest",
   ]);
 });
 
@@ -1891,18 +1865,17 @@ it("validates bounded finite live map telemetry and defaults legacy snapshots", 
     robot_pose: null,
     scan_points: [],
   });
-  expect(parse({ robot_pose: null, scan_points: null })?.payload).toMatchObject(
-    { robot_pose: null, scan_points: [] },
-  );
+  expect(parse({ robot_pose: null, scan_points: null })).toBeNull();
   const pose = { x: 1, y: -2, yaw: 0.4 };
-  const points = Array.from({ length: 180 }, (_, x) => ({ x, y: 2 }));
+  const points = Array.from({ length: 180 }, (_, x) => [x, 2]).flat();
   expect(
     parse({ robot_pose: pose, scan_points: points })?.payload,
   ).toMatchObject({ robot_pose: pose, scan_points: points });
   for (const invalid of [
     { robot_pose: { ...pose, yaw: null } },
-    { scan_points: [...points, { x: 0, y: 0 }] },
+    { scan_points: [...points, 0, 0] },
     { scan_points: [{ x: 0, y: "1" }] },
+    { scan_points: [0, 1, 2] },
     { robot_pose: [] },
   ]) {
     expect(parse(invalid)).toBeNull();
@@ -1923,7 +1896,7 @@ it.each([false, true])(
     const current = snapshot("robot-alpha", {
       map_generation: "live-grid",
       robot_pose: { x: 0.2, y: 0.4, yaw: 0 },
-      scan_points: [{ x: 0.5, y: 0.5 }],
+      scan_points: [0.5, 0.5],
       scan_layer: {
         map_ref: { map_id: "map-1", reference_revision: 2 }, map_generation: "live-grid",
         backend_boot: "boot", source_id: "a".repeat(64), sequence: 1,
@@ -1931,6 +1904,10 @@ it.each([false, true])(
         hit_count: 1, preview_count: 1, display_mode: "preview", valid: true,
       },
     });
+    const parsed = parseInbound(JSON.stringify(frame("snapshot", "robot-alpha", {
+      ...wirePayload, scan_points: current.scan_points, scan_layer: current.scan_layer,
+    })));
+    expect(parsed?.payload).toMatchObject({ scan_points: [0.5, 0.5], scan_layer: { preview_count: 1 } });
     const identity = {
       robot_id: current.robot_id,
       map_ref: current.map_ref,
@@ -1945,19 +1922,8 @@ it.each([false, true])(
             height: 1,
             resolution: 1,
             origin: { x: 0, y: 0, yaw: 0 },
-            tile_size: 32,
+            tile_size: 32, ...singleBatch(current.map_generation),
             display_only: displayOnly,
-          },
-        };
-      if (type === "map.tile")
-        return {
-          data: {
-            ...identity,
-            tile_x: 0,
-            tile_y: 0,
-            width: 1,
-            height: 1,
-            cells: [0],
           },
         };
       return { ok: true };
@@ -1976,6 +1942,8 @@ it.each([false, true])(
     await waitFor(() =>
       expect(screen.queryByLabelText("当前扫描预览")).not.toBeNull(),
     );
+    expect(screen.getByLabelText("当前扫描预览").querySelector("path")?.getAttribute("d"))
+      .toMatch(/^M.+a3 3 .+Z$/);
     const first = container
       .querySelector('[data-marker="robot"]')!
       .getAttribute("transform");
@@ -2027,8 +1995,7 @@ it("uses a dragged pose only as a hint until the selected map reports a live veh
   let generation = 7;
   let finishHint: (() => void) | undefined;
   link.requestImpl = async (type, payload) => {
-    if (type === "map.manifest") return { data: { ...identity, resolution: 1, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32 } };
-    if (type === "map.tile") return { data: { ...identity, tile_x: 0, tile_y: 0, cells: [0] } };
+    if (type === "map.manifest") return { data: { ...identity, resolution: 1, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32, ...singleBatch(`map-1:${generation}`) } };
     if (type === "map.catalog") return { ok: true, data: {
       robot_id: current.robot_id, entries: [], runtime_available: true, phase: "pending_calibration",
       selection: { map_ref: ref, generation, state: "pending_calibration" },
@@ -2105,6 +2072,7 @@ it("uses a dragged pose only as a hint until the selected map reports a live veh
   await pick();
   fireEvent.click(button("提交定位提示"));
   await waitFor(() => expect(finishHint).toBeDefined());
+  generation = 10;
   rerender(view({ ...confirmed, map_generation: "map-1:10", display_order: { ...order, sequence: 5 } }));
   await act(async () => { finishHint!(); });
   await waitFor(() => expect(marker()).not.toBeNull());
@@ -2153,7 +2121,7 @@ it("shows one map cause without a derived position warning when there is no map"
 it("explains the vehicle's concrete navigation blocker", async () => {
   const link = new FakeLink();
   const identity = { robot_id: "robot-alpha", map_ref: { map_id: "map-1", reference_revision: 2 }, grid_id: "blocker-grid" };
-  link.requestImpl = async (type) => type === "map.manifest" ? { data: { ...identity, width: 1, height: 1, resolution: 1, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32 } } : type === "map.tile" ? { data: { ...identity, tile_x: 0, tile_y: 0, width: 1, height: 1, cells: [0] } } : { ok: true };
+  link.requestImpl = async (type) => type === "map.manifest" ? { data: { ...identity, width: 1, height: 1, resolution: 1, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32, ...singleBatch("blocker-grid") } } : { ok: true };
   mount("/robots/robot-alpha", new FakeApi(), link);
   await waitFor(() => expect(link.connects).toEqual(["robot-alpha"]));
   link.emit(snapshot("robot-alpha", { navigation_ready: false, map_generation: "blocker-grid", robot_pose: { x: 0, y: 0, yaw: 0 } }));
@@ -2348,7 +2316,7 @@ it("draws radar and the sized vehicle at the origin on the map surface without a
     ...sample, frame: "odom_combined", child_frame: "base_footprint", source_id: "a".repeat(64),
     pose: { x: 1.25, y: -0.5, yaw: 0.2 },
   };
-  const lidar = { ...sample, frame: "laser", source_id: "b".repeat(64), points: [{ x: 0.3, y: -0.25 }] };
+  const lidar = { ...sample, frame: "laser", source_id: "b".repeat(64), points: [0.3, -0.25] };
   const unlocalized = snapshot("robot-alpha", {
     map_ref: null, localized: false, navigation_ready: false,
     vehicle_dimensions: { length_m: 0.6, width_m: 0.4 },
@@ -2370,7 +2338,7 @@ it("draws radar and the sized vehicle at the origin on the map surface without a
   fireEvent.click(screen.getByRole("button", { name: "放大" }));
   expect(Number(vehicleOutline?.getAttribute("width"))).toBeGreaterThan(20);
   expect(Number(vehicleOutline?.getAttribute("height"))).toBeGreaterThan(30);
-  expect(screen.getByLabelText("当前扫描预览").querySelectorAll("circle")).toHaveLength(1);
+  expect(screen.getByLabelText("当前扫描预览").querySelector("path")!.getAttribute("d")?.match(/M/g)).toHaveLength(1);
 
   rerender(view({ ...unlocalized, local_observations: { lidar } }));
   expect(screen.queryByText("odom_combined → base_footprint")).toBeNull();
@@ -2403,7 +2371,7 @@ it("expires independent odometry at its first deadline despite a repeated report
           pose: { x: 0, y: 0, yaw: 0 },
         },
         lidar: { ...stamp, expires_at: 20.5, remaining_s: 0.5, source_id: "b".repeat(64),
-          frame: "laser", points: [{ x: 0.3, y: 0.1 }] },
+          frame: "laser", points: [0.3, 0.1] },
       },
     });
     const view = () => <ControlSurface robotId={report.robot_id} link={link} snapshot={projectScan(report)} />;
@@ -2445,7 +2413,7 @@ it.each(["same link", "replacement link"])("finishes the retired raster read bef
   let resolveRelease!: () => void;
   const heldRelease = new Promise<void>(resolve => { resolveRelease = resolve; });
   const reply: FakeLink["requestImpl"] = async (type, payload) => {
-    if (type !== "map.tile" && type !== "map.manifest") return { ok: true };
+    if (type !== "map.manifest") return { ok: true };
     const body = payload as {
       map_ref: { map_id: string };
       grid_id?: string;
@@ -2462,21 +2430,14 @@ it.each(["same link", "replacement link"])("finishes the retired raster read bef
     exchanges.push(exchange);
     try {
       const identity = { robot_id: map.robot_id, map_ref: map.map_ref, grid_id: gridId };
-      if (type === "map.tile") {
-        if (gridId === "A2") await heldTile;
-        return { data: { ...identity, tile_x: 0, tile_y: 0, width: 1, height: 1, cells: [0] } };
-      }
+      if (gridId === "A2" && !body.raster_read?.release) await heldTile;
       if (gridId === "A2" && body.raster_read?.release) {
         await heldRelease;
         throw new CommandError("conflict", "map reference changed before release");
       }
       return { data: {
         ...identity, width: 1, height: 1, resolution: 1, origin: { x: 0, y: 0, yaw: 0 },
-        tile_size: 32, raster_version: 1,
-        ...(body.raster_read && !body.raster_read.release ? {
-          raster_page: { read_id: gridId, offset: 0, hashes: btoa(gridId.padEnd(32)), next_offset: null,
-            map_generation: map.map_generation },
-        } : {}),
+        tile_size: 32, ...singleBatch(map.map_generation, gridId),
       } };
     } finally {
       relayBusy = false;
@@ -2489,7 +2450,7 @@ it.each(["same link", "replacement link"])("finishes the retired raster read bef
   expect(robot()).not.toBeNull();
   previousGrid = "A2";
   rerender(<ControlSurface robotId={before.robot_id} link={oldLink} snapshot={{ ...before, map_grid_id: previousGrid }} />);
-  await waitFor(() => expect(exchanges.at(-1)).toBe("map.tile:A2"));
+  await waitFor(() => expect(exchanges.at(-1)).toBe("map.manifest:A2"));
   expect(robot()).not.toBeNull();
   rerender(<ControlSurface robotId={after.robot_id} link={newLink} snapshot={after} />);
   await act(async () => {});
@@ -2499,9 +2460,9 @@ it.each(["same link", "replacement link"])("finishes the retired raster read bef
   expect(robot()).toBeNull();
   await act(async () => resolveRelease());
   expect(exchanges).toEqual([
-    "map.manifest:A", "map.manifest:A", "map.tile:A", "map.manifest:A:release",
-    "map.manifest:A2", "map.tile:A2", "map.manifest:A2:release",
-    "map.manifest:B", "map.manifest:B", "map.tile:B", "map.manifest:B:release",
+    "map.manifest:A", "map.manifest:A:release",
+    "map.manifest:A2", "map.manifest:A2:release",
+    "map.manifest:B", "map.manifest:B:release",
   ]);
   expect(robot()?.getAttribute("transform")).toContain("rotate(-90)");
 });
@@ -2520,38 +2481,31 @@ it.each([1, 2] as const)("reads 99 v%s tiles once and keeps the map visible whil
   const width = 323;
   const height = 279;
   const started: string[] = [];
-  const counts = () => link.requests.filter(({ type }) => type === "map.tile");
+  const counts = () => link.requests.filter(({ type, payload }) => type === "map.manifest" &&
+    !(payload as { raster_read: { release?: boolean } }).raster_read.release);
   link.requestImpl = async (type, payload) => {
-    const body = payload as {
-      grid_id: string; read_id?: string; tile_x: number; tile_y: number;
-      raster_read?: { read_id?: string; release?: boolean };
-    };
-    const identity = { robot_id: current.robot_id, map_ref: current.map_ref };
-    if (type === "map.manifest") {
-      const grid = body.raster_read?.read_id ?? activeGrid;
-      if (body.raster_read && !body.raster_read.read_id) started.push(grid);
-      const hashes = Array.from({ length: 99 }, (_, i) =>
-        (i === 1 && grid !== "A" ? "B" : "A").repeat(32)).join("");
-      return { data: {
-        ...identity, grid_id: grid, width, height, resolution: 0.05,
-        origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32, navigation_ready: true,
-        raster_version: version,
-        ...(body.raster_read && !body.raster_read.release ? {
-          raster_page: { read_id: grid, offset: 0, hashes: btoa(hashes), next_offset: null,
-            map_generation: current.map_generation },
-        } : {}),
-      } };
+    if (type !== "map.manifest") return { ok: true };
+    const { raster_read: cursor } = payload as { raster_read: {
+      offset?: number; base_grid_id?: string; read_id?: string; release?: boolean;
+    } };
+    const grid = cursor.read_id ?? activeGrid;
+    if (!cursor.read_id) started.push(grid);
+    const offset = cursor.offset ?? 0;
+    const end = grid === "A" && !offset ? 60 : 99;
+    if (grid === "B" && !cursor.release) await changedTile;
+    const bytes: number[] = [];
+    for (let i = offset; i < end; i++) {
+      if (grid !== "A" && !(grid === "B" && i === 1)) continue;
+      const w = Math.min(32, width - 32 * (i % 11));
+      const h = Math.min(32, height - 32 * Math.floor(i / 11));
+      bytes.push(0, 0, 0, i, ...Array(w * h).fill(0));
     }
-    if (type === "map.tile") {
-      if (body.grid_id === "B") await changedTile;
-      const tileWidth = Math.min(32, width - 32 * body.tile_x);
-      const tileHeight = Math.min(32, height - 32 * body.tile_y);
-      return { data: {
-        ...identity, grid_id: body.grid_id, tile_x: body.tile_x, tile_y: body.tile_y,
-        width: tileWidth, height: tileHeight, cells: Array(tileWidth * tileHeight).fill(0),
-      } };
-    }
-    return { ok: true };
+    return { data: {
+      robot_id: current.robot_id, map_ref: current.map_ref, grid_id: grid, width, height, resolution: 0.05,
+      origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32, navigation_ready: true,
+      raster_version: version, batchBytes: new Int8Array(bytes), batchEnd: end,
+      raster_batch: { read_id: grid, offset, map_generation: current.map_generation, base_grid_id: cursor.base_grid_id ?? null },
+    } };
   };
 
   const { container } = mount("/robots/robot-alpha", new FakeApi(), link);
@@ -2560,20 +2514,20 @@ it.each([1, 2] as const)("reads 99 v%s tiles once and keeps the map visible whil
   fireEvent.click(screen.getByRole("button", { name: "导航与定位" }));
   const marker = () => container.querySelector('[data-marker="robot"]');
   await waitFor(() => expect(marker()).not.toBeNull());
-  expect(counts()).toHaveLength(99);
+  expect(counts()).toHaveLength(2);
   const legend = screen.getByLabelText("地图图例");
   expect(legend.textContent?.includes("候选障碍")).toBe(version === 2);
   expect(legend.textContent?.includes("实测空闲")).toBe(version === 2);
   expect(legend.textContent).toContain("实时点·覆盖");
   if (version === 1) expect(legend.textContent).toContain("占用概率");
-  expect(counts().every(({ payload }) => (payload as { read_id?: string }).read_id === "A")).toBe(true);
+  expect(counts()[1]?.payload).toMatchObject({ raster_read: { read_id: "A", offset: 60 } });
 
   activeGrid = "B";
   link.emit({ ...current, map_grid_id: activeGrid });
   expect(marker()).not.toBeNull();
-  expect(screen.getByRole("button", { name: "在地图上设置目标" })).toHaveProperty("disabled", true);
-  await waitFor(() => expect(counts()).toHaveLength(100));
-  expect(counts()[99]?.payload).toMatchObject({ grid_id: "B", read_id: "B", tile_x: 1, tile_y: 0 });
+  expect(screen.getByRole("button", { name: "在地图上设置目标" })).toHaveProperty("disabled", false);
+  await waitFor(() => expect(counts()).toHaveLength(3));
+  expect(counts()[2]?.payload).toMatchObject({ raster_read: { base_grid_id: "A" } });
   activeGrid = "C";
   link.emit({ ...current, map_grid_id: activeGrid });
   activeGrid = "D";
@@ -2582,7 +2536,7 @@ it.each([1, 2] as const)("reads 99 v%s tiles once and keeps the map visible whil
   expect(screen.queryByText("正在读取当前地图…")).toBeNull();
   await act(async () => releaseTile());
   await waitFor(() => expect(screen.getByRole("button", { name: "在地图上设置目标" })).toHaveProperty("disabled", false));
-  expect(counts()).toHaveLength(100);
+  expect(counts()).toHaveLength(4);
   expect(started).toEqual(["A", "B", "D"]);
   expect(link.requests.filter(({ type, payload }) =>
     type === "map.manifest" && (payload as { raster_read?: { read_id?: string } }).raster_read?.read_id === "D"
@@ -2602,12 +2556,13 @@ it("refreshes grid data within one reference without losing drafts or accepting 
   for (const invalid of [null, "", "x".repeat(129), 1])
     expect(parse(invalid)).toBeNull();
   const link = new FakeLink();
+  const coordinates = Array.from({ length: 96 }, () => [.2, .4]).flat();
   const current = snapshot("robot-alpha", {
     map_generation: "reference-1",
     map_grid_id: "grid-1",
     navigation_ready: true,
     robot_pose: { x: 0.2, y: 0.4, yaw: 0 },
-    scan_points: Array.from({ length: 96 }, () => ({ x: .2, y: .4 })),
+    scan_points: coordinates,
     scan_layer: {
       map_ref: { map_id: "map-1", reference_revision: 2 }, map_generation: "reference-1",
       backend_boot: "boot", source_id: "a".repeat(64), sequence: 1,
@@ -2636,33 +2591,17 @@ it("refreshes grid data within one reference without losing drafts or accepting 
     grid_id,
   });
   const tile = (grid_id: string) => ({
-    data: {
-      ...identity(grid_id),
-      tile_x: 0,
-      tile_y: 0,
-      width: 1,
-      height: 1,
-      cells: [0],
-    },
+    data: { ...identity(grid_id), ...singleBatch(current.map_generation, grid_id), width: 1, height: 1,
+      resolution: 1, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32, navigation_ready: true },
   });
+  const reads = () => link.requests.filter(({ type, payload }) => type === "map.manifest" &&
+    !(payload as { raster_read: { release?: boolean } }).raster_read.release);
   link.requestImpl = async (type, payload) => {
-    if (type === "map.manifest")
-      return {
-        data: {
-          ...identity(activeGrid),
-          width: 1,
-          height: 1,
-          resolution: 1,
-          origin: { x: 0, y: 0, yaw: 0 },
-          tile_size: 32,
-          navigation_ready: true,
-        },
-      };
-    if (type === "map.tile") {
-      const requested = (payload as { grid_id: string }).grid_id;
-      if (requested === "grid-1" && !firstTile) return oldTile;
+    if (type === "map.manifest") {
+      if ((payload as { raster_read: { release?: boolean } }).raster_read.release) return tile(activeGrid);
+      if (activeGrid === "grid-1" && !firstTile) return oldTile;
       firstTile = false;
-      return tile(requested);
+      return tile(activeGrid);
     }
     if (type === "navigation.goal") return goalReply;
     return { ok: true };
@@ -2674,14 +2613,14 @@ it("refreshes grid data within one reference without losing drafts or accepting 
   await waitFor(() =>
     expect(container.querySelector('[data-marker="robot"]')).not.toBeNull(),
   );
-  const firstTail = screen.getByLabelText("当前扫描预览").querySelectorAll("circle")[95]!.getAttribute("cx");
+  const firstTail = screen.getByLabelText("当前扫描预览").querySelector("path")!.getAttribute("d");
   link.emit({ ...current,
-    scan_points: [...current.scan_points!.slice(0, 95), { x: .8, y: .4 }],
+    scan_points: [...coordinates.slice(0, 190), .8, .4],
     scan_layer: { ...current.scan_layer!, sequence: 2 },
   });
-  expect(screen.getByLabelText("当前扫描预览").querySelectorAll("circle")[95]!.getAttribute("cx")).not.toBe(firstTail);
-  expect(link.requests.filter(({ type }) => type === "map.tile")).toHaveLength(1);
-  expect(link.requests.filter(({ type }) => type === "map.manifest")).toHaveLength(1);
+  expect(screen.getByLabelText("当前扫描预览").querySelector("path")!.getAttribute("d")).not.toBe(firstTail);
+  expect(reads()).toHaveLength(1);
+  expect(link.requests.filter(({ type }) => type === "map.manifest")).toHaveLength(2);
   fireEvent.click(screen.getByRole("button", { name: "在地图上设置目标" }));
   fireEvent.change(screen.getByLabelText("X (m)"), {
     target: { value: "0.5" },
@@ -2696,7 +2635,7 @@ it("refreshes grid data within one reference without losing drafts or accepting 
   fireEvent.click(within(screen.getByRole("region", { name: "地图位姿选取" })).getByRole("button", { name: "刷新地图" }));
   await waitFor(() =>
     expect(
-      link.requests.filter(({ type }) => type === "map.tile"),
+      reads(),
     ).toHaveLength(2),
   );
   activeGrid = "grid-2";
@@ -2709,7 +2648,7 @@ it("refreshes grid data within one reference without losing drafts or accepting 
   });
   await waitFor(() =>
     expect(
-      link.requests.filter(({ type }) => type === "map.tile"),
+      reads(),
     ).toHaveLength(3),
   );
   await waitFor(() =>
@@ -2737,7 +2676,7 @@ it("refreshes grid data within one reference without losing drafts or accepting 
   );
   expect(
     link.requests.filter(({ type }) => type === "navigation.goal")[1]?.payload,
-  ).toMatchObject({ body: { grid_id: "grid-2", x: 0.5, y: 0.5 } });
+  ).toMatchObject({ body: { grid_id: "grid-2", map_generation: "reference-1", x: 0.5, y: 0.5 } });
 });
 
 it("V1/V2 starts with a central empty page and closes the anchored picker by outside, Escape and selection", async () => {

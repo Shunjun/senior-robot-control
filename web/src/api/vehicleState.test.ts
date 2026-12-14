@@ -218,7 +218,7 @@ it('decodes the approved scan identity and rejects unsafe or inconsistent displa
     sampled_at: 10, expires_at: 10.5, remaining_s: .2,
     hit_count: 5400, preview_count: 1, display_mode: 'preview', valid: true,
   };
-  const parse = (scan_layer: unknown, scan_points = [{ x: 1, y: 2 }]) => parseInbound(JSON.stringify({
+  const parse = (scan_layer: unknown, scan_points = [1, 2]) => parseInbound(JSON.stringify({
     v: 1, robot_id: 'robot', session_id: 'cloud', connection_epoch: 1,
     request_id: 'scan', seq: 0, expires_at: 2000, type: 'snapshot', payload: {
       connected: true, localized: true, map_ref: layer.map_ref, home: null,
@@ -227,10 +227,10 @@ it('decodes the approved scan identity and rejects unsafe or inconsistent displa
     },
   }));
   expect(parse(layer)).toMatchObject({ payload: { scan_layer: layer } });
-  const denseScan = Array.from({ length: 180 }, (_, index) => ({ x: index / 10, y: 2 }));
-  expect(parse({ ...layer, preview_count: denseScan.length }, denseScan)?.payload)
+  const denseScan = Array.from({ length: 180 }, (_, index) => [index / 10, 2]).flat();
+  expect(parse({ ...layer, preview_count: denseScan.length / 2 }, denseScan)?.payload)
     .toHaveProperty('scan_points', denseScan);
-  expect(parse({ ...layer, preview_count: 181 }, [...denseScan, { x: 1, y: 1 }])).toBeNull();
+  expect(parse({ ...layer, preview_count: 181 }, [...denseScan, 1, 1])).toBeNull();
   const extended = parse({ ...layer, frame: 'map', map_ref: { ...layer.map_ref, extra: true } });
   expect(extended?.payload).toHaveProperty('scan_layer', layer);
   for (const patch of [
@@ -269,7 +269,7 @@ const scanSnapshot = () => ({
   map_ref: { map_id: 'map', reference_revision: 1 }, map_generation: 'R1',
   home: null, home_revision: 0, task_revision: 0, runnable_task_ids: [],
   execution_status: 'idle', collected_at: 10, last_synced_at: 10,
-  scan_points: [{ x: 1, y: 2 }],
+  scan_points: [1, 2],
   scan_layer: {
     map_ref: { map_id: 'map', reference_revision: 1 }, map_generation: 'R1',
     backend_boot: 'boot', source_id: 'a'.repeat(64), sequence: 1,

@@ -12,6 +12,8 @@ dependencies = [
     "senior-contracts==0.1.0",
     "senior-control==0.1.0",
     "vehicle-manager==0.1.0",
+    "numpy>=1.24,<2; sys_platform == 'linux' and python_version == '3.10'",
+    "numpy; sys_platform != 'linux' or python_version != '3.10'",
     "pydantic>=2.8,<3",
     "websockets>=15,<17",
 ]

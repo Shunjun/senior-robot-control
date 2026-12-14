@@ -4,6 +4,18 @@ Python ≥3.10 / Pydantic 2 的 `contracts/src/senior_contracts` 是跨云车和
 
 固定字段由真实 producer 具名构造。请求 kind 与 payload、response.request_type 与成功 data 的配对由具体模型/判别联合约束；不能从调用者指定的泛型推断任意返回类型。数组长度、值范围、身份/代次/TTL、地图资格和权限仍由运行时 owner 检查。
 
+## 雷达预览
+
+车端在 `snapshot.payload.scan_points` 和 `local_observations.lidar.points` 中发送交错的米制坐标数组，如 `[1.25, -2.5, 0.5, 3.0]` 表示两个点。地图预览使用地图坐标，局部预览使用样本的 `frame`。坐标必须有限且成对，每帧最多 180 点。地图层的 `preview_count` 按点对计数。样本身份、截止时间和空帧规则不变。
+
+车端、云端和网页同步更新，刷新已打开的控制页。雷达预览只接受扁平坐标数组。
+
+### 实车地图分批读取
+
+网页通过 `map.manifest` 传入 `raster_read`。首次读取或基准失配时读取全图，后续携带已经完整收到的 `base_grid_id`。车端在同一控制器和地图代次内比较基准与当前图块摘要。尺寸、原点、分辨率或栅格语义变化时重新发全图。续传携带首次回包的 `read_id`、`base_grid_id` 和上一批的结束索引作为 `offset`。读完或中止时发送 `read_id` 和 `release=true`，释放请求按普通 JSON 应答。
+
+二进制 WebSocket 消息以 ASCII `MVG1` 开始，接两个大端 uint32，分别为 JSON 响应头字节数和本批结束图块索引（不含）。UTF-8 响应头内的 `data.raster_batch` 标识读取、地图代次、基准和起始索引。随后按行优先顺序重复大端 uint32 图块索引及 int8 栅格。每块 32×32，边缘按剩余宽高紧密排列。整帧沿用 64 KiB 上限。网页逐批绘制，异常中断时恢复最近完整版本。导航目标和返航使用地图身份、参考修订与地图代次核对，不等待网页收齐图块，也不要求栅格版本相同。图外目标可提交，规划结果由 Nav2 返回。
+
 ## 控制页相对转角
 
 `snapshot.payload.vehicle_ui.vehicle_telemetry.imu_yaw` 是可省略、可空的显示字段。对象中的 `rad` 是有符号累计弧度，`stamp_ns` 是最近接纳的陀螺仪采样时刻，以十进制正整数字符串保留纳秒精度。该时间戳独立于四元数姿态和扫描区间。重复上报同一来源与时间戳不会延长读数有效期。

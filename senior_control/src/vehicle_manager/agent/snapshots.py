@@ -91,7 +91,7 @@ class RobotSnapshot:
     # //Compatible: older sources do not supply live geometry.
     robot_pose: RobotPosePayload | None = None
     navigation_block_reason: str | None = None
-    scan_points: tuple[ScanPointPayload, ...] = ()
+    scan_points: tuple[float, ...] = ()
     scan_layer: ScanLayerPayload | None = None
     vehicle_ui: VehicleUI | None = None
     manual_controller_generation: int | None = None

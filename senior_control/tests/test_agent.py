@@ -1848,7 +1848,7 @@ async def test_2048_full_q_96_angle_preview_and_final_provider_encoding(monkeypa
             1.0,
             map_generation=live.map_generation,
             scan_layer=live.scan_layer,
-            scan_points=live.scan_points,
+            scan_points=tuple(coord for point in live.scan_points for coord in (point.x, point.y)),
         ),
         robot_id=ROBOT,
         session_id="agent",
@@ -1859,7 +1859,7 @@ async def test_2048_full_q_96_angle_preview_and_final_provider_encoding(monkeypa
     )
     decoded = validate_frame(serialize_envelope(framed), ROBOT)
     assert decoded.payload.scan_layer.hit_count == 2048
-    assert len(decoded.payload.scan_points) == 96
+    assert len(decoded.payload.scan_points) == 192
 
 
 async def test_near_budget_final_reply_rebuckets_only_preview_and_preserves_safety(monkeypatch):
@@ -1993,7 +1993,7 @@ async def test_collect_poll_deducts_original_q_deadline(rig):
 
 
 def test_scan_change_key_includes_tail_and_complete_observation_identity():
-    from senior_contracts.wire import ScanLayerPayload, ScanPointPayload
+    from senior_contracts.wire import ScanLayerPayload
     from vehicle_manager.agent.main import _snapshot_change_key
 
     layer = ScanLayerPayload(
@@ -2021,7 +2021,7 @@ def test_scan_change_key_includes_tail_and_complete_observation_identity():
         1.0,
         map_generation="R1",
         scan_layer=layer,
-        scan_points=(ScanPointPayload(x=1.0, y=2.0),) * 96,
+        scan_points=(1.0, 2.0) * 96,
     )
     for patch in (
         {"sequence": 2},
@@ -2034,7 +2034,7 @@ def test_scan_change_key_includes_tail_and_complete_observation_identity():
             replace(base, scan_layer=layer.model_copy(update=patch))
         )
     assert _snapshot_change_key(base) != _snapshot_change_key(
-        replace(base, scan_points=base.scan_points[:95] + (ScanPointPayload(x=3.0, y=4.0),))
+        replace(base, scan_points=base.scan_points[:190] + (3.0, 4.0))
     )
 
 

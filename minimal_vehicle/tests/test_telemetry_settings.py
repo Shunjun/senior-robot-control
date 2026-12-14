@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace as Message
 from unittest.mock import patch
 
+import numpy as np
 from senior_contracts.settings import DrivingValues
 from senior_contracts.snapshot import VehicleDimensions
 from senior_contracts.wire import serialize_envelope, validate_frame
@@ -79,8 +80,8 @@ class TelemetryTests(unittest.TestCase):
         observe_scan(drive, telemetry, sectors, message)
         self.assertEqual((drive.front_m, drive.rear_m), (0.4, None))
         first = telemetry.snapshot().lidar
-        self.assertEqual(len(first.points), 1)
-        self.assertAlmostEqual(first.points[0].x, 0.4 * math.cos(math.tau / 540))
+        self.assertEqual(len(first.points), 2)
+        self.assertAlmostEqual(first.points[0], 0.4 * math.cos(math.tau / 540))
         message.ranges[271] = math.nan
         observe_scan(drive, telemetry, sectors, message)
         self.assertEqual((drive.front_m, drive.rear_m), (None, None))
@@ -121,18 +122,18 @@ class TelemetryTests(unittest.TestCase):
         message.ranges = [4.0] * 540
         first_hits, first_points = scan_preview(message)
         self.assertEqual((first_hits, len(first_points)), (540, 180))
-        self.assertAlmostEqual(first_points[0].x, -4.0)
+        self.assertAlmostEqual(first_points[0, 0], -4.0)
 
         message.ranges[0] = math.inf
         next_hits, next_points = scan_preview(message)
         self.assertEqual(next_hits, 539)
-        self.assertNotEqual(next_points[0], first_points[0])
-        self.assertEqual(next_points[1:], first_points[1:])
+        self.assertFalse(np.array_equal(next_points[0], first_points[0]))
+        np.testing.assert_array_equal(next_points[1:], first_points[1:])
 
         message.ranges[1] = message.ranges[-1] = math.inf
         empty_hits, empty_points = scan_preview(message)
         self.assertEqual(empty_hits, 537)
-        self.assertEqual(empty_points, first_points[1:])
+        np.testing.assert_array_equal(empty_points, first_points[1:])
 
     def test_independent_samples_keep_identity_and_deadline(self):
         from minimal_vehicle.telemetry import Telemetry
@@ -162,8 +163,8 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual((stored.odometry.pose.x, stored.odometry.pose.y), (3.5, -2))
         self.assertEqual(stored.lidar.frame, "laser")
         self.assertEqual(stored.lidar.stamp_ns, "7000000654")
-        self.assertEqual(len(stored.lidar.points), 180)
-        self.assertAlmostEqual(stored.lidar.points[0].y, 4 * math.sin(-0.11 + math.tau / 540))
+        self.assertEqual(len(stored.lidar.points), 360)
+        self.assertAlmostEqual(stored.lidar.points[1], 4 * math.sin(-0.11 + math.tau / 540))
         self.assertNotEqual(stored.odometry.source_id, stored.lidar.source_id)
         self.assertEqual(stored.lidar.sampled_at, 10)
         self.assertEqual(stored.lidar.expires_at, 10.5)
@@ -204,10 +205,14 @@ class TelemetryTests(unittest.TestCase):
 
 
 class SettingsTests(unittest.IsolatedAsyncioTestCase):
-    async def test_imported_version_advances_and_restart_reads_latest_with_sql_cas(self):
-        from minimal_vehicle.data_import import import_legacy
+    async def test_saved_version_advances_and_restart_reads_latest_with_sql_cas(self):
         from minimal_vehicle.database import Database
-        from minimal_vehicle.driving_settings import DrivingSettings, SavedDriving, VersionConflict
+        from minimal_vehicle.driving_settings import (
+            DrivingSettings,
+            SavedDriving,
+            VersionConflict,
+            insert_driving,
+        )
 
         defaults = DrivingValues(
             low_linear_mps=0.4,
@@ -218,11 +223,9 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "driving.json"
-            source.write_text(SavedDriving(version=12, driving=defaults).model_dump_json())
-            original = source.read_bytes()
             database = Database(root / "vehicle.sqlite3")
-            import_legacy(database, robot_id="robot", driving=source)
+            with database.connect(write=True) as db:
+                insert_driving(db, "robot", SavedDriving(version=12, driving=defaults))
             drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda value: None)
             settings = DrivingSettings(database.path, defaults, drive, robot_id="robot")
             stale = DrivingSettings(database.path, defaults, drive, robot_id="robot")
@@ -249,7 +252,6 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
                     db.execute("SELECT version FROM driving_settings ORDER BY version").fetchall(),
                     [(12,), (13,)],
                 )
-            self.assertEqual(source.read_bytes(), original)
 
     async def test_settings_on_wire_update_hold_and_restart(self):
         from minimal_vehicle.driving_settings import DrivingSettings

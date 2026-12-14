@@ -838,6 +838,7 @@ def journal_scenarios(
             }
             if compensated:
                 params["compensated_input"] = "true"
+                args += ["-r", f"/lidar/compensated_sweep:={self.namespace}/compensated_sweep"]
             if car_replay or handoff or tf_isolation:
                 params.update(
                     base_frame="base_footprint",
@@ -895,6 +896,14 @@ def journal_scenarios(
                 ),
                 10,
             )
+            if compensated:
+                from rclpy.qos import DurabilityPolicy, QoSProfile
+
+                self.control = self.node.create_publisher(
+                    String,
+                    self.namespace + "/live_input",
+                    QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+                )
             self.scanner = self.node.create_publisher(
                 CompensatedSweep if compensated else LaserScan,
                 self.namespace + ("/compensated_sweep" if compensated else "/scan"),
@@ -992,6 +1001,9 @@ def journal_scenarios(
             )
             result = self.results.get(request["request_id"]) or self.state()["last_result"]
             assert result["success"] is success, result
+            if compensated and success and op in ("start_live", "activate_match"):
+                self.control.publish(String(data="live:" + fields.get("attempt", "")))
+                self.spin(0.05)
             return result
 
         def replay(self, records, **fields):
@@ -1297,14 +1309,17 @@ def journal_scenarios(
                 assert state["match_status"] == "waiting" and state["graph"] > 0, state
                 for number, distance in enumerate((0.0, 0.04, 0.08), 1):
                     stamp, msg = circle(session, number, distance, room_pose(distance), "relocated")
-                    # Exercise the live input fence too. Only the command may use these circles.
+                    # Direct input stays read-only during matching.
+                    start = len(session.rows)
                     session.scanner.publish(msg)
-                    session.spin(0.02)
-                    state = session.command(
-                        "match_sweep",
-                        attempt=attempt,
-                        sweep=serialize_message(msg).hex(),
-                    )["state"]
+                    session.wait(
+                        lambda start=start: any(
+                            row["kind"] == "match_ready" and row["attempt"] == attempt
+                            for row in session.rows[start:]
+                        ),
+                        "native matching input",
+                    )
+                    state = session.command("match_sweep", attempt=attempt)["state"]
                     report.append({"match_circle": number, "stamp_ns": stamp, "state": state})
                     assert state["mode"] == "matching" and state["attempt"] == attempt, state
                     assert state["completed"] == state["assigned"] == base["watermark"], state
@@ -2231,96 +2246,6 @@ def journal_scenarios(
             source = active
             active = None
             source.close()
-            for label, version in (("stock-compat", None), ("v2-compat", 2)):
-                old = output / label
-                for ext in (".posegraph", ".data"):
-                    shutil.copyfile(str(output / "A-baseline") + ext, str(old) + ext)
-                if version == 2:
-                    raw = (output / "A-baseline.fixed").read_bytes()
-                    offset = 28
-
-                    def read_text(raw=raw):
-                        nonlocal offset
-                        length = unpack_from("<I", raw, offset)[0]
-                        offset += 4
-                        value = raw[offset : offset + length]
-                        offset += length
-                        return pack("<I", length) + value
-
-                    reference = read_text()
-                    digest = read_text()
-                    offset += 24 + 32 + 32
-                    anchor_start = offset
-                    count = unpack_from("<I", raw, offset)[0]
-                    offset += 4
-                    for _ in range(count):
-                        read_text()
-                        offset += 24
-                    anchor_table = raw[anchor_start:offset]
-                    checksum = ((14695981039346656037 ^ 255) * 1099511628211) & ((1 << 64) - 1)
-                    payload = (
-                        b"MVFIXED\0"
-                        + pack("<IQQ", 2, 0, unpack_from("<Q", raw, 20)[0])
-                        + reference
-                        + digest
-                    )
-                    payload += (
-                        pack("<3d4q4Q", 0.05, 0, 0, 0, 0, 1, 1, 1, 0, 0, checksum)
-                        + anchor_table
-                        + pack("<3I", 0, 0, 0)
-                    )
-                    payload = payload[:12] + pack("<Q", len(payload)) + payload[20:]
-                    Path(str(old) + ".fixed").write_bytes(payload)
-                    Path(str(old) + ".fixed-proof").write_bytes(
-                        b"".join(
-                            sha256(part).digest()
-                            for part in (
-                                payload,
-                                Path(str(old) + ".posegraph").read_bytes(),
-                                Path(str(old) + ".data").read_bytes(),
-                            )
-                        )
-                    )
-                active = Session(label)
-                active.historical = True
-                request = DeserializePoseGraph.Request(filename=str(old))
-                request.match_type = request.START_AT_FIRST_NODE
-                active.call(DeserializePoseGraph, "slam_toolbox/deserialize_map", request)
-                assert Path(str(old) + ".restored").read_text() == (
-                    "stock" if version is None else "fixed"
-                )
-                for x in (0.0, 0.01, 0.02, 0.03):
-                    active.scan(x)
-                state = active.state()
-                assert (
-                    not state["cell_owner"]
-                    and state["assigned"] == state["completed"] == state["acked"] == 0
-                )
-                assert active.drain()[1]["records"] == []
-                assert any(
-                    row["kind"] == "historical_scan" and row["registered"] for row in active.rows
-                )
-                old_save = output / (label + "-saved")
-                response = active.call(
-                    SerializePoseGraph,
-                    "slam_toolbox/serialize_map",
-                    SerializePoseGraph.Request(filename=str(old_save)),
-                )
-                assert response.result == 0 and not Path(str(old_save) + ".journal-cut").exists()
-                report.append(
-                    {
-                        "case": label,
-                        "actual_callbacks": len(
-                            [row for row in active.rows if row["kind"] == "historical_scan"]
-                        ),
-                        "journal_assigned": state["assigned"],
-                        "journal_empty": True,
-                        "save_without_cut": True,
-                    }
-                )
-                active.close()
-                active = None
-
             active = Session("transient-baseline-B")
             active.command(
                 "restore",

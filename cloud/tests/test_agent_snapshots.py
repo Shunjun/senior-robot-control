@@ -12,7 +12,12 @@ from cloud.limits import CloudLimits
 from cloud.relay import CLOSE_BAD_FRAME, CLOSE_POLICY, Connection
 from cloud.runtime_relay import Hub
 from cloud.snapshots import SnapshotCache
-from senior_contracts.wire import SnapshotEnvelope, serialize_envelope, validate_frame
+from senior_contracts.wire import (
+    ScanPointPayload,
+    SnapshotEnvelope,
+    serialize_envelope,
+    validate_frame,
+)
 from vehicle_manager.agent.snapshots import HomeSummary, RobotSnapshot, snapshot_envelope
 
 SNAPSHOT = RobotSnapshot(
@@ -113,6 +118,59 @@ async def test_raster_reads_receive_only_relay_owned_controller_scope() -> None:
     forwarded = json.loads(await rig.agent.outbox.get())
     assert forwarded["raster_owner"]["active_controllers"] == [first.controller_generation]
     assert forwarded["raster_owner"]["sequence"] > claims["sequence"]
+
+
+async def test_binary_raster_routes_only_to_requester_and_rejects_truncation() -> None:
+    import asyncio
+
+    from senior_contracts.raster_binary import decode_batch, encode_batch
+    from senior_contracts.responses import TypedResponseEnvelope
+    from senior_contracts.wire import MAX_MESSAGE_BYTES
+
+    rig = Rig()
+    owner = rig.hub.attach_controller(ROBOT, "first")
+    other = rig.hub.attach_controller(ROBOT, "second")
+    assert owner and other
+    for client in (owner, other):
+        assert (
+            json.loads(await asyncio.wait_for(client.outbox.get(), 1))["type"]
+            == "control.connection"
+        )
+    ref = {"map_id": "map", "reference_revision": 1}
+    frame = dict(
+        v=1,
+        type="map.manifest",
+        robot_id=ROBOT,
+        session_id="web",
+        request_id="cut",
+        connection_epoch=rig.agent.epoch,
+        seq=1,
+        expires_at=time.time() + 10,
+        payload={"map_ref": ref, "raster_read": {}},
+    )
+    rig.hub.handle_control_frame(owner, json.dumps(frame).encode())
+    await asyncio.wait_for(rig.agent.outbox.get(), 1)
+    data = dict(
+        robot_id=ROBOT,
+        map_ref=ref,
+        grid_id="grid",
+        resolution=0.03,
+        width=320,
+        height=320,
+        tile_size=32,
+        origin=dict(x=0, y=0, yaw=0),
+        raster_version=2,
+        raster_batch=dict(read_id="read", offset=0, base_grid_id=None, map_generation="map:1"),
+    )
+    frame.update(type="response", payload=dict(request_type="map.manifest", ok=True, data=data))
+    response = TypedResponseEnvelope.model_validate(frame)
+    packet = encode_batch(response, (bytes(1024),) * 100, list(range(100)))
+    assert len(packet) <= MAX_MESSAGE_BYTES and 0 < int.from_bytes(packet[8:12], "big") < 100
+    with pytest.raises(ValueError):
+        decode_batch(packet[:-1], ROBOT)
+    rig.hub.handle_agent_frame(rig.agent, packet)
+    assert await asyncio.wait_for(owner.outbox.get(), 1) == packet
+    assert other.outbox.pending == 0
 
 
 async def test_snapshot_frame_is_cached_with_last_synced_at() -> None:
@@ -286,7 +344,7 @@ async def test_agent_relays_independent_unlocalized_samples_without_renewing_dea
         frame="laser",
         source_id="b" * 64,
         remaining_s=0.8,
-        points=[{"x": 0.0, "y": 2.0}],
+        points=[0.0, 2.0],
     )
 
     class State(FakeState):
@@ -430,7 +488,7 @@ def test_an_agent_uplink_may_omit_the_cache_fields() -> None:
 def scan_snapshot(*, source="a", sequence=1, generation="R1", remaining=0.2, valid=True):
     from dataclasses import replace
 
-    from senior_contracts.wire import MapRefPayload, ScanLayerPayload, ScanPointPayload
+    from senior_contracts.wire import MapRefPayload, ScanLayerPayload
 
     return replace(
         SNAPSHOT,
@@ -449,8 +507,19 @@ def scan_snapshot(*, source="a", sequence=1, generation="R1", remaining=0.2, val
             display_mode="preview",
             valid=valid,
         ),
-        scan_points=(ScanPointPayload(x=1.0, y=2.0),) if valid else (),
+        scan_points=(1.0, 2.0) if valid else (),
     )
+
+
+def test_flat_scan_relay_counts_pairs_and_preserves_coordinates():
+    from dataclasses import replace
+
+    rig = Rig()
+    frame = rig.frame(replace(scan_snapshot(), scan_points=(1.25, -2.5)))
+    received = validate_frame(frame, ROBOT)
+    cached = rig.hub.snapshots.store(received).snapshot
+    assert cached.scan_points == [1.25, -2.5]
+    assert cached.scan_layer.preview_count == 1
 
 
 def test_scan_cache_duplicate_and_new_controller_deduct_residence():
@@ -541,7 +610,7 @@ def test_retired_reference_without_layer_preserves_current_scan_deadline():
     store(replace(first, scan_layer=None, scan_points=()), sequence=1)
     assert cache._scan_deadline[ROBOT] == deadline == 100.4
     repeated = store(current)
-    assert repeated.scan_layer.valid and len(repeated.scan_points) == 1
+    assert repeated.scan_layer.valid and len(repeated.scan_points) == 2
     assert repeated.scan_layer.remaining_s == pytest.approx(0.35)
     assert cache._scan_deadline[ROBOT] == deadline
     steady[0] = deadline
@@ -626,7 +695,7 @@ async def test_ordered_agent_long_session_keeps_one_scan_slot_and_rejects_origin
                 map_ref=MAP,
                 map_generation=value.map_generation,
                 scan_layer=layer,
-                scan_points=value.scan_points,
+                scan_points=(ScanPointPayload(x=value.scan_points[0], y=value.scan_points[1]),),
             )
 
     class Socket:
@@ -649,7 +718,7 @@ async def test_ordered_agent_long_session_keeps_one_scan_slot_and_rejects_origin
             published = await agent.publish_snapshot(ROBOT)
             assert published.publication_sequence == index + 1
             cached = rig.hub.snapshots.get(ROBOT)
-            assert cached.snapshot.scan_layer.valid and len(cached.snapshot.scan_points) == 1
+            assert cached.snapshot.scan_layer.valid and len(cached.snapshot.scan_points) == 2
             assert cached.sequence == index + 1
             # Every robot-keyed table holds one current slot; no retired identity container.
             sizes = {

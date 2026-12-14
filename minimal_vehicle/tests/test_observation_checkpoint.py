@@ -37,16 +37,16 @@ class ObservationCheckpointTests(unittest.TestCase):
         self.graph, self.scans = graph_files(self.prefix)
         self.graph.write_bytes(b"graph cut")
         self.scans.write_bytes(b"scan cut")
-        self.raster = Raster.build(Geometry(1, 1, 0.05, 0.0, 0.0, 0.0), b"\x00")
+        self.raster = Raster.build(Geometry(1, 1, 0.03, 0.0, 0.0, 0.0), b"\x00", version=2)
         self.journal = ObservationJournal(self.root, "a", 0, max_bytes=100_000)
         self.journal.append(1, [b"one", b"two", b"three", b"four"])
 
     def fixed(self):
-        # Minimal version-2 envelope for storage proof validation, without SDK activity.
+        # Minimal version-3 envelope for storage proof validation, without SDK activity.
         reference, anchor = b"reference", b"a" * 64
         metadata = pack("<I", len(reference)) + reference + pack("<I", len(anchor)) + anchor
-        body = pack("<ddd4q4Q3I", 0.05, 0.0, 0.0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0)
-        payload = pack("<8sIQQ", b"MVFIXED\0", 2, 28 + len(metadata) + len(body), 1)
+        body = pack("<ddd4q4Q3I", 0.03, 0.0, 0.0, 0, 0, 1, 1, 0, 0, 0, 0xAF63BD4C8601B7DF, 0, 0, 0)
+        payload = pack("<8sIQQ", b"MVFIXED\0", 3, 28 + len(metadata) + len(body), 1)
         payload += metadata + body
         return FixedCheckpoint(
             payload,
@@ -71,6 +71,11 @@ class ObservationCheckpointTests(unittest.TestCase):
             observation_cut=self.journal.synced_cut(watermark),
         )
 
+    @staticmethod
+    def sealed_record(encoded):
+        raw = RECORD_HEADER.pack(b"MVOBSRC\0", 3, 1, len(encoded), 1, 1, 1) + encoded + b"xyz"
+        return raw + sha256(raw).digest()
+
     def runtime_capture(self):
         # A one-pixel persistent cut and a separately authenticated opaque runtime.
         fixed = self.fixed().payload
@@ -87,6 +92,17 @@ class ObservationCheckpointTests(unittest.TestCase):
         self.prefix.with_suffix(".fixed-proof").write_bytes(b"".join(digests))
         owner = "00000000-0000-4000-8000-000000000001"
         meta = dict(
+            source_stamp_ns=100,
+            source="driver",
+            circle=42,
+            prediction_source="ekf",
+            prediction_version=13,
+            algorithm_version=1,
+            sensor_frame="laser",
+            body_frame="body",
+            projection_bins=900,
+            installation_hex="00" * 60,
+            laser_frame="mv_circle_end_projection",
             owner_id=owner,
             map_id="a",
             content_generation=0,
@@ -100,8 +116,9 @@ class ObservationCheckpointTests(unittest.TestCase):
             evidence_epoch_id=owner,
         )
         encoded = json.dumps(meta).encode()
-        record = RECORD_HEADER.pack(b"MVOBSRC\0", 1, 1, len(encoded), 1, 1, 1) + encoded + b"xyz"
+        record = self.sealed_record(encoded)
         receipt = dict(
+            record_sha256=sha256(record).hexdigest(),
             version=3,
             owner_id=owner,
             map_id="a",
@@ -173,9 +190,7 @@ class ObservationCheckpointTests(unittest.TestCase):
                 dict(valid, fixed_status=0),
             ):
                 encoded = json.dumps(meta).encode()
-                record = (
-                    RECORD_HEADER.pack(b"MVOBSRC\0", 1, 1, len(encoded), 1, 1, 1) + encoded + b"xyz"
-                )
+                record = self.sealed_record(encoded)
                 batch = dict(
                     version=1,
                     owner_id=meta["owner_id"],

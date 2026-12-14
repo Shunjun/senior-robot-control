@@ -23,8 +23,7 @@ def _native_header(payload: bytes) -> tuple[tuple[int, str, str], Geometry, int,
     if len(payload) < _HEADER.size:
         raise ValueError("missing stable checkpoint header")
     magic, version, length, sequence = _HEADER.unpack_from(payload)
-    # //Compatible: v1 retains unclassified free masks; v2 carries explicit sources.
-    if magic != b"MVFIXED\0" or version not in (1, 2, 3) or length != len(payload):
+    if magic != b"MVFIXED\0" or version != 3 or length != len(payload):
         raise ValueError("unsupported version or invalid checkpoint length")
     offset = _HEADER.size
 
@@ -50,7 +49,7 @@ def _native_header(payload: bytes) -> tuple[tuple[int, str, str], Geometry, int,
     resolution, x, y, left, bottom, right, top, _, evidence, _, checksum = _GRID.unpack_from(
         payload, offset
     )
-    if resolution != (0.03 if version == 3 else 0.05):
+    if resolution != 0.03:
         raise ValueError("incomplete checkpoint or unsupported resolution")
     grid = Geometry(
         right - left, top - bottom, resolution, x + left * resolution, y + bottom * resolution, 0.0
@@ -105,8 +104,6 @@ class FixedCheckpoint:
             raise ValueError("graph files differ from the fixed checkpoint proof")
 
     def validate_raster(self, raster: Raster) -> None:
-        if self.format_version != 3:
-            return  # //Compatible: historical installs retain their original paired-cut validation.
         _, geometry, _, expected = _native_header(self.payload)
         if raster.geometry != geometry or raster.version != 2:
             raise ValueError("v3 raster geometry or semantic version differs from native cut")
@@ -305,48 +302,42 @@ def observation_metadata(payload: bytes, sequence: int) -> dict:
         raise ValueError("invalid native observation size")
     magic, version, source, meta, scan, odom, laser = RECORD_HEADER.unpack_from(payload)
     if (
-        version not in (1, 2, 3)
+        version != 3
         or (magic, source) != (b"MVOBSRC\0", sequence)
         or (
             not min(meta, scan, odom, laser)
             or meta > 8192
-            or RECORD_HEADER.size + meta + scan + odom + laser + (32 if version == 3 else 0)
-            != len(payload)
+            or RECORD_HEADER.size + meta + scan + odom + laser + 32 != len(payload)
         )
     ):
         raise ValueError("native observation identity or lengths differ")
     metadata = json.loads(payload[RECORD_HEADER.size : RECORD_HEADER.size + meta])
     if not isinstance(metadata, dict):
         raise ValueError("missing observation metadata")
-    # //Compatible v1/v2 encode bridge presence in the record version.
-    cut_version = 4 if version == 2 else 3
-    if version == 3:
-        continuation = metadata.get("continuation")
-        if (
-            sha256(memoryview(payload)[:-32]).digest() != payload[-32:]
-            or not isinstance(continuation, dict)
-            or type(metadata.get("algorithm_version")) is not int
-            or metadata["algorithm_version"] != 1
-            or metadata.get("laser_frame") != "mv_circle_end_projection"
-            or type(metadata.get("projection_bins")) is not int
-            or not 0 < metadata["projection_bins"] <= 65535
-            or not isinstance(metadata.get("installation_hex"), str)
-            or not 0 < len(metadata["installation_hex"]) <= 512
-            or len(metadata["installation_hex"]) % 2
-            or any(c not in "0123456789abcdef" for c in metadata["installation_hex"])
-            or any(
-                type(metadata.get(key)) is not int or not 0 < metadata[key] < 1 << 64
-                for key in ("circle", "prediction_version", "source_stamp_ns")
-            )
-            or any(
-                not isinstance(metadata.get(key), str) or not 0 < len(metadata[key]) <= 128
-                for key in ("source", "prediction_source", "sensor_frame", "body_frame")
-            )
-        ):
-            raise ValueError("invalid compensated observation identity or digest")
-        cut_version = 5 if "reanchor" in continuation else 4 if "bridge" in continuation else 3
-    elif "algorithm_version" in metadata:
-        raise ValueError("compensated observation requires v3")
+    continuation = metadata.get("continuation")
+    if (
+        sha256(memoryview(payload)[:-32]).digest() != payload[-32:]
+        or not isinstance(continuation, dict)
+        or type(metadata.get("algorithm_version")) is not int
+        or metadata["algorithm_version"] != 1
+        or metadata.get("laser_frame") != "mv_circle_end_projection"
+        or type(metadata.get("projection_bins")) is not int
+        or not 0 < metadata["projection_bins"] <= 65535
+        or not isinstance(metadata.get("installation_hex"), str)
+        or not 0 < len(metadata["installation_hex"]) <= 512
+        or len(metadata["installation_hex"]) % 2
+        or any(c not in "0123456789abcdef" for c in metadata["installation_hex"])
+        or any(
+            type(metadata.get(key)) is not int or not 0 < metadata[key] < 1 << 64
+            for key in ("circle", "prediction_version", "source_stamp_ns")
+        )
+        or any(
+            not isinstance(metadata.get(key), str) or not 0 < len(metadata[key]) <= 128
+            for key in ("source", "prediction_source", "sensor_frame", "body_frame")
+        )
+    ):
+        raise ValueError("invalid compensated observation identity or digest")
+    cut_version = 5 if "reanchor" in continuation else 4 if "bridge" in continuation else 3
     if not _anchor_valid(metadata, sequence, cut_version):
         raise ValueError("missing observation metadata")
     return metadata
@@ -391,17 +382,15 @@ class NativeJournalCut:
             fixed=proof.payload_sha256.hex(),
             fixed_grid=grid_digest.hex(),
         )
-        runtime = None
-        if data.get("version") in (3, 4, 5):
-            hashes = data.get("proof_sha256")
-            digest = hashes.get("runtime") if isinstance(hashes, dict) else None
-            if not isinstance(digest, str) or len(digest) != 64 or fixed.format_version != 3:
-                raise ValueError("missing runtime proof for five-state cut")
-            runtime = RuntimeProof(data.get("runtime_bytes"), bytes.fromhex(digest))
-            expected["runtime"] = runtime.digest.hex()
+        hashes = data.get("proof_sha256")
+        digest = hashes.get("runtime") if isinstance(hashes, dict) else None
+        if not isinstance(digest, str) or len(digest) != 64 or fixed.format_version != 3:
+            raise ValueError("missing runtime proof for five-state cut")
+        runtime = RuntimeProof(data.get("runtime_bytes"), bytes.fromhex(digest))
+        expected["runtime"] = runtime.digest.hex()
         if (
             type(data.get("version")) is not int
-            or data["version"] not in (1, 2, 3, 4, 5)
+            or data["version"] not in (3, 4, 5)
             or data.get("poisoned") is not False
             or type(w) is not int
             or type(assigned) is not int
@@ -415,48 +404,47 @@ class NativeJournalCut:
             or data.get("proof_sha256") != expected
         ):
             raise ValueError("journal cut differs from frozen graph, raster or completed source")
-        if data["version"] >= 2:
-            context_hex = data.get("context_hex")
-            if (
-                not isinstance(data.get("map_id"), str)
-                or not data["map_id"]
-                or type(data.get("content_generation")) is not int
-                or not 0 <= data["content_generation"] < 1 << 64
-                or not isinstance(context_hex, str)
-                or not 0 < len(context_hex) <= 16384
-                or sha256(bytes.fromhex(context_hex)).hexdigest() != data.get("context_sha256")
-            ):
-                raise ValueError("invalid v2 map identity or recovery context digest")
-            meta = json.loads(bytes.fromhex(context_hex))
-            if (
-                not isinstance(meta, dict)
-                or not _anchor_valid(meta, w, data["version"])
-                or not replayable_fixed(meta)
-                or (
-                    runtime is not None
-                    and (
-                        not isinstance(meta.get("evidence_epoch_id"), str)
-                        or not meta["evidence_epoch_id"]
-                    )
+        context_hex = data.get("context_hex")
+        if (
+            not isinstance(data.get("map_id"), str)
+            or not data["map_id"]
+            or type(data.get("content_generation")) is not int
+            or not 0 <= data["content_generation"] < 1 << 64
+            or not isinstance(context_hex, str)
+            or not 0 < len(context_hex) <= 16384
+            or sha256(bytes.fromhex(context_hex)).hexdigest() != data.get("context_sha256")
+        ):
+            raise ValueError("invalid map identity or recovery context digest")
+        meta = json.loads(bytes.fromhex(context_hex))
+        if (
+            not isinstance(meta, dict)
+            or not _anchor_valid(meta, w, data["version"])
+            or not replayable_fixed(meta)
+            or (
+                runtime is not None
+                and (
+                    not isinstance(meta.get("evidence_epoch_id"), str)
+                    or not meta["evidence_epoch_id"]
                 )
-                or meta.get("owner_id") != owner
-                or meta.get("map_id") != data["map_id"]
-                or type(meta.get("content_generation")) is not int
-                or meta["content_generation"] != data["content_generation"]
-                or meta.get("reference_generation") != proof.reference_generation
-                or meta.get("anchor_digest") != proof.anchor_digest
-                or type(meta.get("graph_after")) is not int
-                or meta["graph_after"] != proof.graph_sequence
-                or type(meta.get("evidence_after")) is not int
-                or meta["evidence_after"] != fixed.identity[2]
-                or meta.get("continuation") != data["continuation"]
-            ):
-                raise ValueError("terminal context differs from frozen graph or evidence")
+            )
+            or meta.get("owner_id") != owner
+            or meta.get("map_id") != data["map_id"]
+            or type(meta.get("content_generation")) is not int
+            or meta["content_generation"] != data["content_generation"]
+            or meta.get("reference_generation") != proof.reference_generation
+            or meta.get("anchor_digest") != proof.anchor_digest
+            or type(meta.get("graph_after")) is not int
+            or meta["graph_after"] != proof.graph_sequence
+            or type(meta.get("evidence_after")) is not int
+            or meta["evidence_after"] != fixed.identity[2]
+            or meta.get("continuation") != data["continuation"]
+        ):
+            raise ValueError("terminal context differs from frozen graph or evidence")
         return cls(owner, w, raw, runtime)
 
     def check_map(self, map_id: str, generation: int) -> None:
         cut = json.loads(self.receipt)
-        if cut["version"] >= 2 and (cut["map_id"], cut["content_generation"]) != (
+        if (cut["map_id"], cut["content_generation"]) != (
             map_id,
             generation,
         ):
@@ -473,22 +461,19 @@ class NativeJournalCut:
             or meta.get("error") != ""
         ):
             raise ValueError("journal cut differs from its terminal observation")
-        source_version = RECORD_HEADER.unpack_from(record)[1]
-        if not _anchor_valid(meta, self.watermark, cut["version"]) or (
-            (source_version in (2, 3) or meta.get("fixed_status") == 3)
-            and sha256(record).hexdigest() != cut.get("record_sha256")
+        if not _anchor_valid(meta, self.watermark, cut["version"]) or sha256(
+            record
+        ).hexdigest() != cut.get("record_sha256"):
+            raise ValueError("cut differs from its exact terminal observation")
+        size = RECORD_HEADER.unpack_from(record)[3]
+        if (
+            bytes.fromhex(cut["context_hex"])
+            != record[RECORD_HEADER.size : RECORD_HEADER.size + size]
+            or meta.get("map_id") != cut["map_id"]
+            or type(meta.get("content_generation")) is not int
+            or meta["content_generation"] != cut["content_generation"]
         ):
-            raise ValueError("bridge cut differs from its exact terminal observation")
-        if cut["version"] >= 2:
-            size = RECORD_HEADER.unpack_from(record)[3]
-            if (
-                bytes.fromhex(cut["context_hex"])
-                != record[RECORD_HEADER.size : RECORD_HEADER.size + size]
-                or meta.get("map_id") != cut["map_id"]
-                or type(meta.get("content_generation")) is not int
-                or meta["content_generation"] != cut["content_generation"]
-            ):
-                raise ValueError("v2 continuation does not contain the original W metadata")
+            raise ValueError("continuation does not contain the original W metadata")
         return _TEXT_LENGTH.pack(len(self.receipt)) + self.receipt + record
 
 
@@ -537,7 +522,7 @@ class FixedCapture:
         payload = prefix.with_suffix(".fixed").read_bytes()
         fixed = FixedCheckpoint.from_storage(payload, *digests[:3], graph, scans)
         geometry = _native_header(payload)[1]
-        if fixed.format_version == 3 and 3 in pixels:
+        if 3 in pixels:
             raise ValueError("runtime candidate in durable native cut")
         cut = None
         if journal:
@@ -547,6 +532,6 @@ class FixedCapture:
                 cut.runtime.read(prefix.with_suffix(".runtime"))
         return cls(
             fixed,
-            Raster.build(geometry, pixels, previous, version=2 if fixed.format_version == 3 else 1),
+            Raster.build(geometry, pixels, previous, version=2),
             cut,
         )

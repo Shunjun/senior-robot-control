@@ -1,8 +1,9 @@
 """Shared snapshot protocol DTOs."""
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import (
+    AfterValidator,
     ConfigDict,
     Field,
     FiniteFloat,
@@ -182,6 +183,23 @@ class ScanPointPayload(StrictModel):
     y: float
 
 
+def _paired_coordinates(values: list[float]) -> list[float]:
+    if len(values) % 2:
+        raise ValueError("scan coordinates require x/y pairs")
+    return values
+
+
+ScanCoordinates = Annotated[
+    list[FiniteFloat],
+    Field(max_length=2 * MAX_LIDAR_PREVIEW_POINTS),
+    AfterValidator(_paired_coordinates),
+]
+
+
+def scan_point_count(points: ScanCoordinates) -> int:
+    return len(points) // 2
+
+
 class ScanLayerPayload(StrictModel):
     """Display-only Q identity and its original vehicle monotonic deadline."""
 
@@ -254,7 +272,7 @@ class LocalOdometry(LocalSensorSample):
 
 
 class LocalLidar(LocalSensorSample):
-    points: list[ScanPointPayload] = Field(max_length=MAX_LIDAR_PREVIEW_POINTS)
+    points: ScanCoordinates
 
 
 class LocalObservations(StrictModel):
@@ -337,10 +355,7 @@ class SnapshotPayload(StrictModel):
     # //Compatible: older vehicles do not report measured dimensions.
     vehicle_dimensions: VehicleDimensions | None = None
     navigation_block_reason: str | None = Field(default=None, max_length=256)
-    scan_points: list[ScanPointPayload] = Field(
-        default_factory=list, max_length=MAX_LIDAR_PREVIEW_POINTS
-    )
-    # //Compatible: legacy points do not establish qualified current coverage.
+    scan_points: ScanCoordinates = Field(default_factory=list)
     scan_layer: ScanLayerPayload | None = None
     # //Compatible: earlier vehicles report only qualified map overlays.
     local_observations: LocalObservations | None = None
@@ -352,7 +367,9 @@ class SnapshotPayload(StrictModel):
 
     @model_validator(mode="after")
     def scan_count(self) -> "SnapshotPayload":
-        if self.scan_layer is not None and self.scan_layer.preview_count != len(self.scan_points):
+        if self.scan_layer is not None and self.scan_layer.preview_count != scan_point_count(
+            self.scan_points
+        ):
             raise ValueError("scan preview count mismatch")
         return self
 

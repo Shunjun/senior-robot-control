@@ -289,7 +289,21 @@ public:
         configure();
         if (declare_parameter<bool>("compensated_input", false)) {
             scan_filter_sub_->unsubscribe();
-            sweep_sub_ = create_subscription<Sweep>("compensated_sweep", rclcpp::SensorDataQoS(),
+            // The private control topic is latched so a late reader sees only
+            // the selected session's latest decision. No live writes on boot.
+            input_control_ = create_subscription<std_msgs::msg::String>(
+                "live_input", rclcpp::QoS(1).transient_local(),
+                [this](std_msgs::msg::String::ConstSharedPtr msg) {
+                    std::lock_guard<OwnerGate> lock(gate_);
+                    if (msg->data == "pause") {
+                        live_input_ = false;
+                        scan_filter_->clear();
+                        pending_sweeps_.clear();
+                    } else if (mode_ == "live" && msg->data == "live:" + attempt_) {
+                        live_input_ = true;
+                    }
+                });
+            sweep_sub_ = create_subscription<Sweep>("/lidar/compensated_sweep", rclcpp::SensorDataQoS(),
                 [this](Sweep::ConstSharedPtr sweep) { receive_sweep(std::move(sweep)); });
         }
         journal_drain_ = create_service<std_srvs::srv::Trigger>("journal/drain",
@@ -340,6 +354,10 @@ private:
     bool fail_after_sdk_ = false;
 #endif
     rclcpp::Subscription<Sweep>::SharedPtr sweep_sub_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr input_control_;
+    bool live_input_ = false;
+    Sweep::ConstSharedPtr match_sample_;
+    std::int64_t last_match_stamp_ = 0;
     std::deque<std::pair<Scan::ConstSharedPtr, Sweep::ConstSharedPtr>> pending_sweeps_;
     struct PreparedObservation {
         Bytes scan, odom, laser;
@@ -563,6 +581,9 @@ private:
             (mode_!="live" && mode_!="replay" && mode_!="matching" && mode_!="lost"))
             throw std::logic_error("no verified localization target");
         mode_="matching";
+        live_input_ = false;
+        match_sample_.reset();
+        last_match_stamp_ = 0;
         scan_filter_->clear();
         pending_sweeps_.clear();
         qualified_.reset();
@@ -605,13 +626,16 @@ private:
     void match_sweep(const Json& command) {
         if(mode_!="matching" || !matcher_ || command.get<std::string>("attempt")!=attempt_)
             throw std::logic_error("inactive localization attempt");
-        const auto bytes=observation_unhex(command.get<std::string>("sweep"),observation_limit);
-        const auto sweep=uncdr<Sweep>(bytes);
+        auto sample = std::move(match_sample_);
+        match_status_="waiting";
+        if (!sample) return;
+        const auto& sweep = *sample;
         validate_sweep(sweep);
         check_continuity(sweep,true);
         const rclcpp::Time stamp(sweep.header.stamp,get_clock()->get_clock_type());
+        if (stamp.nanoseconds() <= last_match_stamp_) return;
+        last_match_stamp_ = stamp.nanoseconds();
         const auto age=(now()-stamp).seconds();
-        match_status_="waiting";
         const auto wait=rclcpp::Duration::from_seconds(.15);
         if(age<0 || age>=1 || !tf_->canTransform(odom_frame_,base_frame_,stamp,wait) ||
             !tf_->canTransform(base_frame_,sweep.header.frame_id,stamp,wait)) return;
@@ -649,7 +673,7 @@ private:
             matcher_.reset();
             return;
         }
-        auto proof=bytes;
+        auto proof=cdr(sweep);
         for(const auto& tf:{cdr(odom),cdr(mount)}) proof.insert(proof.end(),tf.begin(),tf.end());
         const auto digest=hash_bytes(proof);
         match_proof_.insert(match_proof_.end(),digest.begin(),digest.end());
@@ -1231,7 +1255,17 @@ private:
 
     void receive_sweep(Sweep::ConstSharedPtr sweep) {
         std::lock_guard<OwnerGate> lock(gate_);
-        if (mode_ != "live" || journal_.poisoned()) return;
+        if (journal_.poisoned()) return;
+        if (mode_ == "matching" && matcher_) {
+            // The command consumes the newest sample exactly once. Only the
+            // attempt identity crosses the process boundary, never the scan.
+            match_sample_ = std::move(sweep);
+            std_msgs::msg::String ready;
+            ready.data = R"({"kind":"match_ready","attempt":)" + observation_text(attempt_) + "}";
+            observation_pub_->publish(ready);
+            return;
+        }
+        if (mode_ != "live" || !live_input_) return;
         try {
             validate_sweep(*sweep);
             if (managed_restore_ && graph_ && last_context_!="{}") {
@@ -1652,6 +1686,7 @@ private:
         std::lock_guard<OwnerGate> lock(gate_);
         //Compatible Only standalone legacy fixtures use the raw SDK subscription.
         if (!sweep_sub_) return process_scan(scan, {});
+        if (!live_input_) return;
         const auto it = std::find_if(pending_sweeps_.begin(), pending_sweeps_.end(),
             [&](const auto& pair) { return pair.first == scan; });
         if (it == pending_sweeps_.end()) return;

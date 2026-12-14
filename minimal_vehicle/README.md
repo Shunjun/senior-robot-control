@@ -104,7 +104,7 @@ CPU 和内存每秒读取一次 Linux `/proc/stat` 和 `/proc/meminfo`。CPU 使
 
 `/scan` 独立提供底盘方向限速、局部遥测及旧记录的恢复见证。原生 SLAM 会话私有转交完整的 `CompensatedSweep`，保留各束原点、命中和误差。Nav2 两张代价地图通过 `senior_navigation::BodyScanLayer` 使用同源 `/lidar/body_scan`，只标记命中。每轮用最近收到的投影重建实时层，同时重绘前一轮区域。新投影到达后，旧动态标记可以消失。断流时最近一帧仍可留在缓存中，驾驶端独立检查方向测距新鲜度。虚拟单原点不参与射线清空。底图无 TTL，U、M、I、C、S 分别映射为 -1、0、0、100、100，规划器允许图内未知区域。
 
-保留独立测量工具 `senior-vehicle-imu-calibrate`，保存记录不会改变运行中的定位。正式配置、只读旧数据导入、失败回滚和程序资产路径详见[实车部署](../docs/operations/vehicle-deploy.md)。
+保留独立测量工具 `senior-vehicle-imu-calibrate`，保存记录不会改变运行中的定位。正式配置、失败回滚和程序资产路径详见[实车部署](../docs/operations/vehicle-deploy.md)。
 
 ## 独立建图
 
@@ -127,7 +127,7 @@ CPU 和内存每秒读取一次 Linux `/proc/stat` 和 `/proc/meminfo`。CPU 使
 
 三项 frame 为必填。地图、栅格、位姿图、固定数据、选择和操作回执保存到同一个 database；不再配置 storage_path。地图暂存和 SLAM 临时文件留在 control 目录内。其余字段的默认值见示例。分辨率单位为米，更新周期与 SDK 调用超时单位为秒。超时须大于两倍的更新周期。省略整个 `mapping` 即按遥控和独立遥测模式运行。
 
-加载 ROS 环境后使用上面的 `senior-robot start --control-dir ...` 入口。车端按地图选择启动并管理 `async_slam_toolbox_node`，给每次选择分配私有扫描、栅格、位姿和服务地址。恢复时先由该会话从持久位姿图生成栅格，然后接入扫描。续建采用 SDK 的首节点匹配方式，恢复后开始移动前应把车放在原建图起点附近。
+加载 ROS 环境后使用上面的 `senior-robot start --control-dir ...` 入口。车端按地图选择启动并管理 `async_slam_toolbox_node`，给每次选择分配私有栅格、位姿和服务地址。恢复时先由该会话从持久位姿图生成栅格，然后接入扫描。续建采用 SDK 的首节点匹配方式，恢复后开始移动前应把车放在原建图起点附近。
 
 在已安装 Humble `slam_toolbox 2.6.10` 的构建环境中，可以构建单进程原生入口。
 
@@ -137,19 +137,19 @@ cmake -S minimal_vehicle/native/humble -B "$build" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$build" --target minimal_vehicle_humble --parallel 2
 ```
 
-在车端原配置的 `mapping.native_executable` 填写构建后可执行文件的绝对路径，`senior-robot start --control-dir ...` 会在原有 `SlamSession` 中启动该入口。省略此字段继续启动 stock SDK。两者沿用原有私有 DDS 地址、雷达输入和位姿输出。
+在车端原配置的 `mapping.native_executable` 填写构建后可执行文件的绝对路径，`senior-robot start --control-dir ...` 会在原有 `SlamSession` 中启动该入口。省略此字段继续启动 stock SDK。原生入口直接订阅 `/lidar/compensated_sweep`，只有被选中且已完成恢复的会话才通过私有 `live_input` 开启实时写图。重定位时由原生节点取样，Agent 只交换匹配通知、命令和结果。Agent 从 `/lidar/body_scan` 获取控制页预览，stock SDK 继续使用私有 LaserScan 输入。升级时请配套更新 Agent 和原生程序。
 
 没有固定扩展的已保存图使用 SDK 栅格读写。原生入口下，新会话在产生可显示的稳定栅格后改用该栅格。原生入口使用 C++ 内置的 N10 Plus 墙面跟踪初值，无需新增配置字段；参数仍待目标车录制回放校准。固定 checkpoint 载入成功后直接显示重建的固定栅格。雷达及里程计显示继续独立更新。
 
 固定地图的保存回调在同一原生 owner gate 内写 SDK 图、固定 checkpoint、栅格和摘要收据。车端校验收据后用现有 SQLite 事务提交，固定证据变化会推进 checkpoint，即使 grid ID 相同。恢复先载入 SDK 图，再核对准确锚表并重建固定栅格。若匹配的扩展损坏，激活失败并保留上一提交。stock 会话可读 SDK 图，已有固定扩展受存储保护。
 
-连续三帧无回波可在 5 米内生成推定空闲。新回波出现后，后方仅靠该束推定的空闲格恢复为未知。真实扫描确认的空闲和其他仍有效的来源继续保留。固定 checkpoint v2 保存这些来源，载入 v1 时保留原格并把缺少来源的空闲视为未分类。旧程序只支持读取 v1，升级前应保留一份配对的 v1 存档，以便回滚。
+连续三帧无回波可在 5 米内生成推定空闲。新回波出现后，后方仅靠该束推定的空闲格恢复为未知。真实扫描确认的空闲和其他仍有效的来源继续保留。固定存档只接收 3 cm 五态图 MVFIXED v3 和 MVCEL2RT 运行时。旧图不自动导入，恢复失败时可以切图或清图。
 
 原生五态地图使用私有会话内的图序号、证据版本和显示版本配对锚点与栅格。同一观测时间允许更高版本更正 map→odom，保留真实时间戳。网页箭头随最新里程计更新，地图命中点使用圈末车身投影与该时刻的精确 TF，缺变换时隐藏，最多 180 点。500 ms 的预览期限从接收时起算，图修订不续期。切图后旧会话不能向新地图发布。仍需在目标 Humble 验证 tf2 对相同时间戳的覆盖行为，以及新插件的标记、移除和实际规划。
 
 保存时短暂停止该 SLAM 会话接收扫描，用同一份冻结的位姿图生成栅格并写出 SDK 的 `.posegraph` 和 `.data`。三项数据在同一事务提交，成功后更新目录版本和快照栅格。遥控、心跳和两路本地遥测在此期间继续运行。SDK 或存储失败时可用 `map.catalog` 检查 phase，已有提交可用新的操作 ID 再次激活。新建但还没收到有效栅格的地图出现在目录，快照在首个提交后发布地图引用和栅格版本。
 
-支持 `map.catalog`、`map.create`、`map.activate`、`map.delete`、地图操作的 `operation.query`，以及 `map.manifest` 和 32×32 的 `map.tile`。Raster v1 使用 relay 提供的来源信息固定读版本，按行优先顺序提供每页最多 128 个 SHA-256 摘要。仅发生栅格内容或几何变化时更新 grid ID，Web 可以取回摘要发生变化的图块。独立 odom 保留原始坐标系。同时支持当前地图 Home 的快照与编辑、`map.clear`、`navigation.goal`、`navigation.return_home` 和 `task.execution.command` 的暂停、取消、显式继续；沿用 operation ID 去重和 `operation.query`。返航在接纳时读取当前地图最新 Home。普通栅格增量不取消任务，地图无有效期（无 TTL）；切图或清空会撤销旧地图任务。任务能力与状态以车端快照为准，ROS action 或资源不可用会回报失败，不能据离线测试认定实车可导航。地图包导入导出、定时任务、视频、日志设置和故障恢复不在此入口本轮接线范围。
+支持 `map.catalog`、`map.create`、`map.activate`、`map.delete`、地图操作的 `operation.query`，以及 `map.manifest` 二进制批量读图。车端只为变化的 32×32 图块重新切片和计算摘要。网页传回已接收的完整图 ID，基准可用时仅传输差异块。独立 odom 保留原始坐标系。同时支持当前地图 Home 的快照与编辑、`map.clear`、`navigation.goal`、`navigation.return_home` 和 `task.execution.command` 的暂停、取消、显式继续；沿用 operation ID 去重和 `operation.query`。返航在接纳时读取当前地图最新 Home。普通栅格增量不取消任务，地图无有效期（无 TTL）；切图或清空会撤销旧地图任务。任务能力与状态以车端快照为准，ROS action 或资源不可用会回报失败，不能据离线测试认定实车可导航。地图包导入导出、定时任务、视频、日志设置和故障恢复不在此入口本轮接线范围。
 
 ## 本地验证
 

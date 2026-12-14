@@ -226,7 +226,9 @@ class Agent:
                     except InvalidFrame:
                         LOGGER.debug("Ignored invalid agent frame")
                         continue
-                    if isinstance(replies, list):
+                    if isinstance(replies, bytes):
+                        await socket.send(replies)
+                    elif isinstance(replies, list):
                         for reply in replies:
                             await socket.send(serialize_envelope(reply).decode())
                     else:
@@ -299,37 +301,11 @@ async def run_vehicle(
     config_path: Path | None = None,
 ) -> None:
     """Run ROS IO and the WebSocket agent on one event loop."""
-    from minimal_vehicle.data_import import import_legacy
     from minimal_vehicle.database import Database, database_path
     from minimal_vehicle.media import VehicleVideo
 
     root_dir = config_dir or settings_path.parent
     database = Database(database_path(config, root_dir))
-    # //Compatible: the previous paths are read-only import sources at startup.
-    options = config.get("imu_calibration", {})
-    legacy_imu = root_dir / options.get(
-        "output_path",
-        (config_path.name if config_path else "vehicle.json") + ".imu-calibration.json",
-    )
-    legacy_maps = (
-        root_dir / config["mapping"]["storage_path"] / "maps.sqlite3"
-        if "mapping" in config and "storage_path" in config["mapping"]
-        else None
-    )
-    # //Compatible: standalone historical configs import only at their persistence boundary.
-    # Formal real deployments import in the stopped deployment transaction instead.
-    if config.get("kind") != "real":
-        import_legacy(
-            database,
-            robot_id=robot_id,
-            source_topic=options.get("raw_topic", "/imu/data_raw"),
-            maps=legacy_maps,
-            driving=settings_path,
-            calibration=legacy_imu if "imu_calibration" in config else None,
-            jobs=Path(str(legacy_imu.resolve()) + ".jobs.json")
-            if "imu_calibration" in config
-            else None,
-        )
     dimensions = config.get("vehicle_dimensions")
     vehicle_dimensions = (
         VehicleDimensions.model_validate(dimensions) if dimensions is not None else None
