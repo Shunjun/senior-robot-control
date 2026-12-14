@@ -359,8 +359,6 @@ class SlamIO:
             None
         )
         self._passive_scans: deque = deque(maxlen=4)
-        self._passive_sweeps: deque = deque(maxlen=4)
-        self._pending_sweeps: deque = deque(maxlen=16)
         self.sweep_type = CompensatedSweep
         self.scan_type = LaserScan
         self.scan_qos = qos_profile_sensor_data
@@ -387,14 +385,11 @@ class SlamIO:
         self._tf = Buffer()
         self._tf_listener = TransformListener(self._tf, self.node)
         self._active: SlamSession | None = None
-        # Keep full-circle decoding off the raw Drive subscription. Humble can
-        # forward the original serialized sample directly to the private owner.
+        self._preview: deque = deque(maxlen=1)
+        # Native SLAM consumes the complete sweep directly. Preview and
+        # stock SDK need only the already projected circle-end LaserScan.
         self.node.create_subscription(
-            CompensatedSweep,
-            "/lidar/compensated_sweep",
-            self._receive_sweep,
-            self.scan_qos,
-            raw=True,
+            LaserScan, "/lidar/body_scan", self._receive_preview, self.scan_qos
         )
         self.node.create_timer(0.05, self._update_observation)
         self._executor = SingleThreadedExecutor()
@@ -411,8 +406,11 @@ class SlamIO:
         if self._active is session:
             return
         if self._active is not None:
+            self._active.set_live_input(False)
             self._active.stop_navigation_map()
         self._active = session
+        if session is not None and not session._recovering_pose:
+            session.set_live_input(True)
         if session is not None and isinstance(session.stable_grid, CellDisplay):
             session._publish_cells(session.stable_grid)
 
@@ -428,6 +426,23 @@ class SlamIO:
     # //Compatible Historical stationary witness validation for old capture fixtures.
     async def confirm_continuation(self, payload: bytes, sequence: int) -> int:
         """Qualify a stationary, same-host-clock handoff using passive scans and exact TF."""
+        # //Compatible Only the old v3 witness check needs the sensor
+        # installation in live sweeps. Never keep that subscription running.
+        if RECORD_HEADER.unpack_from(payload)[1] != 3:
+            return await self._confirm_continuation(payload, sequence, self._passive_scans)
+        witnesses: deque = deque(maxlen=4)
+        sub = self.node.create_subscription(
+            self.sweep_type,
+            "/lidar/compensated_sweep",
+            lambda msg: witnesses.append((time.monotonic_ns(), msg)),
+            self.scan_qos,
+        )
+        try:
+            return await self._confirm_continuation(payload, sequence, witnesses)
+        finally:
+            self.node.destroy_subscription(sub)
+
+    async def _confirm_continuation(self, payload: bytes, sequence: int, passive: deque) -> int:
         meta = observation_metadata(payload, sequence)
         _, version, _, metadata_len, scan_len, _, _ = RECORD_HEADER.unpack_from(payload)
         offset = RECORD_HEADER.size + metadata_len
@@ -435,11 +450,9 @@ class SlamIO:
         if version == 3:
             terminal = self._deserialize_message(source, self.sweep_type)
             saved = terminal.projection
-            passive = self._passive_sweeps
         else:
             # //Compatible v1/v2 use physical sensor scans for passive witnesses.
             saved = self._deserialize_message(source, self.scan_type)
-            passive = self._passive_scans
         recorded_mount = self._deserialize_message(
             bytes.fromhex(meta["base_laser_cdr_hex"]), self._transform_type
         )
@@ -584,11 +597,15 @@ class SlamIO:
     def _update_observation(self) -> None:
         session = self.active
         if session is not None and session.alive:
-            if self.native and session.cell_owner is True:
+            if self.native:
                 # Serialize graph/display pairing with activation and teardown.
-                self.loop.call_soon_threadsafe(session.update_active_observation)
+                self.loop.call_soon_threadsafe(self._refresh_display, session)
             else:
                 session.update_observation()
+
+    def _refresh_display(self, session: SlamSession) -> None:
+        self.consume_preview()
+        session.update_active_observation()
 
     async def start(self, graph: Path | None, changed: Callable[[], None]) -> SlamSession:
         session = SlamSession(self, changed)
@@ -603,34 +620,29 @@ class SlamIO:
         # //Compatible Only the pre-v3 passive handoff needs the raw LaserScan.
         self._passive_scans.append((time.monotonic_ns(), message))
 
-    def _receive_sweep(self, payload: bytes) -> None:
+    def _receive_preview(self, scan: LaserScan) -> None:
         owner = self.active
-        attempt = getattr(owner, "_attempt", "")
-        received = time.monotonic_ns()
-        if not 0 < len(payload) <= MAX_RECORD:
-            self.node.get_logger().warning("Compensated sweep outside observation record bounds")
+        if owner is None or owner._recovering_pose:
             return
-        try:
-            message = self._deserialize_message(payload, self.sweep_type)
-        except (ValueError, RuntimeError):
-            self.node.get_logger().warning("Invalid compensated sweep CDR")
-            return
-        self._passive_sweeps.append((received, message))
-        if owner is not None:
-            # Bound retained CDR even if the asyncio loop stalls. Each queued
-            # callback consumes at most one item and never retains a payload.
-            if len(self._pending_sweeps) == self._pending_sweeps.maxlen:
-                self.node.get_logger().warning("Full compensated sweep queue")
-                return
-            self._pending_sweeps.append(
-                (owner, attempt, message.projection, payload if self.native else None)
+        if self.native:
+            # Preview is latest-only. A stalled event loop must not retain a
+            # queue of scans. The existing display tick consumes the last one.
+            self._preview.append((owner, owner._attempt, scan, monotonic()))
+        else:
+            # //Compatible The stock SDK still needs each projected scan.
+            self.loop.call_soon_threadsafe(
+                self._store_preview, owner, owner._attempt, scan, monotonic()
             )
-            self.loop.call_soon_threadsafe(self._forward_sweep)
 
-    def _forward_sweep(self) -> None:
-        owner, attempt, projection, payload = self._pending_sweeps.popleft()
-        if self.active is owner and getattr(owner, "_attempt", "") == attempt:
-            owner.forward_scan(projection, payload)
+    def consume_preview(self) -> None:
+        if self._preview:
+            self._store_preview(*self._preview.pop())
+
+    def _store_preview(
+        self, owner: SlamSession, attempt: str, scan: LaserScan, received: float
+    ) -> None:
+        if self.active is owner and owner._attempt == attempt:
+            owner.observe_preview(scan, received)
 
     async def close(self) -> None:
         if self.active is not None:
@@ -649,6 +661,8 @@ class SlamSession:
     _accepted_anchor: GraphAnchor | None = None
     _recovering_pose = False
     _attempt = ""
+    _input_control = None
+    _preview_key: tuple | None = None
     localization_lost: Callable[[SlamSession], None] | None = None
 
     def __init__(self, io: SlamIO, changed: Callable[[], None]) -> None:
@@ -666,7 +680,6 @@ class SlamSession:
         self.pending_serialization: asyncio.Future | None = None
         self._match_input = asyncio.Event()
         self._cell_seen = asyncio.Event()
-        self._match_sample: tuple[LaserScan, bytes] | None = None
         self._map_seen = asyncio.Event()
         self.latest: OccupancyGrid | None = None
         self.stable_grid: OccupancyGrid | CellDisplay | None = None
@@ -684,11 +697,14 @@ class SlamSession:
         self._scan_topic = self._namespace + "/scan"
         self._map_topic = self._namespace + "/map"
         node = io.node
-        self._publisher = node.create_publisher(
-            io.sweep_type if io.native else io.scan_type,
-            self._namespace + "/compensated_sweep" if io.native else self._scan_topic,
-            io.scan_qos,
-        )
+        self._publisher = None
+        if io.native:
+            self._input_control = node.create_publisher(
+                io.string_type, self._namespace + "/live_input", io.grid_qos
+            )
+        else:
+            # //Compatible Stock slam_toolbox consumes LaserScan.
+            self._publisher = node.create_publisher(io.scan_type, self._scan_topic, io.scan_qos)
         self._subscription = node.create_subscription(
             io.grid_type, self._map_topic, self._receive, io.grid_qos
         )
@@ -793,6 +809,7 @@ class SlamSession:
         while self.alive:
             if (
                 self._serialize.service_is_ready()
+                and (self._input_control is None or self._input_control.get_subscription_count())
                 and (self._deserialize is None or self._deserialize.service_is_ready())
                 and (self.latest is not None or not restoring)
             ):
@@ -823,6 +840,9 @@ class SlamSession:
     def _receive_fixed(self, message: String) -> None:
         try:
             event = json.loads(message.data)
+            if event.get("kind") == "match_ready":
+                self._io.loop.call_soon_threadsafe(self._match_ready, event.get("attempt"))
+                return
             if event.get("kind") == "localization_lost":
                 self._io.loop.call_soon_threadsafe(self._lose, event.get("attempt", ""))
                 return
@@ -1105,11 +1125,20 @@ class SlamSession:
         self._recovering_pose = False
         self._forwarding = True
 
+    def set_live_input(self, enabled: bool) -> None:
+        if self._input_control is not None and not self._closed:
+            decision = "live:" + self._attempt if enabled else "pause"
+            self._input_control.publish(self._io.string_type(data=decision))
+
+    def _match_ready(self, attempt: str) -> None:
+        if self._recovering_pose and attempt == self._attempt and self._io.active is self:
+            self._match_input.set()
+
     def suspend(self) -> None:
+        self.set_live_input(False)
         self._forwarding = False
         self._recovering_pose = True
         self._attempt = ""
-        self._match_sample = None
         self.stop_navigation_map()
         self._pending_anchor = self._accepted_anchor = None
         self._scan = None
@@ -1162,24 +1191,16 @@ class SlamSession:
                 raise SlamError("localization owner or attempt changed")
             return state
 
+        self._match_input.clear()
         start = await command("begin_match", **fields)
         deadline = monotonic() + min(12.0, self.service_timeout)
-        last_stamp = 0
         while monotonic() < deadline:
-            self._match_input.clear()
             try:
                 await asyncio.wait_for(self._match_input.wait(), max(0, deadline - monotonic()))
             except asyncio.TimeoutError:
                 break
-            if self._match_sample is None:
-                logging.getLogger(__name__).warning("Localization stopped: no sweep")
-                return False
-            projection, payload = self._match_sample
-            stamp = _stamp_ns(projection.header.stamp)
-            if stamp <= last_stamp or abs(time.time_ns() - stamp) >= 1_000_000_000:
-                continue
-            last_stamp = stamp
-            state = await command("match_sweep", sweep=payload.hex())
+            self._match_input.clear()
+            state = await command("match_sweep")
             if state["completed"] != start["completed"]:
                 raise SlamError("localization changed the read-only frontier")
             status = state.get("match_status")
@@ -1191,16 +1212,19 @@ class SlamSession:
             if status != "confirmed":
                 logging.getLogger(__name__).warning("Localization stopped: native match rejected")
                 return False
+            stamp = state.get("handoff_stamp_ns")
             pose = state.get("map_from_odom")
             if (
                 state.get("handoff_id") != attempt
-                or state.get("handoff_stamp_ns") != stamp
+                or type(stamp) is not int
+                or stamp <= 0
                 or not isinstance(pose, list)
                 or len(pose) != 3
                 or not all(type(x) in (float, int) and isfinite(x) for x in pose)
             ):
                 raise SlamError("inconsistent native localization result")
-            base = self._io.odom_transform(self._io.config.base_frame, projection.header.stamp)
+            matched_at = self._io._time_type(nanoseconds=stamp).to_msg()
+            base = self._io.odom_transform(self._io.config.base_frame, matched_at)
             if base is None or abs(time.time_ns() - stamp) >= 1_000_000_000:
                 logging.getLogger(__name__).warning(
                     "Localization stopped: missing odometry or late sample"
@@ -1244,7 +1268,6 @@ class SlamSession:
                     "Localization stopped: session changed or late display"
                 )
                 return False
-            self._match_sample = None
             self._live_after_ns = stamp
             self._map_from_odom = anchor
             self._source_id = token_hex(32)
@@ -1252,9 +1275,10 @@ class SlamSession:
             self.observation = MappedObservation(self._source_id, position)
             self._recovering_pose = False
             self._forwarding = True
+            self.set_live_input(True)
             self._publish_cells(self.stable_grid)
             if self._navigation:
-                self._navigation.publish_anchor(projection.header.stamp, anchor)
+                self._navigation.publish_anchor(matched_at, anchor)
             return True
         await command("release_match")
         logging.getLogger(__name__).warning(
@@ -1397,14 +1421,8 @@ class SlamSession:
             if self.cell_owner is False:
                 self._changed()
 
-    def forward_scan(self, message: LaserScan, sweep: bytes | None = None) -> None:
-        if self.alive:
-            if self._recovering_pose and sweep is not None:
-                if not self._attempt:
-                    return
-                self._match_sample = (message, sweep)
-                self._match_input.set()
-                return
+    def observe_preview(self, message: LaserScan, received: float) -> None:
+        if self.alive and not self._recovering_pose:
             if (
                 self.localization_lost
                 and abs(time.time_ns() - _stamp_ns(message.header.stamp)) >= 1_000_000_000
@@ -1414,9 +1432,9 @@ class SlamSession:
                 if _stamp_ns(message.header.stamp) <= self._live_after_ns:
                     return
             sequence = self._scan.sequence + 1 if self._scan is not None else 1
-            self._scan = ReceivedScan(sequence, monotonic(), message, compensated=True)
-            if self._forwarding:
-                self._publisher.publish(sweep if sweep is not None else message)
+            self._scan = ReceivedScan(sequence, received, message, compensated=True)
+            if self._forwarding and self._publisher is not None:
+                self._publisher.publish(message)
 
     def _receive_pose(self, message: PoseWithCovarianceStamped) -> None:
         # //Compatible Only stock SDK maps use unversioned pose callbacks.
@@ -1504,13 +1522,20 @@ class SlamSession:
             body = self._io.odom_transform(header.frame_id, header.stamp)
             if body is None or self._map_from_odom is None:
                 return None
+            # The live marker can move between display ticks. The scan is
+            # fixed to its own acquisition transform, including corrections.
+            key = (sample.sequence, sample.sampled_at, self._map_from_odom, body)
+            if previous.scan is not None and key == self._preview_key:
+                return previous.scan
             hits, points = scan_preview(sample.message)
-            return MappedScan(
+            projected = MappedScan(
                 sample.sequence,
                 sample.sampled_at,
                 hits,
                 _project_scan_points(points, self._map_from_odom, body),
             )
+            self._preview_key = key
+            return projected
         # //Compatible Historical sensor-frame previews predate body projection.
         scan = previous.scan
         if scan is not None and scan.sequence == sample.sequence and pose == previous.pose:
@@ -1733,4 +1758,7 @@ class SlamSession:
             node.destroy_subscription(self._cell_subscription)
         node.destroy_subscription(self._subscription)
         node.destroy_subscription(self._pose_subscription)
-        node.destroy_publisher(self._publisher)
+        if self._publisher is not None:
+            node.destroy_publisher(self._publisher)
+        if self._input_control is not None:
+            node.destroy_publisher(self._input_control)

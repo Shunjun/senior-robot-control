@@ -838,6 +838,7 @@ def journal_scenarios(
             }
             if compensated:
                 params["compensated_input"] = "true"
+                args += ["-r", f"/lidar/compensated_sweep:={self.namespace}/compensated_sweep"]
             if car_replay or handoff or tf_isolation:
                 params.update(
                     base_frame="base_footprint",
@@ -895,6 +896,14 @@ def journal_scenarios(
                 ),
                 10,
             )
+            if compensated:
+                from rclpy.qos import DurabilityPolicy, QoSProfile
+
+                self.control = self.node.create_publisher(
+                    String,
+                    self.namespace + "/live_input",
+                    QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+                )
             self.scanner = self.node.create_publisher(
                 CompensatedSweep if compensated else LaserScan,
                 self.namespace + ("/compensated_sweep" if compensated else "/scan"),
@@ -992,6 +1001,9 @@ def journal_scenarios(
             )
             result = self.results.get(request["request_id"]) or self.state()["last_result"]
             assert result["success"] is success, result
+            if compensated and success and op in ("start_live", "activate_match"):
+                self.control.publish(String(data="live:" + fields.get("attempt", "")))
+                self.spin(0.05)
             return result
 
         def replay(self, records, **fields):
@@ -1297,14 +1309,17 @@ def journal_scenarios(
                 assert state["match_status"] == "waiting" and state["graph"] > 0, state
                 for number, distance in enumerate((0.0, 0.04, 0.08), 1):
                     stamp, msg = circle(session, number, distance, room_pose(distance), "relocated")
-                    # Exercise the live input fence too. Only the command may use these circles.
+                    # Direct input stays read-only during matching.
+                    start = len(session.rows)
                     session.scanner.publish(msg)
-                    session.spin(0.02)
-                    state = session.command(
-                        "match_sweep",
-                        attempt=attempt,
-                        sweep=serialize_message(msg).hex(),
-                    )["state"]
+                    session.wait(
+                        lambda start=start: any(
+                            row["kind"] == "match_ready" and row["attempt"] == attempt
+                            for row in session.rows[start:]
+                        ),
+                        "native matching input",
+                    )
+                    state = session.command("match_sweep", attempt=attempt)["state"]
                     report.append({"match_circle": number, "stamp_ns": stamp, "state": state})
                     assert state["mode"] == "matching" and state["attempt"] == attempt, state
                     assert state["completed"] == state["assigned"] == base["watermark"], state

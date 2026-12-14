@@ -126,14 +126,16 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(other=other), self.assertRaises(AssertionError):
                 _assert_sweep_fields(original, other)
 
-    def test_raw_scan_is_only_a_legacy_witness_and_sweep_targets_current_session(self):
+    def test_raw_scan_is_only_a_legacy_witness_and_preview_targets_current_session(self):
         io = SlamIO.__new__(SlamIO)
         io.native = True
         io._passive_scans = deque(maxlen=4)
-        io._passive_sweeps = deque(maxlen=4)
-        io._pending_sweeps = deque(maxlen=16)
         seen = []
-        io._active = NS(forward_scan=lambda *args: seen.append(args))
+        io._active = NS(
+            _attempt="",
+            _recovering_pose=False,
+            observe_preview=lambda msg, received: seen.append(msg),
+        )
         from minimal_vehicle.drive import Drive, DriveConfig
         from minimal_vehicle.ros_io import ScanSectors, observe_scan
         from minimal_vehicle.telemetry import Telemetry
@@ -152,29 +154,21 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         io.raw_witness(raw)
         self.assertEqual(drive.velocity.linear, 0)
         self.assertFalse(seen)
-        sweep = NS(projection="same circle")
-        pending = []
-        io.loop = NS(call_soon_threadsafe=lambda *args: pending.append(args))
-        io.sweep_type = object()
-        io._deserialize_message = lambda *args: sweep
-        io._receive_sweep(b"original cdr")
-        callback, *args = pending.pop()
-        callback(*args)
-        self.assertEqual(seen, [("same circle", b"original cdr")])
-        io._receive_sweep(b"prior attempt")
+        io._preview = deque(maxlen=1)
+        io._receive_preview(NS())
+        io._receive_preview(raw)
+        io.consume_preview()
+        self.assertEqual(seen, [raw])
+        io._receive_preview(raw)
         io.active._attempt = "next"
-        callback, *args = pending.pop()
-        callback(*args)
-        self.assertEqual(seen, [("same circle", b"original cdr")])
-        io._receive_sweep(b"prior session")
-        io._active = NS(forward_scan=lambda *args: seen.append(args))
-        callback, *args = pending.pop()
-        callback(*args)
-        self.assertEqual(len(seen), 1)
+        io.consume_preview()
+        io._receive_preview(raw)
+        io._active = NS(_attempt="next", observe_preview=lambda msg, received: seen.append(msg))
+        io.consume_preview()
+        self.assertEqual(seen, [raw])
         self.assertIs(io._passive_scans[-1][1], raw)
         self.assertEqual(drive.front_m, 0.1)
         self.assertEqual(drive.velocity.linear, 0)
-        self.assertIs(io._passive_sweeps[-1][1], sweep)
 
     def navigation_io(self):
         io = SlamIO.__new__(SlamIO)
@@ -217,6 +211,9 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         session._cell_seen = asyncio.Event()
         session._journal_identity = ("room", 9)
         session.journal_owner = "stream"
+        decisions = []
+        io.string_type = NS
+        session._input_control = NS(publish=lambda msg: decisions.append(msg.data))
         session.suspend()
         io.active = session
         session._store_cells(decode_cell_display(display_packet([4])))
@@ -245,7 +242,8 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
             if op == "begin_match":
                 self.assertEqual(fields["seed"], [2.0, 1.0, 0.3])
             if op == "match_sweep":
-                n = int(fields["sweep"], 16)
+                self.assertEqual(fields, {"attempt": attempt})
+                n = calls.count("match_sweep")
                 state.update(match_status="confirming")
                 if n == 3:
                     state.update(
@@ -260,9 +258,9 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
                     session._store_cells, decode_cell_display(display_packet([1], revision=2))
                 )
             if op != "activate_match" and len(calls) <= 3:
-                n = len(calls)
-                sample = NS(header=NS(stamp=NS(sec=5, nanosec=n)))
-                asyncio.get_running_loop().call_soon(session.forward_scan, sample, bytes([n]))
+                session._receive_fixed(
+                    NS(data=json.dumps(dict(kind="match_ready", attempt=attempt)))
+                )
             return state
 
         session._journal_command = command
@@ -274,6 +272,7 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
         self.assertEqual(len(seen), 2)
+        self.assertEqual(decisions, ["pause", "live:" + attempt])
         self.assertTrue(session._forwarding)
         self.assertEqual(session.observation.pose.x, 2.1)
         self.assertEqual(len(publishers["/tf"].messages), 1)
@@ -772,14 +771,16 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
         session._serialize = client(serialize)
         published = []
         session._scan = None
-        session._publisher = NS(publish=published.append)
+        session._publisher = None
+        session._input_control = NS(publish=published.append)
         with tempfile.TemporaryDirectory() as root, self.assertRaises(SlamError):
             saving = asyncio.create_task(session.checkpoint(Path(root) / "cut"))
             await asyncio.wait_for(entered.wait(), 1)
-            session.forward_scan("during capture")
+            session.observe_preview("during capture", 1.0)
             pending.set_result(NS(result=0, RESULT_SUCCESS=0))
             await saving
-        self.assertEqual(published, ["during capture"])
+        self.assertEqual(published, [])
+        self.assertEqual(session._scan.message, "during capture")
         self.assertEqual(pauses, [])
         self.assertTrue(session._forwarding)
 

@@ -2598,6 +2598,9 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
             session.update_observation()
             self.assertEqual(session.observation.pose.x, 4)
             self.assertEqual(session.observation.scan.points[0].x, 3)
+            projected = session.observation.scan
+            session.update_observation()
+            self.assertIs(session.observation.scan, projected)
             session._map_from_odom = RobotPosePayload(x=1, y=0, yaw=0)
             session.update_observation()
             self.assertEqual(session.observation.scan.points[0].x, 4)
@@ -2825,7 +2828,6 @@ class HumbleMappingTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_sdk_create_checkpoint_restore_clear_and_delete(self):
         import rclpy
         from geometry_msgs.msg import TransformStamped
-        from lslidar_msgs.msg import CompensatedSweep
         from nav_msgs.msg import Odometry
         from rclpy.context import Context
         from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -2845,9 +2847,7 @@ class HumbleMappingTests(unittest.IsolatedAsyncioTestCase):
         )
         dynamic_tf = node.create_publisher(TFMessage, "/mv_test/tf", 10)
         scans = node.create_publisher(LaserScan, "/mv_test/scan", qos_profile_sensor_data)
-        sweeps = node.create_publisher(
-            CompensatedSweep, "/lidar/compensated_sweep", qos_profile_sensor_data
-        )
+        previews = node.create_publisher(LaserScan, "/lidar/body_scan", qos_profile_sensor_data)
         odometry = node.create_publisher(Odometry, "/mv_test/odom", qos_profile_sensor_data)
         laser_mount = TransformStamped()
         laser_mount.header.frame_id = "fixture_base"
@@ -2884,16 +2884,14 @@ class HumbleMappingTests(unittest.IsolatedAsyncioTestCase):
                 scans.publish(scan)
                 # The stock SDK consumes only the projection. Its first hit is
                 # already at (0.25, 1.7) in body coordinates before odometry.
-                sweep = CompensatedSweep()
-                body = sweep.projection
+                body = LaserScan()
                 body.header.stamp, body.header.frame_id = stamp, "fixture_base"
-                sweep.header = body.header
                 body.angle_min = math.atan2(1.7, 0.25)
                 body.angle_increment = scan.angle_increment
                 body.angle_max = body.angle_min + 179 * body.angle_increment
                 body.range_min, body.range_max = scan.range_min, scan.range_max
                 body.ranges = [math.hypot(0.25, r) for r in scan.ranges]
-                sweeps.publish(sweep)
+                previews.publish(body)
                 odom = Odometry()
                 odom.header.stamp = stamp
                 odom.header.frame_id = "fixture_odom"

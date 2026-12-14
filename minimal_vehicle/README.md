@@ -127,7 +127,7 @@ CPU 和内存每秒读取一次 Linux `/proc/stat` 和 `/proc/meminfo`。CPU 使
 
 三项 frame 为必填。地图、栅格、位姿图、固定数据、选择和操作回执保存到同一个 database；不再配置 storage_path。地图暂存和 SLAM 临时文件留在 control 目录内。其余字段的默认值见示例。分辨率单位为米，更新周期与 SDK 调用超时单位为秒。超时须大于两倍的更新周期。省略整个 `mapping` 即按遥控和独立遥测模式运行。
 
-加载 ROS 环境后使用上面的 `senior-robot start --control-dir ...` 入口。车端按地图选择启动并管理 `async_slam_toolbox_node`，给每次选择分配私有扫描、栅格、位姿和服务地址。恢复时先由该会话从持久位姿图生成栅格，然后接入扫描。续建采用 SDK 的首节点匹配方式，恢复后开始移动前应把车放在原建图起点附近。
+加载 ROS 环境后使用上面的 `senior-robot start --control-dir ...` 入口。车端按地图选择启动并管理 `async_slam_toolbox_node`，给每次选择分配私有栅格、位姿和服务地址。恢复时先由该会话从持久位姿图生成栅格，然后接入扫描。续建采用 SDK 的首节点匹配方式，恢复后开始移动前应把车放在原建图起点附近。
 
 在已安装 Humble `slam_toolbox 2.6.10` 的构建环境中，可以构建单进程原生入口。
 
@@ -137,7 +137,7 @@ cmake -S minimal_vehicle/native/humble -B "$build" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$build" --target minimal_vehicle_humble --parallel 2
 ```
 
-在车端原配置的 `mapping.native_executable` 填写构建后可执行文件的绝对路径，`senior-robot start --control-dir ...` 会在原有 `SlamSession` 中启动该入口。省略此字段继续启动 stock SDK。两者沿用原有私有 DDS 地址、雷达输入和位姿输出。
+在车端原配置的 `mapping.native_executable` 填写构建后可执行文件的绝对路径，`senior-robot start --control-dir ...` 会在原有 `SlamSession` 中启动该入口。省略此字段继续启动 stock SDK。原生入口直接订阅 `/lidar/compensated_sweep`，只有被选中且已完成恢复的会话才通过私有 `live_input` 开启实时写图。重定位时由原生节点取样，Agent 只交换匹配通知、命令和结果。Agent 从 `/lidar/body_scan` 获取控制页预览，stock SDK 继续使用私有 LaserScan 输入。升级时请配套更新 Agent 和原生程序。
 
 没有固定扩展的已保存图使用 SDK 栅格读写。原生入口下，新会话在产生可显示的稳定栅格后改用该栅格。原生入口使用 C++ 内置的 N10 Plus 墙面跟踪初值，无需新增配置字段；参数仍待目标车录制回放校准。固定 checkpoint 载入成功后直接显示重建的固定栅格。雷达及里程计显示继续独立更新。
 
