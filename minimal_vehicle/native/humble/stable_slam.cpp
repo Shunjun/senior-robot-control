@@ -120,7 +120,7 @@ struct MapWrite {
     std::uint64_t graph;
     int anchor;
     std::optional<AnchorPose2D> delta;
-    std::uint64_t version = 2;
+    std::uint64_t version = current_map_write_version;
 };
 
 std::optional<MapWrite> recorded_write(const Json& metadata) {
@@ -134,7 +134,7 @@ std::optional<MapWrite> recorded_write(const Json& metadata) {
     MapWrite result{json_u64(write, "graph"), write.get<int>("anchor"), std::nullopt,
                     json_u64(metadata, "map_write_version")};
     //Compatible v1 carries the same transform, but still uses the hit window.
-    if (result.version != 1 && result.version != 2) throw std::invalid_argument("map write version");
+    if (!result.version || result.version > current_map_write_version) throw std::invalid_argument("map write version");
     const bool registered = metadata.get<bool>("sdk_registered");
     if (result.graph != json_u64(metadata, "graph_after") || result.anchor < 0
         || !metadata.get<bool>("sdk_callback_entered") || metadata.get<bool>("receipted_replay")
@@ -886,7 +886,7 @@ private:
             // Validate the entire bounded window before the SDK can replace its mapper.
             CellRuntimeBinding binding{map,generation,watermark,cut.get<std::string>("proof_sha256.fixed"),saved_epoch};
             // A refusal commits no scan and can be the first record after upgrade.
-            if (!context.get<int>("fixed_status")) binding.scored = write && write->version == 2;
+            if (!context.get<int>("fixed_status")) binding.scored = write && scores_surfaces(write->version);
             auto runtime_candidate=MappingEvidence::restore_checkpoint(cp,cp.graph,read_bytes(runtime_path),
                 binding,runtime_budget_);
             if ((context.get<int>("fixed_status") || context.count("map_write")) &&
@@ -2024,7 +2024,7 @@ private:
                 map_write_delta({{prior.x, prior.y}, prior.yaw}, processing_->local_anchor,
                                 registered_.has_value(), processing_->graph_before, graph_->sequence)};
         }
-        frame.surface_confidence = write && write->version == 2;
+        frame.map_write_version = write ? write->version : 0;
         if (write) {
             if (write->graph != graph_->sequence || write->anchor != basis_->anchor_id)
                 throw std::invalid_argument("map write differs from SDK graph");

@@ -681,6 +681,74 @@ void check_measured_bit_survives_stable_overlap() {
             "removing stable evidence failed to reveal retained measured free");
 }
 
+void check_wall_edge_free() {
+    Episode current, previous;
+    previous.scan.map_write_version = 2;
+    const Point origin{.015, 1.365};
+    for (int i = 0; i < 11; ++i) {
+        current.wall(origin);
+        previous.wall(origin);
+    }
+    for (int x : {131, 132}) {
+        require(previous.core.cell({x, 45}).classification() == CellClass::unknown,
+                "v2 replay changed the wall approach");
+        require(current.core.cell({x, 45}).classification() == CellClass::measured_free,
+                "measured wall approach stayed unknown");
+    }
+    for (const auto* core : {&current.core, &previous.core}) {
+        const auto wall = core->cell({133, 45});
+        require(wall.stable && !wall.measured && !wall.inferred &&
+                core->surface_quality({133, 45}).confidence == 5, "wall endpoint or score changed");
+        require(core->cell({134, 45}).classification() == CellClass::unknown, "wall shadow credited free");
+    }
+
+    const auto cp = previous.core.capture_checkpoint();
+    const CellRuntimeBinding binding{"map", 1, previous.scan.key.sequence, std::string(64, 'a'), "boot", true};
+    const auto runtime = previous.core.capture_runtime().encode(binding, 16*1024*1024);
+    auto resumed = CellEvidence::restore_checkpoint(cp, cp.graph, runtime, binding, 16*1024*1024);
+    previous.scan.map_write_version = current_map_write_version;
+    for (int i = 0; i < 11; ++i) {
+        previous.wall(origin);
+        require(resumed->consume(resumed->revision(), {1, "a", previous.pose}, previous.scan,
+                                 &n10plus_geometry_profile, previous.scan.sample_steady_ns).status
+                    == StableFrameStatus::applied, "new observation after v2 restore rejected");
+    }
+    require(resumed->cell({132, 45}).measured && resumed->cell({133, 45}).stable &&
+            semantic_checkpoint(*resumed) == semantic_checkpoint(previous.core),
+            "new wall approach diverged after v2 restore");
+}
+
+void check_protected_observations() {
+    const Point origin{.015, 1.365};
+    // A nearby hit must break inference but leave actual traversal votes intact.
+    Episode gap;
+    const GeometryBeam through{0, BeamKind::hit, origin, Point{4.005, 1.365}};
+    const GeometryBeam clear{0, BeamKind::clear, origin, Point{3.975, 1.365}};
+    const GeometryBeam nearby{1, BeamKind::hit, {.015, 1.395}, Point{4.005, 1.395}};
+    for (int i = 0; i < 2; ++i)
+        require(gap.send({through}, &n10plus_geometry_profile) == StableFrameStatus::applied,
+                "wall approach rejected");
+    for (int i = 0; i < 8; ++i)
+        require(gap.send({clear, nearby}, &n10plus_geometry_profile) == StableFrameStatus::applied,
+                "protected clear rejected");
+    require(gap.core.cell({132, 45}).classification() == CellClass::unknown,
+            "nearby hit allowed inference or invented a traversal");
+    require(gap.send({clear}, &n10plus_geometry_profile) == StableFrameStatus::applied &&
+            !gap.core.cell({132, 45}).inferred, "protected clears advanced the inference run");
+    require(gap.send({through}, &n10plus_geometry_profile) == StableFrameStatus::applied &&
+            gap.core.cell({132, 45}).measured, "nearby hit reset or penalized measured votes");
+
+    Episode conflict;
+    for (int i = 0; i < 11; ++i) {
+        std::vector<GeometryBeam> beams{
+            through, {1, BeamKind::hit, origin, Point{3.975, 1.368}}};
+        if (i % 2) std::swap(beams[0].endpoint_odom, beams[1].endpoint_odom);
+        require(conflict.send(beams, &n10plus_geometry_profile) == StableFrameStatus::applied,
+                "conflicting rays rejected");
+    }
+    require(!conflict.core.cell({132, 45}).measured, "adjacent ray overrode an actual hit");
+}
+
 void check_half_points_after_miss() {
     Episode e;
     const Cell site{133,45};
@@ -767,10 +835,11 @@ void check_score_cut() {
 
 void check_old_tail_upgrade() {
     Episode e;
-    e.scan.surface_confidence = false;
+    e.scan.map_write_version = 0;
     e.scan.association = GeometryAssociation::shape_only;
     for (int i=0; i<3; ++i) e.wall({0,0});
     e.scan.association = GeometryAssociation::direct_overlap;
+    e.scan.map_write_version = 1;
     e.wall({0,0});
     auto beams = e.scan.beams;
     for (unsigned j=0; j<12; ++j)
@@ -783,7 +852,7 @@ void check_old_tail_upgrade() {
     auto resumed = CellEvidence::restore_checkpoint(cp,cp.graph,runtime,binding,16*1024*1024);
     require(resumed->capture_runtime().encode(binding,16*1024*1024) == runtime &&
             !resumed->surface_quality({133,45}).confidence, "old runtime rewritten");
-    e.scan.surface_confidence = true;
+    e.scan.map_write_version = current_map_write_version;
     require(e.send(beams,&n10plus_geometry_profile)==StableFrameStatus::applied &&
             resumed->consume(resumed->revision(),{1,"a",e.pose},e.scan,&n10plus_geometry_profile,
                              e.scan.sample_steady_ns).status == StableFrameStatus::applied,
@@ -1045,6 +1114,8 @@ int main() {
     const Test tests[] = {
         {"moving",check_moving_offset},
         {"map_write",check_map_write},
+        {"wall_edge_free", check_wall_edge_free},
+        {"protected_observations", check_protected_observations},
         {"half_points",check_half_points_after_miss},
         {"candidate_crossing",check_candidate_crossing},
         {"score_cut",check_score_cut},

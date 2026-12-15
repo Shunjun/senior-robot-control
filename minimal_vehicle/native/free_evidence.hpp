@@ -61,8 +61,11 @@ struct FreeFrame {
     std::vector<RaySegment> hits;
     std::vector<RaySegment> clears{};
     std::string geometry_id{};
-    // Endpoint uncertainty cells: suppress free votes without displaying hits.
+    // Uncertainty blocks inference everywhere, and measured votes on stable obstacles.
     std::vector<Cell> protected_cells{};
+    std::vector<Cell> protected_obstacles{};
+    //Compatible Through v2 the entire uncertainty footprint counted as hits.
+    bool protection_as_hits = false;
 };
 
 inline constexpr std::int64_t max_ray_distance = 8190;

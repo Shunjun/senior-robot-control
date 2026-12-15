@@ -1456,7 +1456,7 @@ def journal_scenarios(
             for item in (terminal, tail):
                 meta = decode(item)[1]
                 write = meta["map_write"]
-                assert meta["map_write_version"] == 2 and write["graph"] == meta["graph_after"]
+                assert meta["map_write_version"] == 3 and write["graph"] == meta["graph_after"]
                 assert write["anchor"] == meta["continuation"]["basis"]["anchor_id"]
                 if meta["sdk_registered"] or meta["graph_before"] != meta["graph_after"]:
                     assert write["delta"] == "none"
@@ -2147,7 +2147,7 @@ def journal_scenarios(
                 assert meta["sdk_registered"] is registered
                 assert meta["fixed_status"] == 3 and meta["fixed_rejection"] == "raster_extent"
                 assert meta["error"] == "" and meta["fixed_protocol"] == 1
-                assert meta["map_write_version"] == 2 and meta["map_write"] == {
+                assert meta["map_write_version"] == 3 and meta["map_write"] == {
                     "graph": meta["graph_after"],
                     "anchor": meta["continuation"]["basis"]["anchor_id"],
                     "delta": "none",
@@ -2183,7 +2183,7 @@ def journal_scenarios(
             for label, key, replacement in (
                 ("old", b"fixed_protocol", b"other_protocol"),
                 ("forged", b"raster_extent", b"hit_footprint"),
-                ("write-version", b'"map_write_version":2', b'"map_write_version":3'),
+                ("write-version", b'"map_write_version":3', b'"map_write_version":4'),
                 ("write-delta", b'"delta":"none"', b'"delta":"null"'),
             ):
                 active = Session(label)
