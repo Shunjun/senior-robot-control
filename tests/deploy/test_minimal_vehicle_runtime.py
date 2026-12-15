@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import runpy
 import signal
 import subprocess
 import sys
@@ -18,6 +19,43 @@ DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 
 
 class StartupGateTest(unittest.TestCase):
+    def test_linux_unreadable_main_identity_requires_a_process_check(self):
+        supervisor = runpy.run_path(str(DEPLOY / "vehicle-supervise.py"))
+        live_main_pids = supervisor["live_main_pids"]
+        current = {"run_id": "old", "groups": [4472]}
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.object(os, "getsid", return_value=4472) as session,
+            patch.object(Path, "read_bytes", side_effect=PermissionError) as environ,
+            patch.object(
+                Path, "read_text", return_value="4472 (vehicle child) S 1 4472 4472"
+            ) as stat,
+        ):
+            with self.assertRaisesRegex(OSError, "could not check.*4472"):
+                live_main_pids(current)
+
+            stat.return_value = "4472 (vehicle child) Z 1 4472 4472"
+            self.assertEqual(live_main_pids(current), [])
+            stat.return_value = "4472 (reused child) S 1 12 12"
+            self.assertEqual(live_main_pids(current), [])
+            environ.side_effect = FileNotFoundError
+            stat.side_effect = FileNotFoundError
+            with self.assertRaisesRegex(OSError, "could not check.*4472"):
+                live_main_pids(current)
+            session.side_effect = [4472, ProcessLookupError]
+            self.assertEqual(live_main_pids(current), [])
+            session.side_effect = None
+
+            environ.side_effect = None
+            environ.return_value = b"SENIOR_STARTUP_RUN=new\0"
+            self.assertEqual(live_main_pids(current), [])
+            environ.return_value = b"SENIOR_STARTUP_RUN=old\0"
+            self.assertEqual(live_main_pids(current), [4472])
+            environ.reset_mock()
+            session.return_value = 12
+            self.assertEqual(live_main_pids(current), [])
+            environ.assert_not_called()
+
     def test_first_valid_inputs_release_in_order(self):
         from minimal_vehicle.startup import Startup
 
@@ -557,6 +595,9 @@ class RuntimeIntegrationTest(unittest.TestCase):
     def state(self, name):
         return json.loads((self.live / ".runtime" / name).read_text())
 
+    def assert_no_stop_receipt(self):
+        self.assertFalse((self.live / ".runtime/stopped.json").exists())
+
     def prepare_camera(self):
         from shutil import copyfile
 
@@ -618,7 +659,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertEqual(camera["domain"], "183")
         self.assertEqual(self.stop().returncode, 0)
         self.assertEqual(self.process.wait(timeout=5), 0)
-        self.assertIn(camera["pid"], self.state("stopped.json")["groups"])
+        self.assert_no_stop_receipt()
         self.assertEqual(
             [
                 row["pid"]
@@ -651,7 +692,8 @@ class RuntimeIntegrationTest(unittest.TestCase):
         stopped = [row["role"] for row in self.events() if row["event"] == "stopped"]
         self.assertLess(stopped.index("agent"), stopped.index("chassis"))
         self.assertLess(stopped.index("chassis"), stopped.index("camera"))
-        self.assertEqual(self.state("stopped.json")["groups"], [*core, second["pid"]])
+        self.assertEqual(self.state("current.json")["groups"], [*core, second["pid"]])
+        self.assert_no_stop_receipt()
 
     def test_pipeline_credentials_and_ordered_stop(self):
         # Catches a token passed to hardware, wrong launch params, or hardware stopped first.
@@ -680,7 +722,8 @@ class RuntimeIntegrationTest(unittest.TestCase):
         stopped = [row["role"] for row in self.events() if row["event"] == "stopped"]
         self.assertEqual(stopped[0], "agent")
         self.assertEqual(set(stopped), {"agent", "lidar", "chassis", "telemetry"})
-        self.assertEqual(self.state("stopped.json")["run_id"], current["run_id"])
+        self.assertEqual(self.state("request.json"), {"run_id": current["run_id"]})
+        self.assert_no_stop_receipt()
         self.assertEqual((self.live / "maps/sentinel").read_text(), "production-data")
 
     def test_missing_raw_lidar_keeps_agent_running_and_can_stop(self):
@@ -693,6 +736,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
         stopped = [row["role"] for row in self.events() if row["event"] == "stopped"]
         self.assertEqual(stopped[0], "agent")
         self.assertEqual(stopped[-1], "chassis")
+        self.assert_no_stop_receipt()
 
     def test_single_localization_is_required_and_reclaimed_without_mapping(self):
         config_path = self.control / "config.json"
@@ -948,17 +992,17 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertFalse(self.events())
         self.assertEqual(before, {path: path.read_bytes() for path in before})
 
-    def test_early_exit_cleans_groups_and_rejects_stale_receipt(self):
-        # A previous receipt must never satisfy this invocation's stop request.
+    def test_early_exit_cleans_groups_and_leaves_old_receipt_untouched(self):
         runtime = self.live / ".runtime"
         runtime.mkdir(mode=0o700)
-        (runtime / "stopped.json").write_text('{"run_id":"old", "groups_exited":true}')
+        receipt = runtime / "stopped.json"
+        receipt.write_text('{"run_id":"old", "groups_exited":true}')
+        before = receipt.read_bytes(), receipt.stat().st_mtime_ns
         self.start(TEST_FAIL_ROLE="chassis")
         self.assertNotEqual(self.process.wait(timeout=30), 0)
         current = self.state("current.json")
         self.assertNotEqual(current["run_id"], "old")
-        self.assertEqual(self.state("stopped.json")["run_id"], current["run_id"])
-        self.assertTrue(self.state("stopped.json")["groups_exited"])
+        self.assertEqual((receipt.read_bytes(), receipt.stat().st_mtime_ns), before)
         stopped = {row["role"] for row in self.events() if row["event"] == "stopped"}
         self.assertTrue({"agent", "lidar"}.issubset(stopped))
 
@@ -966,7 +1010,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
         # wait(leader) alone would leave the sleeping grandchild behind.
         self.start(TEST_LEADER_EXIT="1")
         self.assertNotEqual(self.process.wait(timeout=30), 0)
-        self.assertTrue(self.state("stopped.json")["groups_exited"])
+        self.assert_no_stop_receipt()
         leader = next(row["pid"] for row in self.events() if row["role"] == "lidar")
         if sys.platform == "linux":
             for entry in Path("/proc").iterdir():
@@ -993,7 +1037,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertNotEqual(self.process.wait(timeout=5), 0)
         self.assertEqual(self.events(), [])
 
-    def test_missing_owner_proof_blocks_stop_and_replacement(self):
+    def test_live_main_processes_block_replacement_after_supervisor_is_killed(self):
         # Killing only the supervisor must never permit a replacement over live hardware.
         self.start()
         wait_until(lambda: len(self.events()) >= 4)
@@ -1002,13 +1046,14 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.process.wait(timeout=5)
         runtime = self.live / ".runtime"
         (runtime / "stopped.json").write_text('{"run_id":"old", "groups_exited":true}')
-        self.assertNotEqual(self.stop().returncode, 0)
+        stop = self.stop()
+        self.assertNotEqual(stop.returncode, 0)
         self.start()
         self.assertNotEqual(self.process.wait(timeout=5), 0)
         self.assertEqual(len(self.events()), 4)
         self.assertEqual(self.state("current.json"), previous)
 
-    def test_successful_restart_does_not_accept_previous_request_or_receipt(self):
+    def test_successful_restart_does_not_accept_previous_stop_request(self):
         self.start()
         wait_until(lambda: len(self.events()) >= 4)
         first = self.state("current.json")["run_id"]
@@ -1020,6 +1065,95 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertIsNone(self.process.poll())
         self.assertEqual(self.stop().returncode, 0)
         self.assertEqual(self.process.wait(timeout=5), 0)
+
+    def test_restart_from_five_historical_pids_without_stop_receipt(self):
+        runtime = self.live / ".runtime"
+        runtime.mkdir(mode=0o700)
+        (runtime / "owner.lock").touch(mode=0o600)
+        groups = []
+        for _ in range(5):
+            with subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True) as child:
+                groups.append(child.pid)
+        (runtime / "current.json").write_text(
+            json.dumps({"run_id": "old-run", "groups": groups, "waiting_for": None})
+        )
+        self.install_camera(self.prepare_camera())
+        self.start()
+        wait_until(lambda: len(self.events()) == 5 or self.process.poll() is not None)
+        self.assertIsNone(self.process.poll())
+        self.assertNotEqual(self.state("current.json")["run_id"], "old-run")
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.assert_no_stop_receipt()
+
+    def test_malformed_old_runtime_records_do_not_block_start(self):
+        runtime = self.live / ".runtime"
+        runtime.mkdir(mode=0o700)
+        for name in ("current.json", "ready.json", "request.json"):
+            (runtime / name).write_text("incomplete JSON")
+        self.start()
+        wait_until(lambda: len(self.events()) >= 4 or self.process.poll() is not None)
+        self.assertIsNone(self.process.poll())
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.assert_no_stop_receipt()
+
+    def test_reused_pid_does_not_block_start_or_receive_signals(self):
+        unrelated = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            env={**self.env, "SENIOR_STARTUP_RUN": "a-different-run"},
+            start_new_session=True,
+        )
+        try:
+            runtime = self.live / ".runtime"
+            runtime.mkdir(mode=0o700)
+            (runtime / "current.json").write_text(
+                json.dumps({"run_id": "old-run", "groups": [unrelated.pid]})
+            )
+            self.start()
+            wait_until(lambda: len(self.events()) >= 4 or self.process.poll() is not None)
+            self.assertIsNone(self.process.poll())
+            self.assertEqual(self.stop().returncode, 0)
+            self.assertEqual(self.process.wait(timeout=5), 0)
+            self.assertIsNone(unrelated.poll())
+        finally:
+            unrelated.terminate()
+            unrelated.wait(timeout=5)
+
+    def test_orphaned_descendant_fails_stop_but_does_not_block_start(self):
+        leader = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import subprocess, sys; "
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+                "stdout=subprocess.DEVNULL); print(child.pid)",
+            ],
+            env={**self.env, "SENIOR_STARTUP_RUN": "old-run"},
+            start_new_session=True,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            output, _ = leader.communicate(timeout=5)
+            self.assertEqual(leader.returncode, 0)
+            descendant = int(output)
+            self.assertEqual(os.getpgid(descendant), leader.pid)
+            runtime = self.live / ".runtime"
+            runtime.mkdir(mode=0o700)
+            (runtime / "current.json").write_text(
+                json.dumps({"run_id": "old-run", "groups": [leader.pid]})
+            )
+            self.assertNotEqual(self.stop().returncode, 0)
+            self.start()
+            wait_until(lambda: len(self.events()) >= 4 or self.process.poll() is not None)
+            self.assertIsNone(self.process.poll())
+            self.assertEqual(self.stop().returncode, 0)
+            self.assertEqual(self.process.wait(timeout=5), 0)
+            self.assertEqual(os.getpgid(descendant), leader.pid)
+        finally:
+            os.killpg(leader.pid, signal.SIGKILL)
+            leader.wait(timeout=5)
 
 
 if __name__ == "__main__":

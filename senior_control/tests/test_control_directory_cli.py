@@ -538,8 +538,10 @@ def test_upgrade_reload_failure_restores_old_files_without_restarting(control_di
     assert all("start" not in argv for argv, _ in calls)
 
 
-@pytest.mark.parametrize("damage", [None, "receipt", "held_lock", "unit", "asset", "reload"])
-def test_actual_external_unit_upgrade_requires_its_stopped_owner(control_dir, monkeypatch, damage):
+@pytest.mark.parametrize(
+    "case", [None, "no_receipt", "no_runtime", "held_lock", "unit", "asset", "reload"]
+)
+def test_actual_external_unit_upgrade_checks_live_ownership(control_dir, monkeypatch, case):
     import fcntl
     import os
     import shutil
@@ -555,12 +557,14 @@ def test_actual_external_unit_upgrade_requires_its_stopped_owner(control_dir, mo
         project / "deploy/vehicle-supervise.py",
     )
     runtime = source.parent / ".runtime"
-    runtime.mkdir(mode=0o700)
     lock = runtime / "owner.lock"
-    lock.touch(mode=0o600)
-    receipt = {"run_id": "a" * 32, "groups": [], "groups_exited": True}
-    (runtime / "current.json").write_text(json.dumps(receipt))
-    (runtime / "stopped.json").write_text(json.dumps(receipt))
+    if case != "no_runtime":
+        runtime.mkdir(mode=0o700)
+        lock.touch(mode=0o600)
+        previous = {"run_id": "a" * 32, "groups": []}
+        (runtime / "current.json").write_text(json.dumps(previous))
+        if case != "no_receipt":
+            (runtime / "stopped.json").write_text(json.dumps({**previous, "groups_exited": True}))
     old = deployment_upgrade.previous_service(
         profile, str(control_dir.stat().st_uid), container_root=None
     )
@@ -580,17 +584,15 @@ def test_actual_external_unit_upgrade_requires_its_stopped_owner(control_dir, mo
     values["cloud_url"] = "wss://retired.example/ws/agent"
     (control_dir / "config.json").write_text(json.dumps(values))
     descriptor = None
-    if damage == "receipt":
-        (runtime / "stopped.json").unlink()
-    elif damage == "held_lock":
+    if case == "held_lock":
         descriptor = os.open(lock, os.O_RDWR)
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    elif damage == "unit":
+    elif case == "unit":
         (control_dir / unit).write_text(old + "# unknown change\n")
-    elif damage == "asset":
+    elif case == "asset":
         values["lidar_overlay"] = values["minimal_vehicle_lidar_overlay"]
         (control_dir / "config.json").write_text(json.dumps(values))
-    if damage == "reload":
+    if case == "reload":
         import subprocess
 
         original = cli_owner.subprocess.run
@@ -609,14 +611,14 @@ def test_actual_external_unit_upgrade_requires_its_stopped_owner(control_dir, mo
     finally:
         if descriptor is not None:
             os.close(descriptor)
-    if damage == "reload":
+    if case == "reload":
         assert result == 1
         assert (control_dir / unit).read_text() == old
         assert json.loads((control_dir / "config.json").read_bytes()) == values
         assert not (control_dir / "vehicle.db").exists()
         assert not any("start" in argv for argv, _ in calls)
         return
-    if damage:
+    if case in {"held_lock", "unit", "asset"}:
         assert result == 1
         assert before == {
             p: (p.read_bytes(), p.stat().st_mtime_ns) for p in control_dir.rglob("*") if p.is_file()
@@ -632,7 +634,10 @@ def test_actual_external_unit_upgrade_requires_its_stopped_owner(control_dir, mo
     assert current["ros_setup"] == "/custom/ros/setup.bash"
     assert not any("minimal" in key or key == "agent_url" for key in current)
     for p in (source, driving, runtime / "current.json", runtime / "stopped.json"):
-        assert (p.read_bytes(), p.stat().st_mtime_ns) == before[p]
+        if p in before:
+            assert (p.read_bytes(), p.stat().st_mtime_ns) == before[p]
+        else:
+            assert not p.exists()
     # Simulate review/archive of durable rollback evidence, then redeploy in place.
     for p in control_dir.glob("*.previous"):
         p.unlink()
@@ -883,6 +888,57 @@ def test_minimal_status_does_not_trust_legacy_journal_or_ipc(control_dir, capsys
     assert "ROS IPC: unavailable" in output
 
 
+def test_docker_start_check_and_status_accept_five_exited_pids(control_dir, capsys):
+    import shutil
+    import subprocess
+    import sys
+    from io import StringIO
+
+    from vehicle_manager import operator_actions
+
+    project = control_dir / "project"
+    (project / "deploy").mkdir(parents=True)
+    script = Path(__file__).resolve().parents[2] / "deploy/vehicle-supervise.py"
+    shutil.copy2(script, project / "deploy" / script.name)
+    configure(control_dir, project_dir=str(project))
+    runtime = control_dir / ".runtime"
+    runtime.mkdir(mode=0o700)
+    (runtime / "owner.lock").touch(mode=0o600)
+    pids = []
+    for _ in range(5):
+        with subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True) as child:
+            pids.append(child.pid)
+    current = json.dumps({"run_id": "a" * 32, "groups": pids, "waiting_for": None})
+    (runtime / "current.json").write_text(current)
+    host_root = "/host/senior-control"
+    request = {
+        "action": "start-check",
+        "host_root": host_root,
+        "runtime_root": str(control_dir),
+        "container": "ros2",
+        "docker": "/test/host/docker",
+        "inspection": {
+            "State": {"Running": True},
+            "Mounts": [
+                {"Type": "bind", "Source": host_root, "Destination": str(control_dir), "RW": True}
+            ],
+        },
+        "properties": "ActiveState=inactive",
+    }
+
+    def run_action():
+        return operator_actions.docker_action(
+            ports=cli._ports(), source=StringIO(json.dumps(request) + "\n")
+        )
+
+    assert run_action() == 0
+    request.update(action="status", event=None)
+    assert run_action() == 1  # The host service is inactive.
+    assert "Runtime: stopped" in capsys.readouterr().out
+    assert (runtime / "current.json").read_text() == current
+    assert not (runtime / "stopped.json").exists()
+
+
 def test_dry_run_existing_installation_is_entirely_read_only(control_dir, monkeypatch, capsys):
     _, _, _, _ = owned_installation(control_dir, monkeypatch)
     before = {
@@ -991,7 +1047,10 @@ def test_docker_owned_upgrade_and_inode_fenced_rollback(control_dir, monkeypatch
     assert profile.credentials.read_bytes() == before
 
 
-def test_real_start_uses_exact_installed_plan_and_stop_waits_for_receipt(control_dir, monkeypatch):
+@pytest.mark.parametrize("stale", [None, "service.sock", "module-recovery.json"])
+def test_native_start_and_stop_use_owned_unit_without_stale_runtime_gates(
+    control_dir, monkeypatch, stale
+):
     from vehicle_manager import deployment
 
     profile, unit, units, calls = owned_installation(control_dir, monkeypatch, legacy=False)
@@ -1003,12 +1062,17 @@ def test_real_start_uses_exact_installed_plan_and_stop_waits_for_receipt(control
     (control_dir / unit).write_text(
         deployment.render_service(profile, str(control_dir.stat().st_uid), container_root=None)
     )
+    (control_dir / "module-recovery.json").unlink()
+    if stale:
+        (control_dir / stale).write_text("left behind by old runtime")
     assert cli.main(["start", "--control-dir", str(control_dir)]) == 0
     assert any(argv == ["systemctl", "start", unit] for argv, _ in calls)
     assert cli.main(["stop", "--control-dir", str(control_dir)]) == 0
     assert any(
         argv == ["systemctl", "stop", unit] and options["timeout"] == 60 for argv, options in calls
     )
+    if stale:
+        assert (control_dir / stale).read_text() == "left behind by old runtime"
     # Foreign direct installation is never started merely because its text matches.
     text = (units / unit).read_text()
     (units / unit).unlink()

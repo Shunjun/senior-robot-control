@@ -19,11 +19,85 @@ from pathlib import Path
 CAMERA_RETRY_SECONDS = 2
 
 
+class ProcessCheckError(OSError):
+    """A recorded session leader could not be identified."""
+
+    def __init__(self, pid: int) -> None:
+        super().__init__(f"could not check recorded vehicle main process {pid}")
+
+
 def read_json(path: Path) -> dict:
     value = json.loads(path.read_text())
     if not isinstance(value, dict):
         raise ValueError("expected JSON object")
     return value
+
+
+def read_runtime_record(path: Path) -> dict:
+    # //Compatible: missing or damaged historical records carry no run identity.
+    try:
+        return read_json(path)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def recorded_pids(current: dict) -> list[int]:
+    groups = current.get("groups")
+    if not isinstance(groups, list):
+        return []
+    return [pid for pid in groups if type(pid) is int and pid > 0]
+
+
+def live_main_pids(current: dict) -> list[int]:
+    """Identify recorded direct children by session and their inherited run identity."""
+    run_id = current.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        return []
+    # //Compatible: older supervisors already gave every recorded leader this run marker.
+    marker = f"SENIOR_STARTUP_RUN={run_id}".encode()
+    return [pid for pid in recorded_pids(current) if main_matches(pid, marker)]
+
+
+def is_session_leader(pid: int) -> bool:
+    try:
+        return os.getsid(pid) == pid
+    except (ProcessLookupError, OverflowError):
+        return False
+    except OSError:
+        raise ProcessCheckError(pid) from None
+
+
+def linux_session_leader(pid: int, process: Path) -> bool:
+    try:
+        fields = (process / "stat").read_text(errors="replace").rpartition(")")[2].split()
+    except OSError:
+        fields = []
+    if len(fields) > 3:
+        return fields[0] not in {"Z", "X", "x"} and fields[3] == str(pid)
+    # A hidden /proc entry can look missing even while the PID still exists.
+    return is_session_leader(pid)
+
+
+def linux_run_matches(pid: int, marker: bytes) -> bool:
+    process = Path(f"/proc/{pid}")
+    if not linux_session_leader(pid, process):
+        return False
+    try:
+        return marker in (process / "environ").read_bytes().split(b"\0")
+    except OSError:
+        if not linux_session_leader(pid, process):
+            return False
+        raise ProcessCheckError(pid) from None
+
+
+def main_matches(pid: int, marker: bytes) -> bool:
+    if sys.platform == "linux":
+        return linux_run_matches(pid, marker)
+    if not is_session_leader(pid):
+        return False
+    # //Compatible: macOS isolation tests read the process environment through ps.
+    result = subprocess.run(["ps", "eww", "-p", str(pid), "-o", "command="], capture_output=True)
+    return result.returncode == 0 and marker in result.stdout.split()
 
 
 def stage_ready(name: str, receipt: dict, run_id: str) -> bool:
@@ -335,7 +409,6 @@ def supervise(
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, request_stop)
     write_json(directory / "current.json", current)
-    (directory / "stopped.json").unlink(missing_ok=True)
     code = 0
     try:
         config_path = config_path or control / "config.json"
@@ -425,8 +498,7 @@ def supervise(
         pending = iter(commands)
         next_child = next(pending, None)
         while not stopping:
-            request = directory / "request.json"
-            if request.exists() and read_json(request).get("run_id") == run_id:
+            if read_runtime_record(directory / "request.json").get("run_id") == run_id:
                 break
             if any(child.poll() is not None for _, child in children):
                 raise RuntimeError("required vehicle child exited")
@@ -436,8 +508,7 @@ def supervise(
                 time.sleep(0.1)
                 continue
             name, command = next_child
-            receipt_path = directory / "ready.json"
-            receipt = read_json(receipt_path) if receipt_path.exists() else {}
+            receipt = read_runtime_record(directory / "ready.json")
             if not stage_ready(name, receipt, run_id):
                 time.sleep(0.1)
                 continue
@@ -479,9 +550,7 @@ def supervise(
                 camera.finish_shutdown()
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 confirmed = False
-        if confirmed:
-            write_json(directory / "stopped.json", {**current, "groups_exited": True})
-        else:
+        if not confirmed:
             print(
                 "Tracked group shutdown unconfirmed; preserve runtime evidence.",
                 file=sys.stderr,
@@ -505,23 +574,15 @@ def stop(directory: Path, lock: int) -> int:
             time.sleep(0.1)
             continue
         try:
-            receipt = read_json(directory / "stopped.json")
             settled = read_json(directory / "current.json")
-            return (
-                0 if (settled.get("run_id") == run_id and receipt_matches(settled, receipt)) else 1
-            )
+            if settled.get("run_id") != run_id:
+                return 1
+            # The lock serializes this check with a replacement. Confirm actual
+            # group exit, including descendants of any leader already reaped.
+            return int(any(group_has_live_members(pid) for pid in recorded_pids(settled)))
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
     return 1
-
-
-def receipt_matches(current: dict, receipt: dict) -> bool:
-    return (
-        bool(current.get("run_id"))
-        and receipt.get("run_id") == current["run_id"]
-        and receipt.get("groups") == current["groups"]
-        and receipt.get("groups_exited") is True
-    )
 
 
 def main() -> int:
@@ -577,10 +638,8 @@ def main() -> int:
             if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
                 raise ValueError("invalid legacy exclusion lock")
             fcntl.flock(legacy_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if (directory / "current.json").exists() and not receipt_matches(
-                read_json(directory / "current.json"), read_json(directory / "stopped.json")
-            ):
-                raise RuntimeError("previous run shutdown unconfirmed")
+            if live_main_pids(read_runtime_record(directory / "current.json")):
+                raise RuntimeError("previous vehicle main process still running")
             return supervise(
                 args.live_dir,
                 args.control_dir,
@@ -595,7 +654,10 @@ def main() -> int:
             if legacy_lock is not None:
                 os.close(legacy_lock)
             os.close(lock)
-    except (OSError, ValueError, KeyError, RuntimeError):
+    except ProcessCheckError as error:
+        print(error, file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
         print("Vehicle runtime ownership or shutdown could not be confirmed.", file=sys.stderr)
         return 1
 

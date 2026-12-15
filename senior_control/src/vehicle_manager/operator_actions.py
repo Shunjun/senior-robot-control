@@ -210,7 +210,11 @@ def docker_action(
         elif isinstance(request, DockerReadRequest) and action == "start-check":
             vehicle_runtime.validate(runtime)
             if "ActiveState=active" not in request.properties.splitlines():
-                vehicle_runtime.stopped(runtime)
+                try:
+                    vehicle_runtime.stopped(runtime)
+                except ValueError as error:
+                    print(error, file=sys.stderr)
+                    return 1
         elif action in {"pair", "pair-preflight", "doctor", "status"}:
             if isinstance(request, DockerPairRequest):
                 url, name = request.cloud_url, request.name
