@@ -340,12 +340,15 @@ def compare(samples):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--candidate", default=BASE)
+    parser.add_argument("--base", default=BASE)
+    parser.add_argument("--candidate")
     parser.add_argument(
         "--headers", type=Path, help="overlay frozen candidate .hpp files in a private copy"
     )
     parser.add_argument("--rounds", type=int, default=4)
     args = parser.parse_args()
+    if args.candidate is None:
+        args.candidate = args.base
     if args.rounds < 1:
         parser.error("at least one measured pair is needed")
     report = {
@@ -364,10 +367,10 @@ def main():
         },
     }
     with tempfile.TemporaryDirectory() as temp:
-        base, report["base"] = build(BASE, Path(temp) / "base")
+        base, report["base"] = build(args.base, Path(temp) / "base")
         if args.headers and not list(args.headers.glob("*.hpp")):
             parser.error("no candidate headers found")
-        if args.candidate == BASE and not args.headers:
+        if args.candidate == args.base and not args.headers:
             candidate, report["candidate"] = base, report["base"]
         else:
             candidate, report["candidate"] = build(

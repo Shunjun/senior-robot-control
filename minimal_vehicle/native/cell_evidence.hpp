@@ -29,6 +29,8 @@ struct CellRuntimeBinding {
     std::string map_id;
     std::uint64_t content_generation = 0, watermark = 0;
     std::string fixed_sha256, evidence_epoch;
+    // Optional terminal record constraint, not part of the old wire binding.
+    std::optional<bool> scored{};
     template<class A> void runtime_fields(A& a) { a(map_id,content_generation,watermark,fixed_sha256,evidence_epoch); }
 };
 class CellRuntimeCut {
@@ -64,6 +66,7 @@ struct CellFrameTiming {
     double state_ms = 0;
 };
 struct CellSurfaceQuality {
+    std::optional<double> confidence{};
     std::size_t recent_hits = 0;
     std::size_t second_view_hits = 0;
 };
@@ -81,7 +84,7 @@ public:
                               CellFrameTiming* timing = nullptr);
 
     CellEvidenceBits cell(Cell world_lattice_cell) const noexcept;
-    CellSurfaceQuality surface_quality(Cell world_lattice_cell) const noexcept;
+    CellSurfaceQuality surface_quality(Cell world_lattice_cell) const;
     const RasterCommit& raster() const noexcept;
     std::vector<RasterFreeTile> free_tiles() const;
     std::uint64_t revision() const noexcept;

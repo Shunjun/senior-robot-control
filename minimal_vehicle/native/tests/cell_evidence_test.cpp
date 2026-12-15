@@ -681,6 +681,119 @@ void check_measured_bit_survives_stable_overlap() {
             "removing stable evidence failed to reveal retained measured free");
 }
 
+void check_half_points_after_miss() {
+    Episode e;
+    const Cell site{133,45};
+    const auto check = [&](double expected, bool stable) {
+        require(e.core.surface_quality(site).confidence == expected && e.core.cell(site).stable == stable,
+                "miss, half point or local support threshold lost");
+    };
+    e.wall({0,0},4.012);
+    check(1,false);
+    e.wall({0,0},4.028);
+    check(2,false);
+    require(e.send({},&n10plus_geometry_profile)==StableFrameStatus::applied,"miss rejected");
+    check(1.5,false);
+    e.wall({0,0},4.028);
+    check(2.5,false);
+    e.wall({0,0},4.012);
+    check(3.5,true);
+    for (int i=1; i<=3; ++i) {
+        require(e.send({{0,BeamKind::hit,{0,1.365},Point{5,1.365}}}, &n10plus_geometry_profile)
+                == StableFrameStatus::applied, "half-point crossing rejected");
+        check(3.5-i, i<3);
+    }
+}
+
+void check_candidate_crossing() {
+    Episode e;
+    e.wall({0,0});
+    e.wall({0,0});
+    const Cell site{133,45};
+    require(e.send({{0,BeamKind::hit,{0,1.365},Point{5,1.365}},
+                    {1,BeamKind::hit,{0,1.365},Point{5,1.365}}},&n10plus_geometry_profile)
+            == StableFrameStatus::applied,"candidate crossing failed");
+    auto repeat = e.scan;
+    ++repeat.key.ros_stamp_ns;
+    ++repeat.sample_steady_ns;
+    ++repeat.received_steady_ns;
+    require(e.core.consume(e.core.revision(),{1,"a",e.pose},repeat,&n10plus_geometry_profile,
+                           repeat.sample_steady_ns).status == StableFrameStatus::duplicate,
+            "same source circle with new receipt time charged again");
+    ++e.graph.sequence;
+    require(e.core.apply_graph(e.core.revision(), e.graph), "graph update failed");
+    require(e.core.surface_quality(site).confidence == 1, "duplicate ray or graph charged again");
+    e.wall({0,0});
+    require(e.core.surface_quality(site).confidence == 2 && !e.core.cell(site).stable,
+            "candidate crossing erased or confirmed too soon");
+    e.wall({0,0});
+    require(e.core.cell(site).stable,"candidate failed to resume");
+}
+
+void check_score_cut() {
+    Episode e;
+    for (int i=0; i<5; ++i) e.wall({0,0});
+    // Four crossings on A, three on B. A separate segment has two hits
+    // followed by a miss, all at the same cut.
+    for (int i=0; i<4; ++i) {
+        std::vector<GeometryBeam> rays{{0,BeamKind::hit,{0,1.365},Point{5,1.365}}};
+        if (i<3) rays.push_back({2,BeamKind::hit,{0,.105},Point{5,.105}});
+        if (i==1 || i==2) for (unsigned j=0; j<12; ++j)
+            rays.push_back({10+j,BeamKind::hit,{0,0},Point{2.415,-1.485+.045*j}});
+        require(e.send(std::move(rays),&n10plus_geometry_profile)==StableFrameStatus::applied,
+                "mixed confidence cut rejected");
+    }
+    const auto cp = e.core.capture_checkpoint();
+    const CellRuntimeBinding binding{"map",1,e.scan.key.sequence,std::string(64,'a'),"boot",true};
+    const auto runtime = e.core.capture_runtime().encode(binding,16*1024*1024);
+    auto resumed = CellEvidence::restore_checkpoint(cp,cp.graph,runtime,binding,16*1024*1024);
+    for (const auto* core : {&e.core,resumed.get()}) {
+        require(core->surface_quality({133,45}).confidence == 1 && core->cell({133,45}).candidate &&
+                core->surface_quality({133,3}).confidence == 2 && core->cell({133,3}).stable &&
+                core->surface_quality({80,-50}).confidence == 1.5,"runtime changed mixed scores");
+    }
+    for (int i=0; i<2; ++i) {
+        e.wall({0,0});
+        require(resumed->consume(resumed->revision(),{1,"a",e.pose},e.scan,&n10plus_geometry_profile,
+                                 e.scan.sample_steady_ns).status == StableFrameStatus::applied &&
+                semantic_checkpoint(*resumed) == semantic_checkpoint(e.core) &&
+                resumed->display_grid()->pixels == e.core.display_grid()->pixels &&
+                resumed->surface_quality({133,45}).confidence == 2+i &&
+                resumed->surface_quality({133,3}).confidence == 3+i &&
+                resumed->surface_quality({80,-50}).confidence == 1.-.5*i,
+                "restored confidence diverged");
+    }
+}
+
+void check_old_tail_upgrade() {
+    Episode e;
+    e.scan.surface_confidence = false;
+    e.scan.association = GeometryAssociation::shape_only;
+    for (int i=0; i<3; ++i) e.wall({0,0});
+    e.scan.association = GeometryAssociation::direct_overlap;
+    e.wall({0,0});
+    auto beams = e.scan.beams;
+    for (unsigned j=0; j<12; ++j)
+        beams.push_back({100+j,BeamKind::hit,{0,0},Point{2.415,-1.485+.045*j}});
+    for (int i=0; i<2; ++i) require(e.send(beams,&n10plus_geometry_profile)==StableFrameStatus::applied,
+                                    "old tail rejected");
+    const auto cp = e.core.capture_checkpoint();
+    const CellRuntimeBinding binding{"map",1,e.scan.key.sequence,std::string(64,'a'),"boot",false};
+    const auto runtime = e.core.capture_runtime().encode(binding,16*1024*1024);
+    auto resumed = CellEvidence::restore_checkpoint(cp,cp.graph,runtime,binding,16*1024*1024);
+    require(resumed->capture_runtime().encode(binding,16*1024*1024) == runtime &&
+            !resumed->surface_quality({133,45}).confidence, "old runtime rewritten");
+    e.scan.surface_confidence = true;
+    require(e.send(beams,&n10plus_geometry_profile)==StableFrameStatus::applied &&
+            resumed->consume(resumed->revision(),{1,"a",e.pose},e.scan,&n10plus_geometry_profile,
+                             e.scan.sample_steady_ns).status == StableFrameStatus::applied,
+            "upgrade rejected");
+    require(resumed->surface_quality({133,45}).confidence == 4 &&
+            resumed->surface_quality({80,-50}).confidence == 1 &&
+            !resumed->cell({80,-50}).stable && semantic_checkpoint(*resumed)==semantic_checkpoint(e.core),
+            "upgrade borrowed old candidate votes or reset stable membership");
+}
+
 void check_map_write() {
     Episode e;
     for (int i = 0; i < 8; ++i) e.wall({0, 0}, 4.012);
@@ -932,6 +1045,10 @@ int main() {
     const Test tests[] = {
         {"moving",check_moving_offset},
         {"map_write",check_map_write},
+        {"half_points",check_half_points_after_miss},
+        {"candidate_crossing",check_candidate_crossing},
+        {"score_cut",check_score_cut},
+        {"old_tail",check_old_tail_upgrade},
         {"stationary",check_stationary_yaw},
         {"single_wall",check_single_wall},
         {"parallel_tie",check_parallel_tie},

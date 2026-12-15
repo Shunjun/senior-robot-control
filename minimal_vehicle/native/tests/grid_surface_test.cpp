@@ -75,6 +75,31 @@ void curved_transition() {
             std::sqrt(yaw_sq / frames) * 3 < cell / 2, "arc-to-line transition lost curvature or pose");
 }
 
+void arc_candidate_geometry() {
+    // Replay the fixed trajectory through the two mutually inconsistent
+    // returns. Each individually fits the original point in (119,39).
+    const auto trace = synthetic::generate("arc");
+    CellEvidence map{{0,0}, {{-50,-100},{220,180}}, .03};
+    StableGraphCut graph{1,"map",std::string(64,'a'),{},{}};
+    for (const auto& frame : trace.circles)
+        if (frame.registration) graph.anchors.emplace(std::to_string(frame.scan.key.sequence), AnchorPose2D{});
+    require(map.apply_graph(0,graph), "arc graph rejected");
+    StableBasis basis{1,"",{}};
+    for (const auto& frame : trace.circles) {
+        const auto n = frame.scan.key.sequence;
+        if (frame.registration) basis = {1,std::to_string(n),frame.drift};
+        require(map.consume(map.revision(),basis,frame.scan,&n10plus_geometry_profile,
+                            frame.scan.sample_steady_ns).status == StableFrameStatus::applied,
+                "arc scan rejected");
+        if (n == 23) require(map.surface_quality({119,39}).confidence == 1.5, "arc candidate missed");
+        if (n == 24) {
+            require(map.surface_quality({119,39}).confidence == 1,
+                    "incompatible arc return borrowed confidence");
+            break;
+        }
+    }
+}
+
 void trim_and_extend_wall() {
     Episode e;
     for (int i = 0; i < 8; ++i) e.wall({0, 0});
@@ -82,9 +107,9 @@ void trim_and_extend_wall() {
     require(!e.core.cell({133, 104}).stable && !e.core.cell({133, 105}).stable,
             "extension already present before the scan");
     // The through-ray qualifies as the opposite end reaches its third hit.
-    for (int frame = 0; frame <= 10; ++frame) {
+    for (int frame = 0; frame < 4; ++frame) {
         std::vector<GeometryBeam> beams{{0, BeamKind::hit, {0, .105}, Point{5, .105}}};
-        const unsigned end = frame < 8 ? 68 : 71;
+        const unsigned end = frame < 1 ? 68 : 71;
         for (unsigned i = 7; i < end; ++i)
             beams.push_back({i, BeamKind::hit, {0, 0}, Point{4.005, .015 + .045 * i}});
         require(e.send(std::move(beams), &n10plus_geometry_profile) == StableFrameStatus::applied,
@@ -253,6 +278,7 @@ void compensated_wall() {
 int main() {
     try {
         curved_transition();
+        arc_candidate_geometry();
         trim_and_extend_wall();
         no_return();
         compensated_wall();
@@ -277,9 +303,10 @@ int main() {
         require(partial->cell({133,45}).stable,"runtime lost partial static confirmation");
         Episode expired;
         expired.wall({0,0});
-        for(unsigned i=0;i<5;++i) require(expired.send({},&n10plus_geometry_profile)==StableFrameStatus::applied,"empty independent scan rejected");
+        for(unsigned i=0;i<2;++i) require(expired.send({},&n10plus_geometry_profile)==StableFrameStatus::applied,"empty independent scan rejected");
+        require(!expired.core.cell({133,45}).candidate,"zero confidence retained candidate");
         expired.wall({0,0});expired.wall({0,0});
-        require(!expired.core.cell({133,45}).stable,"expired vote survived beyond five independent scans");
+        require(!expired.core.cell({133,45}).stable,"zero confidence reused expired votes");
         expired.wall({0,0});
         require(expired.core.cell({133,45}).stable,"fresh three votes did not confirm after expiry");
         Episode detail;
@@ -309,6 +336,7 @@ int main() {
         require(!e.core.cell({133,45}).stable,"two frames confirmed wall");
         e.wall({0,0},4.02-.008);
         require(e.core.cell({133,45}).stable,"three static cross-cell hits did not confirm");
+        require(!e.core.cell({134,45}).stable,"alternating hits thickened wall");
         const auto snapshot=e.core.display_grid(); const auto pixels=snapshot->pixels;
         for(unsigned i=0;i<20;++i)e.wall({0,2},4.02+(i%2?.008:-.008));
         require(e.core.cell({133,45}).stable,"second view lost stable wall");
@@ -324,17 +352,38 @@ int main() {
         // Real through-rays need sustained evidence; a simultaneous surface hit
         // protects its uncertainty region regardless of beam order.
         std::vector<GeometryBeam> crossing{{0,BeamKind::hit,{0,1.365},Point{5,1.365}}};
+        require(e.send({},&n10plus_geometry_profile)==StableFrameStatus::applied &&
+                e.core.surface_quality({133,45}).confidence == 5,"stable wall decayed without evidence");
         require(e.send(crossing,&n10plus_geometry_profile)==StableFrameStatus::applied,"crossing rejected");
-        require(e.core.cell({133,45}).stable,"one crossing removed wall");
+        require(e.core.cell({133,45}).stable && e.core.surface_quality({133,45}).confidence == 4,
+                "one crossing must debit exactly once from saturation");
+        for(unsigned i=0;i<2;++i)
+            require(e.send(crossing,&n10plus_geometry_profile)==StableFrameStatus::applied,"crossing rejected");
         for(unsigned i=0;i<32;++i) {
             auto mixed=crossing;
             mixed.push_back({1,BeamKind::hit,{0,1.365},Point{4.02,1.365}});
+            mixed.push_back({2,BeamKind::hit,{0,1.365},Point{4.02,1.365}});
+            if(i%2) std::swap(mixed[0].endpoint_odom,mixed[2].endpoint_odom);
             require(e.send(mixed,&n10plus_geometry_profile)==StableFrameStatus::applied,"protected crossing rejected");
+            require(e.core.surface_quality({133,45}).confidence == std::min(5u,3+i),
+                    "hit must win once independent of order or repeat count");
         }
-        require(e.core.cell({133,45}).stable,"same frame hit lost to free");
-        for(unsigned i=0;i<40;++i)
+        require(e.core.cell({133,45}).stable && e.core.surface_quality({133,45}).confidence == 5,
+                "same frame hit lost to free");
+        for(unsigned i=0;i<4;++i) {
             require(e.send(crossing,&n10plus_geometry_profile)==StableFrameStatus::applied,"sustained crossing rejected");
+            require(e.core.cell({133,45}).stable == (i < 3) &&
+                    e.core.surface_quality({133,45}).confidence == 4-i, "wrong removal threshold");
+        }
         require(!e.core.cell({133,45}).stable,"reliable sustained crossing did not remove wall");
+        require(e.core.cell({133,45}).candidate && !e.core.cell({133,45}).measured,
+                "residual confidence lost or ordinary free credited early");
+        e.wall({0,2},4.012);
+        require(!e.core.cell({133,45}).stable,"residual confirmed one hit early");
+        e.wall({0,2},4.028);
+        require(e.core.cell({133,45}).stable,"same wall failed to rebuild from one point");
+        for(unsigned i=0;i<2;++i)
+            require(e.send(crossing,&n10plus_geometry_profile)==StableFrameStatus::applied,"second removal rejected");
         for (unsigned i = 0; i < 3; ++i) e.wall({0,2}, 4.125);
         require(e.core.cell({137,45}).stable && !e.core.cell({133,45}).stable,
                 "replacement wall reused retired support");

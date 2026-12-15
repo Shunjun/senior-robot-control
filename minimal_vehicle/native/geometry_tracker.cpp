@@ -906,10 +906,14 @@ GeometryEvidence GeometryTracker::update(const GeometryScan& scan, const Geometr
             if (!current.advance(track, frame, (*clusters)[i], *profile, span, result)) {
                 result.status = GeometryStatus::insufficient_or_ambiguous;
             }
-            if (cell_tracks) cell_tracks->beams.emplace(track.identity, std::move(indices));
+            if (cell_tracks) {
+                if (track.identity != match.identity) cell_tracks->restarted.push_back(track.identity);
+                cell_tracks->beams.emplace(track.identity, std::move(indices));
+            }
             next.emplace(track.identity, std::move(track));
         } else {
             const auto identity = increment(current.next_id);
+            if (cell_tracks && match.edges) cell_tracks->restarted.push_back(identity);
             if (cell_tracks) cell_tracks->beams.emplace(identity, std::move(indices));
             next.emplace(identity, Track{identity, frame, {frame}, {frame}, {}, false, {},
                 frame.contour ? Window{frame} : Window{}});
@@ -917,6 +921,13 @@ GeometryEvidence GeometryTracker::update(const GeometryScan& scan, const Geometr
         }
     }
     return publish(std::move(result), std::move(next));
+}
+
+void GeometryTracker::forget_support(const std::string& id) {
+    for (auto& entry : state_->tracks) {
+        auto& ids = entry.second.supports;
+        ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
+    }
 }
 
 std::vector<std::uint8_t> GeometryTracker::encode_runtime(std::size_t max_bytes) const {
