@@ -47,9 +47,13 @@ struct TrackingRoom {
     }
 
     double error(AnchorPose2D pose) const {
+        const auto delta = offset(pose);
+        return std::hypot(delta.x, delta.y);
+    }
+
+    Point offset(AnchorPose2D pose) const {
         const auto exact = prediction(0, 0, pose.yaw);
-        return std::hypot(pose.translation.x - exact.translation.x,
-                          pose.translation.y - exact.translation.y);
+        return {pose.translation.x - exact.translation.x, pose.translation.y - exact.translation.y};
     }
 };
 
@@ -82,6 +86,10 @@ void check_moving_offset() {
         }
         const auto stamp = i * 100'000'000ULL;
         const auto step = tracking.observe(room.grid, .03, prior, body, rays, stamp, i);
+        if (i == 1) {
+            const auto pose = step.anchor.value_or(prior);
+            std::cout << "moving error_m=" << room.error(pose) << " yaw_rad=" << pose.yaw << '\n';
+        }
         if (i <= 3) {
             require(!step.writable(), "cross-cell offset reached the old graph basis");
             require(step.anchor && room.error(*step.anchor) < .015 &&
@@ -158,15 +166,49 @@ void check_single_wall() {
     room.rays.erase(std::remove_if(room.rays.begin(), room.rays.end(),
         [&](const auto& ray){return ray.endpoint_odom->y > room.body.y;}), room.rays.end());
     TrackingConsistency tracking;
-    auto step = tracking.observe(room.grid, .03, room.prediction(.07, .03, 0), room.body, room.rays, 1, 1);
-    require(!step.anchor, "unobservable motion along a single wall");
+    const auto prior = room.prediction(.07, .03, 0);
+    const auto step = tracking.observe(room.grid, .03, prior, room.body, room.rays, 1, 1);
+    const auto delta = room.offset(step.anchor.value_or(prior));
+    std::cout << "single normal_m=" << delta.x << " tangent_m=" << delta.y << '\n';
+    require(step.anchor && std::abs(delta.x) < .015 && std::abs(delta.y - .03) < 1e-9 &&
+            !step.writable(), "single wall lost normal correction or changed tangent");
+}
 
+void check_parallel_tie() {
+    TrackingConsistency tracking;
     TrackingRoom ambiguous;
     for (int i = 0; i < 100; ++i)
         ambiguous.grid.pixels[(50 + i) * 500 + 416] = 4;
-    auto tie = tracking.observe(ambiguous.grid, .03, ambiguous.prediction(.09, .04, 0),
-                                ambiguous.body, ambiguous.rays, 2, 2);
-    require(!tie.anchor, "equidistant parallel walls supplied a false translation");
+    const auto prior = ambiguous.prediction(.09, .04, 0);
+    const auto tie = tracking.observe(ambiguous.grid, .03, prior, ambiguous.body, ambiguous.rays, 2, 2);
+    const auto delta = ambiguous.offset(tie.anchor.value_or(prior));
+    std::cout << "tie ambiguous_m=" << delta.x << " independent_m=" << delta.y << '\n';
+    require(tie.anchor && std::abs(delta.x - .09) < 1e-9 && std::abs(delta.y) < .015,
+            "parallel tie changed the ambiguous axis or suppressed the independent wall");
+}
+
+void check_occluded_corridor() {
+    TrackingRoom room;
+    room.rays.clear();
+    std::fill(room.grid.pixels.begin(), room.grid.pixels.end(), 1);
+    for (int y = 140; y <= 360; ++y) {
+        room.wall(200, y);
+        room.wall(300, y);
+        if (y >= 220 && y < 270) {
+            // An object in front of the right wall is a real hit, not a wall constraint.
+            room.rays.back().endpoint_odom->x -= .24;
+        }
+    }
+    TrackingConsistency tracking;
+    room.body.y += .24;
+    for (auto& ray : room.rays) ray.origin_odom = room.body;
+    const auto prior = room.prediction(.065, .13, .014);
+    const auto step = tracking.observe(room.grid, .03, prior, room.body, room.rays, 1, 1);
+    const auto pose = step.anchor.value_or(prior);
+    const auto delta = room.offset(pose);
+    std::cout << "corridor lateral_m=" << delta.x << " along_m=" << delta.y << " yaw_rad=" << pose.yaw << '\n';
+    require(step.anchor && std::abs(delta.x) < .015 && std::abs(delta.y - .13) < 1e-9 &&
+            std::abs(pose.yaw) < .002, "occlusion biased corridor pose or changed longitudinal prediction");
 }
 
 void check_tracking_consistency() {
@@ -826,6 +868,8 @@ int main() {
         {"moving",check_moving_offset},
         {"stationary",check_stationary_yaw},
         {"single_wall",check_single_wall},
+        {"parallel_tie",check_parallel_tie},
+        {"occluded_corridor",check_occluded_corridor},
         {"tracking",check_tracking_consistency},
         {"sustained",check_sustained_conflicts},
         {"new_epoch", check_new_epoch_after_movement},

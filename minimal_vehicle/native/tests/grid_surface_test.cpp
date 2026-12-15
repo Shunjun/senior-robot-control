@@ -1,4 +1,5 @@
 #include "cell_evidence_fixture.hpp"
+#include "tracking_consistency.hpp"
 #include "sweep_geometry.hpp"
 #include "../../../driver/lidar/lslidar_driver/include/lslidar_driver/deskew/deskew.hpp"
 #include <iostream>
@@ -24,6 +25,54 @@ struct Circle {
     struct { std::vector<Echo> beams; double end_time=1; } raw;
     std::vector<Result> beams;
 };
+
+void curved_transition() {
+    constexpr double cell = .03, radius = 1.2;
+    FixedGrid grid{{{0, 0}, {300, 300}}, {-4.515, -4.515}, 1, std::vector<std::uint8_t>(90000, 1)};
+    std::vector<Point> truth;
+    const auto add = [&](Point p) {
+        truth.push_back(p);
+        const int x = static_cast<int>((p.x - grid.origin.x) / cell);
+        const int y = static_cast<int>((p.y - grid.origin.y) / cell);
+        grid.pixels[y * 300 + x] = 4;
+    };
+    for (int i = -90; i < 0; ++i) add({3., i * cell});
+    for (int i = 0; i <= 100; ++i)
+        add({1.8 + radius * std::cos(i * .015), radius * std::sin(i * .015)});
+
+    TrackingConsistency tracking;
+    double radial_sq = 0, pose_sq = 0, yaw_sq = 0;
+    unsigned arcs = 0;
+    constexpr unsigned frames = 8;
+    for (unsigned k = 1; k <= frames; ++k) {
+        const Point body{.05 * k, -.3 + .06 * k};
+        const AnchorPose2D prior{{.065, -.05}, .012};
+        std::vector<GeometryBeam> beams;
+        for (const auto& p : truth) {
+            const auto noise = .006 * std::sin(beams.size() * 1.37 + k);
+            beams.push_back({beams.size(), BeamKind::hit, body, Point{p.x + noise, p.y - noise}, .006});
+        }
+        const auto step = tracking.observe(grid, cell, prior, body, beams, k * 100'000'000ULL, k);
+        const auto pose = step.anchor.value_or(prior);
+        const auto project = [&](Point p) {
+            const auto c = std::cos(pose.yaw), s = std::sin(pose.yaw);
+            return Point{pose.translation.x + c * p.x - s * p.y, pose.translation.y + s * p.x + c * p.y};
+        };
+        const auto actual = project(body);
+        pose_sq += std::pow(actual.x - body.x, 2) + std::pow(actual.y - body.y, 2);
+        yaw_sq += pose.yaw * pose.yaw;
+        for (const auto& beam : beams) {
+            if (truth[beam.index].y < 0) continue;
+            const auto q = project(*beam.endpoint_odom);
+            radial_sq += std::pow(std::hypot(q.x - 1.8, q.y) - radius, 2);
+            ++arcs;
+        }
+    }
+    std::cout << "arc rms_radius_m=" << std::sqrt(radial_sq / arcs)
+              << " pose_m=" << std::sqrt(pose_sq / frames) << " yaw_rad=" << std::sqrt(yaw_sq / frames) << '\n';
+    require(std::sqrt(radial_sq / arcs) < cell / 2 && std::sqrt(pose_sq / frames) < cell / 2 &&
+            std::sqrt(yaw_sq / frames) * 3 < cell / 2, "arc-to-line transition lost curvature or pose");
+}
 
 void trim_and_extend_wall() {
     Episode e;
@@ -200,6 +249,7 @@ void compensated_wall() {
 
 int main() {
     try {
+        curved_transition();
         trim_and_extend_wall();
         no_return();
         compensated_wall();
