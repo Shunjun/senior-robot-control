@@ -30,6 +30,12 @@ struct GeometryScanKey {
     template<class A> void runtime_fields(A& a) { a(source,sequence,ros_stamp_ns,source_epoch,raw_gid,bridge_gid); }
 };
 
+enum class GeometryAssociation {
+    direct_overlap,
+    //Compatible Select for journal records predating direct overlap.
+    shape_only,
+};
+
 struct GeometryScan {
     GeometryScanKey key;
     std::uint64_t sample_steady_ns;
@@ -38,6 +44,7 @@ struct GeometryScan {
     std::string host_boot_id;
     std::string geometry_id;
     std::vector<GeometryBeam> beams;
+    GeometryAssociation association = GeometryAssociation::direct_overlap;
 };
 
 // Pass an explicit, owner-supplied profile. These are evidence parameters,
