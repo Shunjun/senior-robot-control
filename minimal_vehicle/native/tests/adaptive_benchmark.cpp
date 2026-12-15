@@ -1,5 +1,8 @@
 #include "adaptive_trajectory.hpp"
 #include "cell_evidence.hpp"
+#if __has_include(<map_write.hpp>)
+#include <map_write.hpp>
+#endif
 #include "n10plus_geometry_profile.hpp"
 #ifdef FIT_DIAGNOSTIC
 #include <chrono>
@@ -72,13 +75,26 @@ struct Episode {
 
     // SDK substitute: a scheduled registration supplies the exact logical
     // odometry basis at this scan. Unregistered scans keep the last basis.
-    void consume(const Circle& frame, const GeometryScan& scan, unsigned hits) {
+    void consume(const Circle& frame, const GeometryScan& scan, unsigned hits,
+                 std::optional<AnchorPose2D> fit = std::nullopt) {
         if (frame.registration) {
             anchor = std::to_string(scan.key.sequence);
             basis = compose(bridge, frame.drift);
             ++registered;
         }
-        const auto result = map.consume(map.revision(), {1, anchor, basis}, scan,
+#if __has_include(<map_write.hpp>)
+        std::optional<GeometryScan> write;
+        if (const auto delta = map_write_delta(inverse(basis), fit, frame.registration, 1, 1)) {
+            write = scan;
+            apply_map_write(*write, *delta);
+        }
+        const auto& input = write ? *write : scan;
+#else
+        //Compatible The baseline always writes uncorrected logical rays.
+        (void)fit;
+        const auto& input = scan;
+#endif
+        const auto result = map.consume(map.revision(), {1, anchor, basis}, input,
                                         &n10plus_geometry_profile, scan.sample_steady_ns, false);
         if (result.status != StableFrameStatus::applied)
             throw std::runtime_error("consume failed: " + std::to_string(int(result.status)));
@@ -95,7 +111,7 @@ struct Episode {
     void process(const Circle& frame, const GeometryScan& scan, TrackingDecision step, unsigned hits) {
         if (step.writable() || !step.anchor) confirmation = {};
         if (step.writable()) {
-            consume(frame, scan, hits);
+            consume(frame, scan, hits, step.anchor);
             return;
         }
         ++isolated;

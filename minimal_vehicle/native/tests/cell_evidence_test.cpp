@@ -2,6 +2,8 @@
 #include "tracking_consistency.hpp"
 #include "n10plus_geometry_profile.hpp"
 #include "cell_evidence_fixture.hpp"
+#include "map_write.hpp"
+#include "adaptive_trajectory.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -679,6 +681,69 @@ void check_measured_bit_survives_stable_overlap() {
             "removing stable evidence failed to reveal retained measured free");
 }
 
+void check_map_write() {
+    Episode e;
+    for (int i = 0; i < 8; ++i) e.wall({0, 0}, 4.012);
+    const auto original = e.core.capture_checkpoint();
+    e.core.begin_epoch();
+    e.pose = {{.03, -.01}, .002};
+    const auto prior = synthetic::inverse(e.pose);
+    const AnchorPose2D drift{{.018, -.006}, .001};
+    const auto fit = AnchorPose2D{synthetic::project(prior, synthetic::inverse(drift).translation),
+                                  prior.yaw - drift.yaw};
+    require(!map_write_delta(prior, fit, false, 1, 2), "graph revision reused a pre-SDK fit");
+    std::unique_ptr<CellEvidence> resumed;
+    for (unsigned i = 0; i < 10; ++i) {
+        const bool registered = i % 3 == 0;
+        const auto raw = [&](Point p) {
+            const auto logical = synthetic::project(e.pose, p);
+            return registered ? logical : synthetic::project(drift, logical);
+        };
+        const Point origin{.05 * i, 0};
+        auto scan = e.scan;
+        scan.beams.clear();
+        for (unsigned j = 0; j < 68; ++j)
+            scan.beams.push_back({j, BeamKind::hit, raw(origin), raw({4.028, .015 + .045*j})});
+        scan.beams.push_back({68, BeamKind::clear, raw(origin), raw({4., -1.})});
+        auto write = scan;
+        const auto delta = map_write_delta(prior, fit, registered, 1, 1);
+        require(bool(delta) != registered, "wrong SDK precedence");
+        if (delta) apply_map_write(write, *delta);
+        for (const auto& beam : write.beams) {
+            const auto start = synthetic::project(prior, beam.origin_odom);
+            const auto end = synthetic::project(prior, *beam.endpoint_odom);
+            const Point expected = beam.kind == BeamKind::clear ? Point{4., -1.} : Point{4.028, .015 + .045*beam.index};
+            require(std::hypot(start.x - origin.x, start.y - origin.y) < 1e-12 &&
+                    std::hypot(end.x - expected.x, end.y - expected.y) < 1e-12, "write segment moved twice");
+        }
+        require(e.send(std::move(write.beams), &n10plus_geometry_profile) == StableFrameStatus::applied,
+                "moving write rejected");
+        require(e.core.cell({133,45}).stable && !e.core.cell({134,45}).stable &&
+                !e.core.cell({134,45}).candidate, "reacquired reference expanded");
+        if (resumed) {
+            scan.key = e.scan.key;
+            scan.sample_steady_ns = scan.received_steady_ns = e.scan.sample_steady_ns;
+            if (delta) apply_map_write(scan, *delta);
+            require(resumed->consume(resumed->revision(), {1, "a", e.pose}, scan,
+                    &n10plus_geometry_profile, scan.sample_steady_ns).status == StableFrameStatus::applied &&
+                    semantic_checkpoint(*resumed) == semantic_checkpoint(e.core) &&
+                    resumed->display_grid()->pixels == e.core.display_grid()->pixels &&
+                    resumed->surface_quality({133,45}).recent_hits == e.core.surface_quality({133,45}).recent_hits,
+                    "replayed write differed from uninterrupted surface");
+        } else if (i == 4) {
+            const auto cp = e.core.capture_checkpoint();
+            const CellRuntimeBinding binding{"map", 1, e.scan.key.sequence, std::string(64,'a'), "boot"};
+            const auto runtime = e.core.capture_runtime().encode(binding, 16*1024*1024);
+            resumed = CellEvidence::restore_checkpoint(cp, cp.graph, runtime, binding, 16*1024*1024);
+        }
+    }
+    const auto final = e.core.capture_checkpoint();
+    require(e.core.surface_quality({133,45}).recent_hits == 5, "repeat statistics did not follow stable endpoint");
+    require(final.supports.size() == original.supports.size() &&
+            final.supports.begin()->second.member.geometry.local_endpoints.front().x == 4.012,
+            "stable support moved or duplicated");
+}
+
 void check_stable_reacquisition_does_not_duplicate_content() {
     Episode e;
     for (unsigned i = 0; i < 18; ++i) e.wall({0, 0});
@@ -866,6 +931,7 @@ int main() {
     using Test = std::pair<const char*,void(*)()>;
     const Test tests[] = {
         {"moving",check_moving_offset},
+        {"map_write",check_map_write},
         {"stationary",check_stationary_yaw},
         {"single_wall",check_single_wall},
         {"parallel_tie",check_parallel_tie},

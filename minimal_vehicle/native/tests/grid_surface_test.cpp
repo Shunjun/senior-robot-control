@@ -1,4 +1,5 @@
 #include "cell_evidence_fixture.hpp"
+#include "adaptive_trajectory.hpp"
 #include "tracking_consistency.hpp"
 #include "sweep_geometry.hpp"
 #include "../../../driver/lidar/lslidar_driver/include/lslidar_driver/deskew/deskew.hpp"
@@ -182,6 +183,8 @@ void no_return() {
     require(hit.size()==1 && hit.front().kind==BeamKind::hit &&
             e.send(hit,&n10plus_geometry_profile)==StableFrameStatus::applied &&
             !e.core.cell({120,0}).inferred,"hit left inferred tail");
+    require(e.core.cell({67,0}).classification() == CellClass::candidate_obstacle,
+            "single measured return was displayed as free or dropped");
 }
 
 void compensated_wall() {
@@ -279,6 +282,19 @@ int main() {
         require(!expired.core.cell({133,45}).stable,"expired vote survived beyond five independent scans");
         expired.wall({0,0});
         require(expired.core.cell({133,45}).stable,"fresh three votes did not confirm after expiry");
+        Episode detail;
+        for (const auto& frame : synthetic::generate("corner").circles) {
+            auto rays = frame.scan.beams;
+            if (frame.scan.key.sequence > 16) {
+                // A real raised patch interrupts the vertical wall.
+                for (unsigned i = 6; i <= 12; ++i) rays[i].endpoint_odom->x -= .06;
+            }
+            require(detail.send(std::move(rays), &n10plus_geometry_profile) == StableFrameStatus::applied,
+                    "corner detail rejected");
+        }
+        require(detail.core.cell({131,9}).stable && detail.core.cell({133,20}).stable &&
+                detail.core.cell({145,30}).stable && detail.core.cell({168,30}).stable &&
+                detail.core.cell({67,-40}).stable, "raised patch, corner arms, extension or pillar lost");
         Episode corner;
         std::vector<GeometryBeam> corner_beams;
         for(unsigned i=0;i<31;++i)corner_beams.push_back({i,BeamKind::hit,{0,0},Point{4.005,.015+.03*i}});
@@ -319,6 +335,9 @@ int main() {
         for(unsigned i=0;i<40;++i)
             require(e.send(crossing,&n10plus_geometry_profile)==StableFrameStatus::applied,"sustained crossing rejected");
         require(!e.core.cell({133,45}).stable,"reliable sustained crossing did not remove wall");
+        for (unsigned i = 0; i < 3; ++i) e.wall({0,2}, 4.125);
+        require(e.core.cell({137,45}).stable && !e.core.cell({133,45}).stable,
+                "replacement wall reused retired support");
         std::cout<<"static cross-cell, multi-view retention, hit priority, crossing, immutable snapshot, runtime next-frame passed\n";
     } catch(const std::exception& error) {std::cerr<<error.what()<<'\n';return 1;}
 }

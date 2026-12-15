@@ -239,6 +239,82 @@ struct CellSupport {
 };
 using Supports = std::map<std::string, CellSupport>;
 
+// Project only support members touched by this scan, once per member. Never
+// include new votes or use cells being withdrawn as a reference.
+class StableNeighbours {
+    const FixedRaster& raster_;
+    const FixedProjection& projection_;
+    const StableGraphCut& graph_;
+    const Supports& supports_;
+    std::set<std::string> seen_;
+    struct Sample {
+        Point point;
+        const std::string* owner;
+    };
+    std::map<Cell, std::vector<Sample>, CellOrder> bins_;
+
+    void index(const std::string& id, const AnchoredSupport& member) {
+        if (!seen_.insert(id).second) return;
+        const Transform pose(graph_.anchors.at(member.anchor_id));
+        for (const auto local : member.geometry.local_endpoints) {
+            const auto q = pose.apply(local);
+            bins_[projection_.cell_at(q)].push_back({q, &id});
+        }
+    }
+
+    std::optional<Sample> nearest(Point p, double radius) {
+        const auto bin = projection_.cell_at(p);
+        const RasterExtent area{{bin.x - 1, bin.y - 1}, {bin.x + 2, bin.y + 2}};
+        const auto ids = raster_.nearby_supports(area, supports_.size());
+        if (!ids || ids->empty()) return {};
+        for (const auto& id : *ids) {
+            const auto owner = supports_.find(id);
+            if (owner != supports_.end()) index(owner->first, owner->second.member);
+        }
+        std::optional<Sample> match;
+        for (auto x = area.lower.x; x < area.upper.x; ++x) {
+            for (auto y = area.lower.y; y < area.upper.y; ++y) {
+                const auto bin = bins_.find({x, y});
+                if (bin == bins_.end()) continue;
+                for (const auto& sample : bin->second) {
+                    const auto d = distance(sample.point, p);
+                    if (d >= radius) continue;
+                    if (match && match->owner != sample.owner) return {};
+                    if (!match || d < distance(match->point, p)) match = sample;
+                }
+            }
+        }
+        return match;
+    }
+
+public:
+    StableNeighbours(const FixedRaster& raster, const FixedProjection& projection,
+                     const StableGraphCut& graph, const Supports& supports,
+                     const std::set<std::string>& removed, const Supports& trimmed)
+        : raster_(raster), projection_(projection), graph_(graph), supports_(supports), seen_(removed) {
+        // Freeze surviving endpoints before this frame can extend the member.
+        for (const auto& [id, support] : trimmed) index(id, support.member);
+    }
+
+    std::optional<Point> same_segment(Point point, std::optional<Point> previous,
+                                      std::optional<Point> next, double radius) {
+        if (supports_.empty() || (!previous && !next)) return {};
+        const auto centre = nearest(point, radius);
+        if (!centre) return {};
+        // Require the measured segment on every available side, in order,
+        // with the same tangent test as the candidate path. A neighbouring
+        // pixel alone cannot absorb a post, turn or a new end of the wall.
+        for (const auto& side : {previous, next}) {
+            if (!side) continue;
+            const auto neighbour = nearest(*side, radius);
+            if (!neighbour || neighbour->owner != centre->owner ||
+                dot(unit(difference(*side, point)), unit(difference(neighbour->point, centre->point))) < .9)
+                return {};
+        }
+        return centre->point;
+    }
+};
+
 struct CrossingContext {
     double size;
     const FixedProjection& projection;
@@ -626,6 +702,9 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
             }
         }
         Cells candidate_world;
+        const bool adaptive = scan.association == GeometryAssociation::direct_overlap;
+        std::optional<StableNeighbours> neighbours;
+        if (adaptive) neighbours.emplace(s.raster, s.projection, graph, s.supports, removed, supports);
         std::unordered_map<std::size_t, const GeometryBeam*> hits_by_index;
         for (const auto& beam : scan.beams) {
             if (beam.kind == BeamKind::hit && beam.endpoint_odom) hits_by_index.emplace(beam.index, &beam);
@@ -673,16 +752,48 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                     const auto next = unit(difference(*hits_by_index.at(indices[pos + 1])->endpoint_odom, point));
                     if (pos && std::abs(dot(tangent, next)) < .9) {
                         unresolved = true;
+                        if (adaptive) candidate_world.insert(s.projection.cell_at(world(point)));
                         continue;
                     }
                     tangent = next;
                 }
-                if (dot(tangent, tangent) < .5) continue;
+                if (dot(tangent, tangent) < .5) {
+                    if (adaptive) candidate_world.insert(s.projection.cell_at(world(point)));
+                    continue;
+                }
                 const bool qualified_hit = qualified_indices.count(index) != 0;
                 // Reacquisition after a window reset cannot create another
                 // persistent contributor for an already-confirmed world cell.
-                const auto target_world = s.projection.cell_at(world(point));
-                if (s.raster.cell_evidence(target_world).stable) {
+                auto target_world = s.projection.cell_at(world(point));
+                bool stable = s.raster.cell_evidence(target_world).stable;
+                if (neighbours && !stable) {
+                    const auto at = [&](std::size_t beam_index) {
+                        return world(*hits_by_index.at(beam_index)->endpoint_odom);
+                    };
+                    const auto radius = std::min({s.size, profile->stable_residual_m,
+                        2 * error_at(*profile, distance(beam.origin_odom, point), beam)});
+                    const auto reference = neighbours->same_segment(world(point),
+                        pos ? std::optional<Point>(at(indices[pos - 1])) : std::nullopt,
+                        pos + 1 < indices.size() ? std::optional<Point>(at(indices[pos + 1])) : std::nullopt, radius);
+                    if (reference) {
+                        target_world = s.projection.cell_at(*reference);
+                        stable = true;
+                        // A reset may have dropped the observation window.
+                        // Rebuild statistics at the original endpoint, without
+                        // creating a support, borrowing votes or binding a track.
+                        const auto p = anchor.inverse(*reference);
+                        const auto centre = odom.apply(p);
+                        if (by_odom_cell.emplace(local.cell_at(centre), candidate.cells.size()).second) {
+                            if (!frame_anchor) frame_anchor = std::make_shared<const Transform>(odom);
+                            const View view{beam.origin_odom, centre,
+                                error_at(*profile, distance(beam.origin_odom, point), beam)};
+                            candidate.cells.push_back({basis.anchor_id, local.cell_at(p), p, centre,
+                                target_world, frame_anchor, view, {}, true});
+                            candidate.cells.back().tangent = tangent;
+                        }
+                    }
+                }
+                if (stable) {
                     const auto stable_bin = local.cell_at(point);
                     for (auto x = stable_bin.x - 1; x <= stable_bin.x + 1; ++x) {
                         for (auto y = stable_bin.y - 1; y <= stable_bin.y + 1; ++y) {
@@ -690,6 +801,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                             if (found == by_odom_cell.end()) continue;
                             auto& existing = candidate.cells[found->second];
                             if (!existing.confirmed || existing.last_hit == scan.key.ros_stamp_ns
+                                || (adaptive && !(existing.display_cell == target_world))
                                 || !same_surface(point, existing.odom_point, beam.origin_odom, tangent, existing.tangent, *profile)
                                 || distance(point, existing.odom_point) > s.size) continue;
                             existing.last_hit = scan.key.ros_stamp_ns;
@@ -723,6 +835,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                         const auto found = by_odom_cell.find({x, y});
                         if (found == by_odom_cell.end() || found->second >= previous_cells) continue;
                         const auto j = found->second;
+                        if (adaptive && candidate.cells[j].confirmed) continue;
                         if (!same_surface(point, candidate.cells[j].odom_point, beam.origin_odom, tangent,
                                           candidate.cells[j].tangent, *profile)) continue;
                         const double d = distance(point, candidate.cells[j].odom_point);
@@ -798,6 +911,14 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                 tracker.bind_support(id, {bound.begin(), bound.end()}, !changed_supports.empty());
                 reserved.insert(bound.begin(), bound.end());
             }
+        }
+        // A real hit without a usable contour still masks free space in
+        // this preview. It earns no confirmation votes or persistent owner.
+        if (adaptive) {
+            for (const auto& track : tracks.beams)
+                for (auto index : track.second) hits_by_index.erase(index);
+            for (const auto& entry : hits_by_index)
+                candidate_world.insert(s.projection.cell_at(world(*entry.second->endpoint_odom)));
         }
         if (independent && profile) revoke_crossed(candidates, scan, *profile, s.size);
         for (auto it = candidates.begin(); it != candidates.end();) {
