@@ -19,6 +19,13 @@ from pathlib import Path
 CAMERA_RETRY_SECONDS = 2
 
 
+class ProcessCheckError(OSError):
+    """A recorded session leader could not be identified."""
+
+    def __init__(self, pid: int) -> None:
+        super().__init__(f"could not check recorded vehicle main process {pid}")
+
+
 def read_json(path: Path) -> dict:
     value = json.loads(path.read_text())
     if not isinstance(value, dict):
@@ -51,13 +58,42 @@ def live_main_pids(current: dict) -> list[int]:
     return [pid for pid in recorded_pids(current) if main_matches(pid, marker)]
 
 
-def main_matches(pid: int, marker: bytes) -> bool:
+def is_session_leader(pid: int) -> bool:
     try:
-        if os.getsid(pid) != pid:
+        return os.getsid(pid) == pid
+    except (ProcessLookupError, OverflowError):
+        return False
+    except OSError:
+        raise ProcessCheckError(pid) from None
+
+
+def linux_session_leader(pid: int, process: Path) -> bool:
+    try:
+        fields = (process / "stat").read_text(errors="replace").rpartition(")")[2].split()
+    except OSError:
+        fields = []
+    if len(fields) > 3:
+        return fields[0] not in {"Z", "X", "x"} and fields[3] == str(pid)
+    # A hidden /proc entry can look missing even while the PID still exists.
+    return is_session_leader(pid)
+
+
+def linux_run_matches(pid: int, marker: bytes) -> bool:
+    process = Path(f"/proc/{pid}")
+    if not linux_session_leader(pid, process):
+        return False
+    try:
+        return marker in (process / "environ").read_bytes().split(b"\0")
+    except OSError:
+        if not linux_session_leader(pid, process):
             return False
-        if sys.platform == "linux":
-            return marker in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-    except (FileNotFoundError, ProcessLookupError, PermissionError, OverflowError):
+        raise ProcessCheckError(pid) from None
+
+
+def main_matches(pid: int, marker: bytes) -> bool:
+    if sys.platform == "linux":
+        return linux_run_matches(pid, marker)
+    if not is_session_leader(pid):
         return False
     # //Compatible: macOS isolation tests read the process environment through ps.
     result = subprocess.run(["ps", "eww", "-p", str(pid), "-o", "command="], capture_output=True)
@@ -618,6 +654,9 @@ def main() -> int:
             if legacy_lock is not None:
                 os.close(legacy_lock)
             os.close(lock)
+    except ProcessCheckError as error:
+        print(error, file=sys.stderr)
+        return 1
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
         print("Vehicle runtime ownership or shutdown could not be confirmed.", file=sys.stderr)
         return 1

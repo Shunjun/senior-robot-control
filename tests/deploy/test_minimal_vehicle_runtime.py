@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import runpy
 import signal
 import subprocess
 import sys
@@ -18,6 +19,43 @@ DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 
 
 class StartupGateTest(unittest.TestCase):
+    def test_linux_unreadable_main_identity_requires_a_process_check(self):
+        supervisor = runpy.run_path(str(DEPLOY / "vehicle-supervise.py"))
+        live_main_pids = supervisor["live_main_pids"]
+        current = {"run_id": "old", "groups": [4472]}
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.object(os, "getsid", return_value=4472) as session,
+            patch.object(Path, "read_bytes", side_effect=PermissionError) as environ,
+            patch.object(
+                Path, "read_text", return_value="4472 (vehicle child) S 1 4472 4472"
+            ) as stat,
+        ):
+            with self.assertRaisesRegex(OSError, "could not check.*4472"):
+                live_main_pids(current)
+
+            stat.return_value = "4472 (vehicle child) Z 1 4472 4472"
+            self.assertEqual(live_main_pids(current), [])
+            stat.return_value = "4472 (reused child) S 1 12 12"
+            self.assertEqual(live_main_pids(current), [])
+            environ.side_effect = FileNotFoundError
+            stat.side_effect = FileNotFoundError
+            with self.assertRaisesRegex(OSError, "could not check.*4472"):
+                live_main_pids(current)
+            session.side_effect = [4472, ProcessLookupError]
+            self.assertEqual(live_main_pids(current), [])
+            session.side_effect = None
+
+            environ.side_effect = None
+            environ.return_value = b"SENIOR_STARTUP_RUN=new\0"
+            self.assertEqual(live_main_pids(current), [])
+            environ.return_value = b"SENIOR_STARTUP_RUN=old\0"
+            self.assertEqual(live_main_pids(current), [4472])
+            environ.reset_mock()
+            session.return_value = 12
+            self.assertEqual(live_main_pids(current), [])
+            environ.assert_not_called()
+
     def test_first_valid_inputs_release_in_order(self):
         from minimal_vehicle.startup import Startup
 

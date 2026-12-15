@@ -239,7 +239,10 @@ def supervisor_state(profile: VehicleProfile, directory: Path) -> tuple[bool, li
             except BlockingIOError:
                 locked = True
         current = supervisor.read_runtime_record(directory / "current.json")
-        return locked, supervisor.live_main_pids(current)
+        try:
+            return locked, supervisor.live_main_pids(current)
+        except supervisor.ProcessCheckError as error:
+            raise ValueError(str(error)) from None
     finally:
         if fd is not None:
             os.close(fd)
