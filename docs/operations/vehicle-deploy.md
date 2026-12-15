@@ -49,7 +49,7 @@ supervisor 在首个完整原始 TimedSweep 到齐后启动必需的融合进程
 
 Docker 的 `project_dir`、ROS setup、overlay/native 路径指容器中的程序安装。
 命令的 `--control-dir` 是宿主目录；原最深可写 bind mount 决定容器控制根。
-运行、校验、config、device、database、日志、锁和停止回执使用同一个映射根。
+运行、校验、config、device、database、日志、锁和停止请求使用同一个映射根。
 相对数据库路径会随该根映射。共享容器须已运行；CLI 不启动、停止或杀死共享容器。
 
 ## 原命令
@@ -78,6 +78,13 @@ senior-robot docker logs --control-dir /absolute/senior-control
 dry-run 只读输入并输出计划，不创建 DB、目录、备份或迁移回执，不启动/停止/reload。
 Docker dry-run 仍 inspect 既有容器并用其原解释器校验。
 
+启动预检和监督器使用同一判定。锁被持有或上一轮记录的任一主进程仍带有同轮运行标识时，
+拒绝重复启动。锁释放、这些主进程退出后即可显式启动。检查覆盖底盘、Agent、雷达、定位和
+已启动的相机。Docker 在容器 PID 命名空间内核对。`status` 分别报告服务状态和运行状态。
+历史 `stopped.json` 原样保留。断电后的启动无需停机凭据、旧 IPC 或旧恢复账本。
+若监督器与主进程意外退出，遗留的孤立后代可能仍占用资源。主动停止仍核对同一轮的完整
+跟踪进程组，停机失败会阻止 `restart` 继续执行。
+
 ## 一次性升级旧双配置
 
 由负责人在维护窗口记录原 config、unit/drop-in、agent.env、enable 状态、实际数据、
@@ -98,11 +105,10 @@ WorkingDirectory；启动、停止及环境检查始终使用 `project_dir`，�
 纯新版 release A 到 B 再部署也使用此一次性输入；不改变的话可省略。
 不要仅复制目录后宣称可重定位；本地假 ROS 测试不能替代现场验证。
 
-使用原安装的 stop 正常停机。检查 host inactive/failed、MainPID=0、ControlPID=0、
-旧 IPC 消失、所有原锁释放。旧联合 runtime 必须有 version=2 且 resources 和
-unconfirmed_cleanup 为空的 module-recovery.json。已有外部 supervisor 必须保留
-匹配 run_id/组清单、groups_exited=true 的 stopped.json，且 owner.lock 释放。
-不能删除锁或 `.runtime` 绕过停止证据。
+使用原安装的 stop 正常停机。检查 host inactive/failed、MainPID=0、ControlPID=0，
+以及所选部署的锁已释放。对上一版外部监督器，同时检查旧运行位置中记录的主进程已退出。
+旧联合 runtime 的一次性迁移还要求旧 IPC 消失，且 `module-recovery.json` 为
+version=2、resources 和 unconfirmed_cleanup 均为空。保留旧运行目录、锁和历史文件。
 
 历史静态 `senior-minimal-vehicle.service` 和旧显式 profile unit 必须由其原安装方式
 正常停止、核对并禁用；CLI 不生成这种名称的新服务，也不猜测未知 unit 的归属。
@@ -119,7 +125,7 @@ unconfirmed_cleanup 为空的 module-recovery.json。已有外部 supervisor 必
 不要直接重试覆盖；成功后在维护验收完成前也保留这些文件。进程中断/断电可能留下
 部分已安装文件及 `.previous`，本实现不会自动猜测恢复或自动启动。由负责人保持
 停机，对照备份逐项恢复 config/DB/环境/unit（原先不存在的 DB须撤下归档），恢复
-原链接并 daemon-reload，然后重新核对停止证据和整个计划，再决定 start。
+原链接并 daemon-reload，然后重新核对部署归属、停机状态和整个计划，再决定 start。
 
 ## 旧地图大库停机重建
 
@@ -138,7 +144,7 @@ unconfirmed_cleanup 为空的 module-recovery.json。已有外部 supervisor 必
 2. 核对 `vehicle.db` 的实际控制根、大小、属主与 inode。若磁盘已满，先在批准范围释放无关
    日志等空间，供旧 hot journal 的正常恢复和独立小库使用；不复制整个旧大库，不 DROP/VACUUM，
    不删 `-journal`、`-wal`、`-shm`，不使用 immutable 打开未恢复的库。
-3. 按已有 stop 流程停止所有 DB/硬件 owner，核对进程组退出、锁释放和正常停止证据。
+3. 按已有 stop 流程停止所有 DB/硬件 owner，核对进程组退出和锁释放。
    保持停机，用原属主及普通 SQLite **可写连接**打开旧库，让 SQLite 自身先恢复 hot journal：
    `sqlite3 /实际控制根/vehicle.db 'PRAGMA quick_check; PRAGMA foreign_key_check;'`。
    预期 quick_check 为 `ok`、外键检查无输出，随后正常关闭连接；若失败保留原库和 journal，
@@ -164,9 +170,10 @@ unconfirmed_cleanup 为空的 module-recovery.json。已有外部 supervisor 必
 
 ## 状态与验证边界
 
-status 分开显示 Process、Runtime、ROS IPC、Cloud；active 和旧日志不证明云认证或
-硬件就绪。新 runtime 不使用旧 agent IPC。Runtime 的 stopped 需当前回执和释放锁。
-停机按 Agent → 雷达 → 底盘回收整个 PGID；child 提前退出即收敛其余组，不自动重启。
+status 分开显示 Process、Runtime、ROS IPC、Cloud。云认证及硬件就绪各有独立信号。
+Runtime 显示锁状态和仍存活的已记录主进程数量，两者皆空闲时显示 stopped。
+停机按 Agent → 融合定位 → 雷达 → 底盘回收整个 PGID，可选相机独立清理。
+必需主进程提前退出时停止并回收其余组。
 详见[运行与监督边界](../../deploy/vehicle-deploy.md)。
 
 本地测试使用临时目录、真实本机进程和假 ROS/云端，不替代 Linux systemd/Docker、

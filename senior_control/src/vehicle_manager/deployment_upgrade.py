@@ -289,9 +289,4 @@ def recognize(
         )
     if old_environment != expected_environment.encode():
         raise ValueError("environment is not an exact known owned deployment")
-    legacy = b"senior_robot.service_runtime" in previous
-    if profile._upgrade is not None and not legacy:
-        old_runtime = Path(profile._upgrade["source"]).parent / ".runtime"
-        if not old_runtime.is_dir():
-            raise ValueError("external owner has no durable shutdown receipt")
-    return legacy
+    return b"senior_robot.service_runtime" in previous

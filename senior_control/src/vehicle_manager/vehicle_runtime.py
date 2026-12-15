@@ -170,15 +170,16 @@ def validate(profile: VehicleProfile) -> dict[str, object]:
 
 
 def stopped(profile: VehicleProfile, *, require_legacy: bool = False) -> None:
-    """Require durable old cleanup evidence and released locks; never remove evidence."""
+    """Check runtime ownership and, for the retired combined unit, its migration state."""
     base = root(profile)
-    for endpoint in (base / "service.sock", base / "agent.sock", profile.socket):
-        if endpoint is not None and os.path.lexists(endpoint):
-            raise ValueError("old runtime endpoint remains; shutdown is unconfirmed")
-    ledger = base / "module-recovery.json"
-    if require_legacy and not ledger.is_file():
-        raise ValueError("legacy shutdown has no durable cleanup ledger")
-    if ledger.exists():
+    if require_legacy:
+        # //Compatible: only migration from the original combined runtime uses its IPC and ledger.
+        for endpoint in (base / "service.sock", base / "agent.sock", profile.socket):
+            if endpoint is not None and os.path.lexists(endpoint):
+                raise ValueError("old runtime endpoint remains; shutdown is unconfirmed")
+        ledger = base / "module-recovery.json"
+        if not ledger.is_file():
+            raise ValueError("legacy shutdown has no durable cleanup ledger")
         data = json.loads(ledger.read_bytes())
         if (
             not isinstance(data, dict)
@@ -196,35 +197,51 @@ def stopped(profile: VehicleProfile, *, require_legacy: bool = False) -> None:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             os.close(fd)
-    # //Compatible: an upgrade must also prove the external supervisor stopped.
     directories = [base / ".runtime"]
+    # //Compatible: the previous external supervisor stored its lock and PIDs by vehicle.json.
     if profile._upgrade is not None:
         directories.append(Path(profile._upgrade["source"]).parent / ".runtime")
     for directory in dict.fromkeys(directories):
-        _stopped_supervisor(profile, directory)
+        state = supervisor_state(profile, directory)
+        if state is None:
+            continue
+        locked, live = state
+        if locked or live:
+            raise ValueError(
+                "previous vehicle runtime still owns the lock or has live main processes"
+            )
 
 
-def _stopped_supervisor(profile: VehicleProfile, directory: Path) -> None:
-    if directory.exists():
-        from types import ModuleType
+def supervisor_state(profile: VehicleProfile, directory: Path) -> tuple[bool, list[int]] | None:
+    from types import ModuleType
 
-        assert profile.project_dir is not None
-        script = profile.project_dir / "deploy/vehicle-supervise.py"
-        supervisor = ModuleType("vehicle_supervisor")
-        # A read-only preflight must not create __pycache__ in installed assets.
-        exec(compile(script.read_bytes(), str(script), "exec"), supervisor.__dict__)
+    try:
         info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
-            raise ValueError("runtime evidence directory is not private")
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
+        raise ValueError("runtime evidence directory is not private")
+
+    assert profile.project_dir is not None
+    script = profile.project_dir / "deploy/vehicle-supervise.py"
+    supervisor = ModuleType("vehicle_supervisor")
+    # A read-only preflight must not create __pycache__ in installed assets.
+    exec(compile(script.read_bytes(), str(script), "exec"), supervisor.__dict__)
+    locked = False
+    try:
         fd = os.open(directory / "owner.lock", os.O_RDWR | os.O_NOFOLLOW)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if not supervisor.receipt_matches(
-                supervisor.read_json(directory / "current.json"),
-                supervisor.read_json(directory / "stopped.json"),
-            ):
-                raise ValueError("vehicle runtime shutdown is unconfirmed")
-        finally:
+    except FileNotFoundError:
+        fd = None
+    try:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                locked = True
+        current = supervisor.read_runtime_record(directory / "current.json")
+        return locked, supervisor.live_main_pids(current)
+    finally:
+        if fd is not None:
             os.close(fd)
 
 
@@ -307,35 +324,15 @@ def status(unit: str, profile: VehicleProfile, *, properties: str | None = None)
     evidence = "unverified"
     try:
         config, _ = paths(profile)
-        directory = config.parent / ".runtime"
-        if (directory / "current.json").is_file():
-            current = json.loads((directory / "current.json").read_bytes())
-            if not isinstance(current, dict):
-                raise ValueError("invalid runtime evidence")
-            run_id, groups = current.get("run_id"), current.get("groups")
-            if (
-                not isinstance(run_id, str)
-                or not re.fullmatch(r"[a-f0-9]{32}", run_id)
-                or not isinstance(groups, list)
-                or len(groups) > 3
-                or any(type(group) is not int or group <= 0 for group in groups)
-            ):
-                raise ValueError("invalid runtime evidence")
-            fd = os.open(directory / "owner.lock", os.O_RDWR | os.O_NOFOLLOW)
-            try:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    evidence = (
-                        f"lock held; recorded run {run_id}, {len(groups)} groups (unverified)"
-                    )
-                else:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                    stopped(profile)
-                    evidence = "stopped (ownership and shutdown receipt checked)"
-            finally:
-                os.close(fd)
-    except (OSError, ValueError, KeyError):
+        runtime = supervisor_state(profile, config.parent / ".runtime")
+        if runtime is not None:
+            locked, live = runtime
+            if locked or live:
+                lock_state = "lock held" if locked else "lock clear"
+                evidence = f"{lock_state}; {len(live)} live recorded main processes"
+            else:
+                evidence = "stopped (lock clear; no live recorded main processes)"
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
     print(f"Runtime: {evidence}")
     print("ROS IPC: unavailable (vehicle runtime does not use the legacy IPC)")
