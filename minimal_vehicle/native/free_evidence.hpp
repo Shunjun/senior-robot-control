@@ -87,6 +87,10 @@ struct FreeUpdate {
     };
     std::vector<Inferred> inferred{};
     std::vector<Cell> inferred_cells{};
+    // Broad phase only. Pages touched by finite returns, including their
+    // endpoints. A page is never itself evidence of free space.
+    struct HitPage { Cell page; std::size_t ray; };
+    std::vector<HitPage> hit_pages{};
 };
 
 struct FreeFrameTiming {

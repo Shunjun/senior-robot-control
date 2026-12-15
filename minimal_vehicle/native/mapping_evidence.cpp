@@ -56,6 +56,13 @@ bool MappingEvidence::apply_graph(std::uint64_t expected, const StableGraphCut& 
 }
 StableFrameResult MappingEvidence::consume(std::uint64_t expected, const StableBasis& basis, const GeometryScan& scan,
                                          const GeometryProfile* profile, std::uint64_t now, bool historical_deadline) {
+    //Compatible A historical 5 cm owner can receive fresh online scans too.
+    if (!cell_mode() && scan.association != GeometryAssociation::shape_only) {
+        auto legacy = scan;
+        legacy.association = GeometryAssociation::shape_only;
+        return std::get<std::unique_ptr<StableEvidence>>(owner_)->consume(
+            expected, basis, legacy, profile, now, historical_deadline);
+    }
     return std::visit([&](const auto& p) { return p->consume(expected, basis, scan, profile, now, historical_deadline); }, owner_);
 }
 }  // namespace minimal_vehicle::native

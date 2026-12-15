@@ -50,8 +50,11 @@ class TrackingConsistency {
     unsigned conflicts_ = 0;
     std::uint64_t first_ = 0, last_ = 0, circle_ = 0;
     bool suspect_ = false;
+    LocalFitMetrics metrics_{};
 
 public:
+    const LocalFitMetrics& metrics() const noexcept { return metrics_; }
+
     TrackingDecision observe(const FixedGrid& grid, double resolution, AnchorPose2D pose,
                              Point body, const std::vector<GeometryBeam>& rays,
                              std::uint64_t stamp, std::uint64_t circle);
@@ -60,55 +63,39 @@ public:
 inline TrackingDecision TrackingConsistency::observe(
     const FixedGrid& grid, double resolution, AnchorPose2D pose, Point body,
     const std::vector<GeometryBeam>& rays, std::uint64_t stamp, std::uint64_t circle) {
-    const auto width = grid.extent.upper.x - grid.extent.lower.x;
-    const auto height = grid.extent.upper.y - grid.extent.lower.y;
-    const auto radius = static_cast<std::int64_t>(std::ceil(.12 / resolution));
+    metrics_ = {};
+    LocalSurfaceView view(grid, resolution, metrics_);
     const double c = std::cos(pose.yaw), s = std::sin(pose.yaw);
     const auto project = [&](Point p) {
         return Point{pose.translation.x + c * p.x - s * p.y, pose.translation.y + s * p.x + c * p.y};
     };
     const Point centre = project(body);
-    unsigned hits = 0, conflicts = 0, samples = 0;
+    unsigned hits = 0, conflicts = 0;
     bool has_clear = false;
-    LocalWallFit fit;
-    // Spread the 192-point budget over hits, including sparse and interleaved walls.
-    const auto total = std::count_if(rays.begin(), rays.end(),
-                                   [](const auto& ray){ return ray.kind == BeamKind::hit; });
+    LocalWallFit fit(resolution, metrics_);
     double xx = 0, xy = 0, yy = 0;
     double sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0;
     for (const auto& ray : rays) {
         if (ray.kind == BeamKind::clear) has_clear = true;
         if (ray.kind != BeamKind::hit) continue;
         const auto p = project(*ray.endpoint_odom);
-        if (hits++ * 192ULL >= samples * static_cast<std::uint64_t>(total)) {
-            ++samples;
-            fit.add(grid, resolution, p, centre);
-        }
-        const auto u = (p.x - grid.origin.x) / resolution;
-        const auto v = (p.y - grid.origin.y) / resolution;
-        if (!(u >= 0 && u < width && v >= 0 && v < height)) continue;
-        const auto x = static_cast<std::int64_t>(u), y = static_cast<std::int64_t>(v);
-        if (grid.pixels[y * width + x] != 1) continue;
-        bool wall = false;
-        for (auto row = std::max<std::int64_t>(0, y - radius); row <= std::min(height - 1, y + radius); ++row) {
-            const auto start = grid.pixels.begin() + row * width;
-            const auto end = start + std::min(width, x + radius + 1);
-            if (std::find(start + std::max<std::int64_t>(0, x - radius), end, 4) != end) {
-                wall = true;
-                break;
-            }
-        }
-        if (wall) continue;
+        ++hits;
+        const auto observation = view.observe(p);
+        if (observation.match) fit.add(p, centre, *observation.match, ray.position_error_m.value_or(0));
+        if (!observation.conflict) continue;
         ++conflicts;
         const double dx = p.x - centre.x, dy = p.y - centre.y, d = dx * dx + dy * dy;
         if (d > 0) { xx += dx * dx / d; xy += dx * dy / d; yy += dy * dy / d; }
         sx += dx; sy += dy; sxx += dx * dx; sxy += dx * dy; syy += dy * dy;
     }
     if (!hits) return {has_clear && !suspect_ ? TrackingResult::clear_only : TrackingResult::unknown};
-    const auto correction = fit.solve(pose, body, centre, resolution, samples);
     // The 12 cm wall tolerance is for loss detection. Even a smaller
     // coherent offset can duplicate walls if the SDK skips registration.
     const bool severe = conflicts >= 24 && 2 * conflicts > hits;
+    // Retain the existing two-thirds coverage gate only for overriding a
+    // severe conflict. A sparse match must never mask sustained loss.
+    const auto correction = severe && metrics_.pairs * 3 < hits * 2ULL
+        ? std::nullopt : fit.solve(pose, body, centre);
     suspect_ = severe || (correction && correction->crosses_cells);
     if (correction) {
         conflicts_ = 0;

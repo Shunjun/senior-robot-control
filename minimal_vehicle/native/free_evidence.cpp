@@ -55,6 +55,7 @@ class FrameCells {
     }
 
 public:
+    static Cell page(Cell cell) noexcept { return key(cell); }
     std::size_t size() const noexcept { return count_; }
     auto begin() const noexcept { return values_.begin(); }
     auto end() const noexcept { return values_.end(); }
@@ -358,13 +359,20 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         }
         return status;
     };
-    for (const auto& hit : frame.hits) {
+    std::vector<FreeUpdate::HitPage> pages;
+    for (std::size_t i = 0; i < frame.hits.size(); ++i) {
+        const auto& hit = frame.hits[i];
         const auto status = trace(hit);
         if (status != FrameStatus::applied) {
             return {status, {}};
         }
-        for (auto cell = segment.begin(); cell != segment.end() - 1; ++cell) {
-            free[*cell].measured = true;
+        for (const auto cell : segment) {
+            if (mode_ == Mode::cells) {
+                const auto page = FrameCells<CellHash>::page(cell);
+                if (pages.empty() || pages.back().ray != i || !(pages.back().page == page))
+                    pages.push_back({page, i});
+            }
+            if (!(cell == segment.back())) free[cell].measured = true;
         }
         hits.insert(segment.back());
     }
@@ -434,6 +442,7 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     }
     mark(&FreeFrameTiming::prior_ms);
     FreeUpdate result{FrameStatus::applied, {}};
+    result.hit_pages = std::move(pages);
     result.qualified.reserve(free.size());
     result.measured.reserve(free.size());
     result.inferred_cells.reserve(mode_ == Mode::cells ? free.size() : 0);

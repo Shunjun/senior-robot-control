@@ -245,7 +245,76 @@ struct Match {
 struct Associations {
     std::vector<Match> forward;
     std::map<TrackId, std::size_t> reverse;
+
+    void add(std::size_t index, TrackId id) {
+        forward[index].identity = id;
+        ++forward[index].edges;
+        ++reverse[id];
+    }
 };
+
+struct ShapeEdge {
+    std::size_t index;
+    TrackId id;
+};
+
+// Only separate shapes whose full odom projections cannot even touch
+// within the motion and measurement envelope. The centre displacement
+// supplies a separating axis, never a ranking among competing matches.
+bool separated(const Observation& a, const Observation& b, const GeometryProfile& profile) {
+    if (!a.untrimmed || !b.untrimmed) return false;
+    const double margin = profile.motion_residual_m + a.surface->error + b.surface->error;
+    const auto origin = a.surface->center;
+    const Point axis{b.surface->center.x - origin.x, b.surface->center.y - origin.y};
+    const double length = std::hypot(axis.x, axis.y);
+    if (length <= margin) return false;
+    const auto project = [&](Point p) {
+        return ((p.x - origin.x) * axis.x + (p.y - origin.y) * axis.y) / length;
+    };
+    double end = -std::numeric_limits<double>::infinity();
+    for (auto p : a.untrimmed->points) end = std::max(end, project(p));
+    return std::all_of(b.untrimmed->points.begin(), b.untrimmed->points.end(),
+                       [&](Point p) { return project(p) - end > margin; });
+}
+
+bool directly_overlaps(const Observation& a, const Observation& b, const GeometryProfile& profile) {
+    if (!a.untrimmed || !b.untrimmed) return false;
+    const double tolerance = profile.stable_residual_m - a.surface->error - b.surface->error;
+    const auto covered = [tolerance](const auto& from, const auto& to) {
+        for (std::size_t i = 0; i < from.size(); ++i) {
+            if (i < to.size() && distance(from[i], to[i]) <= tolerance) continue;
+            if (nearest(from[i], to) > tolerance) return false;
+        }
+        return true;
+    };
+    return covered(a.untrimmed->points, b.untrimmed->points) &&
+           covered(b.untrimmed->points, a.untrimmed->points);
+}
+
+// A remote shape edge can be discarded only when BOTH ends already
+// have reciprocal, unique, fully observed stationary partners. Otherwise
+// preserve it for motion tracking and split/merge ambiguity detection.
+void resolve_stationary_pairs(Associations& matches, const std::vector<ShapeEdge>& remote,
+                              const std::vector<Observation>& contours, const Tracks& tracks,
+                              const GeometryProfile& profile) {
+    std::vector<bool> stationary_now(contours.size());
+    std::set<TrackId> stationary_before;
+    for (std::size_t i = 0; i < matches.forward.size(); ++i) {
+        const auto& match = matches.forward[i];
+        if (match.edges != 1 || matches.reverse.at(match.identity) != 1) continue;
+        const auto& track = tracks.at(match.identity);
+        // advance() restarts the motion window at one on a stable frame.
+        // A pending motion sequence must retain every competing edge.
+        if (track.motion.size() == 1 && directly_overlaps(contours[i], track.last, profile)) {
+            stationary_now[i] = true;
+            stationary_before.insert(match.identity);
+        }
+    }
+    for (const auto& edge : remote) {
+        if (!stationary_now[edge.index] || !stationary_before.count(edge.id))
+            matches.add(edge.index, edge.id);
+    }
+}
 
 std::int64_t bin_coordinate(double value, double width) {
     const double scaled = std::floor(value / width);
@@ -256,7 +325,8 @@ std::int64_t bin_coordinate(double value, double width) {
 }
 
 std::optional<Associations> associate(const std::vector<Observation>& contours, const Tracks& tracks,
-                                      const GeometryProfile& profile, std::size_t max_candidates) {
+                                      const GeometryProfile& profile, std::size_t max_candidates,
+                                      GeometryAssociation association) {
     double width = 0.0;
     for (const auto& contour : contours) {
         width = std::max(width, contour.surface->diameter);
@@ -274,6 +344,7 @@ std::optional<Associations> associate(const std::vector<Observation>& contours, 
         bins[{cell.x, cell.y}].push_back(identity);
     }
     Associations result{std::vector<Match>(contours.size()), {}};
+    std::vector<ShapeEdge> remote;
     for (std::size_t i = 0; i < contours.size(); ++i) {
         const auto& surface = *contours[i].surface;
         const auto cell = bin(surface.center);
@@ -312,13 +383,17 @@ std::optional<Associations> associate(const std::vector<Observation>& contours, 
             if (distance(surface.center, other.center) <= width
                 && residual(surface, other, profile.stable_residual_m).common
                     >= profile.min_common_fraction) {
-                auto& match = result.forward[i];
-                match.identity = identity;
-                ++match.edges;
-                ++result.reverse[identity];
+                //Compatible Historical observations counted every translated
+                // shape match, including physically separate static walls.
+                if (association == GeometryAssociation::direct_overlap &&
+                    separated(contours[i], tracks.at(identity).last, profile))
+                    remote.push_back({i, identity});
+                else
+                    result.add(i, identity);
             }
         }
     }
+    if (!remote.empty()) resolve_stationary_pairs(result, remote, contours, tracks, profile);
     return result;
 }
 
@@ -806,7 +881,8 @@ GeometryEvidence GeometryTracker::update(const GeometryScan& scan, const Geometr
         observations.push_back({key, std::make_shared<const Surface>(
             cluster.summarize(*profile, current.limits.samples_per_contour)), contour, beams, contour});
     }
-    const auto matches = associate(observations, current.tracks, *profile, current.limits.max_candidates);
+    const auto matches = associate(observations, current.tracks, *profile, current.limits.max_candidates,
+                                   scan.association);
     if (!matches) {
         return publish(accepted(GeometryStatus::candidate_capacity), {});
     }
@@ -830,10 +906,14 @@ GeometryEvidence GeometryTracker::update(const GeometryScan& scan, const Geometr
             if (!current.advance(track, frame, (*clusters)[i], *profile, span, result)) {
                 result.status = GeometryStatus::insufficient_or_ambiguous;
             }
-            if (cell_tracks) cell_tracks->beams.emplace(track.identity, std::move(indices));
+            if (cell_tracks) {
+                if (track.identity != match.identity) cell_tracks->restarted.push_back(track.identity);
+                cell_tracks->beams.emplace(track.identity, std::move(indices));
+            }
             next.emplace(track.identity, std::move(track));
         } else {
             const auto identity = increment(current.next_id);
+            if (cell_tracks && match.edges) cell_tracks->restarted.push_back(identity);
             if (cell_tracks) cell_tracks->beams.emplace(identity, std::move(indices));
             next.emplace(identity, Track{identity, frame, {frame}, {frame}, {}, false, {},
                 frame.contour ? Window{frame} : Window{}});
@@ -841,6 +921,13 @@ GeometryEvidence GeometryTracker::update(const GeometryScan& scan, const Geometr
         }
     }
     return publish(std::move(result), std::move(next));
+}
+
+void GeometryTracker::forget_support(const std::string& id) {
+    for (auto& entry : state_->tracks) {
+        auto& ids = entry.second.supports;
+        ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
+    }
 }
 
 std::vector<std::uint8_t> GeometryTracker::encode_runtime(std::size_t max_bytes) const {

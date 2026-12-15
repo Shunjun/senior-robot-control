@@ -1453,6 +1453,13 @@ def journal_scenarios(
             base = active.capture("sweep-base")
             assert base["record_sha256"] == sha256(decode(terminal)[0]).hexdigest()
             tail = send_circle(active, 3)
+            for item in (terminal, tail):
+                meta = decode(item)[1]
+                write = meta["map_write"]
+                assert meta["map_write_version"] == 2 and write["graph"] == meta["graph_after"]
+                assert write["anchor"] == meta["continuation"]["basis"]["anchor_id"]
+                if meta["sdk_registered"] or meta["graph_before"] != meta["graph_after"]:
+                    assert write["delta"] == "none"
             live = active.capture("sweep-next")
             active.spin(0.1)
             pixels = active.cells[-1][68:]
@@ -2140,6 +2147,11 @@ def journal_scenarios(
                 assert meta["sdk_registered"] is registered
                 assert meta["fixed_status"] == 3 and meta["fixed_rejection"] == "raster_extent"
                 assert meta["error"] == "" and meta["fixed_protocol"] == 1
+                assert meta["map_write_version"] == 2 and meta["map_write"] == {
+                    "graph": meta["graph_after"],
+                    "anchor": meta["continuation"]["basis"]["anchor_id"],
+                    "delta": "none",
+                }
             assert decode(records[-2])[1]["fixed_status"] == 0
             active.ack.publish(UInt64(data=len(records)))
             active.spin(0.1)
@@ -2171,6 +2183,8 @@ def journal_scenarios(
             for label, key, replacement in (
                 ("old", b"fixed_protocol", b"other_protocol"),
                 ("forged", b"raster_extent", b"hit_footprint"),
+                ("write-version", b'"map_write_version":2', b'"map_write_version":3'),
+                ("write-delta", b'"delta":"none"', b'"delta":"null"'),
             ):
                 active = Session(label)
                 active.command("restore", prefix="", cut=None, **identity)
@@ -2239,6 +2253,13 @@ def journal_scenarios(
             ]
             assert durable == records
             records = durable
+            for cut in (base, stable, final):
+                raw = decode(records[cut["watermark"] - 1])[0]
+                assert sha256(raw).hexdigest() == cut["record_sha256"]
+                assert (
+                    json.loads(bytes.fromhex(cut["context_hex"]))
+                    == decode(records[cut["watermark"] - 1])[1]
+                )
             terminal = decode(records[-1])[1]
             assert any(decode(item)[1]["sdk_registered"] for item in records[w:])
             assert any(not decode(item)[1]["sdk_registered"] for item in records[w:])
@@ -2261,6 +2282,7 @@ def journal_scenarios(
                 content_generation=7,
                 prefix=str(output / "A-baseline"),
                 cut=base,
+                terminal_sha256=base["record_sha256"],
             )
             probe = active.scan(0.8, pending=True)
             active.spin(0.20)
@@ -2338,6 +2360,7 @@ def journal_scenarios(
                 content_generation=7,
                 prefix=str(output / "A-stable"),
                 cut=stable,
+                terminal_sha256=stable["record_sha256"],
             )
             for batch in batches:
                 active.replay(batch["records"])

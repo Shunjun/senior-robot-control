@@ -96,7 +96,10 @@ void check_runtime_snapshot() {
     const auto prior=[](const AnchorScope&,Cell){ return 0.0; };
     FreeFrame frame{100,1'000'000'000,{{"source","bridge",1,1},"r","digest","0"},
         {{{.015,.015},{.315,.015}}}};
-    check(original.update(frame,prior).status==FrameStatus::applied,"runtime first free");
+    const auto first = original.update(frame,prior);
+    check(first.status==FrameStatus::applied && first.measured.empty() &&
+          first.hit_pages.size()==1 && first.hit_pages.front().ray==0,
+          "current measured ray waited for ordinary free qualification");
     frame.ros_stamp_ns=200;frame.sample_steady_ns=1'400'000'000;
     check(original.update(frame,prior).status==FrameStatus::applied,"runtime partial free");
     const auto frozen=original;

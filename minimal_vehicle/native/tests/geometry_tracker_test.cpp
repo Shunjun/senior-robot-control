@@ -1,4 +1,5 @@
 #include "n10plus_geometry_profile.hpp"
+#include "adaptive_trajectory.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -155,6 +156,34 @@ void check_sparse_observations_do_not_exceed_profile_capacity() {
     scan.key.ros_stamp_ns = scan.sample_steady_ns = scan.received_steady_ns = 30'000'000'000;
     if (!tracker.update(scan, &profile, scan.sample_steady_ns, false).stable.empty())
         throw std::runtime_error("removing gap let another source borrow wall evidence");
+}
+
+void check_parallel_corridor_tracks() {
+    GeometryTracker tracker, historical;
+    std::map<std::uint64_t, std::vector<std::size_t>> original;
+    std::map<std::uint64_t, std::vector<std::size_t>> previous;
+    const auto trace = synthetic::generate("corridor");
+    // The first eight scans contain both full walls, before any drift or
+    // occlusion. A translated shape match used to replace both IDs each scan.
+    for (const auto& frame : trace.circles) {
+        auto scan = frame.scan;
+        if (scan.key.sequence > 8) break;
+        CellTrackFrame current;
+        const auto result = tracker.update(scan, &n10plus_geometry_profile, scan.sample_steady_ns, false, &current);
+        if (original.empty()) original = current.beams;
+        if (original.size() != 2 || current.beams != original)
+            throw std::runtime_error("translated wall broke the original corridor associations");
+        const bool ready = scan.key.sequence >= 6; // Five 100 ms intervals cover the profile span.
+        if (result.stable.size() != (ready ? 2u : 0u))
+            throw std::runtime_error("corridor walls did not respect the original confirmation window");
+
+        scan.association = GeometryAssociation::shape_only;
+        CellTrackFrame old;
+        const auto replay = historical.update(scan, &n10plus_geometry_profile, scan.sample_steady_ns, false, &old);
+        if (!replay.stable.empty() || old.beams.size() != 2 || old.beams == previous)
+            throw std::runtime_error("legacy journal would gain new corridor supports");
+        previous = std::move(old.beams);
+    }
 }
 
 void check_impossible_candidates_do_not_consume_capacity() {
@@ -451,6 +480,7 @@ int main(int argc, char** argv) {
         check_n10plus_geometry_profile();
         check_sparse_observations_do_not_exceed_profile_capacity();
         check_impossible_candidates_do_not_consume_capacity();
+        check_parallel_corridor_tracks();
         check_visible_room_core_and_endpoint_age();
         check_occluded_straight_and_noisy_line();
         check_ordinary_slow_motion_with_unrelated_foreground();

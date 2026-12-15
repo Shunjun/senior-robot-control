@@ -30,6 +30,12 @@ struct GeometryScanKey {
     template<class A> void runtime_fields(A& a) { a(source,sequence,ros_stamp_ns,source_epoch,raw_gid,bridge_gid); }
 };
 
+enum class GeometryAssociation {
+    direct_overlap,
+    //Compatible Select for journal records predating direct overlap.
+    shape_only,
+};
+
 struct GeometryScan {
     GeometryScanKey key;
     std::uint64_t sample_steady_ns;
@@ -38,6 +44,9 @@ struct GeometryScan {
     std::string host_boot_id;
     std::string geometry_id;
     std::vector<GeometryBeam> beams;
+    GeometryAssociation association = GeometryAssociation::direct_overlap;
+    //Compatible v1 and unmarked journals use the original hit window.
+    bool surface_confidence = true;
 };
 
 // Pass an explicit, owner-supplied profile. These are evidence parameters,
@@ -105,6 +114,8 @@ struct CellTrackFrame {
     std::map<std::uint64_t, std::vector<std::size_t>> beams;
     std::vector<std::uint64_t> unmatched;
     bool continuous = false;
+    // Identities created by ambiguity or confirmed movement must start clean.
+    std::vector<std::uint64_t> restarted;
 };
 
 class GeometryTracker {
@@ -127,6 +138,7 @@ public:
     void bind_support(std::uint64_t local_track_id, const std::vector<std::string>& support_ids,
                       bool cell_segment_proven = false);
     std::vector<std::string> bound_support_ids() const;
+    void forget_support(const std::string& id);
     // Runtime identity only; unqualified surviving tracks can retain view
     // evidence without displaying or confirming an unqualified contour.
     std::vector<std::uint64_t> active_track_ids() const;

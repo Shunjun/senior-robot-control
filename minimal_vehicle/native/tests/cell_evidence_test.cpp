@@ -2,6 +2,8 @@
 #include "tracking_consistency.hpp"
 #include "n10plus_geometry_profile.hpp"
 #include "cell_evidence_fixture.hpp"
+#include "map_write.hpp"
+#include "adaptive_trajectory.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -47,9 +49,13 @@ struct TrackingRoom {
     }
 
     double error(AnchorPose2D pose) const {
+        const auto delta = offset(pose);
+        return std::hypot(delta.x, delta.y);
+    }
+
+    Point offset(AnchorPose2D pose) const {
         const auto exact = prediction(0, 0, pose.yaw);
-        return std::hypot(pose.translation.x - exact.translation.x,
-                          pose.translation.y - exact.translation.y);
+        return {pose.translation.x - exact.translation.x, pose.translation.y - exact.translation.y};
     }
 };
 
@@ -82,6 +88,10 @@ void check_moving_offset() {
         }
         const auto stamp = i * 100'000'000ULL;
         const auto step = tracking.observe(room.grid, .03, prior, body, rays, stamp, i);
+        if (i == 1) {
+            const auto pose = step.anchor.value_or(prior);
+            std::cout << "moving error_m=" << room.error(pose) << " yaw_rad=" << pose.yaw << '\n';
+        }
         if (i <= 3) {
             require(!step.writable(), "cross-cell offset reached the old graph basis");
             require(step.anchor && room.error(*step.anchor) < .015 &&
@@ -158,15 +168,49 @@ void check_single_wall() {
     room.rays.erase(std::remove_if(room.rays.begin(), room.rays.end(),
         [&](const auto& ray){return ray.endpoint_odom->y > room.body.y;}), room.rays.end());
     TrackingConsistency tracking;
-    auto step = tracking.observe(room.grid, .03, room.prediction(.07, .03, 0), room.body, room.rays, 1, 1);
-    require(!step.anchor, "unobservable motion along a single wall");
+    const auto prior = room.prediction(.07, .03, 0);
+    const auto step = tracking.observe(room.grid, .03, prior, room.body, room.rays, 1, 1);
+    const auto delta = room.offset(step.anchor.value_or(prior));
+    std::cout << "single normal_m=" << delta.x << " tangent_m=" << delta.y << '\n';
+    require(step.anchor && std::abs(delta.x) < .015 && std::abs(delta.y - .03) < 1e-9 &&
+            !step.writable(), "single wall lost normal correction or changed tangent");
+}
 
+void check_parallel_tie() {
+    TrackingConsistency tracking;
     TrackingRoom ambiguous;
     for (int i = 0; i < 100; ++i)
         ambiguous.grid.pixels[(50 + i) * 500 + 416] = 4;
-    auto tie = tracking.observe(ambiguous.grid, .03, ambiguous.prediction(.09, .04, 0),
-                                ambiguous.body, ambiguous.rays, 2, 2);
-    require(!tie.anchor, "equidistant parallel walls supplied a false translation");
+    const auto prior = ambiguous.prediction(.09, .04, 0);
+    const auto tie = tracking.observe(ambiguous.grid, .03, prior, ambiguous.body, ambiguous.rays, 2, 2);
+    const auto delta = ambiguous.offset(tie.anchor.value_or(prior));
+    std::cout << "tie ambiguous_m=" << delta.x << " independent_m=" << delta.y << '\n';
+    require(tie.anchor && std::abs(delta.x - .09) < 1e-9 && std::abs(delta.y) < .015,
+            "parallel tie changed the ambiguous axis or suppressed the independent wall");
+}
+
+void check_occluded_corridor() {
+    TrackingRoom room;
+    room.rays.clear();
+    std::fill(room.grid.pixels.begin(), room.grid.pixels.end(), 1);
+    for (int y = 140; y <= 360; ++y) {
+        room.wall(200, y);
+        room.wall(300, y);
+        if (y >= 220 && y < 270) {
+            // An object in front of the right wall is a real hit, not a wall constraint.
+            room.rays.back().endpoint_odom->x -= .24;
+        }
+    }
+    TrackingConsistency tracking;
+    room.body.y += .24;
+    for (auto& ray : room.rays) ray.origin_odom = room.body;
+    const auto prior = room.prediction(.065, .13, .014);
+    const auto step = tracking.observe(room.grid, .03, prior, room.body, room.rays, 1, 1);
+    const auto pose = step.anchor.value_or(prior);
+    const auto delta = room.offset(pose);
+    std::cout << "corridor lateral_m=" << delta.x << " along_m=" << delta.y << " yaw_rad=" << pose.yaw << '\n';
+    require(step.anchor && std::abs(delta.x) < .015 && std::abs(delta.y - .13) < 1e-9 &&
+            std::abs(pose.yaw) < .002, "occlusion biased corridor pose or changed longitudinal prediction");
 }
 
 void check_tracking_consistency() {
@@ -637,6 +681,182 @@ void check_measured_bit_survives_stable_overlap() {
             "removing stable evidence failed to reveal retained measured free");
 }
 
+void check_half_points_after_miss() {
+    Episode e;
+    const Cell site{133,45};
+    const auto check = [&](double expected, bool stable) {
+        require(e.core.surface_quality(site).confidence == expected && e.core.cell(site).stable == stable,
+                "miss, half point or local support threshold lost");
+    };
+    e.wall({0,0},4.012);
+    check(1,false);
+    e.wall({0,0},4.028);
+    check(2,false);
+    require(e.send({},&n10plus_geometry_profile)==StableFrameStatus::applied,"miss rejected");
+    check(1.5,false);
+    e.wall({0,0},4.028);
+    check(2.5,false);
+    e.wall({0,0},4.012);
+    check(3.5,true);
+    for (int i=1; i<=3; ++i) {
+        require(e.send({{0,BeamKind::hit,{0,1.365},Point{5,1.365}}}, &n10plus_geometry_profile)
+                == StableFrameStatus::applied, "half-point crossing rejected");
+        check(3.5-i, i<3);
+    }
+}
+
+void check_candidate_crossing() {
+    Episode e;
+    e.wall({0,0});
+    e.wall({0,0});
+    const Cell site{133,45};
+    require(e.send({{0,BeamKind::hit,{0,1.365},Point{5,1.365}},
+                    {1,BeamKind::hit,{0,1.365},Point{5,1.365}}},&n10plus_geometry_profile)
+            == StableFrameStatus::applied,"candidate crossing failed");
+    auto repeat = e.scan;
+    ++repeat.key.ros_stamp_ns;
+    ++repeat.sample_steady_ns;
+    ++repeat.received_steady_ns;
+    require(e.core.consume(e.core.revision(),{1,"a",e.pose},repeat,&n10plus_geometry_profile,
+                           repeat.sample_steady_ns).status == StableFrameStatus::duplicate,
+            "same source circle with new receipt time charged again");
+    ++e.graph.sequence;
+    require(e.core.apply_graph(e.core.revision(), e.graph), "graph update failed");
+    require(e.core.surface_quality(site).confidence == 1, "duplicate ray or graph charged again");
+    e.wall({0,0});
+    require(e.core.surface_quality(site).confidence == 2 && !e.core.cell(site).stable,
+            "candidate crossing erased or confirmed too soon");
+    e.wall({0,0});
+    require(e.core.cell(site).stable,"candidate failed to resume");
+}
+
+void check_score_cut() {
+    Episode e;
+    for (int i=0; i<5; ++i) e.wall({0,0});
+    // Four crossings on A, three on B. A separate segment has two hits
+    // followed by a miss, all at the same cut.
+    for (int i=0; i<4; ++i) {
+        std::vector<GeometryBeam> rays{{0,BeamKind::hit,{0,1.365},Point{5,1.365}}};
+        if (i<3) rays.push_back({2,BeamKind::hit,{0,.105},Point{5,.105}});
+        if (i==1 || i==2) for (unsigned j=0; j<12; ++j)
+            rays.push_back({10+j,BeamKind::hit,{0,0},Point{2.415,-1.485+.045*j}});
+        require(e.send(std::move(rays),&n10plus_geometry_profile)==StableFrameStatus::applied,
+                "mixed confidence cut rejected");
+    }
+    const auto cp = e.core.capture_checkpoint();
+    const CellRuntimeBinding binding{"map",1,e.scan.key.sequence,std::string(64,'a'),"boot",true};
+    const auto runtime = e.core.capture_runtime().encode(binding,16*1024*1024);
+    auto resumed = CellEvidence::restore_checkpoint(cp,cp.graph,runtime,binding,16*1024*1024);
+    for (const auto* core : {&e.core,resumed.get()}) {
+        require(core->surface_quality({133,45}).confidence == 1 && core->cell({133,45}).candidate &&
+                core->surface_quality({133,3}).confidence == 2 && core->cell({133,3}).stable &&
+                core->surface_quality({80,-50}).confidence == 1.5,"runtime changed mixed scores");
+    }
+    for (int i=0; i<2; ++i) {
+        e.wall({0,0});
+        require(resumed->consume(resumed->revision(),{1,"a",e.pose},e.scan,&n10plus_geometry_profile,
+                                 e.scan.sample_steady_ns).status == StableFrameStatus::applied &&
+                semantic_checkpoint(*resumed) == semantic_checkpoint(e.core) &&
+                resumed->display_grid()->pixels == e.core.display_grid()->pixels &&
+                resumed->surface_quality({133,45}).confidence == 2+i &&
+                resumed->surface_quality({133,3}).confidence == 3+i &&
+                resumed->surface_quality({80,-50}).confidence == 1.-.5*i,
+                "restored confidence diverged");
+    }
+}
+
+void check_old_tail_upgrade() {
+    Episode e;
+    e.scan.surface_confidence = false;
+    e.scan.association = GeometryAssociation::shape_only;
+    for (int i=0; i<3; ++i) e.wall({0,0});
+    e.scan.association = GeometryAssociation::direct_overlap;
+    e.wall({0,0});
+    auto beams = e.scan.beams;
+    for (unsigned j=0; j<12; ++j)
+        beams.push_back({100+j,BeamKind::hit,{0,0},Point{2.415,-1.485+.045*j}});
+    for (int i=0; i<2; ++i) require(e.send(beams,&n10plus_geometry_profile)==StableFrameStatus::applied,
+                                    "old tail rejected");
+    const auto cp = e.core.capture_checkpoint();
+    const CellRuntimeBinding binding{"map",1,e.scan.key.sequence,std::string(64,'a'),"boot",false};
+    const auto runtime = e.core.capture_runtime().encode(binding,16*1024*1024);
+    auto resumed = CellEvidence::restore_checkpoint(cp,cp.graph,runtime,binding,16*1024*1024);
+    require(resumed->capture_runtime().encode(binding,16*1024*1024) == runtime &&
+            !resumed->surface_quality({133,45}).confidence, "old runtime rewritten");
+    e.scan.surface_confidence = true;
+    require(e.send(beams,&n10plus_geometry_profile)==StableFrameStatus::applied &&
+            resumed->consume(resumed->revision(),{1,"a",e.pose},e.scan,&n10plus_geometry_profile,
+                             e.scan.sample_steady_ns).status == StableFrameStatus::applied,
+            "upgrade rejected");
+    require(resumed->surface_quality({133,45}).confidence == 4 &&
+            resumed->surface_quality({80,-50}).confidence == 1 &&
+            !resumed->cell({80,-50}).stable && semantic_checkpoint(*resumed)==semantic_checkpoint(e.core),
+            "upgrade borrowed old candidate votes or reset stable membership");
+}
+
+void check_map_write() {
+    Episode e;
+    for (int i = 0; i < 8; ++i) e.wall({0, 0}, 4.012);
+    const auto original = e.core.capture_checkpoint();
+    e.core.begin_epoch();
+    e.pose = {{.03, -.01}, .002};
+    const auto prior = synthetic::inverse(e.pose);
+    const AnchorPose2D drift{{.018, -.006}, .001};
+    const auto fit = AnchorPose2D{synthetic::project(prior, synthetic::inverse(drift).translation),
+                                  prior.yaw - drift.yaw};
+    require(!map_write_delta(prior, fit, false, 1, 2), "graph revision reused a pre-SDK fit");
+    std::unique_ptr<CellEvidence> resumed;
+    for (unsigned i = 0; i < 10; ++i) {
+        const bool registered = i % 3 == 0;
+        const auto raw = [&](Point p) {
+            const auto logical = synthetic::project(e.pose, p);
+            return registered ? logical : synthetic::project(drift, logical);
+        };
+        const Point origin{.05 * i, 0};
+        auto scan = e.scan;
+        scan.beams.clear();
+        for (unsigned j = 0; j < 68; ++j)
+            scan.beams.push_back({j, BeamKind::hit, raw(origin), raw({4.028, .015 + .045*j})});
+        scan.beams.push_back({68, BeamKind::clear, raw(origin), raw({4., -1.})});
+        auto write = scan;
+        const auto delta = map_write_delta(prior, fit, registered, 1, 1);
+        require(bool(delta) != registered, "wrong SDK precedence");
+        if (delta) apply_map_write(write, *delta);
+        for (const auto& beam : write.beams) {
+            const auto start = synthetic::project(prior, beam.origin_odom);
+            const auto end = synthetic::project(prior, *beam.endpoint_odom);
+            const Point expected = beam.kind == BeamKind::clear ? Point{4., -1.} : Point{4.028, .015 + .045*beam.index};
+            require(std::hypot(start.x - origin.x, start.y - origin.y) < 1e-12 &&
+                    std::hypot(end.x - expected.x, end.y - expected.y) < 1e-12, "write segment moved twice");
+        }
+        require(e.send(std::move(write.beams), &n10plus_geometry_profile) == StableFrameStatus::applied,
+                "moving write rejected");
+        require(e.core.cell({133,45}).stable && !e.core.cell({134,45}).stable &&
+                !e.core.cell({134,45}).candidate, "reacquired reference expanded");
+        if (resumed) {
+            scan.key = e.scan.key;
+            scan.sample_steady_ns = scan.received_steady_ns = e.scan.sample_steady_ns;
+            if (delta) apply_map_write(scan, *delta);
+            require(resumed->consume(resumed->revision(), {1, "a", e.pose}, scan,
+                    &n10plus_geometry_profile, scan.sample_steady_ns).status == StableFrameStatus::applied &&
+                    semantic_checkpoint(*resumed) == semantic_checkpoint(e.core) &&
+                    resumed->display_grid()->pixels == e.core.display_grid()->pixels &&
+                    resumed->surface_quality({133,45}).recent_hits == e.core.surface_quality({133,45}).recent_hits,
+                    "replayed write differed from uninterrupted surface");
+        } else if (i == 4) {
+            const auto cp = e.core.capture_checkpoint();
+            const CellRuntimeBinding binding{"map", 1, e.scan.key.sequence, std::string(64,'a'), "boot"};
+            const auto runtime = e.core.capture_runtime().encode(binding, 16*1024*1024);
+            resumed = CellEvidence::restore_checkpoint(cp, cp.graph, runtime, binding, 16*1024*1024);
+        }
+    }
+    const auto final = e.core.capture_checkpoint();
+    require(e.core.surface_quality({133,45}).recent_hits == 5, "repeat statistics did not follow stable endpoint");
+    require(final.supports.size() == original.supports.size() &&
+            final.supports.begin()->second.member.geometry.local_endpoints.front().x == 4.012,
+            "stable support moved or duplicated");
+}
+
 void check_stable_reacquisition_does_not_duplicate_content() {
     Episode e;
     for (unsigned i = 0; i < 18; ++i) e.wall({0, 0});
@@ -824,8 +1044,15 @@ int main() {
     using Test = std::pair<const char*,void(*)()>;
     const Test tests[] = {
         {"moving",check_moving_offset},
+        {"map_write",check_map_write},
+        {"half_points",check_half_points_after_miss},
+        {"candidate_crossing",check_candidate_crossing},
+        {"score_cut",check_score_cut},
+        {"old_tail",check_old_tail_upgrade},
         {"stationary",check_stationary_yaw},
         {"single_wall",check_single_wall},
+        {"parallel_tie",check_parallel_tie},
+        {"occluded_corridor",check_occluded_corridor},
         {"tracking",check_tracking_consistency},
         {"sustained",check_sustained_conflicts},
         {"new_epoch", check_new_epoch_after_movement},

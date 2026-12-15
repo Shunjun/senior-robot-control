@@ -1,4 +1,5 @@
 #include "n10plus_geometry_profile.hpp"
+#include "map_write.hpp"
 #include "observation_ledger.hpp"
 #include "sweep_geometry.hpp"
 #include "relocalization_index.hpp"
@@ -113,6 +114,45 @@ std::array<double,3> json_pose(const Json& value) {
         if(!std::isfinite(result[i++])) throw std::invalid_argument("nonfinite pose");
     }
     if(i!=3) throw std::invalid_argument("pose length");return result;
+}
+
+struct MapWrite {
+    std::uint64_t graph;
+    int anchor;
+    std::optional<AnchorPose2D> delta;
+    std::uint64_t version = 2;
+};
+
+std::optional<MapWrite> recorded_write(const Json& metadata) {
+    //Compatible Historical records have no write transform and use shape-only tracking.
+    if (!metadata.count("map_write_version") && !metadata.count("map_write")) return std::nullopt;
+    const auto& write = metadata.get_child("map_write");
+    if (metadata.count("map_write") != 1 || metadata.count("fixed_protocol") != 1
+        || metadata.count("map_write_version") != 1
+        || write.size() != 3 || !write.count("graph") || !write.count("anchor") || !write.count("delta"))
+        throw std::invalid_argument("unsupported map write");
+    MapWrite result{json_u64(write, "graph"), write.get<int>("anchor"), std::nullopt,
+                    json_u64(metadata, "map_write_version")};
+    //Compatible v1 carries the same transform, but still uses the hit window.
+    if (result.version != 1 && result.version != 2) throw std::invalid_argument("map write version");
+    const bool registered = metadata.get<bool>("sdk_registered");
+    if (result.graph != json_u64(metadata, "graph_after") || result.anchor < 0
+        || !metadata.get<bool>("sdk_callback_entered") || metadata.get<bool>("receipted_replay")
+        || result.anchor != metadata.get<int>("continuation.basis.anchor_id")
+        || (registered && (!metadata.get<bool>("sdk_addscan_entered")
+                           || result.anchor != metadata.get<int>("sdk_unique_id")))
+        || (!registered && metadata.get<int>("sdk_unique_id") != -1))
+        throw std::invalid_argument("map write binding differs");
+    const auto& delta = write.get_child("delta");
+    if (delta.empty() && delta.data() == "none") return result;
+    if (registered || !metadata.count("algorithm_version")
+        || result.graph != json_u64(metadata, "graph_before"))
+        throw std::invalid_argument("map write cannot override formal anchor");
+    for (const auto& entry : delta)
+        if (!entry.first.empty() || !entry.second.empty()) throw std::invalid_argument("map write pose");
+    const auto pose = json_pose(delta);
+    result.delta = AnchorPose2D{{pose[0], pose[1]}, pose[2]};
+    return result;
 }
 
 Bytes read_bytes(const std::string& path) {
@@ -368,6 +408,7 @@ private:
         Sweep::ConstSharedPtr sweep;
         std::vector<GeometryBeam> rays;
         std::optional<AnchorPose2D> local_anchor{};
+        std::optional<MapWrite> write{};
     };
     std::optional<PreparedObservation> processing_;
     bool sdk_addscan_entered_ = false;
@@ -462,6 +503,19 @@ private:
         if(!hex_id(value.id,32) || !hex_id(value.parent,64) || (!value.previous.empty()&&!hex_id(value.previous,32))
            || !hex_id(value.proof_hash,64) || !value.through || !value.stamp) throw std::invalid_argument("invalid stored bridge identity");
         return value;
+    }
+    static std::optional<MapWrite> checked_write(const Json& metadata) {
+        auto write = recorded_write(metadata);
+        if (!write || !write->delta) return write;
+        auto body = pose3(metadata.get_child("raw_odom"));
+        if (const auto bridge = saved_bridge(metadata)) body = compose(bridge->pose, body);
+        const auto corrected = compose(pose3(*write->delta), body);
+        // Check at the body, not the logical origin. A writable LocalWallFit
+        // stays within one 3 cm cell and the solver's angular search interval.
+        const double shift = std::hypot(corrected.x - body.x, corrected.y - body.y);
+        if (!std::isfinite(shift) || shift > .03 + 1e-9 || std::abs(write->delta->yaw) > .0873 + 1e-9)
+            throw std::invalid_argument("recorded correction outside writable fit");
+        return write;
     }
     void install_bridge(const Bridge& next) {
         // One private child of physical odom, never broadcast on the ROS graph.
@@ -822,15 +876,24 @@ private:
                 || cut.get<std::string>("reference_generation")!=cp.graph.reference_generation
                 || !replayable_terminal(context))
                 throw std::invalid_argument("cut context differs from frozen evidence");
+            const auto write = checked_write(context);
+            if (write) {
+                if (!cp.graph.anchors.count(std::to_string(write->anchor))
+                    || cp.graph.anchor_digest != context.get<std::string>("anchor_digest"))
+                    throw std::invalid_argument("cut map write differs from frozen graph");
+            }
             const auto saved_epoch=context.get<std::string>("evidence_epoch_id");
             // Validate the entire bounded window before the SDK can replace its mapper.
+            CellRuntimeBinding binding{map,generation,watermark,cut.get<std::string>("proof_sha256.fixed"),saved_epoch};
+            // A refusal commits no scan and can be the first record after upgrade.
+            if (!context.get<int>("fixed_status")) binding.scored = write && write->version == 2;
             auto runtime_candidate=MappingEvidence::restore_checkpoint(cp,cp.graph,read_bytes(runtime_path),
-                {map,generation,watermark,cut.get<std::string>("proof_sha256.fixed"),saved_epoch},runtime_budget_);
-            if (context.get<int>("fixed_status") &&
+                binding,runtime_budget_);
+            if ((context.get<int>("fixed_status") || context.count("map_write")) &&
                 (cp.graph.anchors.size() != json_u64(context,"sdk_anchor_count")
                  || cp.graph.anchor_digest != context.get<std::string>("anchor_digest")
                  || runtime_candidate->persistent_revision() != json_u64(context,"persistent_after")))
-                throw std::invalid_argument("rejection cut differs from SDK or runtime");
+                throw std::invalid_argument("terminal cut differs from SDK or runtime");
             const auto request=std::make_shared<slam_toolbox::srv::DeserializePoseGraph::Request>();
             const auto response=std::make_shared<slam_toolbox::srv::DeserializePoseGraph::Response>();
             request->filename=prefix;request->match_type=request->START_AT_FIRST_NODE;
@@ -851,7 +914,7 @@ private:
                 throw std::invalid_argument("cut bridge frontier");
             bridge_=restored_bridge;
             terminal_digest_=command.get<std::string>("terminal_sha256","");
-            if ((restored_bridge || context.count("algorithm_version") || context.get<int>("fixed_status"))
+            if ((restored_bridge || context.count("algorithm_version") || context.count("map_write") || context.get<int>("fixed_status"))
                 && (!hex_id(terminal_digest_,64) || cut.get<std::string>("record_sha256")!=terminal_digest_))
                 throw std::invalid_argument("cut terminal digest differs");
             apply_continuation(context);
@@ -1003,13 +1066,14 @@ private:
         registered_.reset();sdk_addscan_entered_=false;sdk_raw_=processing_->raw;fixed_status_=4;
         try {
             const bool rejected = metadata.get<int>("fixed_status") != 0;
+            processing_->write = checked_write(metadata);
             const bool registered = metadata.get<bool>("sdk_registered");
             fixed_rejection_.clear();
-            if (rejected && (json_u64(metadata,"graph_before") != processing_->graph_before
+            if ((rejected || processing_->write) && (json_u64(metadata,"graph_before") != processing_->graph_before
                 || json_u64(metadata,"evidence_before") != processing_->evidence_before
                 || json_u64(metadata,"persistent_before") != processing_->persistent_before
-                || json_u64(metadata,"continuation.gate_calls") != (reanchor ? 1 : sdk_gate_calls_ + 1)))
-                throw std::runtime_error("fixed rejection predecessor differs");
+                || (rejected && json_u64(metadata,"continuation.gate_calls") != (reanchor ? 1 : sdk_gate_calls_ + 1))))
+                throw std::runtime_error("fixed predecessor differs");
             if(registered || (metadata.count("fixed_protocol") && metadata.get<bool>("sdk_addscan_entered"))) {
                 if(!tf_->setTransform(extrinsic,"observation-journal-installation",true))
                     throw std::runtime_error("record SDK installation TF insertion failed");
@@ -1024,7 +1088,16 @@ private:
                 if (registered_) basis_=registered_;
             }
             if (metadata.count("fixed_protocol")) interrupt_missing_circles();
+            if (processing_->write) {
+                const auto raw_basis = json_pose(metadata.get_child("continuation.basis.raw_odom"));
+                if (!basis_ || raw_basis != std::array<double,3>{basis_->raw_odom.translation.x,
+                        basis_->raw_odom.translation.y, basis_->raw_odom.yaw})
+                    throw std::runtime_error("map write basis differs");
+            }
             consume_scan(*scan,sampled);
+            if (processing_->write && (evidence_->evidence_revision() != json_u64(metadata,"evidence_after")
+                || evidence_->persistent_revision() != json_u64(metadata,"persistent_after")))
+                throw std::runtime_error("map write revision differs");
             if (fixed_status_ != metadata.get<int>("fixed_status")
                 || fixed_rejection_ != metadata.get<std::string>("fixed_rejection",""))
                 throw std::runtime_error("fixed replay outcome differs");
@@ -1422,7 +1495,16 @@ private:
             << ",\"receipted_replay\":" << (processing_replay_?"true":"false") << ",\"sdk_anchor_count\":" << sdk_anchors
             << ",\"anchor_digest\":" << observation_text(graph_?graph_->anchor_digest:"")
             << ",\"legacy\":" << (legacy_ ? "true" : "false")
-            << ",\"fixed_protocol\":1,\"fixed_status\":" << fixed_status_
+            << ",\"fixed_protocol\":1,\"fixed_status\":" << fixed_status_;
+        if (const auto& write = input.write) {
+            out << ",\"map_write_version\":" << write->version << ",\"map_write\":{\"graph\":" << write->graph
+                << ",\"anchor\":" << write->anchor << ",\"delta\":";
+            if (const auto& delta = write->delta)
+                out << '[' << delta->translation.x << ',' << delta->translation.y << ',' << delta->yaw << ']';
+            else out << "\"none\"";
+            out << '}';
+        }
+        out
             << (fixed_rejection_.empty() ? "" : ",\"fixed_rejection\":" + observation_text(fixed_rejection_))
             << ",\"graph_before\":" << input.graph_before << ",\"graph_after\":" << (graph_ ? graph_->sequence : 0)
             << ",\"evidence_before\":" << input.evidence_before << ",\"evidence_after\":" << evidence_->evidence_revision()
@@ -1436,7 +1518,7 @@ private:
         std::ostringstream out;
         const auto terminal = parse_json(last_context_);
         out << '{';
-        if (bridge_ || terminal.count("algorithm_version") || terminal.get<int>("fixed_status"))
+        if (bridge_ || terminal.count("algorithm_version") || terminal.count("map_write") || terminal.get<int>("fixed_status"))
             out << "\"record_sha256\":" << observation_text(terminal_digest_) << ',';
         out << "\"version\":" << (map_id_.empty()?2:(bridge_?(bridge_->reanchor?5:4):3)) << ",\"owner_id\":" << observation_text(journal_.owner())
             << ",\"map_id\":" << observation_text(map_id_) << ",\"content_generation\":" << content_generation_
@@ -1935,6 +2017,22 @@ private:
             }
         }
         const StableBasis basis{graph_->sequence, id, basis_->raw_odom};
+        auto& write = processing_->write;
+        if (!processing_replay_ && evidence_->cell_mode()) {
+            const auto prior = map_from_logical();
+            write = MapWrite{graph_->sequence, basis_->anchor_id,
+                map_write_delta({{prior.x, prior.y}, prior.yaw}, processing_->local_anchor,
+                                registered_.has_value(), processing_->graph_before, graph_->sequence)};
+        }
+        frame.surface_confidence = write && write->version == 2;
+        if (write) {
+            if (write->graph != graph_->sequence || write->anchor != basis_->anchor_id)
+                throw std::invalid_argument("map write differs from SDK graph");
+            if (write->delta) apply_map_write(frame, *write->delta);
+        } else {
+            //Compatible Historical 5 cm owners and pre-versioned journal records.
+            frame.association = GeometryAssociation::shape_only;
+        }
         const auto before = evidence_->revision();
         const auto result = evidence_->consume(
             evidence_->revision(), basis, frame, &n10plus_geometry_profile, sampled, false);
@@ -1954,7 +2052,7 @@ private:
             }
             publish_raster(stamp);
             // The SDK's registered pose always supersedes a local fit. Never
-            // add a pre-SDK residual to a new graph or save it in the ledger.
+            // add a pre-SDK residual to a new graph.
             const auto local = !registered_ && graph_->sequence == processing_->graph_before
                 ? processing_->local_anchor : std::nullopt;
             publish_observation("scan", stamp.nanoseconds(), registered_.has_value(),
