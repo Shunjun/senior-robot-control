@@ -996,6 +996,107 @@ class MappingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(catalog.runtime_available)
         self.assertEqual([entry.name for entry in catalog.entries], ["Good", "Bad", "New"])
 
+    async def test_native_restore_rejection_keeps_management_across_retries(self):
+        await self.close_mapping()
+        storage = MapStorage(self.root)
+        storage.change("good", Receipt("seed-good", "create", 1), create=("good", "Good"))
+        storage.change("bad", Receipt("seed-bad", "create", 2), create=("bad", "Bad"))
+        rejected = []
+
+        async def resume(session, map_id, generation, *args):
+            if map_id != "bad":
+                return
+            rejected.append(session)
+
+            async def reply(*_):
+                result = dict(
+                    request_id=session._request_id,
+                    success=False,
+                    error="invalid cell support geometry",
+                )
+                return NS(success=True, message=json.dumps(dict(last_result=result)))
+
+            session._io = NS(string_type=NS, trigger_type=NS(Request=NS))
+            session._result_event = asyncio.Event()
+            session._state = NS(service_is_ready=lambda: True)
+            session._command = NS(
+                get_subscription_count=lambda: 1, publish=lambda _: session._result_event.set()
+            )
+            session.service_timeout = 1
+            session._service_reply = reply
+            session._journal_command = SlamSession._journal_command.__get__(session)
+            await SlamSession.resume_journal(session, map_id, generation, *args)
+
+        with (
+            patch.object(FixtureSession, "resume_journal", resume),
+            self.assertLogs("minimal_vehicle.mapping", level="ERROR") as logs,
+        ):
+            await self.open_mapping(native=True)
+            await asyncio.wait_for(self.mapping.initial_recovery_done.wait(), 1)
+            self.assertIn(
+                "SlamError: native restore rejected: invalid cell support geometry", logs.output[0]
+            )
+            selection = await self.failed_journal_catalog()
+            bad = selection.map_ref.model_dump()
+            good = (await self.catalog()).entries[0].map_ref.model_dump()
+            retry = await self.reply(operation("map.activate", 2, "retry", 2, **bad))
+            self.assertEqual(retry.error.value, "unavailable")
+            self.assertEqual(await self.failed_journal_catalog(), selection)
+            self.assertIsNone(self.slam.active)
+            self.assertTrue((await self.reply(operation("map.activate", 3, "good", 2, **good))).ok)
+            owner = self.slam.active
+            retry = await self.reply(operation("map.activate", 4, "again", 3, **bad))
+            self.assertEqual(retry.error.value, "unavailable")
+            self.assertIs(self.slam.active, owner)
+            self.assertTrue(owner.alive)
+            self.assertEqual(len(rejected), 3)
+            self.assertTrue(all(not session.alive for session in rejected))
+            catalog = await self.catalog()
+            self.assertEqual((catalog.phase, catalog.runtime_available), ("failed", True))
+            self.assertEqual(catalog.selection.map_ref.model_dump(), good)
+            self.assertTrue((await self.reply(operation("map.delete", 5, "delete", 3, **bad))).ok)
+            self.assertTrue((await self.reply(operation("map.create", 6, "new", 3, name="New"))).ok)
+            new = (await self.catalog()).selection.map_ref.model_dump()
+            self.assertTrue((await self.reply(operation("map.clear", 7, "reset", 4, **new))).ok)
+            catalog = await self.catalog()
+            self.assertEqual((catalog.phase, catalog.selection.generation), ("mapping", 5))
+            self.assertEqual([entry.name for entry in catalog.entries], ["Good", "New"])
+
+    async def test_invalid_checkpoint_allows_explicit_clear_without_restore(self):
+        await self.reply(operation("map.create", 1, "create", 0, name="A"))
+        self.slam.active.emit(sample(21))
+        await until(lambda: self.mapping.raster)
+        await self.close_mapping()
+        with patch.object(MapStorage, "read_checkpoint", side_effect=ValueError("bad checksum")):
+            await self.open_mapping(native=True)
+            await asyncio.wait_for(self.mapping.initial_recovery_done.wait(), 1)
+            selection = await self.failed_journal_catalog()
+            self.assertFalse(self.slam.starting.is_set())
+            ref = selection.map_ref.model_dump()
+            clear = operation("map.clear", 2, "reset", selection.generation, **ref)
+            self.assertTrue((await self.reply(clear)).ok)
+        catalog = await self.catalog()
+        self.assertEqual((catalog.phase, catalog.runtime_available), ("mapping", True))
+        self.assertEqual(catalog.selection.generation, selection.generation + 1)
+        self.assertTrue(self.slam.active.alive)
+
+    async def test_failed_native_candidate_cleanup_fences_later_starts(self):
+        await self.reply(operation("map.create", 1, "create", 0, name="A"))
+        await self.close_mapping()
+        with (
+            patch.object(FixtureSession, "resume_journal", side_effect=SlamError("rejected")),
+            patch.object(FixtureSession, "close", side_effect=SlamError("cleanup failed")),
+        ):
+            await self.open_mapping(native=True)
+            await asyncio.wait_for(self.mapping.initial_recovery_done.wait(), 1)
+        self.assertIsNone(self.slam.active)
+        catalog = await self.catalog()
+        self.assertEqual((catalog.phase, catalog.runtime_available), ("failed", False))
+        with patch.object(self.slam, "start") as start:
+            result = await self.reply(operation("map.create", 2, "other", 1, name="B"))
+            self.assertEqual(result.error.value, "unavailable")
+            start.assert_not_called()
+
     async def test_runtime_start_failure_leaves_catalog_unavailable(self):
         await self.close_mapping()
         storage = MapStorage(self.root)
