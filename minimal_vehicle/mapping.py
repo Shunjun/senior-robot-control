@@ -114,7 +114,7 @@ class Mapping:
         self._closing = False
         self._retired: SlamSession | None = None
         self._runtime_blocked = False
-        self._journal_recovery_failed = False
+        self._selection_recovery_failed = False
         self._phase: MapPhase = "idle" if catalog.active_id is None else "loading"
         self.raster: Raster | None = None
         self._saved_fixed: tuple[str, int, int] | None = None
@@ -276,9 +276,9 @@ class Mapping:
         state: Literal["none", "ready", "matching", "pending_calibration"] = (
             "none" if ref is None else "ready" if self.raster is not None else "matching"
         )
-        # The selected journal can fail while the map management service is healthy.
+        # The selected map can fail while the map management service is healthy.
         session = self._slam.active
-        isolated = self._journal_recovery_failed or (
+        isolated = self._selection_recovery_failed or (
             session is not None and session.journal_poisoned
         )
         phase = "failed" if self._journal and self._journal.sync_failed else self._phase
@@ -328,12 +328,8 @@ class Mapping:
                         active.map_ref.map_id, active.checkpoint_id is not None
                     )
                     self._select(self._catalog, session, raster, writer)
-                except MAP_FAILURES as exc:
+                except MAP_FAILURES:
                     LOGGER.exception("Could not restore the selected map")
-                    # Journal preflight can reject the selected map before starting an owner.
-                    self._journal_recovery_failed = (
-                        isinstance(exc, JournalCorruption) and self._slam.active is None
-                    )
                     self.localization = "unavailable"
                     self._phase = "failed"
             if self._match_task is None:
@@ -382,10 +378,16 @@ class Mapping:
             if self._slam.native:
                 return await self._start_native(map_id, restoring, prefix)
             if restoring:
-                await asyncio.to_thread(self._storage.extract_graph, map_id, prefix)
-            return await self._start_backend(prefix if restoring else None)
+                try:
+                    await asyncio.to_thread(self._storage.extract_graph, map_id, prefix)
+                except MAP_FAILURES as exc:
+                    self._isolate_selection(map_id, exc)
+                    raise
+            return await self._start_backend(map_id, prefix if restoring else None)
 
-    async def _start_backend(self, graph: Path | None) -> tuple[SlamSession, Raster | None, None]:
+    async def _start_backend(
+        self, map_id: str, graph: Path | None
+    ) -> tuple[SlamSession, Raster | None, None]:
         session = await self._slam.start(graph, self._changed.set)
         try:
             if session.restored_fixed is not None:
@@ -396,15 +398,17 @@ class Mapping:
                 raise SlamError("SLAM did not render the restored graph")
             raster = await asyncio.to_thread(occupancy_raster, session.latest)
             return session, raster, None
-        except BaseException:
-            await session.close()
+        except BaseException as exc:
+            await self._release(session)
+            if graph is not None:
+                self._isolate_selection(map_id, exc)
             raise
 
-    async def _start_native(self, map_id: str, restoring: bool, prefix: Path):
+    async def _prepare_native_restore(self, map_id: str, restoring: bool, prefix: Path):
         saved = (
             await asyncio.to_thread(self._storage.read_checkpoint, map_id) if restoring else None
         )
-        cut, context, last_record = None, b"", None
+        cut = None
         if saved is not None:
             await asyncio.to_thread(self._stage_native_restore, saved, prefix)
             if saved.observation_cut is not None:
@@ -420,7 +424,6 @@ class Mapping:
                     raise SlamError(
                         "historical observation cut requires native restore evidence with runtime"
                     )
-                last_record = context[4 + int.from_bytes(context[:4], "little") :]
             else:
                 raise SlamError("saved map lacks a verified observation cut")
 
@@ -455,8 +458,36 @@ class Mapping:
                 raise JournalCorruption(
                     "existing journal tail requires native replay with matching content identity"
                 )
+        return saved, cut, generation, log, batches
+
+    def _isolate_selection(self, map_id: str, exc: BaseException) -> None:
+        # A rejected switch must not mark the previous live selection as broken.
+        if self._slam.active is None and self._catalog.active_id == map_id:
+            self._selection_recovery_failed = True
+        if isinstance(exc, (TypeError, KeyError, OverflowError)):
+            raise SlamError("malformed map recovery evidence") from exc
+
+    async def _release(self, session: SlamSession) -> None:
+        # Keep the handle and fence later starts if cleanup cannot finish.
+        self._retired = session
+        await session.close()
+        self._retired = None
+
+    async def _start_native(self, map_id: str, restoring: bool, prefix: Path):
+        try:
+            saved, cut, generation, log, batches = await self._prepare_native_restore(
+                map_id, restoring, prefix
+            )
+        except (*MAP_FAILURES, TypeError, KeyError, OverflowError) as exc:
+            self._isolate_selection(map_id, exc)
+            raise
+
+        # Owner startup is independent of the selected map's recovery evidence.
         session = await self._slam.start(None, self._changed.set)
         try:
+            baseline = cut.watermark if cut else 0
+            context = saved.observation_context if cut else b""
+            last_record = context[4 + int.from_bytes(context[:4], "little") :] if cut else None
             await session.resume_journal(
                 map_id, generation, prefix if cut else None, cut, last_record, batches
             )
@@ -485,9 +516,8 @@ class Mapping:
                 and restored.fixed == saved.fixed
             ):
                 self.raster = restored.raster
-            await session.close()
-            if isinstance(exc, (TypeError, KeyError, OverflowError)):
-                raise SlamError("malformed native recovery evidence") from exc
+            await self._release(session)
+            self._isolate_selection(map_id, exc)
             raise
 
     @staticmethod
@@ -515,7 +545,7 @@ class Mapping:
         if self.localization != "restoring":
             self._revoke()
         self._catalog = catalog
-        self._journal_recovery_failed = False
+        self._selection_recovery_failed = False
         self.localization = "ready"
         self._slam.active = session
         self._journal = writer
@@ -1008,17 +1038,19 @@ class Mapping:
                 self._storage.change, active_id, receipt, create=create, delete=delete
             )
         except BaseException:
-            if candidate is not None:
-                await candidate.close()
-            if selecting:
-                self._phase = "failed"
-                self._restore_selection()
+            try:
+                if candidate is not None:
+                    await self._release(candidate)
+            finally:
+                if selecting:
+                    self._phase = "failed"
+                    self._restore_selection()
             raise
         if selecting:
             self._select(catalog, candidate, raster, writer)
             if previous is not None:
                 try:
-                    await previous.close()
+                    await self._release(previous)
                 except MAP_FAILURES:
                     LOGGER.exception(
                         "Could not release the previous SLAM session after committing selection"
