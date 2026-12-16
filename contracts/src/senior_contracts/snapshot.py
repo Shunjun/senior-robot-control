@@ -322,6 +322,9 @@ class PerformancePayload(StrictModel):
     modules: list[ModulePerformance] = Field(max_length=3)
 
 
+ChassisLinkStatus = Literal["disabled", "awaiting_status", "disconnected", "connected"]
+
+
 class SnapshotPayload(StrictModel):
     """The robot's own view of itself, pushed on connect and after each change."""
 
@@ -350,6 +353,9 @@ class SnapshotPayload(StrictModel):
     map_grid_id: ShortText | None = None
     route_progress: RouteProgress | None = None
     navigation_ready: bool = False
+    # //Compatible: older producers omit chassis diagnostics entirely.
+    chassis_link: ChassisLinkStatus | None = None
+    chassis_paused: bool | None = None
     # //Compatible: legacy snapshots have no live geometry.
     robot_pose: RobotPosePayload | None = None
     # //Compatible: older vehicles do not report measured dimensions.
@@ -382,6 +388,8 @@ class SnapshotPayload(StrictModel):
             "module_recovery",
             "performance",
             "mapping_protocol_version",
+            "chassis_link",
+            "chassis_paused",
             "vehicle_dimensions",
             "vehicle_ui",
             "manual_controller_generation",

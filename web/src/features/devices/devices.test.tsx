@@ -2081,6 +2081,74 @@ it("uses a dragged pose only as a hint until the selected map reports a live veh
   expect(button("在地图上设置目标")).toHaveProperty("disabled", false);
 });
 
+it("keeps a chassis-interrupted navigation task until explicit continue", async () => {
+  const command = vi.fn(async (_type: string, payload: unknown) => {
+    const { request_id, task_id } = payload as { request_id: string; task_id: string };
+    return { request_id, task_id, accepted: true, reason: "accepted", version: 4 };
+  });
+  const port = testPort(command);
+  port.update(runtime({
+    sequence: 2,
+    task: {
+      task_id: "goal-1", version: 3, phase: "paused",
+      completed: 0, total: 1, stopped_for: null,
+      allowed_actions: ["resume", "cancel"],
+    },
+  }), true);
+  const link = Object.assign(new FakeLink(), { vehicle: port });
+  const paused = { ...snapshot("robot-alpha", { execution_status: "paused" }), chassis_paused: true };
+  const surface = (value: RobotSnapshot) =>
+    <ControlSurface robotId={value.robot_id} snapshot={projectScan(value)} link={link} />;
+  const disconnected: RobotSnapshot = {
+    ...paused, chassis_link: "disconnected", navigation_ready: false,
+    navigation_block_reason: "chassis_serial_disconnected",
+  };
+  const { rerender } = render(surface(disconnected));
+  const resume = () => screen.getByRole<HTMLButtonElement>("button", { name: "明确继续任务" });
+  const cancel = () => screen.getByRole<HTMLButtonElement>("button", { name: "取消当前任务" });
+  expect(screen.getByText("底盘串口异常，正在重连")).toBeTruthy();
+  expect(resume().disabled).toBe(true);
+  expect(cancel().disabled).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "导航与定位" }));
+  expect(screen.getByText("底盘串口异常，正在重连")).toBeTruthy();
+  rerender(surface({
+    ...disconnected, chassis_link: "connected",
+    navigation_block_reason: "localization_matching",
+  }));
+  expect(screen.queryByText("底盘串口异常，正在重连")).toBeNull();
+  expect(screen.getByText("无法导航：车辆正在重新定位。")).toBeTruthy();
+  expect(resume().disabled).toBe(true);
+  const ready: RobotSnapshot = { ...paused, chassis_link: "connected", navigation_ready: true };
+  rerender(surface({ ...ready, stale: true, connected: false }));
+  expect(resume().disabled).toBe(true);
+  expect(screen.getByText("最后已知状态：导航任务因底盘串口异常暂停")).toBeTruthy();
+  rerender(surface(ready));
+  expect(screen.getByText("导航已就绪，等待手动继续任务")).toBeTruthy();
+  expect(resume().disabled).toBe(false);
+  expect(command).not.toHaveBeenCalled();
+  fireEvent.click(resume());
+  await waitFor(() => expect(command).toHaveBeenCalledWith("task.execution.command",
+    expect.objectContaining({ task_id: "goal-1", expected_version: 3, action: "resume" })));
+  expect(await screen.findByText("车端已应答，执行状态以车端后续更新为准")).toBeTruthy();
+  expect(screen.getByText(/goal-1.*已暂停/)).toBeTruthy();
+});
+
+it("shows chassis telemetry without an active task and suppresses stale reconnect notices", () => {
+  const link = new FakeLink();
+  const base = snapshot("robot-alpha");
+  const surface = (overrides: Partial<RobotSnapshot>) =>
+    <ControlSurface robotId={base.robot_id} snapshot={projectScan({ ...base, ...overrides })} link={link} />;
+  const { rerender } = render(surface({ chassis_link: "disabled" }));
+  expect(screen.queryByText("等待底盘串口连接状态")).toBeNull();
+  rerender(surface({ chassis_link: "awaiting_status", chassis_paused: false }));
+  expect(screen.getByText("等待底盘串口连接状态")).toBeTruthy();
+  rerender(surface({ chassis_link: "disconnected", chassis_paused: false }));
+  expect(screen.getByText("底盘串口异常，正在重连")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "明确继续任务" })).toBeNull();
+  rerender(surface({ chassis_link: "disconnected", stale: true, connected: false }));
+  expect(screen.queryByText("底盘串口异常，正在重连")).toBeNull();
+});
+
 it("validates optional navigation block diagnostics", () => {
   const parse = (navigation_block_reason?: unknown) =>
     parseInbound(

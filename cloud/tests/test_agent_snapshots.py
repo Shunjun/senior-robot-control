@@ -12,6 +12,7 @@ from cloud.limits import CloudLimits
 from cloud.relay import CLOSE_BAD_FRAME, CLOSE_POLICY, Connection
 from cloud.runtime_relay import Hub
 from cloud.snapshots import SnapshotCache
+from senior_contracts.snapshot import ChassisLinkStatus
 from senior_contracts.wire import (
     ScanPointPayload,
     SnapshotEnvelope,
@@ -411,6 +412,34 @@ async def test_a_new_controller_receives_the_cached_snapshot() -> None:
     assert frame["payload"]["stale"] is False
     assert frame["payload"]["last_synced_at"] == 5000.0
     assert frame["payload"]["connected"] is True
+    assert "chassis_link" not in frame["payload"]
+    assert "chassis_paused" not in frame["payload"]
+
+
+async def test_chassis_pause_and_readiness_survive_snapshot_relay() -> None:
+    rig = Rig()
+    controller = _controller(rig)
+    states: tuple[tuple[ChassisLinkStatus, bool, str | None], ...] = (
+        ("disconnected", False, "chassis_serial_disconnected"),
+        ("connected", False, "localization_matching"),
+        ("connected", True, None),
+    )
+    for link, ready, reason in states:
+        uplink = validate_frame(rig.frame(), ROBOT)
+        assert isinstance(uplink, SnapshotEnvelope)
+        uplink.payload.chassis_link = link
+        uplink.payload.chassis_paused = True
+        uplink.payload.navigation_ready = ready
+        uplink.payload.navigation_block_reason = reason
+        uplink.payload.execution_status = "paused"
+        rig.hub.handle_agent_frame(rig.agent, serialize_envelope(uplink))
+        (public,) = _pushed(controller)
+        payload = public["payload"]
+        assert payload["chassis_link"] == link
+        assert payload["chassis_paused"] is True
+        assert payload["navigation_ready"] is ready
+        assert payload.get("navigation_block_reason") == reason
+        assert payload["execution_status"] == "paused"
 
 
 async def test_a_controller_with_no_cache_is_sent_nothing() -> None:

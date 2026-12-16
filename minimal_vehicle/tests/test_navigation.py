@@ -7,6 +7,7 @@ from types import SimpleNamespace as NS
 
 from senior_contracts.mapping import MapRefPayload
 from senior_contracts.snapshot import RobotPosePayload
+from senior_contracts.wire import SnapshotEnvelope, serialize_envelope, validate_frame
 from test_agent import frame
 
 from minimal_vehicle.drive import ChassisLink, Drive, DriveConfig, Velocity
@@ -150,6 +151,12 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         await self.navigation.worker
         self.assertEqual(self.navigation.query("op")["phase"], "paused")
         self.assertEqual(self.navigation.block_reason, "chassis_serial_disconnected")
+        disconnected = self.chassis_snapshot()
+        self.assertEqual(disconnected.chassis_link, "disconnected")
+        self.assertTrue(disconnected.chassis_paused)
+        self.assertFalse(disconnected.navigation_ready)
+        self.assertEqual(disconnected.vehicle_ui.task.task_id, "op")
+        self.assertEqual(disconnected.vehicle_ui.task.phase, "paused")
 
         def resume(seq):
             payload = dict(
@@ -166,13 +173,41 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         self.navigation.map_changed()
         self.assertFalse(resume(5).data.accepted)
         self.assertTrue(self.navigation.chassis_paused)
+        recovering = self.chassis_snapshot()
+        self.assertEqual(recovering.chassis_link, "connected")
+        self.assertTrue(recovering.chassis_paused)
+        self.assertFalse(recovering.navigation_ready)
+        self.assertEqual(recovering.navigation_block_reason, "localization_matching")
         self.assertEqual(self.action.calls, [original])
         self.mapping.localization_block_reason = None
+        ready = self.chassis_snapshot()
+        self.assertTrue(ready.navigation_ready)
+        self.assertTrue(ready.chassis_paused)
+        self.assertEqual(ready.execution_status, "paused")
         self.assertTrue(resume(6).data.accepted)
         self.assertEqual(await self.next_move(), original)
         self.assertEqual(self.navigation.state.task_id, "op")
         self.assertEqual(self.navigation.state.epoch, 2)
         self.assertFalse(self.navigation.chassis_paused)
+
+    def chassis_snapshot(self):
+        envelope = validate_frame(serialize_envelope(self.session.snapshot()), "robot")
+        self.assertIsInstance(envelope, SnapshotEnvelope)
+        return envelope.payload
+
+    async def test_chassis_snapshot_distinguishes_disabled_and_waiting(self):
+        self.assertEqual(self.chassis_snapshot().chassis_link, "disabled")
+        self.drive.chassis_link = ChassisLink("", False)
+        waiting = self.chassis_snapshot()
+        self.assertEqual(waiting.chassis_link, "awaiting_status")
+        self.assertFalse(waiting.chassis_paused)
+        self.assertEqual(waiting.execution_status, "idle")
+        self.drive.update_chassis_link(ChassisLink("first", False))
+        self.drive.estop()
+        stopped = self.chassis_snapshot()
+        self.assertEqual(stopped.chassis_link, "disconnected")
+        self.assertEqual(stopped.vehicle_ui.confirmed_estop_status, "software_latched")
+        self.assertIn("estop_reset", stopped.vehicle_ui.allowed_actions)
 
     async def test_cancel_late_accept_and_switch_map(self):
         self.goal()
