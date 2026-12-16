@@ -51,8 +51,10 @@ struct StableCheckpoint {
     std::vector<RasterFreeTile> free_tiles;
     std::vector<InferredRay> inferred_rays{};
     std::uint32_t format_version = 2;
-    //Compatible: v1/v2 are always 5cm; v3 is explicitly 3cm cell evidence.
+    //Compatible: v1/v2 are always 5cm; v3/v4 share the 3cm cell layout.
     double resolution_m = free_cell_size_m;
+
+    bool cell_format() const noexcept { return format_version == 3 || format_version == 4; }
 };
 
 std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint);

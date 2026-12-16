@@ -722,6 +722,9 @@ bool CellEvidence::apply_graph(std::uint64_t expected, const StableGraphCut& gra
     FreeEvidence empty(s.size, FreeEvidence::Mode::cells);
     RasterBatch batch;
     batch.expected_revision = s.raster.current().revision;
+    //Compatible Graph-only cuts preserve the last committed projection, including
+    // the empty v3 baseline before the first successful journal write.
+    batch.sampling = s.raster.current().sampling;
     batch.anchor_poses = graph.anchors;
     batch.minimum_extent = graph.minimum_extent;
     if (!s.raster.commit(batch)) return false;
@@ -792,6 +795,8 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
     const FixedProjection local(s.size, {0, 0});
     RasterBatch batch;
     batch.expected_revision = s.raster.current().revision;
+    //Compatible Replaying a pre-v4 tail must reproduce every old checkpoint digest.
+    batch.sampling = scan.map_write_version >= 4 ? FreeSampling::center : s.raster.current().sampling;
     FreeFrame frame{scan.key.ros_stamp_ns, scan.sample_steady_ns,
         {scan.key.source, graph.reference_generation, graph.anchor_digest, basis.anchor_id}, {}};
     //Compatible Replay the original free window for unmarked, v1 and v2 scans.
@@ -1384,11 +1389,12 @@ const std::shared_ptr<const FixedGrid>& CellEvidence::display_grid() const {
 
 StableCheckpoint CellEvidence::capture_checkpoint() const {
     const auto& s = *state_;
-    if (!s.graph || s.size != .03) throw std::logic_error("v3 capture requires a committed 3cm owner");
+    if (!s.graph || s.size != .03) throw std::logic_error("cell capture requires a committed 3cm owner");
     auto graph = *s.graph;
     graph.minimum_extent.reset();
     StableCheckpoint cp{std::move(graph), s.lattice_origin, s.raster.current().grid->extent, revision(),
-        s.evidence_revision, s.identity, checksum(persistent_pixels()), {}, s.raster.classified_free_tiles(), {}, 3, .03};
+        s.evidence_revision, s.identity, checksum(persistent_pixels()), {}, s.raster.classified_free_tiles(), {},
+        s.raster.current().sampling == FreeSampling::center ? 4u : 3u, .03};
     for (const auto& [id, support] : s.supports) {
         StableSupport record{};
         record.member = support.member;
@@ -1400,49 +1406,51 @@ StableCheckpoint CellEvidence::capture_checkpoint() const {
 }
 
 std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheckpoint& cp, const StableGraphCut& loaded) {
-    if (cp.format_version != 3 || cp.resolution_m != .03 || !cp.inferred_rays.empty()
+    if (!cp.cell_format() || cp.resolution_m != .03 || !cp.inferred_rays.empty()
         || !cp.graph.sequence || !loaded.sequence
         || cp.graph.anchors.empty() || !digest_valid(cp.graph.anchor_digest)
         || cp.graph.anchor_digest != loaded.anchor_digest || cp.graph.anchors.size() != loaded.anchors.size()
         || cp.graph.reference_generation.empty() || loaded.reference_generation.empty())
-        throw std::invalid_argument("invalid v3 checkpoint or graph identity");
+        throw std::invalid_argument("invalid cell checkpoint or graph identity");
     for (const auto& [id, pose] : cp.graph.anchors) {
         if (!loaded.anchors.count(id) || !same_pose(pose, loaded.anchors.at(id)))
-            throw std::invalid_argument("loaded v3 anchor differs from checkpoint");
+            throw std::invalid_argument("loaded cell anchor differs from checkpoint");
     }
     auto result = std::make_unique<CellEvidence>(cp.lattice_origin, cp.extent, cp.resolution_m);
     auto& s = *result->state_;
     const FixedProjection local(.03, {0, 0});
     RasterBatch batch;
+    //Compatible Rebuild v3 with its original geometry before verifying the saved cut.
+    batch.sampling = cp.format_version == 3 ? FreeSampling::whole : FreeSampling::center;
     batch.anchor_poses = loaded.anchors;
     for (const auto& [id, support] : cp.supports) {
         std::uint64_t number = 0;
-        if (id.size() < 2 || id[0] != 'c' || id[1] == '0') throw std::invalid_argument("invalid v3 support id");
+        if (id.size() < 2 || id[0] != 'c' || id[1] == '0') throw std::invalid_argument("invalid cell support id");
         const auto parsed = std::from_chars(id.data() + 1, id.data() + id.size(), number);
         if (parsed.ec != std::errc{} || parsed.ptr != id.data() + id.size() || !number || number > cp.support_high_water
             || support.profile_id.empty() || support.profile_id.size() > 128 || !digest_valid(support.evidence_digest))
-            throw std::invalid_argument("invalid v3 support metadata");
+            throw std::invalid_argument("invalid cell support metadata");
         const auto& geometry = support.member.geometry;
         Cells covered;
         for (auto p : geometry.local_endpoints) covered.insert(local.cell_at(p));
         const Cells saved(geometry.local_cells.begin(), geometry.local_cells.end());
         if (geometry.resolution_m != .03 || saved.empty() || saved != covered || saved.size() != geometry.local_cells.size())
-            throw std::invalid_argument("invalid v3 support geometry");
+            throw std::invalid_argument("invalid cell support geometry");
         batch.supports.push_back({id, support.member});
         s.supports.emplace(id, CellSupport{support.member, support.profile_id, support.evidence_digest});
     }
     for (const auto& tile : cp.free_tiles) {
         if (!tile.source.empty() || (tile.layer != FreeLayer::measured && tile.layer != FreeLayer::inferred))
-            throw std::invalid_argument("invalid v3 free mask source");
+            throw std::invalid_argument("invalid cell free mask source");
         batch.free_tiles.push_back({tile.anchor_id, tile.tile_index, tile.mask, tile.layer});
     }
     s.raster.commit(batch);
     const auto actual = s.raster.classified_free_tiles();
     if (!(s.raster.current().grid->extent == cp.extent) || checksum(s.raster.classified_pixels()) != cp.raster_checksum
-        || actual.size() != cp.free_tiles.size()) throw std::invalid_argument("v3 raster differs from saved cut");
+        || actual.size() != cp.free_tiles.size()) throw std::invalid_argument("cell raster differs from saved cut");
     for (const auto& tile : cp.free_tiles)
         if (s.raster.free_mask(tile.anchor_id, tile.tile_index, tile.layer) != std::optional<FreeMask>{tile.mask})
-            throw std::invalid_argument("v3 active mask changed during restore");
+            throw std::invalid_argument("cell active mask changed during restore");
     s.graph = loaded;
     s.evidence_revision = s.persistent_revision = cp.evidence_revision;
     s.identity = cp.support_high_water;

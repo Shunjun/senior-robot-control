@@ -41,12 +41,12 @@ class ObservationCheckpointTests(unittest.TestCase):
         self.journal = ObservationJournal(self.root, "a", 0, max_bytes=100_000)
         self.journal.append(1, [b"one", b"two", b"three", b"four"])
 
-    def fixed(self):
-        # Minimal version-3 envelope for storage proof validation, without SDK activity.
+    def fixed(self, version=3):
+        # Minimal cell envelope for storage proof validation, without SDK activity.
         reference, anchor = b"reference", b"a" * 64
         metadata = pack("<I", len(reference)) + reference + pack("<I", len(anchor)) + anchor
         body = pack("<ddd4q4Q3I", 0.03, 0.0, 0.0, 0, 0, 1, 1, 0, 0, 0, 0xAF63BD4C8601B7DF, 0, 0, 0)
-        payload = pack("<8sIQQ", b"MVFIXED\0", 3, 28 + len(metadata) + len(body), 1)
+        payload = pack("<8sIQQ", b"MVFIXED\0", version, 28 + len(metadata) + len(body), 1)
         payload += metadata + body
         return FixedCheckpoint(
             payload,
@@ -59,6 +59,15 @@ class ObservationCheckpointTests(unittest.TestCase):
                 sha256(payload).digest(),
             ),
         )
+
+    def test_cell_projection_versions(self):
+        for version in (3, 4):
+            fixed = self.fixed(version)
+            self.assertEqual(fixed.format_version, version)
+            fixed.validate(self.graph.read_bytes(), self.scans.read_bytes())
+            fixed.validate_raster(self.raster)
+        with self.assertRaises(ValueError):
+            self.fixed(5).validate_raster(self.raster)
 
     def save(self, watermark, *, expected=None, selection=1):
         return self.storage.save_fixed(

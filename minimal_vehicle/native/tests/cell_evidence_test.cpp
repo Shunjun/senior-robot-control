@@ -833,6 +833,62 @@ void check_score_cut() {
     }
 }
 
+void check_projection_upgrade() {
+    Episode e;
+    auto cp = e.core.capture_checkpoint();
+    cp.format_version = 3;
+    cp.graph.anchors.at("a") = {{.012, .012}, 0};
+    FreeMask bit{};
+    bit.front() = 1;
+    // Neither isolated bit fully covers a world cell. The old checksum is all unknown.
+    cp.free_tiles = {{"a", {0, 0}, bit, FreeLayer::measured},
+                     {"a", {3, 0}, bit, FreeLayer::inferred}};
+    auto direct = CellEvidence::restore_checkpoint(decode_checkpoint(encode_checkpoint(cp)), cp.graph);
+    const CellRuntimeBinding binding{"map", 1, 1, std::string(64, 'a'), "boot"};
+    const auto reopen = [&](const CellEvidence& owner) {
+        auto saved = decode_checkpoint(encode_checkpoint(owner.capture_checkpoint()));
+        return CellEvidence::restore_checkpoint(saved, saved.graph,
+            owner.capture_runtime().encode(binding, 8*1024*1024), binding, 8*1024*1024);
+    };
+    auto restored = reopen(*direct);
+    const auto feed = [&](unsigned version, bool oversized = false) {
+        auto& scan = e.scan;
+        scan.map_write_version = version;
+        ++scan.key.sequence;
+        scan.key.ros_stamp_ns += 100'000'000;
+        scan.sample_steady_ns = scan.received_steady_ns = scan.key.ros_stamp_ns;
+        scan.beams = {{0, BeamKind::clear, {.015, -.585}, Point{1.015, -.585}}};
+        if (oversized) scan.beams.push_back({1, BeamKind::clear, {1000, 1000}, Point{1000.03, 1000}});
+        for (auto* owner : {direct.get(), restored.get()}) {
+            const auto status = owner->consume(owner->revision(), {1, "a", e.pose}, scan, nullptr,
+                                               scan.sample_steady_ns).status;
+            require(status == (oversized ? StableFrameStatus::capacity : StableFrameStatus::applied),
+                    "unexpected result during projection upgrade");
+        }
+        require(semantic_checkpoint(*direct) == semantic_checkpoint(*restored), "replay digest changed");
+    };
+    for (int i = 0; i < 3; ++i) {
+        feed(3);
+        require(direct->capture_checkpoint().format_version == 3 && !direct->cell({0,0}).measured
+                && !direct->cell({96,0}).inferred, "old journal adopted centre sampling");
+    }
+    restored = reopen(*direct);
+    const auto before = semantic_checkpoint(*direct);
+    const auto display = direct->display_grid();
+    feed(4, true);
+    require(before == semantic_checkpoint(*direct) && direct->display_grid() == display,
+            "rejected scan published a partial migration");
+    feed(4);
+    require(direct->capture_checkpoint().format_version == 4 && direct->cell({0,0}).measured
+            && direct->cell({96,0}).inferred && direct->display_grid() != display,
+            "upgrade missed an unchanged tile or cached display");
+    const auto migrated = direct->persistent_revision();
+    restored = reopen(*direct);
+    feed(4);
+    require(direct->persistent_revision() == migrated, "unchanged frame migrated the same masks again");
+    require(direct->display_grid()->pixels == restored->display_grid()->pixels, "reopened v4 display differs");
+}
+
 void check_old_tail_upgrade() {
     Episode e;
     e.scan.map_write_version = 0;
@@ -952,8 +1008,8 @@ void check_candidate_display_is_independent_of_durable_cut() {
             "candidate-only change failed to publish a new classification identity");
     require(e.core.persistent_revision() == persistent, "candidate-only change triggered persistent save");
     const auto cp = e.core.capture_checkpoint();
-    require(cp.supports.empty() && cp.format_version == 3 && cp.resolution_m == .03,
-            "runtime candidate leaked into durable v3 support evidence");
+    require(cp.supports.empty() && cp.format_version == 4 && cp.resolution_m == .03,
+            "runtime candidate leaked into durable v4 support evidence");
     const auto restored = CellEvidence::restore_checkpoint(decode_checkpoint(encode_checkpoint(cp)), cp.graph);
     require(!restored->cell({133, 45}).candidate && !restored->cell({133, 45}).stable,
             "candidate came back as archived stable evidence");
@@ -965,7 +1021,7 @@ void check_candidate_display_is_independent_of_durable_cut() {
     }
 }
 
-void check_v3_same_cut_roundtrip_and_watermarks() {
+void check_v4_same_cut_roundtrip_and_watermarks() {
     Episode e;
     for (unsigned i = 0; i < 3; ++i)
         e.send({{0, BeamKind::clear, {.015, -.585}, Point{5.015, -.585}}});
@@ -974,29 +1030,36 @@ void check_v3_same_cut_roundtrip_and_watermarks() {
     for (unsigned i = 0; i < 18; ++i) e.wall({0, 0});
     for (unsigned i = 0; i < 6; ++i) e.wall({0, 2});
     require(e.core.cell({40, -20}).inferred && e.core.cell({120, -20}).measured
-                && e.core.cell({133, 45}).stable, "v3 fixture does not contain I/M/S");
+                && e.core.cell({133, 45}).stable, "v4 fixture does not contain I/M/S");
     const auto cp = e.core.capture_checkpoint();
     const auto bytes = encode_checkpoint(cp);
     auto decoded = decode_checkpoint(bytes);
-    require(decoded.format_version == 3 && decoded.resolution_m == .03 && decoded.inferred_rays.empty(),
-            "v3 format failed to isolate cell evidence from historical ray sources");
+    require(decoded.format_version == 4 && decoded.resolution_m == .03 && decoded.inferred_rays.empty(),
+            "v4 format failed to isolate cell evidence from historical ray sources");
+    auto unknown = bytes;
+    unknown[8] = 5;  // First byte of the little-endian format version.
+    try {
+        decode_checkpoint(unknown);
+        throw std::runtime_error("unknown fixed format admitted");
+    } catch (const std::invalid_argument&) {
+    }
     auto loaded = e.graph;
     loaded.reference_generation = "reloaded";
     ++loaded.sequence;
     auto restored = CellEvidence::restore_checkpoint(decoded, loaded);
     require(restored->cell({40, -20}).inferred && restored->cell({120, -20}).measured
-                && restored->cell({133, 45}).stable, "v3 same-cut restore changed I/M/S");
-    require(restored->persistent_pixels() == e.core.persistent_pixels(), "v3 checksum does not bind durable classes");
+                && restored->cell({133, 45}).stable, "v4 same-cut restore changed I/M/S");
+    require(restored->persistent_pixels() == e.core.persistent_pixels(), "v4 checksum does not bind durable classes");
     auto damaged = decoded;
     damaged.resolution_m = .05;
     bool rejected = false;
     try { encode_checkpoint(damaged); } catch (const std::invalid_argument&) { rejected = true; }
-    require(rejected, "v3 admitted a 5cm checkpoint");
+    require(rejected, "v4 admitted a 5cm checkpoint");
     damaged = decoded;
     damaged.raster_checksum ^= 1;
     rejected = false;
     try { CellEvidence::restore_checkpoint(damaged, loaded); } catch (const std::invalid_argument&) { rejected = true; }
-    require(rejected, "v3 restored a raster checksum from a different cut");
+    require(rejected, "v4 restored a raster checksum from a different cut");
     for (unsigned i = 0; i < 3; ++i) {
         const auto stamp = 20'000'000'000ULL + i * 100'000'000;
         GeometryScan scan{{{"newboot", "laser", 1, 1}, i + 1, stamp, "reloaded", {}, {}}, stamp, stamp, 0,
@@ -1021,7 +1084,7 @@ void check_product_owner_rejects_historical_scale() {
     const StableGraphCut graph{1, "map", std::string(64, 'a'), {{"a", {{0, 0}, 0}}}, {}};
     require(fresh.apply_graph(fresh.revision(), graph), "fresh facade graph rejected");
     require(fresh.capture_checkpoint().format_version == 3 && fresh.resolution() == .03,
-            "fresh product checkpoint used historical format");
+            "empty baseline changed before the first journal write");
     StableEvidence historical({0, 0}, {{0, 0}, {1, 1}});
     require(historical.apply_graph(historical.revision(), graph), "historical fixture graph rejected");
     for (unsigned version : {1u, 2u}) {
@@ -1119,6 +1182,7 @@ int main() {
         {"half_points",check_half_points_after_miss},
         {"candidate_crossing",check_candidate_crossing},
         {"score_cut",check_score_cut},
+        {"projection_upgrade",check_projection_upgrade},
         {"old_tail",check_old_tail_upgrade},
         {"stationary",check_stationary_yaw},
         {"single_wall",check_single_wall},
@@ -1144,7 +1208,7 @@ int main() {
         {"check_measured_bit_survives_stable_overlap", check_measured_bit_survives_stable_overlap},
         {"check_stable_reacquisition_does_not_duplicate_content", check_stable_reacquisition_does_not_duplicate_content},
         {"check_candidate_display_is_independent_of_durable_cut", check_candidate_display_is_independent_of_durable_cut},
-        {"check_v3_same_cut_roundtrip_and_watermarks", check_v3_same_cut_roundtrip_and_watermarks},
+        {"check_v4_same_cut_roundtrip_and_watermarks", check_v4_same_cut_roundtrip_and_watermarks},
         {"check_product_owner_rejects_historical_scale", check_product_owner_rejects_historical_scale},
         {"check_large_candidate_cut", check_large_candidate_cut},
         {"check_confirmation_gap", check_confirmation_gap},

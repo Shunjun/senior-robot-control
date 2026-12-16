@@ -230,11 +230,17 @@ struct FixedRaster::State {
         check_extent(bounds);
     }
 
-    void project(Record& record, AnchorPose2D pose) const {
+    FreeSampling sampling_for(const RasterBatch& batch) const {
+        //Compatible Legacy ray owners always use whole coverage.
+        return mode == Mode::cells ? batch.sampling : FreeSampling::whole;
+    }
+
+    void project(Record& record, AnchorPose2D pose, const RasterBatch& batch) const {
         if (const auto* support = std::get_if<SupportGeometry>(&record.geometry)) {
             record.occupied = projection.support_projection(*support, pose);
         } else {
-            record.free = projection.free_projection(std::get<FreeTileGeometry>(record.geometry), pose);
+            const auto& tile = std::get<FreeTileGeometry>(record.geometry);
+            record.free = projection.free_projection(tile, pose, sampling_for(batch));
         }
     }
 
@@ -266,6 +272,14 @@ struct FixedRaster::State {
                 const auto& record = *members.at(key);
                 edits.emplace(key, std::make_unique<Record>(
                     Record{record.anchor, record.geometry, {}, {}}));
+            }
+        }
+        // Stage untouched masks too, but only on the cut that changes sampling.
+        // Explicit replacements/deletions below override these copies.
+        if (sampling_for(batch) != current.sampling) {
+            for (const auto& [key, record] : members) {
+                if (key.tile && !edits.count(key))
+                    edits.emplace(key, std::make_unique<Record>(Record{record->anchor, record->geometry, {}, {}}));
             }
         }
         std::set<MemberKey> explicit_keys;
@@ -310,7 +324,7 @@ struct FixedRaster::State {
         }
         for (auto& [key, record] : edits) {
             if (record) {
-                project(*record, pose_for(poses, record->anchor));
+                project(*record, pose_for(poses, record->anchor), batch);
             }
         }
         return edits;
@@ -348,7 +362,8 @@ struct FixedRaster::State {
         return changed;
     }
 
-    void invalidate_free(Members& edits, const Anchors& poses, const std::vector<Cell>& hits) const {
+    void invalidate_free(Members& edits, const Anchors& poses, const RasterBatch& batch) const {
+        const auto& hits = batch.transient_hits;
         // This lookup asks only whether supports occupy a cell. Free-only
         // changes cannot affect that answer; count them once at final staging.
         const auto staged = stage_reverse(edits, false);
@@ -409,7 +424,7 @@ struct FixedRaster::State {
                     record.reset();
                 }
             } else {
-                project(*record, pose_for(poses, record->anchor));
+                project(*record, pose_for(poses, record->anchor), batch);
             }
         }
     }
@@ -451,7 +466,8 @@ struct FixedRaster::State {
         return changed;
     }
 
-    void revoke_cell_inferred(Members& edits, const Anchors& poses, const std::vector<Cell>& cells) const {
+    void revoke_cell_inferred(Members& edits, const Anchors& poses, const RasterBatch& batch) const {
+        const auto& cells = batch.inferred_invalidations;
         if (cells.empty()) return;
         const auto targets = invalidation_masks(cells);
         std::map<MemberKey, FreeMask> cleared;
@@ -489,7 +505,7 @@ struct FixedRaster::State {
             if (empty(mask)) {
                 if (members.count(key)) record.reset();
                 else edits.erase(key);
-            } else project(*record, pose_for(poses, record->anchor));
+            } else project(*record, pose_for(poses, record->anchor), batch);
         }
     }
 
@@ -581,7 +597,7 @@ struct FixedRaster::State {
                 else {
                     auto record = std::make_unique<Record>(Record{old.anchor, old.geometry, {}, {}});
                     std::get<FreeTileGeometry>(record->geometry).active_mask = mask;
-                    project(*record, pose_for(poses, ray.anchor_id));
+                    project(*record, pose_for(poses, ray.anchor_id), batch);
                     edits[key] = std::move(record);
                 }
             }
@@ -702,10 +718,10 @@ bool FixedRaster::commit_impl(const RasterBatch& batch, bool defer_new_inferred)
     auto edits = state.stage_members(batch, poses);
     if (state.mode == Mode::cells) {
         if (!batch.inferred_rays.empty()) throw std::invalid_argument("cell evidence cannot retain ray sources");
-        state.revoke_cell_inferred(edits, poses, batch.inferred_invalidations);
+        state.revoke_cell_inferred(edits, poses, batch);
     }
     state.revoke_inferred(edits, poses, batch);
-    state.invalidate_free(edits, poses, batch.transient_hits);
+    state.invalidate_free(edits, poses, batch);
     std::map<std::string, InferredRay> inferred;
     std::map<std::string, std::set<MemberKey>> inferred_members;
     for (const auto& ray : batch.inferred_rays) {
@@ -774,6 +790,7 @@ bool FixedRaster::commit_impl(const RasterBatch& batch, bool defer_new_inferred)
     auto next = state.stage_grid(reverse, batch);
     // Staged edits already omit equal free masks and deferred source additions.
     // Inspect only this transaction, never serialize/hash the resident graph.
+    next.sampling = state.sampling_for(batch);
     next.content_changed = !poses.empty() || !inferred.empty() || !retired.empty()
         || !state.current.grid || !(next.grid->extent == state.current.grid->extent)
         || std::any_of(edits.begin(), edits.end(), [&](const auto& entry) {
