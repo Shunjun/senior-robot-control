@@ -83,12 +83,17 @@ public:
         return value;
     }
 
-    void erase(Cell cell) noexcept {
+    void erase(Cell cell, bool keep_measured = false) noexcept {
         const auto found = pages_.find(key(cell));
         if (found == pages_.end()) return;
         const auto slot = found->second->slots[offset(cell)];
         if (slot != absent && values_[slot].second.active) {
-            values_[slot].second.active = false;
+            auto& observation = values_[slot].second;
+            if (keep_measured && observation.measured) {
+                observation.no_return = false;
+                return;
+            }
+            observation.active = false;
             --count_;
         }
     }
@@ -404,7 +409,13 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         // traversal buffer for the next ray instead of allocating every path.
         if (mode_ == Mode::legacy_rays) clear_paths.push_back(std::move(segment));
     }
-    for (Cell cell : frame.protected_cells) hits.insert(cell);
+    if (frame.protection_as_hits || mode_ == Mode::legacy_rays) {
+        //Compatible Historical windows reset and score the entire footprint.
+        for (Cell cell : frame.protected_cells) hits.insert(cell);
+    } else {
+        for (Cell cell : frame.protected_cells) free.erase(cell, true);
+        for (Cell cell : frame.protected_obstacles) free.erase(cell);
+    }
     for (Cell cell : hits) {
         free.erase(cell);
     }
@@ -494,6 +505,10 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     for (const auto& entry : free) {
         if (entry.second.active) touched.push_back(entry.first);
     }
+    if (same_scope) {
+        for (const auto cell : frame.protected_obstacles)
+            if (confidence(cell)) touched.push_back(cell);
+    }
     auto next_pages = stage_pages(touched, pending, same_scope);
     auto next_scope = frame.scope;
     pages_.swap(next_pages);
@@ -501,11 +516,17 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
     scope_.emplace(std::move(next_scope));
     mark(&FreeFrameTiming::stage_ms);
 
-    for (Cell cell : hits) {
-        auto& confidence = mutable_confidence(cell);
+    const auto reset_free = [&](Confidence& confidence) {
         if (mode_ == Mode::cells) confidence.no_return = {};
         confidence.count = 0;
         confidence.first_free_ns.reset();
+    };
+    // A protected wall interrupts a crossing run without adding a hit.
+    for (const auto cell : frame.protected_obstacles)
+        if (confidence(cell)) reset_free(mutable_confidence(cell));
+    for (Cell cell : hits) {
+        auto& confidence = mutable_confidence(cell);
+        reset_free(confidence);
         confidence.belief = std::min(belief_max, confidence.belief + hit_weight);
     }
     const auto now = frame.sample_steady_ns;

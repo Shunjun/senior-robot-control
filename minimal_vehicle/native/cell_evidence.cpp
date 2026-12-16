@@ -758,7 +758,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
     if (s.last_stamp && scan.key.ros_stamp_ns <= *s.last_stamp)
         return {StableFrameStatus::duplicate, GeometryStatus::non_independent, false};
     const auto& source = scan.key.source;
-    const bool scored = scan.surface_confidence && scan.association == GeometryAssociation::direct_overlap;
+    const bool scored = scores_surfaces(scan.map_write_version) && scan.association == GeometryAssociation::direct_overlap;
     const bool same_source = s.independent_source && s.independent_source->backend_boot == source.backend_boot
         && s.independent_source->bridge_boot_id == source.bridge_boot_id
         && s.independent_source->capture_generation == source.capture_generation
@@ -794,6 +794,8 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
     batch.expected_revision = s.raster.current().revision;
     FreeFrame frame{scan.key.ros_stamp_ns, scan.sample_steady_ns,
         {scan.key.source, graph.reference_generation, graph.anchor_digest, basis.anchor_id}, {}};
+    //Compatible Replay the original free window for unmarked, v1 and v2 scans.
+    frame.protection_as_hits = scan.map_write_version < 3;
     std::vector<Cell> local_revocations;
     bool unresolved = false;
     try {
@@ -867,7 +869,10 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         deduplicate(frame.protected_cells);
         for (const auto cell : frame.protected_cells) {
             const Point centre{(cell.x + .5) * s.size, (cell.y + .5) * s.size};
-            batch.transient_hits.push_back(s.projection.cell_at(anchor.apply(centre)));
+            const auto target = s.projection.cell_at(anchor.apply(centre));
+            batch.transient_hits.push_back(target);
+            if (!frame.protection_as_hits && s.raster.cell_evidence(target).stable)
+                frame.protected_obstacles.push_back(cell);
         }
         deduplicate(batch.transient_hits);
         if (timing) {

@@ -36,6 +36,11 @@ enum class GeometryAssociation {
     shape_only,
 };
 
+inline constexpr std::uint64_t current_map_write_version = 3;
+
+//Compatible Unmarked and v1 journals use the original hit window.
+constexpr bool scores_surfaces(std::uint64_t version) { return version >= 2; }
+
 struct GeometryScan {
     GeometryScanKey key;
     std::uint64_t sample_steady_ns;
@@ -45,8 +50,7 @@ struct GeometryScan {
     std::string geometry_id;
     std::vector<GeometryBeam> beams;
     GeometryAssociation association = GeometryAssociation::direct_overlap;
-    //Compatible v1 and unmarked journals use the original hit window.
-    bool surface_confidence = true;
+    std::uint64_t map_write_version = current_map_write_version;
 };
 
 // Pass an explicit, owner-supplied profile. These are evidence parameters,
