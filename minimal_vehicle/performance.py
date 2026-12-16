@@ -1,10 +1,13 @@
 """Lightweight host-visible resource measurements from procfs."""
 
 import asyncio
+import logging
 from pathlib import Path
 from time import monotonic, time
 
 from senior_contracts.snapshot import PerformancePayload
+
+LOGGER = logging.getLogger(__name__)
 
 
 class Performance:
@@ -19,7 +22,11 @@ class Performance:
     async def run(self) -> None:
         """Refresh counters independently of socket reports and control."""
         while True:
-            self.latest = await asyncio.to_thread(self.sample)
+            try:
+                self.latest = await asyncio.to_thread(self.sample)
+            except Exception:
+                self.latest = None
+                LOGGER.warning("Vehicle performance sampling failed")
             await asyncio.sleep(1.0)
 
     def sample(self) -> PerformancePayload | None:

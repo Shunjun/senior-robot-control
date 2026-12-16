@@ -10,12 +10,13 @@ from unittest.mock import patch
 
 import numpy as np
 from senior_contracts.settings import DrivingValues
-from senior_contracts.snapshot import VehicleDimensions
+from senior_contracts.snapshot import PerformancePayload, VehicleDimensions
 from senior_contracts.wire import serialize_envelope, validate_frame
 from websockets.asyncio.server import serve
 
 from minimal_vehicle.agent import Agent
 from minimal_vehicle.drive import Drive, DriveConfig, Velocity
+from minimal_vehicle.performance import Performance
 from minimal_vehicle.protocol import ControlSession
 from minimal_vehicle.ros_io import ScanSectors, observe_scan
 
@@ -202,6 +203,45 @@ class TelemetryTests(unittest.TestCase):
         reading = ControlSession("robot", 5, drive, telemetry=lidar_only).snapshot().payload
         self.assertIsNone(reading.local_observations.odometry)
         self.assertEqual(reading.local_observations.lidar.frame, "laser")
+
+
+class PerformanceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_sample_clears_latest_and_next_cycle_recovers(self):
+        performance = Performance()
+        first = PerformancePayload(sequence=1, sampled_at=1, cpu_count=2, modules=[])
+        recovered = first.model_copy(update={"sequence": 2, "sampled_at": 2})
+        cycles = asyncio.Queue()
+        advance = asyncio.Queue()
+
+        async def sleep(seconds):
+            self.assertEqual(seconds, 1.0)
+            cycles.put_nowait(performance.latest)
+            await advance.get()
+
+        with (
+            patch(
+                "minimal_vehicle.performance.asyncio",
+                Message(to_thread=asyncio.to_thread, sleep=sleep),
+            ),
+            patch.object(
+                performance,
+                "sample",
+                side_effect=[first, ValueError("private proc input"), recovered],
+            ),
+            self.assertLogs("minimal_vehicle.performance", level="WARNING") as logs,
+        ):
+            task = asyncio.create_task(performance.run())
+            try:
+                for expected in (first, None, recovered):
+                    self.assertIs(await asyncio.wait_for(cycles.get(), 2), expected)
+                    if expected is not recovered:
+                        advance.put_nowait(None)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertEqual(len(logs.output), 1)
+        self.assertNotIn("private proc input", "\n".join(logs.output))
 
 
 class SettingsTests(unittest.IsolatedAsyncioTestCase):
