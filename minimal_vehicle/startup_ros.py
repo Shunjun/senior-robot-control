@@ -3,6 +3,8 @@
 import json
 import math
 import os
+import re
+import time
 from pathlib import Path
 
 from minimal_vehicle.startup import INPUTS, Startup
@@ -126,6 +128,13 @@ class StartupObserver:
         self.path = Path(os.environ["SENIOR_STARTUP_RECEIPT"])
         self.subscriptions = {}
         self.closed = False
+        state_path = os.environ.get("SENIOR_STARTUP_STATE")
+        self.state_path = Path(state_path) if state_path else None
+        self.readiness_since = None
+        self.owner_times = {}
+        self.chassis_generation = None
+        self._receipt_dirty = False
+        self._subscription_epoch = 0
         # Native VehicleTelemetry publishes this fixed body and odometry frame.
         self.base, self.odom = "base_footprint", "odom_combined"
         self.sensor = lidar_frame(config)
@@ -133,51 +142,146 @@ class StartupObserver:
         self.body_from_lidar_xy = None
 
         def subscribe(name, kind, topic, callback, qos=qos_profile_sensor_data):
+            epoch = self._subscription_epoch
+            source = {
+                "wheel": "chassis",
+                "imu": "chassis",
+                "installation": "chassis",
+                "raw": "lidar",
+            }.get(name, "localization")
+
             def receive(message):
-                # A callback already queued when retired must remain harmless.
-                if self.closed or name in self.gate.inputs:
+                if self.closed or epoch != self._subscription_epoch or name in self.gate.inputs:
                     return
+                owner_start = None
+                if self.state_path is not None:
+                    owner_start = self.owner_times.get(source)
+                    if owner_start is None:
+                        return
                 previous = self.gate.snapshot()
                 timestamp, valid = callback(message)
+                if name != "installation" and owner_start is not None:
+                    if timestamp < owner_start / 1e9:
+                        return
                 accepted = self.gate.observe(name, timestamp, valid=valid)
                 if previous != self.gate.snapshot():
                     self._write_receipt()
                 if accepted:
                     self._retire(name)
                 if INPUTS <= self.gate.inputs:
-                    self.close()
+                    self._retire_all()
+                    if self.state_path is None:
+                        # //Compatible: standalone startup has a single observation round.
+                        self.close()
 
             self.subscriptions[name] = node.create_subscription(kind, topic, receive, qos)
 
-        subscribe("wheel", Odometry, config.get("odom_topic") or "/odom", self._odometry)
-        subscribe(
-            "imu",
-            Imu,
-            config.get("imu_calibration", {}).get("raw_topic", "/imu/data_raw"),
-            self._imu,
-        )
-        subscribe("raw", TimedSweep, "/lidar/timed_sweep", self._raw)
-        subscribe("compensated", CompensatedSweep, "/lidar/compensated_sweep", self._compensated)
-        subscribe(
-            "fused_odom",
-            Odometry,
-            "/odom_combined",
-            lambda message: self._odometry(message, self.odom),
-        )
-        subscribe("fused_tf", TFMessage, "/tf", self._tf)
-        subscribe(
-            "installation",
-            TFMessage,
-            "/tf_static",
-            self._installation,
-            QoSProfile(depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL),
-        )
+        def subscribe_all():
+            subscribe("wheel", Odometry, config.get("odom_topic") or "/odom", self._odometry)
+            subscribe(
+                "imu",
+                Imu,
+                config.get("imu_calibration", {}).get("raw_topic", "/imu/data_raw"),
+                self._imu,
+            )
+            subscribe("raw", TimedSweep, "/lidar/timed_sweep", self._raw)
+            subscribe(
+                "compensated", CompensatedSweep, "/lidar/compensated_sweep", self._compensated
+            )
+            subscribe(
+                "fused_odom",
+                Odometry,
+                "/odom_combined",
+                lambda message: self._odometry(message, self.odom),
+            )
+            subscribe("fused_tf", TFMessage, "/tf", self._tf)
+            if self.state_path is None or self.chassis_generation is not None:
+                subscribe(
+                    "installation",
+                    TFMessage,
+                    "/tf_static",
+                    self._installation,
+                    QoSProfile(depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+                )
+
+        self._subscribe_all = subscribe_all
+        if self.state_path is None:
+            self._subscribe_all()
+        else:
+            self.refresh()
         self._write_receipt()
+
+    def _reset_probes(self, since: int | None) -> None:
+        self.readiness_since = since
+        self._subscription_epoch += 1
+        self._retire_all()
+        cutoff = time.time() if since is None else since / 1e9
+        self.gate.started_at = max(self.gate.started_at, cutoff)
+        self.gate.inputs.clear()
+        self.gate.rejected.clear()
+        self.gate.fusion.clear()
+        self.static_chain.parents.clear()
+        self.body_from_lidar_xy = None
+        if since is not None:
+            self._subscribe_all()
+        self._write_receipt()
+
+    def _read_supervisor_state(self, path: Path) -> tuple[int, dict] | None:
+        try:
+            state = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(state, dict) or state.get("run_id") != self.gate.run_id:
+            return None
+        since, owners = state.get("readiness_since"), state.get("owners")
+        if type(since) is not int or not 0 < since < 2**63 or not isinstance(owners, dict):
+            return None
+        for owner in owners.values():
+            if (
+                not isinstance(owner, dict)
+                or type(owner.get("pid")) is not int
+                or owner["pid"] <= 0
+                or type(owner.get("started_at")) is not int
+                or not 0 < owner["started_at"] < 2**63
+                or not isinstance(owner.get("generation"), str)
+                or not re.fullmatch(r"[0-9a-f]{32}", owner["generation"])
+            ):
+                return None
+        return since, owners
+
+    def refresh(self) -> str | None:
+        """Re-arm probes and return the current chassis group generation."""
+        if self.state_path is None:
+            if self._receipt_dirty:
+                self._write_receipt()
+            return None
+        state = self._read_supervisor_state(self.state_path)
+        if state is None:
+            self.owner_times.clear()
+            self.chassis_generation = None
+            if self.readiness_since is not None:
+                self._reset_probes(None)
+            elif self._receipt_dirty:
+                self._write_receipt()
+            return None
+        since, owners = state
+        generation = owners.get("chassis", {}).get("generation")
+        new_chassis = generation != self.chassis_generation
+        self.chassis_generation = generation
+        self.owner_times = {name: owner["started_at"] for name, owner in owners.items()}
+        # Open a fresh static TF reader after the old group was reclaimed.
+        # Transient-local delivery includes a new group's TF published before registration.
+        if since != self.readiness_since or new_chassis:
+            self._reset_probes(since)
+        elif self._receipt_dirty:
+            self._write_receipt()
+        return generation
 
     def _write_receipt(self):
         temporary = self.path.with_suffix(".pending")
         receipt = {
             **self.gate.snapshot(),
+            "readiness_since": self.readiness_since,
             "body_from_lidar_xy": self.body_from_lidar_xy,
             "frames": {
                 "body": self.base,
@@ -185,8 +289,13 @@ class StartupObserver:
                 "lidar": self.sensor,
             },
         }
-        temporary.write_text(json.dumps(receipt))
-        temporary.replace(self.path)
+        try:
+            temporary.write_text(json.dumps(receipt))
+            temporary.replace(self.path)
+        except OSError:
+            self._receipt_dirty = True
+        else:
+            self._receipt_dirty = False
 
     def _odometry(self, message, parent=None):
         twist = message.twist.twist
@@ -275,10 +384,11 @@ class StartupObserver:
         if subscription is not None:
             self.node.destroy_subscription(subscription)
 
-    def close(self):
-        if self.closed:
-            return
-        self.closed = True
+    def _retire_all(self):
         for name in tuple(self.subscriptions):
             self._retire(name)
+
+    def close(self):
+        self.closed = True
+        self._retire_all()
         self.static_chain.parents.clear()

@@ -385,6 +385,7 @@ async def run_vehicle(
                 telemetry,
                 raw_witness=slam.raw_witness if slam else None,
                 chassis_interrupted=navigation.chassis_interrupted if navigation else None,
+                startup=startup,
             )
         )
         agent_task = asyncio.create_task(agent.run())
@@ -441,7 +442,7 @@ def main() -> None:
         )
         if settings_path.resolve() == config_path:
             raise ValueError("driving_settings_path must differ from the vehicle configuration")
-        token = os.environ["SENIOR_VEHICLE_TOKEN"]
+        token = os.environ.pop("SENIOR_VEHICLE_TOKEN")
         url = config["cloud_url"]
         robot_id = config["robot_id"]
     except (OSError, KeyError, ValueError, TypeError) as exc:

@@ -799,7 +799,11 @@ turn_on_robot::turn_on_robot():rclcpp::Node ("wheeltec_robot")
   const auto started = SerialClock::now().time_since_epoch().count();
   connection_prefix = "c" + std::to_string(::getpid()) + "_" + std::to_string(started);
   auto link_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
-  link_publisher = create_publisher<std_msgs::msg::String>(link_topic, link_qos);
+  const auto* owner = std::getenv("SENIOR_VEHICLE_GROUP");
+  // //Compatible: independent launches still publish on the original link topic.
+  const auto status_topic = managed_commands && owner != nullptr
+      ? std::string(link_topic) + "/g" + owner : std::string(link_topic);
+  link_publisher = create_publisher<std_msgs::msg::String>(status_topic, link_qos);
   publish_link(false);
 }
 

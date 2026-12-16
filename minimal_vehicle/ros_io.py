@@ -13,6 +13,7 @@ from minimal_vehicle.drive import ChassisLink, Drive, NavigationRun, Velocity
 if TYPE_CHECKING:
     from sensor_msgs.msg import LaserScan
 
+    from minimal_vehicle.startup_ros import StartupObserver
     from minimal_vehicle.telemetry import Telemetry
 
 PUBLISH_INTERVAL_SECONDS = 0.05
@@ -209,7 +210,16 @@ class RosIO:
         interrupted: Callable[[], None] | None,
     ) -> None:
         link = parse_chassis_link(message)
-        if link is None or link == drive.chassis_link:
+        if link is not None:
+            self._apply_chassis_link(link, drive, interrupted)
+
+    def _apply_chassis_link(
+        self,
+        link: ChassisLink,
+        drive: Drive,
+        interrupted: Callable[[], None] | None,
+    ) -> None:
+        if link == drive.chassis_link:
             return
         if self._publisher is not None:
             self._node.destroy_publisher(self._publisher)
@@ -238,6 +248,7 @@ class RosIO:
         *,
         raw_witness: Callable[["LaserScan"], None] | None = None,
         chassis_interrupted: Callable[[], None] | None = None,
+        startup: "StartupObserver | None" = None,
     ) -> None:
         """Process sensor messages and periodically republish the drive output."""
 
@@ -255,18 +266,31 @@ class RosIO:
         odometry = None
         vehicle_telemetry = None
         chassis_subscription = None
-        try:
-            if self._chassis_required:
-                from rclpy.qos import DurabilityPolicy, QoSProfile
+        fenced = startup is not None and startup.state_path is not None
+        chassis_owner = None
+        reader_epoch = None
 
-                chassis_subscription = self._node.create_subscription(
-                    self._telemetry_type,
-                    CHASSIS_LINK_TOPIC,
-                    lambda message: self._receive_chassis_link(
-                        message.data, drive, chassis_interrupted
-                    ),
-                    QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
-                )
+        def subscribe_chassis(topic: str):
+            from rclpy.qos import DurabilityPolicy, QoSProfile
+
+            nonlocal reader_epoch
+            epoch = reader_epoch = object()
+
+            def receive(message):
+                if reader_epoch is epoch:
+                    self._receive_chassis_link(message.data, drive, chassis_interrupted)
+
+            return self._node.create_subscription(
+                self._telemetry_type,
+                topic,
+                receive,
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+            )
+
+        try:
+            if self._chassis_required and not fenced:
+                # //Compatible: independent and one-shot startup use the original topic.
+                chassis_subscription = subscribe_chassis(CHASSIS_LINK_TOPIC)
             vehicle_telemetry = self._node.create_subscription(
                 self._telemetry_type,
                 "/senior/vehicle_telemetry",
@@ -286,6 +310,23 @@ class RosIO:
                 self._rclpy.spin_once(self._node, timeout_sec=0)
                 now = loop.time()
                 if now >= next_publish:
+                    if startup is not None:
+                        current_owner = startup.refresh()
+                        if fenced and current_owner != chassis_owner:
+                            chassis_owner = current_owner
+                            reader_epoch = None
+                            if chassis_subscription is not None:
+                                self._node.destroy_subscription(chassis_subscription)
+                                chassis_subscription = None
+                            link = drive.chassis_link
+                            if link is not None:
+                                self._apply_chassis_link(
+                                    ChassisLink(link.generation, False), drive, chassis_interrupted
+                                )
+                            if self._chassis_required and chassis_owner is not None:
+                                chassis_subscription = subscribe_chassis(
+                                    f"{CHASSIS_LINK_TOPIC}/g{chassis_owner}"
+                                )
                     drive.refresh()
                     next_publish += PUBLISH_INTERVAL_SECONDS
                     if next_publish <= now:
@@ -295,6 +336,7 @@ class RosIO:
                 # spin_once dispatches only one callback across all subscriptions.
                 await asyncio.sleep(0.005)
         finally:
+            reader_epoch = None
             drive.revoke_navigation()
             self._node.destroy_subscription(subscription)
             if odometry is not None:

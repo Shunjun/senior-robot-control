@@ -1,5 +1,6 @@
 """Real isolated process groups; fake only ROS/hardware and the cloud Agent."""
 
+import asyncio
 import importlib.util
 import json
 import os
@@ -13,7 +14,7 @@ import unittest
 from pathlib import Path
 from types import ModuleType
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 
@@ -360,6 +361,91 @@ class StartupObserverTest(unittest.TestCase):
         self.assertEqual(set(self.destroyed), set(self.callbacks))
         self.assertEqual(json.loads(self.observer.path.read_text())["missing"], [])
 
+    def test_rearmed_probes_accept_zero_stamped_tf_only_on_current_reader(self):
+        state_path = Path(self.temp.name) / "current.json"
+        self.observer.state_path = state_path
+        self.node.destroy_subscription = self.destroyed.append
+        old_callback = self.callbacks["/tf_static"]
+        state = {"run_id": "run", "readiness_since": 104_000_000_000, "owners": {}}
+        state_path.write_text(json.dumps(state))
+        self.assertIsNone(self.observer.refresh())
+        self.assertNotIn("/tf_static", self.observer.subscriptions)
+        chassis = "a" * 32
+        state["owners"]["chassis"] = {
+            "pid": 7,
+            "started_at": 105_000_000_000,
+            "generation": chassis,
+        }
+        state_path.write_text(json.dumps(state))
+        self.assertEqual(self.observer.refresh(), chassis)
+        transform = NS(transforms=[self.tf("base_footprint", "laser")])
+        old_callback(transform)
+        new_callback = self.callbacks["/tf_static"]
+        self.assertIsNot(new_callback, old_callback)
+        self.assertNotIn("installation", self.observer.gate.inputs)
+        new_callback(transform)
+        self.assertIn("installation", self.observer.gate.inputs)
+        receipt = json.loads(self.observer.path.read_text())
+        self.assertEqual(receipt["readiness_since"], 104_000_000_000)
+
+    def test_invalid_state_clears_receipt_until_new_dynamic_input(self):
+        state_path = Path(self.temp.name) / "current.json"
+        self.observer.state_path = state_path
+        self.node.destroy_subscription = self.destroyed.append
+        chassis = "a" * 32
+        state = {
+            "run_id": "run",
+            "readiness_since": 104_000_000_000,
+            "owners": {
+                "chassis": {
+                    "pid": 7,
+                    "started_at": 105_000_000_000,
+                    "generation": chassis,
+                }
+            },
+        }
+        state_path.write_text(json.dumps(state))
+        self.assertEqual(self.observer.refresh(), chassis)
+        wheel = NS(
+            header=NS(stamp=NS(sec=106, nanosec=0)),
+            child_frame_id="base_footprint",
+            twist=NS(twist=NS(linear=NS(x=0.0, y=0.0), angular=NS(z=0.0))),
+        )
+        old_callback = self.callbacks["/odom"]
+        old_callback(wheel)
+        self.assertIn("wheel", self.observer.gate.inputs)
+        real_read = Path.read_text
+
+        def fail_state_read(path, *args, **kwargs):
+            if path == state_path:
+                raise PermissionError("temporarily unreadable")
+            return real_read(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", fail_state_read), patch("time.time", return_value=107):
+            self.assertIsNone(self.observer.refresh())
+        old_callback(wheel)
+        receipt = json.loads(self.observer.path.read_text())
+        self.assertIsNone(receipt["readiness_since"])
+        self.assertEqual(receipt["inputs"], [])
+        for invalid in (
+            {**state, "owners": []},
+            {**state, "owners": {"chassis": {"pid": 7, "started_at": 105}}},
+            {**state, "readiness_since": False},
+            {**state, "readiness_since": 10**400},
+        ):
+            state_path.write_text(json.dumps(invalid))
+            self.assertIsNone(self.observer.refresh())
+            self.assertEqual(self.observer.gate.inputs, set())
+
+        state_path.write_text(json.dumps(state))
+        self.assertEqual(self.observer.refresh(), chassis)
+        callback = self.callbacks["/odom"]
+        callback(wheel)
+        self.assertNotIn("wheel", self.observer.gate.inputs)
+        wheel.header.stamp.sec = 108
+        callback(wheel)
+        self.assertIn("wheel", self.observer.gate.inputs)
+
     def test_driver_parameters_determine_sensor_frame(self):
         from minimal_vehicle.startup_ros import lidar_frame
 
@@ -416,30 +502,47 @@ if role == "camera" and os.environ.get("TEST_CAMERA_DEVICE"):
     if not (root / "device-connected").exists():
         record("device-missing")
         sys.exit(7)
-if role == "agent":
-    receipt = Path(os.environ["SENIOR_STARTUP_RECEIPT"])
-    pending = receipt.with_suffix(".pending")
-    inputs = ["wheel", "imu", "installation"]
-    if not os.environ.get("TEST_NO_RAW"):
-        inputs.append("raw")
-    pending.write_text(json.dumps({"run_id": os.environ["SENIOR_STARTUP_RUN"], "inputs": inputs}))
-    pending.replace(receipt)
-if role == "lidar" and os.environ.get("TEST_LEADER_EXIT"):
-    subprocess.Popen([sys.executable, "-c", "import signal,time; "
-        "signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(120)"])
+if role == "agent" and os.environ.get("TEST_DETACHED_AGENT"):
+    import textwrap
+
+    command = textwrap.dedent('''
+        import json, os, time
+        from pathlib import Path
+        with (Path(os.environ["TEST_ROOT"]) / "events").open("a") as f:
+            f.write(json.dumps({"role": "nav2", "event": "started", "pid": os.getpid()}) + chr(10))
+        time.sleep(120)
+    ''')
+    subprocess.Popen([sys.executable, "-c", command], start_new_session=True)
+if role == "lidar" and os.environ.get("TEST_LEADER_EXIT") and not (root / "leader-exited").exists():
+    command = ("import signal,time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(120)")
+    subprocess.Popen([sys.executable, "-c", command])
+    (root / "leader-exited").touch()
     time.sleep(.3)
     sys.exit(0)
-if role == os.environ.get("TEST_FAIL_ROLE"):
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        rows = [json.loads(line) for line in (root / "events").read_text().splitlines()]
-        if len({row["role"] for row in rows if row["event"] == "started"}) == 4:
-            break
-        time.sleep(.02)
-    time.sleep(.3)
-    sys.exit(7)
+last_receipt = None
 while True:
+    if role == "agent":
+        receipt = Path(os.environ["SENIOR_STARTUP_RECEIPT"])
+        try:
+            state = json.loads(Path(os.environ["SENIOR_STARTUP_STATE"]).read_text())
+            since = state["readiness_since"]
+        except (OSError, ValueError, KeyError, TypeError):
+            time.sleep(.05)
+            continue
+        if since != last_receipt and (
+            last_receipt is None or not os.environ.get("TEST_HOLD_REFRESH")
+            or (root / "refresh-ready").exists()
+        ):
+            inputs = ["wheel", "imu", "installation"]
+            if not os.environ.get("TEST_NO_RAW") or (root / "refresh-ready").exists():
+                inputs.append("raw")
+            pending = receipt.with_suffix(".pending")
+            pending.write_text(json.dumps({"run_id": state["run_id"], "inputs": inputs,
+                                           "readiness_since": since}))
+            pending.replace(receipt)
+            last_receipt = since
     time.sleep(.05)
+
 """
 
 
@@ -451,6 +554,86 @@ def wait_until(check, timeout=15):
             return result
         time.sleep(0.03)
     raise AssertionError("timed out waiting for isolated runtime")
+
+
+class ChassisOwnerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_loss_fences_queued_link_without_driver_disconnect(self):
+        from minimal_vehicle.drive import Drive, DriveConfig, Velocity
+        from minimal_vehicle.ros_io import CHASSIS_LINK_TOPIC, RosIO
+
+        callbacks = {}
+        retained = {}
+        ros = RosIO.__new__(RosIO)
+        ros._node = Mock()
+
+        def subscribe(kind, topic, callback, qos):
+            callbacks[topic] = callback
+            if topic in retained:
+                callback(NS(data=retained[topic]))
+            return topic
+
+        ros._node.create_subscription.side_effect = subscribe
+        ros._rclpy = Mock()
+        ros._chassis_required = True
+        ros._publisher = None
+        ros._scan_type = ros._scan_qos = ros._telemetry_type = object
+        ros._twist_type = lambda: NS(linear=NS(x=0), angular=NS(z=0))
+        ros._scan_topic = "/scan"
+        ros._odom_topic = None
+        first, second = "a" * 32, "b" * 32
+        old_topic, new_topic = (f"{CHASSIS_LINK_TOPIC}/g{key}" for key in (first, second))
+        owner = first
+        startup = NS(state_path=Path("managed"), refresh=lambda: owner)
+        interrupted = Mock()
+        drive = Drive(DriveConfig(0.4, 1.0, 0.5, 1.0, 0.3), ros.publish, chassis_required=True)
+        qos = ModuleType("rclpy.qos")
+        qos.DurabilityPolicy = NS(TRANSIENT_LOCAL=1)
+        qos.QoSProfile = lambda **options: options
+
+        async def advance(predicate):
+            async def wait():
+                while not predicate():
+                    await asyncio.sleep(0.005)
+
+            await asyncio.wait_for(wait(), 1)
+
+        with patch.dict(sys.modules, {"rclpy.qos": qos}):
+            runner = asyncio.create_task(
+                ros.run(drive, Mock(), chassis_interrupted=interrupted, startup=startup)
+            )
+            try:
+                await advance(lambda: old_topic in callbacks)
+                self.assertNotIn(CHASSIS_LINK_TOPIC, callbacks)
+                receive = callbacks[old_topic]
+                receive(NS(data="c1_2_1 connected"))
+                await advance(lambda: drive.chassis_available)
+                drive.observe(5, 5)
+                grant = drive.start_navigation()
+                grant.receive(0.2, 0)
+                self.assertEqual(drive.velocity, Velocity(0.2))
+
+                owner = None
+                await advance(lambda: not drive.chassis_available)
+                self.assertFalse(grant.active)
+                self.assertIsNone(ros._publisher)
+                self.assertEqual(interrupted.call_count, 2)
+                receive(NS(data="c1_2_2 connected"))
+                self.assertFalse(drive.chassis_available)
+
+                # The new writer may have published before the supervisor records the group.
+                retained[new_topic] = "c2_3_1 connected"
+                owner = second
+                await advance(lambda: drive.chassis_available)
+                self.assertEqual(drive.chassis_link.generation, "c2_3_1")
+                receive(NS(data="c1_2_2 connected"))
+                self.assertEqual(drive.chassis_link.generation, "c2_3_1")
+                self.assertEqual(drive.velocity, Velocity())
+                drive.set_input(1, 0, "high")
+                self.assertEqual(drive.velocity, Velocity(1.0))
+            finally:
+                runner.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await runner
 
 
 class RuntimeIntegrationTest(unittest.TestCase):
@@ -579,7 +762,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
         )
 
     def stop(self):
-        return subprocess.run(
+        result = subprocess.run(
             [
                 sys.executable,
                 str(DEPLOY / "vehicle-supervise.py"),
@@ -591,6 +774,11 @@ class RuntimeIntegrationTest(unittest.TestCase):
             text=True,
             timeout=35,
         )
+        if result.returncode:
+            print(
+                f"Stop failed: {result.stderr} / supervisor: {Path(self.output.name).read_text()}"
+            )
+        return result
 
     def state(self, name):
         return json.loads((self.live / ".runtime" / name).read_text())
@@ -767,11 +955,15 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertEqual(stopped[0], "agent")
         self.assertEqual(set(stopped), {"agent", "telemetry", "lidar", "chassis"})
 
-    def test_localization_exit_stops_existing_control(self):
-        self.start(TEST_FAIL_ROLE="telemetry")
-        self.assertNotEqual(self.process.wait(timeout=30), 0)
-        stopped = {row["role"] for row in self.events() if row["event"] == "stopped"}
-        self.assertEqual(stopped, {"agent", "lidar", "chassis"})
+    def test_localization_exit_only_replaces_localization(self):
+        self.start()
+        before = self.wait_for_owners("chassis", "agent", "lidar", "localization")
+        os.kill(before["localization"]["pid"], signal.SIGTERM)
+        wait_until(lambda: "localization" not in self.state("current.json")["owners"])
+        after = self.wait_for_owners("chassis", "agent", "lidar", "localization")
+        self.assertNotEqual(before["localization"], after.pop("localization"))
+        self.assertEqual({name: before[name] for name in after}, after)
+        self.assertEqual(self.stop().returncode, 0)
 
     def test_fused_topic_cannot_feed_wheel_input(self):
         path = self.control / "config.json"
@@ -782,11 +974,19 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertNotEqual(self.process.wait(timeout=10), 0)
         self.assertEqual(self.events(), [])
 
-    def test_missing_localization_prevents_start(self):
-        (self.live / "native-install").rename(self.live / "missing")
+    def test_missing_localization_retries_while_other_groups_stay_up(self):
+        install = self.live / "native-install"
+        missing = install.with_name("missing")
+        install.rename(missing)
         self.start()
-        self.assertNotEqual(self.process.wait(timeout=10), 0)
-        self.assertEqual(self.events(), [])
+        before = self.wait_for_owners("chassis", "agent", "lidar")
+        wait_until(
+            lambda: "Vehicle localization start failed" in Path(self.output.name).read_text()
+        )
+        missing.rename(install)
+        after = self.wait_for_owners("chassis", "agent", "lidar", "localization")
+        self.assertEqual({name: after[name] for name in before}, before)
+        self.assertEqual(self.stop().returncode, 0)
 
     def test_versioned_entry_separates_code_config_credentials_and_domain(self):
         project = self.root / "versioned project"
@@ -992,50 +1192,99 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertFalse(self.events())
         self.assertEqual(before, {path: path.read_bytes() for path in before})
 
-    def test_early_exit_cleans_groups_and_leaves_old_receipt_untouched(self):
-        runtime = self.live / ".runtime"
-        runtime.mkdir(mode=0o700)
-        receipt = runtime / "stopped.json"
-        receipt.write_text('{"run_id":"old", "groups_exited":true}')
-        before = receipt.read_bytes(), receipt.stat().st_mtime_ns
-        self.start(TEST_FAIL_ROLE="chassis")
-        self.assertNotEqual(self.process.wait(timeout=30), 0)
+    def wait_for_owners(self, *names):
+        def ready():
+            owners = self.state("current.json").get("owners", {})
+            return owners if set(names) <= owners.keys() else None
+
+        wait_until(lambda: (self.live / ".runtime/current.json").is_file())
+        return wait_until(ready)
+
+    def test_stale_receipt_does_not_unlock_replacement_or_new_localization(self):
+        self.start(TEST_NO_RAW="1", TEST_HOLD_REFRESH="1")
+        prior = self.wait_for_owners("chassis", "agent", "lidar")
+        receipt_path = self.live / ".runtime/ready.json"
+        stale = self.state("ready.json")
+        os.kill(prior["lidar"]["pid"], signal.SIGKILL)
+        wait_until(lambda: "lidar" not in self.state("current.json")["owners"])
+        stale["inputs"].append("raw")
+        receipt_path.write_text(json.dumps(stale))
+        time.sleep(2.25)
         current = self.state("current.json")
-        self.assertNotEqual(current["run_id"], "old")
-        self.assertEqual((receipt.read_bytes(), receipt.stat().st_mtime_ns), before)
-        stopped = {row["role"] for row in self.events() if row["event"] == "stopped"}
-        self.assertTrue({"agent", "lidar"}.issubset(stopped))
+        self.assertNotEqual(stale["readiness_since"], current["readiness_since"])
+        self.assertEqual(current["owners"], {k: prior[k] for k in ("chassis", "agent")})
+        (self.root / "refresh-ready").touch()
+        restored = self.wait_for_owners("chassis", "agent", "lidar", "localization")
+        self.assertNotEqual(restored["lidar"], prior["lidar"])
+        self.assertEqual(self.stop().returncode, 0)
 
-    def test_exited_launch_leader_does_not_hide_live_group(self):
-        # wait(leader) alone would leave the sleeping grandchild behind.
+    def test_damaged_owner_record_does_not_unlock_old_receipt(self):
+        self.start(TEST_NO_RAW="1", TEST_HOLD_REFRESH="1")
+        before = self.wait_for_owners("chassis", "agent", "lidar")
+        runtime = self.live / ".runtime"
+        stale = self.state("ready.json")
+        stale["inputs"].append("raw")
+        damaged = self.state("current.json")
+        damaged["owners"] = []
+        (runtime / "current.json").write_text(json.dumps(damaged))
+        (runtime / "ready.json").write_text(json.dumps(stale))
+        repaired = wait_until(
+            lambda: (
+                self.state("current.json")
+                if self.state("current.json")["readiness_since"] != damaged["readiness_since"]
+                else None
+            )
+        )
+        self.assertEqual(repaired["owners"], before)
+        (self.root / "refresh-ready").touch()
+        recovered = self.wait_for_owners("chassis", "agent", "lidar", "localization")
+        self.assertEqual({name: recovered[name] for name in before}, before)
+        self.assertEqual(self.stop().returncode, 0)
+
+    def test_stop_during_cleanup_does_not_restart_the_exited_group(self):
         self.start(TEST_LEADER_EXIT="1")
-        self.assertNotEqual(self.process.wait(timeout=30), 0)
-        self.assert_no_stop_receipt()
-        leader = next(row["pid"] for row in self.events() if row["role"] == "lidar")
-        if sys.platform == "linux":
-            for entry in Path("/proc").iterdir():
-                if entry.name.isdigit():
-                    try:
-                        fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
-                    except FileNotFoundError:
-                        continue
-                    self.assertFalse(int(fields[2]) == leader and fields[0] != "Z")
-        else:
-            result = subprocess.run(
-                ["ps", "-axo", "pgid=,stat="], capture_output=True, text=True, check=True
-            )
-            self.assertFalse(
-                any(
-                    int(row.split()[0]) == leader and not row.split()[1].startswith("Z")
-                    for row in result.stdout.splitlines()
-                )
-            )
+        wait_until(lambda: (self.root / "leader-exited").exists())
+        wait_until(lambda: "lidar" not in self.state("current.json")["owners"])
+        self.assertIsNone(self.process.poll())
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(self.process.wait(timeout=5), 0)
+        self.assertEqual(sum(row["role"] == "lidar" for row in self.events()), 1)
 
-    def test_insecure_credentials_fail_before_hardware(self):
+    def test_agent_restarts_with_new_credentials_after_detached_nav2_exits(self):
+        self.start(TEST_DETACHED_AGENT="1")
+        initial = self.wait_for_owners("chassis", "agent", "lidar", "localization")
+        old_nav = wait_until(
+            lambda: next((row["pid"] for row in self.events() if row["role"] == "nav2"), None)
+        )
+        (self.control / "device.json").write_text(
+            json.dumps({"robot_id": "test", "device_token": "rotated-token"})
+        )
+        os.kill(initial["agent"]["pid"], signal.SIGKILL)
+        wait_until(lambda: "agent" not in self.state("current.json")["owners"])
+        replacement = self.wait_for_owners("chassis", "agent", "lidar", "localization")
+        self.assertNotEqual(replacement["agent"], initial["agent"])
+        for name in ("chassis", "lidar", "localization"):
+            self.assertEqual(replacement[name], initial[name])
+        new_agent = wait_until(
+            lambda: next(
+                (row for row in self.events() if row["pid"] == replacement["agent"]["pid"]), None
+            )
+        )
+        self.assertEqual(new_agent["token"], "rotated-token")
+        old_state = subprocess.run(["ps", "-p", str(old_nav), "-o", "stat="], capture_output=True)
+        self.assertTrue(old_state.returncode or old_state.stdout.lstrip().startswith(b"Z"))
+        self.assertEqual(self.stop().returncode, 0)
+
+    def test_insecure_credentials_prevent_only_agent_spawn(self):
         (self.control / "device.json").chmod(0o644)
         self.start()
-        self.assertNotEqual(self.process.wait(timeout=5), 0)
-        self.assertEqual(self.events(), [])
+        self.wait_for_owners("chassis")
+        wait_until(lambda: "Vehicle agent start failed" in Path(self.output.name).read_text())
+        wait_until(lambda: self.events())
+        self.assertEqual({row["role"] for row in self.events()}, {"chassis"})
+        (self.control / "device.json").chmod(0o600)
+        self.wait_for_owners("chassis", "agent", "lidar", "localization")
+        self.assertEqual(self.stop().returncode, 0)
 
     def test_live_main_processes_block_replacement_after_supervisor_is_killed(self):
         # Killing only the supervisor must never permit a replacement over live hardware.
@@ -1120,7 +1369,7 @@ class RuntimeIntegrationTest(unittest.TestCase):
             unrelated.terminate()
             unrelated.wait(timeout=5)
 
-    def test_orphaned_descendant_fails_stop_but_does_not_block_start(self):
+    def test_orphaned_descendant_blocks_stop_and_duplicate_start(self):
         leader = subprocess.Popen(
             [
                 sys.executable,
@@ -1146,10 +1395,8 @@ class RuntimeIntegrationTest(unittest.TestCase):
             )
             self.assertNotEqual(self.stop().returncode, 0)
             self.start()
-            wait_until(lambda: len(self.events()) >= 4 or self.process.poll() is not None)
-            self.assertIsNone(self.process.poll())
-            self.assertEqual(self.stop().returncode, 0)
-            self.assertEqual(self.process.wait(timeout=5), 0)
+            self.assertNotEqual(self.process.wait(timeout=5), 0)
+            self.assertEqual(self.events(), [])
             self.assertEqual(os.getpgid(descendant), leader.pid)
         finally:
             os.killpg(leader.pid, signal.SIGKILL)
