@@ -20,6 +20,7 @@ from senior_contracts.settings import (
     SettingsResultEnvelope,
 )
 from senior_contracts.snapshot import (
+    ChassisLinkStatus,
     HomePayload,
     RuntimeObservation,
     ScanLayerPayload,
@@ -527,6 +528,14 @@ class ControlSession:
         # //Compatible: keep reported wheel speed available without the native telemetry asset.
         if self._telemetry is not None and self._telemetry.vehicle_telemetry is not None:
             ui.vehicle_telemetry = self._telemetry.vehicle_telemetry
+        link = self.drive.chassis_link
+        chassis_link: ChassisLinkStatus
+        if link is None:
+            chassis_link = "disabled"
+        elif not link.generation:
+            chassis_link = "awaiting_status"
+        else:
+            chassis_link = "connected" if link.connected else "disconnected"
         return SnapshotEnvelope(
             v=1,
             type="snapshot",
@@ -560,8 +569,11 @@ class ControlSession:
                 else "idle",
                 collected_at=now,
                 navigation_ready=self._navigation.ready if self._navigation else False,
-                navigation_block_reason=getattr(mapping, "localization_block_reason", None)
-                or (self._navigation.block_reason if self._navigation else None),
+                chassis_link=chassis_link,
+                chassis_paused=self._navigation.chassis_paused if self._navigation else False,
+                navigation_block_reason=self._navigation.block_reason
+                if self._navigation
+                else getattr(mapping, "localization_block_reason", None),
                 robot_pose=observation.pose if observation is not None else None,
                 vehicle_dimensions=self._vehicle_dimensions,
                 scan_layer=scan_layer,

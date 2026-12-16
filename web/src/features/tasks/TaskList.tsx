@@ -180,6 +180,7 @@ export interface TaskWorkspaceData {
 
 interface TaskListProps {
   snapshot: RobotSnapshot;
+  showTaskExecution?: boolean;
   link: RobotLink;
   workspace?: TaskWorkspaceData | undefined;
   unavailable?: string | undefined;
@@ -204,7 +205,7 @@ export function TaskList({
   mapIssue,
   map,
   mapCanvasProps,
-  renderWorkspace, onPickStart,
+  renderWorkspace, onPickStart, showTaskExecution = true,
 }: TaskListProps): ReactElement {
   const currentScan = useCurrentScan(snapshot);
   const ref = snapshot.map_ref;
@@ -240,6 +241,7 @@ export function TaskList({
       mapCanvasProps={mapCanvasProps}
       renderWorkspace={renderWorkspace}
       onPickStart={onPickStart}
+      showTaskExecution={showTaskExecution}
     />
   );
 }
@@ -255,7 +257,7 @@ function TaskEditor({
   mapIssue,
   map,
   mapCanvasProps,
-  renderWorkspace, onPickStart,
+  renderWorkspace, onPickStart, showTaskExecution,
 }: TaskEditorProps): ReactElement {
   const connected = useControlConnected(link.vehicle, snapshot.connected);
   //Compatible: standalone task editor callers retain their combined list/editor layout.
@@ -963,11 +965,11 @@ function TaskEditor({
                       查看点位
                     </Button>
                   </div>
-                  <TaskExecutionControls
+                  {showTaskExecution && <TaskExecutionControls
                     port={link.vehicle}
                     compact
                     definitionId={task.task_id}
-                  />
+                  />}
                   <details className={ui.taskDetails}>
                     <summary>任务详情</summary>
                     <code>
@@ -984,13 +986,13 @@ function TaskEditor({
               );
             })}
             <div className={ui.queueInfo}>
-              <TaskExecutionControls
+              {showTaskExecution && <TaskExecutionControls
                 port={link.vehicle}
                 compact
                 unmatchedIds={(snapshot.tasks ?? []).map(
                   (task) => task.task_id,
                 )}
-              />
+              />}
               {progress
                 ? `${progressLabel} · ${progress.status}`
                 : "当前无路线执行报告"}
