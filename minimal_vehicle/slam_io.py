@@ -29,6 +29,7 @@ from minimal_vehicle.observation_journal import JournalCorruption, JournalRecord
 from minimal_vehicle.raster import CellDisplay, Geometry, Raster, decode_cell_display
 from minimal_vehicle.ros_io import scan_returns
 from minimal_vehicle.stable_checkpoint import (
+    CELL_FORMATS,
     MAX_RECORD,
     RECORD_HEADER,
     FixedCapture,
@@ -831,7 +832,7 @@ class SlamSession:
             raise SlamError("native map restore did not match the stored checkpoint")
         if mode == "fixed":
             self.restored_fixed = await asyncio.to_thread(FixedCapture.read, prefix)
-            self.cell_owner = self.restored_fixed.fixed.format_version == 3
+            self.cell_owner = self.restored_fixed.fixed.format_version in CELL_FORMATS
         else:
             await self._map_seen.wait()
             if not self.alive or self.latest is None:
@@ -1056,7 +1057,7 @@ class SlamSession:
             hashes = prefix.with_suffix(".fixed-proof").read_bytes()
             verified = NativeJournalCut.decode(cut.receipt, restored.fixed, hashes[-32:])
             await asyncio.to_thread(verified.runtime.read, prefix.with_suffix(".runtime"))
-            if restored.fixed.format_version != 3:
+            if restored.fixed.format_version not in CELL_FORMATS:
                 raise SlamError("private journal restore requires a five-state cut")
             self.restored_fixed = restored
         for records in _replay_chunks(batches):
@@ -1740,8 +1741,8 @@ class SlamSession:
             raise SlamError("SLAM did not emit a fixed cut receipt")
         captured = await asyncio.to_thread(FixedCapture.read, prefix, journal=True)
         self.require_clean_journal()
-        if captured.fixed.format_version != 3:
-            raise SlamError("cell owner emitted a non-v3 cut")
+        if captured.fixed.format_version not in CELL_FORMATS:
+            raise SlamError("cell owner emitted a non-cell cut")
         return captured
 
     async def close(self) -> None:

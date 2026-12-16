@@ -177,9 +177,7 @@ void visit_candidates(const FixedProjection& raster, Point origin, double size,
         for (auto x = lo.x; x <= hi.x; ++x) {
             const Cell cell{x, y};
             const auto area = area_in(points, target_corner(origin, size, cell), size);
-            if (area > size * size * coverage_tolerance) {
-                observe(cell, area);
-            }
+            observe(cell, area > size * size * coverage_tolerance ? area : 0.0);
         }
     }
 }
@@ -242,7 +240,7 @@ std::vector<Cell> FixedProjection::support_projection(
     };
     for (const Cell local : support.local_cells) {
         visit_candidates(*this, origin_, resolution_, quad(local, support.resolution_m, transform),
-                         [&](Cell cell, double) { add(cell); });
+                         [&](Cell cell, double area) { if (area > 0) add(cell); });
     }
     for (const Point endpoint : support.local_endpoints) {
         add(cell_at(transform.apply(endpoint)));
@@ -251,11 +249,22 @@ std::vector<Cell> FixedProjection::support_projection(
 }
 
 FreeTileProjection FixedProjection::free_projection(const FreeTileGeometry& tile,
-                                                     AnchorPose2D pose) const {
+                                                     AnchorPose2D pose, FreeSampling sampling) const {
     validate_resolution(tile.resolution_m);
     const Transform transform(pose);
     const auto base = tile_base(tile.tile_index);
     FreeTileProjection result;
+    // Evaluate the inverse in local cell units. Subtracting a half-cell
+    // translation after multiplying by .03 can round an exact edge down.
+    const double scale = resolution_ / tile.resolution_m;
+    const double dx = (origin_.x - pose.translation.x) / tile.resolution_m;
+    const double dy = (origin_.y - pose.translation.y) / tile.resolution_m;
+    const auto owns_center = [&](Cell local, Cell target) {
+        const double x = dx + (static_cast<double>(target.x) + .5) * scale;
+        const double y = dy + (static_cast<double>(target.y) + .5) * scale;
+        return std::floor(transform.cosine * x + transform.sine * y) == local.x
+            && std::floor(-transform.sine * x + transform.cosine * y) == local.y;
+    };
     std::map<Cell, double, CellOrder> areas;
     for (int bit = 0; bit < free_tile_side * free_tile_side; ++bit) {
         if (!active_bit(tile, static_cast<std::size_t>(bit))) {
@@ -264,10 +273,20 @@ FreeTileProjection FixedProjection::free_projection(const FreeTileGeometry& tile
         const Cell local{base.x + bit % free_tile_side, base.y + bit / free_tile_side};
         visit_candidates(*this, origin_, resolution_, quad(local, tile.resolution_m, transform),
                          [&](Cell cell, double area) {
-                             areas[cell] += area;
-                             result.overlaps.push_back({cell, local});
+                             if (area > 0) result.overlaps.push_back({cell, local});
+                             if (sampling == FreeSampling::center) {
+                                 if (owns_center(local, cell)) result.free.push_back(cell);
+                             } else if (area > 0) {
+                                 areas[cell] += area;
+                             }
                          });
     }
+    if (sampling == FreeSampling::center) {
+        // Each absolute local owner occurs at most once in the active mask.
+        std::sort(result.free.begin(), result.free.end(), CellOrder{});
+        return result;
+    }
+    //Compatible Historical replay and obstacle removal require full coverage.
     const double area_of_cell = resolution_ * resolution_;
     for (const auto& [cell, area] : areas) {
         if (std::abs(area - area_of_cell) <= area_of_cell * coverage_tolerance

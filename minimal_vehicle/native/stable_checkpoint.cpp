@@ -12,7 +12,7 @@ namespace minimal_vehicle::native {
 namespace {
 
 constexpr std::string_view magic{"MVFIXED\0", 8};
-constexpr std::uint32_t version = 3;
+constexpr std::uint32_t version = 4;
 constexpr std::size_t length_offset = 12;
 static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
 
@@ -155,7 +155,7 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
     out.integer(checkpoint.graph.sequence);
     out.text(checkpoint.graph.reference_generation);
     out.text(checkpoint.graph.anchor_digest);
-    const double resolution = checkpoint.format_version == 3 ? .03 : free_cell_size_m;
+    const double resolution = checkpoint.cell_format() ? .03 : free_cell_size_m;
     if (checkpoint.resolution_m != resolution) throw std::invalid_argument("checkpoint version/resolution mismatch");
     out.real(resolution);
     out.point(checkpoint.lattice_origin);
@@ -184,7 +184,7 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
             out.cell(cell);
         }
         out.points(geometry.local_endpoints);
-        if (checkpoint.format_version == 3) {
+        if (checkpoint.cell_format()) {
             out.text(support.profile_id);
             out.text(support.evidence_digest);
             continue;
@@ -202,9 +202,9 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
         out.text(tile.anchor_id);
         out.cell(tile.tile_index);
         out.bytes.insert(out.bytes.end(), tile.mask.begin(), tile.mask.end());
-        if (checkpoint.format_version == 3) {
+        if (checkpoint.cell_format()) {
             if ((tile.layer != FreeLayer::measured && tile.layer != FreeLayer::inferred) || !tile.source.empty())
-                throw std::invalid_argument("v3 requires source-free cell masks");
+                throw std::invalid_argument("cell checkpoint requires source-free masks");
             out.integer(static_cast<std::uint8_t>(tile.layer), 1);
         } else if (checkpoint.format_version == 2) {
             out.integer(static_cast<std::uint8_t>(tile.layer), 1);
@@ -248,7 +248,7 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
     checkpoint.graph.reference_generation = in.text();
     checkpoint.graph.anchor_digest = in.text();
     checkpoint.resolution_m = in.real();
-    if (checkpoint.resolution_m != (saved_version == 3 ? .03 : free_cell_size_m)) {
+    if (checkpoint.resolution_m != (checkpoint.cell_format() ? .03 : free_cell_size_m)) {
         throw std::invalid_argument("checkpoint resolution is unsupported");
     }
     checkpoint.lattice_origin = in.point();
@@ -279,7 +279,7 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
         geometry.local_endpoints = in.points();
         StableSupport support{};
         support.member = {std::move(anchor_id), std::move(geometry)};
-        if (saved_version == 3) {
+        if (checkpoint.cell_format()) {
             support.profile_id = in.text();
             support.evidence_digest = in.text();
         } else {
@@ -304,8 +304,8 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
             const auto layer = in.integer(1);
             if (layer > static_cast<std::uint8_t>(FreeLayer::inferred)) throw std::invalid_argument("invalid free layer");
             tile.layer = static_cast<FreeLayer>(layer);
-            if (saved_version == 3) {
-                if (tile.layer == FreeLayer::legacy) throw std::invalid_argument("v3 unclassified free mask");
+            if (checkpoint.cell_format()) {
+                if (tile.layer == FreeLayer::legacy) throw std::invalid_argument("unclassified cell mask");
             } else {
                 const auto size = in.count(1);
                 in.need(size);

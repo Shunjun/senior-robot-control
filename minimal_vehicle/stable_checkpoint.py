@@ -11,6 +11,8 @@ from uuid import UUID
 from minimal_vehicle.checkpoint_files import read_regular
 from minimal_vehicle.raster import Geometry, Raster
 
+# //Compatible Native code verifies v3 and v4 projections against the same envelope.
+CELL_FORMATS = (3, 4)
 _HEADER = Struct("<8sIQQ")
 _TEXT_LENGTH = Struct("<I")
 _GRID = Struct("<ddd4q4Q")
@@ -23,7 +25,7 @@ def _native_header(payload: bytes) -> tuple[tuple[int, str, str], Geometry, int,
     if len(payload) < _HEADER.size:
         raise ValueError("missing stable checkpoint header")
     magic, version, length, sequence = _HEADER.unpack_from(payload)
-    if magic != b"MVFIXED\0" or version != 3 or length != len(payload):
+    if magic != b"MVFIXED\0" or version not in CELL_FORMATS or length != len(payload):
         raise ValueError("unsupported version or invalid checkpoint length")
     offset = _HEADER.size
 
@@ -106,7 +108,7 @@ class FixedCheckpoint:
     def validate_raster(self, raster: Raster) -> None:
         _, geometry, _, expected = _native_header(self.payload)
         if raster.geometry != geometry or raster.version != 2:
-            raise ValueError("v3 raster geometry or semantic version differs from native cut")
+            raise ValueError("cell raster geometry or semantic version differs from native cut")
         value = 14695981039346656037
         # Tile rows are traversed in native row-major order without a second dense BLOB.
         for y in range(geometry.height):
@@ -115,10 +117,10 @@ class FixedCheckpoint:
                 tile = raster.tiles[(y // 32) * raster.columns + x]
                 for cell in tile[(y % 32) * width : (y % 32 + 1) * width]:
                     if cell not in (0, 1, 2, 4):
-                        raise ValueError("candidate or invalid class in v3 durable raster")
+                        raise ValueError("candidate or invalid class in durable cell raster")
                     value = ((value ^ cell) * 1099511628211) & ((1 << 64) - 1)
         if value != expected:
-            raise ValueError("v3 raster belongs to a different native evidence cut")
+            raise ValueError("cell raster belongs to a different native evidence cut")
 
     @classmethod
     def from_storage(
@@ -384,7 +386,11 @@ class NativeJournalCut:
         )
         hashes = data.get("proof_sha256")
         digest = hashes.get("runtime") if isinstance(hashes, dict) else None
-        if not isinstance(digest, str) or len(digest) != 64 or fixed.format_version != 3:
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or fixed.format_version not in CELL_FORMATS
+        ):
             raise ValueError("missing runtime proof for five-state cut")
         runtime = RuntimeProof(data.get("runtime_bytes"), bytes.fromhex(digest))
         expected["runtime"] = runtime.digest.hex()
@@ -480,7 +486,10 @@ class NativeJournalCut:
 def verify_observation_context(
     context: bytes, fixed: FixedCheckpoint, watermark: int
 ) -> NativeJournalCut:
-    if not 4 < len(context) <= 4 + MAX_RECEIPT + MAX_RECORD or fixed.format_version != 3:
+    if (
+        not 4 < len(context) <= 4 + MAX_RECEIPT + MAX_RECORD
+        or fixed.format_version not in CELL_FORMATS
+    ):
         raise ValueError("invalid recovery context for fixed checkpoint")
     (size,) = _TEXT_LENGTH.unpack_from(context)
     if not 0 < size <= MAX_RECEIPT or 4 + size >= len(context):

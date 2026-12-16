@@ -1,6 +1,7 @@
 #include "fixed_raster.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <set>
@@ -14,6 +15,62 @@ namespace {
 
 using namespace minimal_vehicle::native;
 using TileKey = std::tuple<std::string, std::int64_t, std::int64_t>;
+
+void check_center_sampling() {
+    FreeMask full;
+    full.fill(0xff);
+    for (const auto layer : {FreeLayer::measured, FreeLayer::inferred}) {
+        for (const double yaw : {0., .37}) {
+            const Point origin = yaw ? Point{.073, -.119} : Point{0, 0};
+            const Point offset = yaw ? Point{-.43, -.72} : Point{.015, .015};
+            FixedRaster raster(.03, origin, {{-1, -1}, {1, 1}}, FixedRaster::Mode::cells);
+            RasterBatch batch;
+            batch.anchor_poses["a"] = {offset, yaw};
+            for (int y = 0; y < 3; ++y)
+                for (int x = 0; x < 3; ++x)
+                    batch.free_tiles.push_back({"a", {x, y}, full, layer});
+            raster.commit(batch);
+            // Enumerate the whole bounding box independently, including the exterior.
+            for (int y = -70; y <= 120; ++y) {
+                for (int x = -70; x <= 120; ++x) {
+                    const double dx = origin.x + (x + .5) * .03 - offset.x;
+                    const double dy = origin.y + (y + .5) * .03 - offset.y;
+                    const double u = dx * std::cos(yaw) + dy * std::sin(yaw);
+                    const double v = dy * std::cos(yaw) - dx * std::sin(yaw);
+                    const bool expected = yaw ? u >= 0 && v >= 0 && u < 2.88 && v < 2.88
+                                              : x >= 0 && x < 96 && y >= 0 && y < 96;
+                    const auto cell = raster.cell_evidence({x, y});
+                    if (cell.measured != (expected && layer == FreeLayer::measured)
+                        || cell.inferred != (expected && layer == FreeLayer::inferred))
+                        throw std::runtime_error("incorrect centre ownership at " + std::to_string(x)
+                                                 + "," + std::to_string(y));
+                }
+            }
+        }
+    }
+}
+
+void check_boundary_and_partial_overlap() {
+    FixedRaster raster(.03, {0, 0}, {{-64, -1}, {1, 2}}, FixedRaster::Mode::cells);
+    RasterBatch batch;
+    batch.anchor_poses["a"] = {{.015, 0}, 0};
+    FreeMask left{}, right{};
+    left[3] = 0x80;
+    right[0] = 0x05;  // Gap at -31.
+    batch.free_tiles = {{"a", {-2, 0}, left, FreeLayer::measured},
+                        {"a", {-1, 0}, right, FreeLayer::inferred}};
+    raster.commit(batch);
+    const auto edge = raster.cell_evidence({-32, 0});
+    if (edge.measured || !edge.inferred || !raster.cell_evidence({-33, 0}).measured
+        || raster.cell_evidence({-31, 0}).inferred || !raster.cell_evidence({-30, 0}).inferred)
+        throw std::runtime_error("negative half-open boundary or sparse hole changed");
+    batch = {};
+    batch.expected_revision = raster.current().revision;
+    batch.inferred_invalidations = {{-31, 0}};  // Only partial overlap with the bit at -32.
+    raster.commit(batch);
+    if (raster.cell_evidence({-32, 0}).inferred || !raster.cell_evidence({-30, 0}).inferred)
+        throw std::runtime_error("partial overlap did not revoke exactly one inferred bit");
+}
 
 void check_inferred_revocation() {
     FixedRaster raster(.03, {0, 0}, {{-64, -64}, {64, 64}}, FixedRaster::Mode::cells);
@@ -273,6 +330,8 @@ int main(int argc, char** argv) {
         if (!input) {
             throw std::runtime_error("could not open raster trace");
         }
+        check_center_sampling();
+        check_boundary_and_partial_overlap();
         check_inferred_revocation();
         check_sparse_support_queries();
         replay(input);

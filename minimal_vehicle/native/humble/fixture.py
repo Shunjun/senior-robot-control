@@ -25,7 +25,7 @@ def fixed_cut(prefix):
     receipt = b"".join(sha256(content).digest() for content in (payload, graph, data, pixels))
     assert Path(prefix + ".fixed-proof").read_bytes() == receipt
     magic, version, size, _ = unpack_from("<8sIQQ", payload)
-    assert magic == b"MVFIXED\0" and version in (1, 2, 3) and size == len(payload)
+    assert magic == b"MVFIXED\0" and version in (1, 2, 3, 4) and size == len(payload)
     offset = 28
     fields = []
     for _ in range(2):
@@ -36,8 +36,8 @@ def fixed_cut(prefix):
     resolution, _, _, left, bottom, right, top, _, evidence, _, _ = unpack_from(
         "<ddd4q4Q", payload, offset
     )
-    assert resolution == (0.03 if version == 3 else 0.05)
-    assert version != 3 or 3 not in pixels
+    assert resolution == (0.03 if version in (3, 4) else 0.05)
+    assert version not in (3, 4) or 3 not in pixels
     assert len(pixels) == (right - left) * (top - bottom) and 0 in pixels
     return fields[1], evidence, pixels
 
@@ -1456,7 +1456,7 @@ def journal_scenarios(
             for item in (terminal, tail):
                 meta = decode(item)[1]
                 write = meta["map_write"]
-                assert meta["map_write_version"] == 3 and write["graph"] == meta["graph_after"]
+                assert meta["map_write_version"] == 4 and write["graph"] == meta["graph_after"]
                 assert write["anchor"] == meta["continuation"]["basis"]["anchor_id"]
                 if meta["sdk_registered"] or meta["graph_before"] != meta["graph_after"]:
                     assert write["delta"] == "none"
@@ -2147,7 +2147,7 @@ def journal_scenarios(
                 assert meta["sdk_registered"] is registered
                 assert meta["fixed_status"] == 3 and meta["fixed_rejection"] == "raster_extent"
                 assert meta["error"] == "" and meta["fixed_protocol"] == 1
-                assert meta["map_write_version"] == 3 and meta["map_write"] == {
+                assert meta["map_write_version"] == 4 and meta["map_write"] == {
                     "graph": meta["graph_after"],
                     "anchor": meta["continuation"]["basis"]["anchor_id"],
                     "delta": "none",
@@ -2183,7 +2183,7 @@ def journal_scenarios(
             for label, key, replacement in (
                 ("old", b"fixed_protocol", b"other_protocol"),
                 ("forged", b"raster_extent", b"hit_footprint"),
-                ("write-version", b'"map_write_version":3', b'"map_write_version":4'),
+                ("write-version", b'"map_write_version":4', b'"map_write_version":5'),
                 ("write-delta", b'"delta":"none"', b'"delta":"null"'),
             ):
                 active = Session(label)

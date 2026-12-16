@@ -13,7 +13,7 @@ std::unique_ptr<MappingEvidence> MappingEvidence::historical_empty() {
         std::make_unique<StableEvidence>(Point{0, 0}, RasterExtent{{0, 0}, {1, 1}})));
 }
 std::unique_ptr<MappingEvidence> MappingEvidence::restore_checkpoint(const StableCheckpoint& cp, const StableGraphCut& loaded) {
-    if (cp.format_version != 3) throw std::invalid_argument("unsupported fixed checkpoint version");
+    if (!cp.cell_format()) throw std::invalid_argument("unsupported fixed checkpoint version");
     return std::unique_ptr<MappingEvidence>(new MappingEvidence(CellEvidence::restore_checkpoint(cp, loaded)));
 }
 void MappingEvidence::interrupt_confirmation() {
@@ -29,7 +29,7 @@ CellRuntimeCut MappingEvidence::capture_runtime() const {
 }
 std::unique_ptr<MappingEvidence> MappingEvidence::restore_checkpoint(const StableCheckpoint& cp,const StableGraphCut& graph,
     const std::vector<std::uint8_t>& bytes,const CellRuntimeBinding& binding,std::size_t budget) {
-    if(cp.format_version!=3) throw std::invalid_argument("runtime restore requires v3");
+    if (!cp.cell_format()) throw std::invalid_argument("runtime restore requires a cell checkpoint");
     return std::unique_ptr<MappingEvidence>(new MappingEvidence(CellEvidence::restore_checkpoint(cp,graph,bytes,binding,budget)));
 }
 bool MappingEvidence::cell_mode() const noexcept { return std::holds_alternative<std::unique_ptr<CellEvidence>>(owner_); }

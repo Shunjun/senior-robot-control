@@ -868,7 +868,7 @@ private:
                     throw std::invalid_argument("cut graph/fixed proof");
             }
             const auto cp=decode_checkpoint(read_bytes(prefix+".fixed"));
-            if(cp.format_version!=3) throw std::invalid_argument("journal restore requires five-state checkpoint");
+            if (!cp.cell_format()) throw std::invalid_argument("journal restore requires five-state checkpoint");
             if(context.get<std::string>("map_id")!=map || json_u64(context,"content_generation")!=generation
                 || json_u64(context,"graph_after")!=cp.graph.sequence || json_u64(context,"evidence_after")!=cp.evidence_revision
                 || context.get<std::string>("owner_id")!=cut.get<std::string>("owner_id")
@@ -1549,7 +1549,7 @@ private:
     std::optional<BasisPin> basis_;
     std::optional<BasisPin> registered_;
     bool legacy_ = false;
-    bool fixed_ = true;  // Fresh/cleared maps have a v3 cut even before the first confirmed obstacle.
+    bool fixed_ = true;  // Fresh/cleared maps have a fixed cut before the first confirmed obstacle.
     std::optional<std::uint64_t> published_version_;
     std::optional<std::uint64_t> published_graph_;
     std::int64_t published_stamp_ns_ = 0;

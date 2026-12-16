@@ -62,6 +62,7 @@ struct RasterBatch {
     std::vector<RaySegment> world_hits{};
     // Current-cut world lattice cells, not retained historical ray sources.
     std::vector<Cell> inferred_invalidations{};
+    FreeSampling sampling = FreeSampling::center;  // Cell mode only.
 };
 
 struct RasterFreeTile {
@@ -83,6 +84,7 @@ struct RasterCommit {
     std::uint64_t revision = 0;
     std::shared_ptr<const FixedGrid> grid;
     std::vector<Cell> dirty_tiles;  // Lattice tile coordinates, sorted x then y.
+    FreeSampling sampling = FreeSampling::whole;
     bool content_changed = false;  // Admitted members/poses/extent, independent of pixels.
 };
 

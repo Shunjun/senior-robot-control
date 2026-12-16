@@ -35,6 +35,9 @@ struct FreeBitOverlap {
     Cell local_cell;
 };
 
+//Compatible Whole coverage remains the support-removal and historical replay rule.
+enum class FreeSampling { whole, center };
+
 struct FreeTileProjection {
     std::vector<Cell> free;
     // Includes partial overlap. In local bit order, then target row and column.
@@ -44,11 +47,11 @@ struct FreeTileProjection {
 // Reduce retained independent members for one target cell.
 enum class OccupancyValue : std::uint8_t { free = 0, occupied = 100, unknown = 255 };
 
-constexpr OccupancyValue raster_value(bool has_support, bool has_full_free) noexcept {
+constexpr OccupancyValue raster_value(bool has_support, bool has_free) noexcept {
     if (has_support) {
         return OccupancyValue::occupied;
     }
-    return has_full_free ? OccupancyValue::free : OccupancyValue::unknown;
+    return has_free ? OccupancyValue::free : OccupancyValue::unknown;
 }
 
 class FixedProjection {
@@ -61,7 +64,8 @@ public:
     // The output is relative to the lattice, sorted by x then y. The caller
     // pairs it with the immutable member identity from the same anchor cut.
     std::vector<Cell> support_projection(const SupportGeometry& support, AnchorPose2D pose) const;
-    FreeTileProjection free_projection(const FreeTileGeometry& tile, AnchorPose2D pose) const;
+    FreeTileProjection free_projection(const FreeTileGeometry& tile, AnchorPose2D pose,
+                                       FreeSampling sampling = FreeSampling::whole) const;
 
 private:
     double resolution_;
