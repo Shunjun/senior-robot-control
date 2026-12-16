@@ -155,6 +155,7 @@ class Navigation:
         self.stopping = False
         self.closed = False
         self.blocked = False
+        self._chassis_paused = False
         mapping.navigation = self
 
     @property
@@ -163,6 +164,8 @@ class Navigation:
             return "navigation_closed"
         if self.blocked:
             return "navigation_cleanup_unconfirmed"
+        if not self.drive.chassis_available and not self.drive.estop_latched:
+            return "chassis_serial_disconnected"
         reason = getattr(self.mapping, "localization_block_reason", None)
         if reason:
             return reason
@@ -216,10 +219,20 @@ class Navigation:
             self._ack()
 
     def map_changed(self):
-        if getattr(self.mapping, "localization_block_reason", None) or (
-            self.selection is not None and self.selection != self.mapping.generation
-        ):
+        selection_changed = self.selection is not None and self.selection != self.mapping.generation
+        localization_lost = getattr(self.mapping, "localization_block_reason", None)
+        if selection_changed or (localization_lost and not self.chassis_paused):
             self.stop("cancel")
+
+    def chassis_interrupted(self):
+        """Keep the goal while retiring the current execution grant."""
+        if self.state.phase in {"starting", "running"}:
+            self._chassis_paused = True
+            self.stop("pause")
+
+    @property
+    def chassis_paused(self) -> bool:
+        return self._chassis_paused and self.state.phase in {"revoking", "paused"}
 
     def submit(self, request, manual=False):
         operation = request.payload.operation_id
@@ -277,9 +290,10 @@ class Navigation:
             return cached[1] if cached[0] == payload else None
         if self.blocked:
             return None
-        if payload.expected_version != self.state.version or (
-            payload.action == "resume" and manual
-        ):
+        if payload.expected_version != self.state.version:
+            return None
+        changed_map = self.chassis_paused and self.selection != self.mapping.generation
+        if payload.action == "resume" and (manual or changed_map):
             return None
         transition = tasks.command(
             self.state,
@@ -300,6 +314,7 @@ class Navigation:
         return receipt
 
     def _start(self):
+        self._chassis_paused = False
         self.stopping = False
         self.worker = asyncio.create_task(self._execute(self.state.pending))
 

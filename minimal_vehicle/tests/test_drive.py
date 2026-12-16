@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from minimal_vehicle.distance_limit import limit_linear
-from minimal_vehicle.drive import Drive, DriveConfig, Velocity
+from minimal_vehicle.drive import ChassisLink, Drive, DriveConfig, Velocity
 from minimal_vehicle.ros_io import RosIO, ScanSectors, publish_twist
 from vehicle_core.sensor_policy import default_policy
 
@@ -42,6 +42,28 @@ class DriveTests(unittest.TestCase):
             range_max=5.0,
         )
         self.drive.observe(*self.sectors.distances(scan))
+
+    def test_new_chassis_generation_replaces_transport_and_discards_held_output(self):
+        ros = RosIO.__new__(RosIO)
+        ros._node, ros._twist_type, ros._publisher = Mock(), object, None
+        retired = Mock()
+        ros._receive_chassis_link("c10_20_1 connected", self.drive, retired)
+        old = ros._publisher
+        self.drive.set_input(1, 0, "high")
+
+        # A depth-one status subscription can miss the disconnected update.
+        ros._receive_chassis_link("c10_20_2 connected", self.drive, retired)
+        self.assertEqual(self.drive.chassis_link, ChassisLink("c10_20_2", True))
+        self.assertEqual(self.drive.velocity, Velocity())
+        ros._node.destroy_publisher.assert_called_once_with(old)
+        ros._node.create_publisher.assert_called_with(object, "/cmd_vel/c10_20_2", 1)
+        self.assertEqual(retired.call_count, 2)
+
+        self.drive.set_input(1, 0, "high")
+        ros._receive_chassis_link("c10_20_2 connected", self.drive, retired)
+        ros._receive_chassis_link("malformed", self.drive, retired)
+        self.assertEqual(self.drive.velocity, Velocity(1, 0))
+        self.assertEqual(retired.call_count, 2)
 
     def test_direction_geometry_and_empty_replacement(self):
         self.drive.set_input(1, 0.25, "high")

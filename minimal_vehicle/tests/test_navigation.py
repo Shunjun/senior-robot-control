@@ -9,7 +9,7 @@ from senior_contracts.mapping import MapRefPayload
 from senior_contracts.snapshot import RobotPosePayload
 from test_agent import frame
 
-from minimal_vehicle.drive import Drive, DriveConfig
+from minimal_vehicle.drive import ChassisLink, Drive, DriveConfig, Velocity
 from minimal_vehicle.navigation import Navigation
 from minimal_vehicle.protocol import ControlSession
 from minimal_vehicle.raster import Geometry, Raster
@@ -131,6 +131,48 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertEqual(len(self.action.calls), 2)
         self.assertEqual(self.navigation.state.epoch, 2)
+
+    async def test_chassis_disconnect_pauses_and_reconnect_requires_explicit_resume(self):
+        self.drive.update_chassis_link(ChassisLink("first", True))
+        self.drive.observe(5, 5)
+        self.action.accept.set()
+        self.assertTrue(self.goal().ok)
+        original = await self.next_move()
+        grant = self.drive.start_navigation()
+        grant.receive(0.2, 0)
+        self.assertEqual(self.drive.velocity, Velocity(0.2, 0))
+
+        self.drive.update_chassis_link(ChassisLink("first", False))
+        self.navigation.chassis_interrupted()
+        self.assertFalse(grant.active)
+        grant.receive(0.2, 0)
+        self.assertEqual(self.drive.velocity, Velocity())
+        await self.navigation.worker
+        self.assertEqual(self.navigation.query("op")["phase"], "paused")
+        self.assertEqual(self.navigation.block_reason, "chassis_serial_disconnected")
+
+        def resume(seq):
+            payload = dict(
+                request_id=f"resume-{seq}",
+                expected_version=self.navigation.state.version,
+                task_id="op",
+                action="resume",
+            )
+            return self.session.receive(frame("task.execution.command", seq, payload))[0].payload
+
+        self.assertFalse(resume(4).data.accepted)
+        self.drive.update_chassis_link(ChassisLink("second", True))
+        self.mapping.localization_block_reason = "localization_matching"
+        self.navigation.map_changed()
+        self.assertFalse(resume(5).data.accepted)
+        self.assertTrue(self.navigation.chassis_paused)
+        self.assertEqual(self.action.calls, [original])
+        self.mapping.localization_block_reason = None
+        self.assertTrue(resume(6).data.accepted)
+        self.assertEqual(await self.next_move(), original)
+        self.assertEqual(self.navigation.state.task_id, "op")
+        self.assertEqual(self.navigation.state.epoch, 2)
+        self.assertFalse(self.navigation.chassis_paused)
 
     async def test_cancel_late_accept_and_switch_map(self):
         self.goal()

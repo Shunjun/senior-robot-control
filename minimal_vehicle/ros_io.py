@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from minimal_vehicle.drive import Drive, NavigationRun, Velocity
+from minimal_vehicle.drive import ChassisLink, Drive, NavigationRun, Velocity
 
 if TYPE_CHECKING:
     from sensor_msgs.msg import LaserScan
@@ -16,6 +16,15 @@ if TYPE_CHECKING:
     from minimal_vehicle.telemetry import Telemetry
 
 PUBLISH_INTERVAL_SECONDS = 0.05
+CHASSIS_LINK_TOPIC = "/minimal_vehicle/chassis_link"
+
+
+def parse_chassis_link(data: str) -> ChassisLink | None:
+    match = re.fullmatch(r"(c[0-9]+_[0-9]+_[0-9]+) (connected|disconnected)", data)
+    if match is None:
+        return None
+    generation, state = match.groups()
+    return ChassisLink(generation, state == "connected")
 
 
 class ScanMessage(Protocol):
@@ -128,6 +137,7 @@ class RosIO:
         twist_topic: str,
         odom_topic: str | None,
         sectors: ScanSectors,
+        chassis_required: bool = False,
     ) -> None:
         import rclpy
         from geometry_msgs.msg import Twist
@@ -146,12 +156,15 @@ class RosIO:
         self._scan_qos = qos_profile_sensor_data
         self._twist_type = Twist
         self._telemetry_type = String
+        self._chassis_required = chassis_required
 
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
         try:
             self._node = rclpy.create_node("minimal_vehicle")
             try:
-                self._publisher = self._node.create_publisher(Twist, twist_topic, 1)
+                self._publisher = (
+                    None if chassis_required else self._node.create_publisher(Twist, twist_topic, 1)
+                )
             except Exception:
                 self._node.destroy_node()
                 raise
@@ -186,7 +199,31 @@ class RosIO:
 
     def publish(self, velocity: Velocity) -> None:
         """Send a command to the configured Twist topic."""
-        publish_twist(self._publisher, self._twist_type, velocity)
+        if self._publisher is not None:
+            publish_twist(self._publisher, self._twist_type, velocity)
+
+    def _receive_chassis_link(
+        self,
+        message: str,
+        drive: Drive,
+        interrupted: Callable[[], None] | None,
+    ) -> None:
+        link = parse_chassis_link(message)
+        if link is None or link == drive.chassis_link:
+            return
+        if self._publisher is not None:
+            self._node.destroy_publisher(self._publisher)
+            self._publisher = None
+        drive.update_chassis_link(link)
+        if interrupted is not None:
+            interrupted()
+        if link.connected:
+            # DDS cannot deliver a queued Twist from another connection to this reader.
+            self._publisher = self._node.create_publisher(
+                self._twist_type,
+                f"/cmd_vel/{link.generation}",
+                1,
+            )
 
     def observe_startup(self, config):
         """Attach startup subscriptions to this context and existing spin loop."""
@@ -200,6 +237,7 @@ class RosIO:
         telemetry: "Telemetry",
         *,
         raw_witness: Callable[["LaserScan"], None] | None = None,
+        chassis_interrupted: Callable[[], None] | None = None,
     ) -> None:
         """Process sensor messages and periodically republish the drive output."""
 
@@ -216,7 +254,19 @@ class RosIO:
         )
         odometry = None
         vehicle_telemetry = None
+        chassis_subscription = None
         try:
+            if self._chassis_required:
+                from rclpy.qos import DurabilityPolicy, QoSProfile
+
+                chassis_subscription = self._node.create_subscription(
+                    self._telemetry_type,
+                    CHASSIS_LINK_TOPIC,
+                    lambda message: self._receive_chassis_link(
+                        message.data, drive, chassis_interrupted
+                    ),
+                    QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+                )
             vehicle_telemetry = self._node.create_subscription(
                 self._telemetry_type,
                 "/senior/vehicle_telemetry",
@@ -251,6 +301,8 @@ class RosIO:
                 self._node.destroy_subscription(odometry)
             if vehicle_telemetry is not None:
                 self._node.destroy_subscription(vehicle_telemetry)
+            if chassis_subscription is not None:
+                self._node.destroy_subscription(chassis_subscription)
 
     def close(self) -> None:
         """Destroy ROS entities and shut down the context."""
