@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 from senior_contracts.settings import DrivingValues
-from senior_contracts.snapshot import VehicleDimensions
+from senior_contracts.snapshot import SnapshotEnvelope, VehicleDimensions
 from senior_contracts.transport import HeartbeatReply, HeartbeatRequest
 from senior_contracts.wire import (
     DEVICE_REVOKED_CLOSE_CODE,
@@ -176,6 +176,15 @@ class Agent:
             if not task.cancelled() and (error := task.exception()) is not None:
                 LOGGER.error("Deferred request failed", exc_info=error)
 
+        async def send_snapshot(snapshot: SnapshotEnvelope) -> bool:
+            try:
+                text = serialize_envelope(snapshot).decode()
+            except Exception:
+                LOGGER.warning("Vehicle snapshot encoding failed")
+                return False
+            await socket.send(text)
+            return True
+
         async def send_reports() -> None:
             next_report = loop.time()
             next_snapshot_poll = next_report
@@ -205,13 +214,19 @@ class Agent:
                     await socket.send(heartbeat.model_dump_json())
                     next_report = now + HEARTBEAT_INTERVAL_SECONDS
                 if heartbeat_due or now >= next_snapshot_poll:
-                    has_scan = control.has_map_scan() or (
-                        self._telemetry is not None and self._telemetry.has_recent_scan()
-                    )
-                    if heartbeat_due or has_scan or previous_scan:
-                        await socket.send(serialize_envelope(control.snapshot()).decode())
-                    previous_scan = has_scan
                     next_snapshot_poll = now + MAP_SNAPSHOT_INTERVAL_SECONDS
+                    try:
+                        has_scan = control.has_map_scan() or (
+                            self._telemetry is not None and self._telemetry.has_recent_scan()
+                        )
+                    except Exception:
+                        LOGGER.warning("Vehicle snapshot scan check failed")
+                        continue
+                    if heartbeat_due or has_scan or previous_scan:
+                        snapshot = control.optional_snapshot()
+                        # Retry clearing a previously sent scan until the report is sent.
+                        if snapshot is not None and await send_snapshot(snapshot):
+                            previous_scan = has_scan
 
         async def receive() -> None:
             nonlocal deadline
@@ -230,7 +245,10 @@ class Agent:
                         await socket.send(replies)
                     elif isinstance(replies, list):
                         for reply in replies:
-                            await socket.send(serialize_envelope(reply).decode())
+                            if isinstance(reply, SnapshotEnvelope):
+                                await send_snapshot(reply)
+                            else:
+                                await socket.send(serialize_envelope(reply).decode())
                     else:
                         # SDK operations and persistence run independently of
                         # transport and manual input.
@@ -397,11 +415,20 @@ async def run_vehicle(
             await mapping.run(initial_matching_complete=nav2_action.initial_matching_complete)
 
         mapping_task = asyncio.create_task(run_mapping()) if mapping is not None else None
-        watched = (*tasks, mapping_task) if mapping_task is not None else tasks
+        watched = set(tasks)
+        if mapping_task is not None:
+            watched.add(mapping_task)
         try:
-            done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
+            while True:
+                done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+                if agent_task in done and isinstance(agent_task.exception(), AuthenticationError):
+                    LOGGER.error("Cloud authentication failed; remote control is disabled")
+                    watched.remove(agent_task)
+                    done.remove(agent_task)
+                if done:
+                    for task in done:
+                        task.result()
+                    break
         finally:
             drive.stop()
             for task in tasks:

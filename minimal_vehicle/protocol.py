@@ -1,5 +1,6 @@
 """Shared v1 wire boundary and manual control ownership for one agent connection."""
 
+import logging
 import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
@@ -59,6 +60,7 @@ from minimal_vehicle.telemetry import Telemetry
 Outbound = ResponseEnvelope | SnapshotEnvelope
 Request = Envelope | VideoEnvelope
 DeferredReply = Coroutine[Any, Any, list[Outbound]]
+LOGGER = logging.getLogger(__name__)
 
 
 class InvalidFrame(ValueError):
@@ -408,7 +410,8 @@ class ControlSession:
         self.authority = None
         response = self._response(request)
         self._safety_replies[key] = (revision, response)
-        return [response, self.snapshot()]
+        snapshot = self.optional_snapshot()
+        return [response] if snapshot is None else [response, snapshot]
 
     def _response(
         self,
@@ -440,6 +443,14 @@ class ControlSession:
             and observation.scan is not None
             and observation.scan.expires_at > time.monotonic()
         )
+
+    def optional_snapshot(self) -> SnapshotEnvelope | None:
+        """Build a report independently of request settlement and transport."""
+        try:
+            return self.snapshot()
+        except Exception:
+            LOGGER.warning("Vehicle snapshot construction failed")
+            return None
 
     def snapshot(self) -> SnapshotEnvelope:
         """Describe process-local manual state and only the capabilities wired here."""
