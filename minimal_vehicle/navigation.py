@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from math import ceil, cos, floor, hypot, isfinite, sin
+from threading import Event
 from uuid import uuid4
 
 import numpy as np
@@ -14,6 +15,8 @@ from minimal_vehicle.frontier import Frontier, contains, distance, half_extents,
 from minimal_vehicle.nav2 import Nav2Canceled, Nav2CleanupError
 
 LOGGER = logging.getLogger(__name__)
+# Match the local hardware recovery cadence between bounded cleanup attempts.
+_CLEANUP_RETRY_SECONDS = 1.0
 
 
 def _opening(raster, pose, radius):
@@ -155,6 +158,7 @@ class Navigation:
         self.stopping = False
         self.closed = False
         self.blocked = False
+        self._cleanup_task = None
         self._chassis_paused = False
         mapping.navigation = self
 
@@ -288,7 +292,7 @@ class Navigation:
         cached = self.commands.get(payload.request_id)
         if cached is not None:
             return cached[1] if cached[0] == payload else None
-        if self.blocked:
+        if self.closed or (self.blocked and payload.action == "resume"):
             return None
         if payload.expected_version != self.state.version:
             return None
@@ -362,7 +366,12 @@ class Navigation:
                 continue
             if not available:
                 return False
-            await self.action.execute(self.target, retire, accepted, select=segment.select)
+            try:
+                await self.action.execute(self.target, retire, accepted, select=segment.select)
+            except Nav2CleanupError as exc:
+                # An intermediate opening does not complete the requested goal.
+                exc.goal_succeeded = False
+                raise
             self.drive.revoke_navigation()
             if stopped():
                 return False
@@ -377,11 +386,17 @@ class Navigation:
     async def _execute(self, run):
         try:
             ok = await self._segments(run)
-        except Nav2CleanupError:
+        except Nav2CleanupError as exc:
             self.blocked = True
             self.drive.revoke_navigation()
-            self.stop("fault")
             LOGGER.exception("Nav2 cleanup unresolved; further runs blocked")
+            if exc.retry is None:
+                if not self.stopping:
+                    self.stop("pause")
+            elif not self.closed:
+                self._cleanup_task = asyncio.create_task(
+                    self._retry_cleanup(run, exc.goal_succeeded, exc.retry)
+                )
             return
         except Nav2Canceled:
             if not self.stopping:
@@ -390,6 +405,33 @@ class Navigation:
         except Exception:
             LOGGER.exception("Nav2 run failed")
             ok = False
+        self._settle(run, ok)
+
+    async def _retry_cleanup(self, run, ok, retry):
+        halt = Event()
+        attempt = None
+        try:
+            while not self.closed:
+                await asyncio.sleep(_CLEANUP_RETRY_SECONDS)
+                attempt = asyncio.create_task(asyncio.to_thread(retry, halt))
+                try:
+                    await asyncio.shield(attempt)
+                except Nav2CleanupError as exc:
+                    if exc.retry is not None:
+                        retry = exc.retry
+                    continue
+                self.blocked = False
+                self._settle(run, ok)
+                return
+        except asyncio.CancelledError:
+            halt.set()
+            if attempt is not None:
+                await asyncio.gather(attempt, return_exceptions=True)
+            raise
+        finally:
+            self._cleanup_task = None
+
+    def _settle(self, run, ok):
         if self.state.task_id != run.task_id or self.state.epoch != run.epoch:
             return
         self.drive.revoke_navigation()
@@ -452,10 +494,15 @@ class Navigation:
     async def close(self):
         self.closed = True
         self.stop("cancel")
+        cleanup = self._cleanup_task
+        if cleanup is not None:
+            cleanup.cancel()
+            await asyncio.gather(cleanup, return_exceptions=True)
+            self._cleanup_task = None
         check = getattr(self.action, "check_task", None)
         if check is not None:
             await check
         if self.worker is not None:
             await self.worker
         if self.blocked:
-            raise RuntimeError("Nav2 process exit remains unresolved")
+            LOGGER.warning("Nav2 process exit remains unresolved at shutdown")
