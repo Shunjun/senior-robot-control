@@ -36,7 +36,7 @@ enum class GeometryAssociation {
     shape_only,
 };
 
-inline constexpr std::uint64_t current_map_write_version = 4;
+inline constexpr std::uint64_t current_map_write_version = 5;
 
 //Compatible Unmarked and v1 journals use the original hit window.
 constexpr bool scores_surfaces(std::uint64_t version) { return version >= 2; }
