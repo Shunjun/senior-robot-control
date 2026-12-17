@@ -2881,3 +2881,35 @@ it('V24 retains the uncertain calibration request across settings categories and
   expect(queries.at(-1)).toEqual({start_request_id:original});
   expect(starts).toBe(1);
 });
+
+it("follows only the qualified map pose across navigation and task tools", async () => {
+  const link = new FakeLink();
+  const current = snapshot("robot-alpha", {
+    map_generation: "live-grid", map_grid_id: "A", robot_pose: { x: .2, y: .4, yaw: 0 },
+  });
+  link.requestImpl = async type => type === "map.manifest" ? {
+    data: {
+      robot_id: current.robot_id, map_ref: current.map_ref, grid_id: "A",
+      width: 1, height: 1, resolution: 1, origin: { x: 0, y: 0, yaw: 0 },
+      tile_size: 32, ...singleBatch(current.map_generation),
+    },
+  } : { ok: true };
+  const view = (value: RobotSnapshot) => <ControlSurface robotId={value.robot_id} link={link} snapshot={value} />;
+  const { rerender, container } = render(view(current));
+  const surface = () => screen.getByRole("application", { name: "地图" });
+  const follow = () => screen.getByRole("button", { name: "车头朝上跟随" });
+  await waitFor(() => expect(container.querySelector('[data-marker="robot"]')).not.toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "导航与定位" }));
+  fireEvent.click(follow());
+  await waitFor(() => expect(Number(surface().dataset.rotation)).toBeLessThan(-.1));
+  rerender(view({ ...current, localized: false }));
+  const angle = surface().dataset.rotation;
+  await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)); });
+  expect(surface().dataset.rotation).toBe(angle);
+  expect(follow().getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(screen.getByRole("button", { name: "任务管理" }));
+  rerender(view({ ...current, robot_pose: { x: .8, y: .3, yaw: Math.PI } }));
+  if (follow().getAttribute("aria-pressed") === "false") fireEvent.click(follow());
+  await waitFor(() => expect(Number(surface().dataset.rotation)).toBeCloseTo(Math.PI / 2));
+  expect(Number(surface().dataset.centerX)).toBeCloseTo(.8);
+});

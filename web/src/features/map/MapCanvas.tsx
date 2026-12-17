@@ -1,5 +1,7 @@
 import {
   useEffect,
+  useLayoutEffect,
+  useCallback,
   useId,
   useMemo,
   useRef,
@@ -11,7 +13,8 @@ import {
 
 import { createPortal } from "react-dom";
 
-import { ZoomIn, ZoomOut, LocateFixed, Maximize } from "lucide-react";
+import { Compass, useHeadingFollow, wrapAngle } from "./MapRotation";
+import { Navigation2, ZoomIn, ZoomOut, LocateFixed, Maximize } from "lucide-react";
 import type { MapRef, SnapshotPayload } from "../../api/protocol";
 import vehicleMarker from "../../assets/vehicle-marker.svg";
 
@@ -298,6 +301,8 @@ export interface SafetyZone {
 
 /** The window onto the map frame. `zoom` is pixels per metre; screen y grows downwards. */
 export interface MapView {
+  /** Clockwise screen rotation, in radians. */
+  rotation?: number;
   center: Point;
   zoom: number;
   width: number;
@@ -308,7 +313,7 @@ export interface MapView {
 // user zoom changes its px/m; resizing derives a separate effective view below.
 function viewForSurface(logical: MapView, size: { width: number; height: number }): MapView {
   return {
-    center: logical.center,
+    ...logical,
     zoom: logical.zoom * Math.min(size.width / logical.width, size.height / logical.height),
     ...size,
   };
@@ -354,29 +359,30 @@ export function worldToGrid(map: OccupancySnapshot, point: Point): Point {
   };
 }
 
+function rotate(point: Point, radians: number): Point {
+  const cos = Math.cos(radians);
+  const sin = Math.sin(radians);
+  return { x: cos * point.x - sin * point.y, y: sin * point.x + cos * point.y };
+}
+
 export function worldToScreen(view: MapView, point: Point): Point {
-  return {
-    x: view.width / 2 + (point.x - view.center.x) * view.zoom,
-    y: view.height / 2 - (point.y - view.center.y) * view.zoom,
-  };
+  const offset = rotate({ x: point.x - view.center.x, y: view.center.y - point.y }, view.rotation ?? 0);
+  return { x: view.width / 2 + offset.x * view.zoom, y: view.height / 2 + offset.y * view.zoom };
 }
 
 // Each closed subpath draws one 3px dot. Keep the radius fixed across zoom levels.
 function scanPath(view: MapView, points: readonly number[]): string {
   let path = "";
   for (let i = 0; i < points.length; i += 2) {
-    const x = view.width / 2 + (points[i]! - view.center.x) * view.zoom;
-    const y = view.height / 2 - (points[i + 1]! - view.center.y) * view.zoom;
+    const { x, y } = worldToScreen(view, { x: points[i]!, y: points[i + 1]! });
     path += `M${x - 3} ${y}a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z`;
   }
   return path;
 }
 
 export function screenToWorld(view: MapView, point: Point): Point {
-  return {
-    x: view.center.x + (point.x - view.width / 2) / view.zoom,
-    y: view.center.y - (point.y - view.height / 2) / view.zoom,
-  };
+  const offset = rotate({ x: point.x - view.width / 2, y: point.y - view.height / 2 }, -(view.rotation ?? 0));
+  return { x: view.center.x + offset.x / view.zoom, y: view.center.y - offset.y / view.zoom };
 }
 
 export function gridToScreen(
@@ -469,6 +475,8 @@ export interface MapCanvasProps {
   /** Initial viewport. Without it the map is fitted to the surface. */
   view?: MapView;
   robot?: Pose | null;
+  /** Only a qualified pose in this map, never the local origin preview. */
+  followPose?: Pose | null;
   robotDimensions?: SnapshotPayload["vehicle_dimensions"];
   /** Fresh laser hits already transformed into the map frame. */
   scanPoints?: readonly number[];
@@ -506,9 +514,9 @@ const AMBER = "#ff7532";
 
 interface Gesture {
   pointerId: number;
-  mode: "pan" | "pick" | "heading";
+  mode: "pan" | "pick" | "heading" | "rotate";
+  view: MapView;
   startScreen: Point;
-  startCenter: Point;
   startWorld: Point;
   yaw: number | null;
 }
@@ -540,6 +548,7 @@ export function MapCanvas({
   stale,
   view: initialView,
   robot = null,
+  followPose = null,
   robotDimensions,
   scanPoints = [],
   home = null,
@@ -584,10 +593,30 @@ export function MapCanvas({
   );
   const picking = pickEnabled && interactionsEnabled && onPick !== undefined;
 
+  const [following, setFollowing] = useState(false);
+  const touches = useRef(new Map<number, Point>());
+  const nativeAngle = useRef<number | null>(null);
+  const cancelGesture = useCallback(() => {
+    gestureRef.current = null;
+    setPending(null);
+  }, []);
+  const rotateTo = useCallback((rotation: number) => {
+    cancelGesture();
+    fittedToSurface.current = true;
+    setFollowing(false);
+    setPlacement(current => ({ ...current, rotation: wrapAngle(rotation) }));
+  }, [cancelGesture]);
+  const turnBy = useCallback((delta: number) => {
+    fittedToSurface.current = true;
+    setFollowing(false);
+    setPlacement(current => ({ ...current, rotation: wrapAngle((current.rotation ?? 0) + delta) }));
+  }, []);
+  useHeadingFollow(following && !stale && !pending ? followPose : null, placement, setPlacement);
+
   const mapId = map.map_ref?.map_id ?? null;
   const mapRevision = map.map_ref?.reference_revision ?? null;
   const fitted = useRef({ mapId, mapRevision });
-  useEffect(() => {
+  useLayoutEffect(() => {
     // A different map or revision starts from a fitted view, not the old one's framing.
     if (
       fitted.current.mapId === mapId &&
@@ -595,9 +624,13 @@ export function MapCanvas({
     )
       return;
     fitted.current = { mapId, mapRevision };
+    cancelGesture();
+    touches.current.clear();
+    nativeAngle.current = null;
+    setFollowing(false);
     const next = fitView(map, size.width, size.height);
     setPlacement(next);
-  }, [map, mapId, mapRevision, size.width, size.height]);
+  }, [map, mapId, mapRevision, size.width, size.height, cancelGesture]);
 
   // Follow the surface's real size where the browser can tell us.
   useEffect(() => {
@@ -634,15 +667,17 @@ export function MapCanvas({
     return { raw, filtered, removed };
   }, [map.cells]);
 
-  // Cells are drawn on a canvas; markers and zones are SVG on top.
-  useEffect(() => {
+  // Paint before the SVG frame becomes visible.
+  useLayoutEffect(() => {
     const canvas = canvasRef.current;
     if (canvas === null) return;
     const context = canvas.getContext("2d");
     if (context === null) return;
     const ratio = window.devicePixelRatio || 1;
-    canvas.width = Math.round(size.width * ratio);
-    canvas.height = Math.round(size.height * ratio);
+    const width = Math.round(size.width * ratio);
+    const height = Math.round(size.height * ratio);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     context.setTransform(1, 0, 0, 1, 0, 0);
     context.clearRect(0, 0, canvas.width, canvas.height);
     const p0 = gridToScreen(view, map, 0, 0);
@@ -684,6 +719,7 @@ export function MapCanvas({
     if (element === null) return;
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
+      cancelGesture();
       const rect = element.getBoundingClientRect();
       const anchor = {
         x: event.clientX - rect.left,
@@ -695,6 +731,7 @@ export function MapCanvas({
         const frame = viewForSurface(current, size);
         const before = screenToWorld(frame, anchor);
         const zoom = clampZoom(current.zoom * factor);
+        if (following) return { ...current, zoom };
         const moved = screenToWorld(viewForSurface({ ...current, zoom }, size), anchor);
         return {
           ...current,
@@ -708,7 +745,36 @@ export function MapCanvas({
     };
     element.addEventListener("wheel", onWheel, { passive: false });
     return () => element.removeEventListener("wheel", onWheel);
-  }, [size.width, size.height]);
+  }, [size.width, size.height, following, cancelGesture]);
+
+  //Compatible: WebKit trackpads report cumulative clockwise degrees. Touch pointers own
+  // their own rotation so a browser reporting both cannot apply it twice.
+  useEffect(() => {
+    const element = surfaceRef.current!;
+    function start(event: Event) {
+      if (touches.current.size) return;
+      event.preventDefault();
+      cancelGesture();
+      nativeAngle.current = 0;
+    }
+    function change(event: Event) {
+      const degrees = (event as Event & { rotation: number }).rotation;
+      if (nativeAngle.current === null || !Number.isFinite(degrees)) return;
+      event.preventDefault();
+      const delta = (degrees - nativeAngle.current) * Math.PI / 180;
+      nativeAngle.current = degrees;
+      if (delta) turnBy(delta);
+    }
+    function end() { nativeAngle.current = null; }
+    element.addEventListener("gesturestart", start);
+    element.addEventListener("gesturechange", change);
+    element.addEventListener("gestureend", end);
+    return () => {
+      element.removeEventListener("gesturestart", start);
+      element.removeEventListener("gesturechange", change);
+      element.removeEventListener("gestureend", end);
+    };
+  }, [cancelGesture, turnBy]);
 
   function localPoint(event: PointerEvent<HTMLDivElement>): Point {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -721,14 +787,28 @@ export function MapCanvas({
   }
 
   function onPointerDown(event: PointerEvent<HTMLDivElement>): void {
-    if (gestureRef.current !== null) return;
+    if (event.button !== 0 && event.button !== 2) return;
     const point = localPoint(event);
-    const heading = picking && onPickHeading !== undefined && draft !== null;
+    if (event.pointerType === "touch") {
+      nativeAngle.current = null;
+      touches.current.set(event.pointerId, point);
+      if (touches.current.size > 1) {
+        cancelGesture();
+        // A second finger takes both pointers, including a first press on a
+        // waypoint. The resulting click belongs to the surface, not the marker.
+        for (const id of touches.current.keys()) event.currentTarget.setPointerCapture?.(id);
+        return;
+      }
+    }
+    if (event.button === 0 && (event.target as Element).closest("[data-selectable=true]")) return;
+    if (gestureRef.current || nativeAngle.current !== null) return;
+    const rotating = event.button === 2;
+    const heading = !rotating && picking && onPickHeading !== undefined && draft !== null;
     gestureRef.current = {
       pointerId: event.pointerId,
-      mode: heading ? "heading" : picking ? "pick" : "pan",
+      mode: rotating ? "rotate" : heading ? "heading" : picking ? "pick" : "pan",
       startScreen: heading ? worldToScreen(view, draft) : point,
-      startCenter: placement.center,
+      view,
       startWorld: heading ? { x: draft.x, y: draft.y } : screenToWorld(view, point),
       yaw: null,
     };
@@ -737,25 +817,41 @@ export function MapCanvas({
     } catch {
       // A synthetic or already-ended pointer cannot be captured; the gesture still works.
     }
-    if (picking)
+    if (!rotating && picking)
       setPending({ ...gestureRef.current.startWorld, yaw: draft?.yaw ?? 0 });
   }
 
   function onPointerMove(event: PointerEvent<HTMLDivElement>): void {
+    const fingers = touches.current;
     const gesture = gestureRef.current;
-    if (gesture === null || gesture.pointerId !== event.pointerId) return;
+    if (!fingers.has(event.pointerId) && gesture?.pointerId !== event.pointerId) return;
     const point = localPoint(event);
+    if (fingers.has(event.pointerId)) {
+      const [a, b] = fingers.values();
+      fingers.set(event.pointerId, point);
+      if (a && b) {
+        const [nextA, nextB] = fingers.values();
+        const delta = polar(a, b) - polar(nextA!, nextB!);
+        if (delta) turnBy(delta);
+        return;
+      }
+    }
+    if (gesture === null || gesture.pointerId !== event.pointerId) return;
+    if (gesture.mode === "rotate") {
+      const dx = point.x - gesture.startScreen.x;
+      if (dx) turnBy(dx * Math.PI / 180);
+      gesture.startScreen = point;
+      return;
+    }
     if (gesture.mode === "pan") {
       fittedToSurface.current = true;
       const dx = point.x - gesture.startScreen.x;
       const dy = point.y - gesture.startScreen.y;
-      setPlacement((current) => ({
-        ...current,
-        center: {
-          x: gesture.startCenter.x - dx / view.zoom,
-          y: gesture.startCenter.y + dy / view.zoom,
-        },
-      }));
+      if (!dx && !dy && following) return;
+      setFollowing(false);
+      const frame = gesture.view;
+      const center = screenToWorld(frame, { x: frame.width / 2 - dx, y: frame.height / 2 - dy });
+      setPlacement(current => ({ ...current, center }));
       return;
     }
     if (
@@ -764,33 +860,34 @@ export function MapCanvas({
         point.y - gesture.startScreen.y,
       ) >= DRAG_THRESHOLD_PX
     ) {
-      gesture.yaw = polar(gesture.startScreen, point);
+      gesture.yaw = wrapAngle(polar(gesture.startScreen, point) + (gesture.view.rotation ?? 0));
     }
     setPending({ ...gesture.startWorld, yaw: gesture.yaw ?? draft?.yaw ?? 0 });
   }
 
   function onPointerUp(event: PointerEvent<HTMLDivElement>): void {
+    touches.current.delete(event.pointerId);
     const gesture = gestureRef.current;
     if (gesture === null || gesture.pointerId !== event.pointerId) return;
     gestureRef.current = null;
     setPending(null);
-    if (gesture.mode === "pan" || onPick === undefined) return;
+    if (gesture.mode === "pan" || gesture.mode === "rotate" || !picking || !onPick) return;
     const point = localPoint(event);
     const dragged = Math.hypot(point.x - gesture.startScreen.x, point.y - gesture.startScreen.y) >= DRAG_THRESHOLD_PX;
     const yaw = gesture.mode === "heading" || dragged
-      ? polar(gesture.startScreen, point)
+      ? wrapAngle(polar(gesture.startScreen, point) + (gesture.view.rotation ?? 0))
       : (gesture.yaw ?? draft?.yaw ?? 0);
     const commit = onPickHeading && (gesture.mode === "heading" || dragged) ? onPickHeading : onPick;
     commit({ x: gesture.startWorld.x, y: gesture.startWorld.y, yaw });
   }
 
   function onPointerCancel(event: PointerEvent<HTMLDivElement>): void {
-    if (gestureRef.current?.pointerId !== event.pointerId) return;
-    gestureRef.current = null;
-    setPending(null);
+    touches.current.delete(event.pointerId);
+    if (gestureRef.current?.pointerId === event.pointerId) cancelGesture();
   }
 
   function zoomBy(factor: number): void {
+    cancelGesture();
     fittedToSurface.current = true;
     setPlacement((current) => ({
       ...current,
@@ -799,6 +896,8 @@ export function MapCanvas({
   }
 
   function fit(): void {
+    cancelGesture();
+    setFollowing(false);
     fittedToSurface.current = true;
     // Fit the map in the same reference frame; mini's extra area is not selected.
     setPlacement((current) => fitView(map, current.width, current.height));
@@ -813,7 +912,7 @@ export function MapCanvas({
       ArrowDown: { x: 0, y: -step },
     };
     const move = moves[event.key];
-    if (event.key === "Enter" && picking && onPick) {
+    if (event.key === "Enter" && picking && onPick && !gestureRef.current && !touches.current.size && nativeAngle.current === null) {
       event.preventDefault();
       if (onPickHeading && draft) {
         onPickHeading({ ...draft, yaw: Math.atan2(view.center.y - draft.y, view.center.x - draft.x) });
@@ -823,9 +922,12 @@ export function MapCanvas({
     } else if (move !== undefined) {
       event.preventDefault();
       fittedToSurface.current = true;
+      cancelGesture();
+      setFollowing(false);
+      const offset = rotate(move, view.rotation ?? 0);
       setPlacement((current) => ({
         ...current,
-        center: { x: current.center.x + move.x, y: current.center.y + move.y },
+        center: { x: current.center.x + offset.x, y: current.center.y + offset.y },
       }));
     } else if (event.key === "+" || event.key === "=") {
       event.preventDefault();
@@ -871,6 +973,7 @@ export function MapCanvas({
           disabled={stale || robot === null}
           onClick={() => {
             if (robot) {
+              cancelGesture();
               fittedToSurface.current = true;
               setPlacement((current) => ({
                 ...current,
@@ -881,6 +984,18 @@ export function MapCanvas({
         >
           <LocateFixed size={18} />
         </button>
+        <button
+          type="button"
+          className={ui.tool}
+          aria-label="车头朝上跟随"
+          aria-pressed={following}
+          title={following && !followPose ? "等待车辆定位" : "车头朝上跟随"}
+          style={following ? { color: AMBER, borderColor: AMBER } : undefined}
+          onClick={() => setFollowing(value => !value)}
+        >
+          <Navigation2 size={18} fill={following ? "currentColor" : "none"} />
+        </button>
+        <Compass key={JSON.stringify([mapId, mapRevision])} rotation={view.rotation ?? 0} className={ui.tool} onRotate={rotateTo} />
         <button
           type="button"
           aria-label="适应窗口"
@@ -958,6 +1073,9 @@ export function MapCanvas({
         data-stale={stale}
         data-picking={picking}
         data-layer={layer}
+        data-rotation={view.rotation ?? 0}
+        onContextMenu={event => event.preventDefault()}
+        onLostPointerCapture={onPointerCancel}
         data-zoom={String(view.zoom)}
         data-center-x={String(view.center.x)}
         data-center-y={String(view.center.y)}
@@ -1049,7 +1167,6 @@ export function MapCanvas({
                 role={selectable ? "button" : undefined}
                 tabIndex={selectable ? 0 : undefined}
                 aria-label={`添加地图航点 ${waypoint.waypoint_id}`}
-                onPointerDown={(event) => event.stopPropagation()}
                 onClick={
                   selectable
                     ? () => onAddWaypoint(waypoint.waypoint_id)
@@ -1061,6 +1178,7 @@ export function MapCanvas({
                     (event.key === "Enter" || event.key === " ")
                   ) {
                     event.preventDefault();
+                    event.stopPropagation();
                     onAddWaypoint(waypoint.waypoint_id);
                   }
                 }}
@@ -1115,7 +1233,7 @@ export function MapCanvas({
         </svg>
       </div>
       <p id={hintId} className={ui.hint}>
-        方向键平移，+ / − 缩放，0 适应窗口
+        方向键平移，+ / − 缩放，0 适应窗口，右键左右拖动或双指旋转，单击指南针复位
         {picking ? onPickHeading ? "；先选位置，再点朝向；也可拖动设定朝向" : "；在地图上按下选点，拖动设定朝向" : "；拖动平移"}
       </p>
 
@@ -1159,7 +1277,7 @@ interface MarkerProps {
 function Marker({ kind, pose, view, dimensions }: MarkerProps): ReactElement {
   const at = worldToScreen(view, pose);
   // The screen's y axis is flipped, so a counter-clockwise yaw is a negative SVG rotation.
-  const degrees = (-pose.yaw * 180) / Math.PI;
+  const degrees = (((view.rotation ?? 0) - pose.yaw) * 180) / Math.PI;
   const length = dimensions ? dimensions.length_m * view.zoom : 54;
   const width = dimensions ? dimensions.width_m * view.zoom : 46;
   return (

@@ -34,9 +34,11 @@ import { PosePicker, type MapGoal, type PoseHint } from "./PosePicker";
 if (typeof window.PointerEvent === "undefined") {
   class TestPointerEvent extends MouseEvent {
     readonly pointerId: number;
+    readonly pointerType: string;
     constructor(type: string, init: PointerEventInit = {}) {
       super(type, init);
       this.pointerId = init.pointerId ?? 0;
+      this.pointerType = init.pointerType ?? "mouse";
     }
   }
   Object.defineProperty(window, "PointerEvent", { configurable: true, value: TestPointerEvent });
@@ -893,6 +895,13 @@ it("reuses the painted raster and writes only the changed edge tile", () => {
   createImageData.mockClear();
   putImageData.mockClear();
 
+  const surface = screen.getByRole("application");
+  fireEvent.pointerDown(surface, { button: 2, clientX: 10 });
+  fireEvent.pointerMove(surface, { clientX: 55 });
+  fireEvent.pointerUp(surface, { button: 2 });
+  expect(drawImage).toHaveBeenLastCalledWith(image, 0, 0);
+  expect(putImageData).not.toHaveBeenCalled();
+
   const values = grid.values.slice();
   values[32] = 100;
   values[65] = -1;
@@ -1016,4 +1025,157 @@ it("rejects a raster version change between binary batches without caching the p
   expect(result.current.map).toBeUndefined();
   expect(link.sent.some(entry => entry.type === "map.tile")).toBe(false);
   expect(link.sent.at(-1)?.payload).toMatchObject({ raster_read: { read_id: "cut", release: true } });
+});
+
+describe("map rotation", () => {
+  const base = { map: ROTATED, stale: false, view: VIEW };
+  const follow = () => screen.getByRole("button", { name: "车头朝上跟随" });
+  const angle = (surface: HTMLElement) => Number(surface.dataset.rotation);
+
+  it("rotates the raster frame and scan without committing a right drag, then inverts a left drag", () => {
+    const onPick = vi.fn();
+    const world = gridToWorld(ROTATED, 10, 10);
+    render(<MapCanvas {...base} pickEnabled onPick={onPick} scanPoints={[world.x, world.y]} robot={{ ...world, yaw: 0 }} />);
+    const surface = screen.getByRole("application");
+    stubRect(surface);
+    fireEvent.pointerDown(surface, { button: 2, clientX: 120 });
+    fireEvent.pointerMove(surface, { clientX: 210 });
+    fireEvent.pointerUp(surface, { button: 2, clientX: 210 });
+    expect(onPick).not.toHaveBeenCalled();
+    expect(angle(surface)).toBeCloseTo(Math.PI / 2);
+    const screenPoint = gridToScreen({ ...VIEW, rotation: Math.PI / 2 }, ROTATED, 10, 10);
+    expect(screenPoint.x).toBeCloseTo(320 + (world.y - VIEW.center.y) * VIEW.zoom);
+    expect(screenPoint.y).toBeCloseTo(210 + (world.x - VIEW.center.x) * VIEW.zoom);
+    expect(surface.querySelector('[data-marker="robot"]')?.getAttribute("transform"))
+      .toBe(`translate(${screenPoint.x} ${screenPoint.y}) rotate(90)`);
+    expect(screen.getByLabelText("当前扫描预览").querySelector("path")?.getAttribute("d"))
+      .toContain(`M${screenPoint.x - 3} ${screenPoint.y}a`);
+    fireEvent.pointerDown(surface, { clientX: screenPoint.x, clientY: screenPoint.y });
+    fireEvent.pointerUp(surface, { clientX: screenPoint.x + 60, clientY: screenPoint.y });
+    const pose = onPick.mock.calls[0]![0];
+    expect(pose.x).toBeCloseTo(world.x);
+    expect(pose.y).toBeCloseTo(world.y);
+    expect(pose.yaw).toBeCloseTo(Math.PI / 2);
+  });
+
+  it("keeps a compass drag through click, zooms at the cursor, pans in screen axes and resets only rotation", () => {
+    render(<MapCanvas {...base} />);
+    const surface = screen.getByRole("application");
+    stubRect(surface);
+    const compass = screen.getByRole("button", { name: "指南针" });
+    fireEvent.pointerDown(compass, { clientX: 10 });
+    fireEvent.pointerMove(compass, { clientX: 100 });
+    fireEvent.pointerUp(compass);
+    fireEvent.click(compass, { detail: 1 });
+    expect(angle(surface)).toBeCloseTo(Math.PI / 2);
+    fireEvent.wheel(surface, { clientX: 440, clientY: 210, deltaY: -200 });
+    const zoom = Number(surface.dataset.zoom);
+    expect(Number(surface.dataset.centerY) + 120 / zoom).toBeCloseTo(VIEW.center.y + 1);
+    fireEvent.keyDown(surface, { key: "ArrowRight" });
+    const center = surface.dataset.centerY;
+    expect(Number(center) + 80 / zoom).toBeCloseTo(VIEW.center.y + 1);
+    fireEvent.click(follow());
+    fireEvent.click(compass);
+    expect(follow().getAttribute("aria-pressed")).toBe("false");
+    expect(angle(surface)).toBe(0);
+    expect(surface.dataset.centerY).toBe(center);
+    expect(Number(surface.dataset.zoom)).toBe(zoom);
+  });
+
+  it("retires the initial touch pick and handles cumulative native gestures without stale commits", () => {
+    const onPick = vi.fn();
+    const { rerender } = render(<MapCanvas {...base} pickEnabled onPick={onPick} />);
+    const surface = screen.getByRole("application");
+    const a = { pointerType: "touch", pointerId: 1, clientX: 50, clientY: 50 };
+    const b = { ...a, pointerId: 2, clientX: 100 };
+    fireEvent.pointerDown(surface, a);
+    fireEvent.pointerDown(surface, b);
+    fireEvent.pointerMove(surface, { ...b, clientX: 50, clientY: 100 });
+    fireEvent.pointerCancel(surface, b);
+    fireEvent.pointerUp(surface, a);
+    expect(angle(surface)).toBeCloseTo(Math.PI / 2);
+    fireEvent.pointerDown(surface, { pointerId: 3 });
+    fireEvent(surface, new Event("gesturestart"));
+    for (const rotation of [-15, -60]) fireEvent(surface, Object.assign(new Event("gesturechange"), { rotation }));
+    fireEvent(surface, new Event("gestureend"));
+    fireEvent.pointerUp(surface, { pointerId: 3 });
+    expect(angle(surface)).toBeCloseTo(Math.PI / 6);
+    fireEvent.pointerDown(surface, { pointerId: 4 });
+    rerender(<MapCanvas {...base} map={{ ...ROTATED, map_ref: { ...MAP_REF, reference_revision: 4 } }} pickEnabled onPick={onPick} />);
+    fireEvent.pointerUp(surface, { pointerId: 4 });
+    expect(angle(surface)).toBe(0);
+    expect(onPick).not.toHaveBeenCalled();
+    fireEvent.pointerDown(surface, { pointerId: 5 });
+    fireEvent.pointerUp(surface, { pointerId: 5 });
+    expect(onPick).toHaveBeenCalledOnce();
+  });
+
+  it("lets a second finger take over a waypoint while preserving single activation", () => {
+    const onAddWaypoint = vi.fn();
+    const onPick = vi.fn();
+    render(<MapCanvas {...base} pickEnabled onPick={onPick} onAddWaypoint={onAddWaypoint}
+      waypointMarkers={[{ waypoint_id: "A", ...VIEW.center }]} />);
+    const surface = screen.getByRole("application");
+    const waypoint = screen.getByRole("button", { name: "添加地图航点 A" });
+    const first = { pointerType: "touch", pointerId: 1, clientX: 320, clientY: 210 };
+    const other = { ...first, pointerId: 2, clientX: 420 };
+    fireEvent.pointerDown(waypoint, first);
+    fireEvent.pointerDown(surface, other);
+    fireEvent.pointerMove(surface, { ...other, clientX: 320, clientY: 310 });
+    fireEvent.pointerUp(surface, first);
+    fireEvent.pointerUp(surface, other);
+    expect(angle(surface)).toBeCloseTo(Math.PI / 2);
+    expect(onPick).not.toHaveBeenCalled();
+    expect(onAddWaypoint).not.toHaveBeenCalled();
+    fireEvent.keyDown(waypoint, { key: "Enter" });
+    expect(onAddWaypoint).toHaveBeenCalledExactlyOnceWith("A");
+    expect(onPick).not.toHaveBeenCalled();
+  });
+
+  it("follows across the angle boundary, freezes for picks and missing poses, and yields to manual control", () => {
+    vi.useFakeTimers();
+    try {
+      const onPick = vi.fn();
+      const renderMap = (pose: Pose | null) =>
+        <MapCanvas {...base} followPose={pose} pickEnabled onPick={onPick} />;
+      const start = { x: 5, y: 3, yaw: -Math.PI / 2 - .05 };
+      const end = { x: 9, y: 4, yaw: -Math.PI / 2 + .05 };
+      const { rerender } = render(renderMap(start));
+      const surface = screen.getByRole("application");
+      const tick = () => {
+        for (let frame = 0; frame < 80; frame++) act(() => vi.advanceTimersByTime(16));
+      };
+      fireEvent.click(follow());
+      tick();
+      expect(angle(surface)).toBeCloseTo(Math.PI - .05);
+      fireEvent.wheel(surface, { clientX: 40, deltaY: -100 });
+      expect(Number(surface.dataset.centerX)).toBe(5);
+      fireEvent.pointerDown(surface, { clientX: 320, clientY: 210 });
+      rerender(renderMap(end));
+      tick();
+      expect(Number(surface.dataset.centerX)).toBe(5);
+      fireEvent.pointerUp(surface, { clientX: 420, clientY: 210 });
+      expect(onPick).toHaveBeenCalledWith({ x: 5, y: 3, yaw: expect.closeTo(Math.PI - .05) });
+      act(() => vi.advanceTimersByTime(32));
+      expect(angle(surface)).toBeGreaterThan(Math.PI - .05);
+      const partial = surface.dataset.centerX;
+      rerender(renderMap(null));
+      tick();
+      expect(surface.dataset.centerX).toBe(partial);
+      rerender(renderMap(end));
+      tick();
+      expect(Number(surface.dataset.centerX)).toBe(9);
+      expect(angle(surface)).toBeCloseTo(-Math.PI + .05);
+      fireEvent.click(follow());
+      expect(angle(surface)).toBeCloseTo(-Math.PI + .05);
+      fireEvent.click(follow());
+      fireEvent.keyDown(surface, { key: "ArrowUp" });
+      expect(follow().getAttribute("aria-pressed")).toBe("false");
+      fireEvent.click(follow());
+      fireEvent.click(screen.getByRole("button", { name: "适应窗口" }));
+      expect(follow().getAttribute("aria-pressed")).toBe("false");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
