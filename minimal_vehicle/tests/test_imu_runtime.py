@@ -159,7 +159,8 @@ class ChassisTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, launch_modules()):
             share = Path(directory) / "vendor/share/turn_on_wheeltec_robot"
             (share / "config").mkdir(parents=True)
-            config = Path(directory) / "unread.json"
+            config = Path(directory) / "config.json"
+            config.write_text(json.dumps({"car_mode": "senior_4wd_dl"}))
             description, failures = build_launch_description(share, config_path=config)
             actions = description.args[0]
             includes = [
@@ -173,8 +174,10 @@ class ChassisTests(unittest.TestCase):
             self.assertEqual(nodes, [])
             processes = [item for item in actions if type(item).__name__ == "ExecuteProcess"]
             self.assertEqual(processes, [])
-            self.assertNotIn("launch_arguments", includes[0].kwargs)
-            self.assertFalse(config.exists())
+            self.assertEqual(
+                [dict(item.kwargs["launch_arguments"]) for item in includes],
+                [{"car_mode": "senior_4wd_dl"}, {"car_mode": "senior_4wd_dl"}],
+            )
             handlers = [
                 item.args[0] for item in actions if type(item).__name__ == "RegisterEventHandler"
             ]
@@ -184,8 +187,16 @@ class ChassisTests(unittest.TestCase):
             )
             self.assertTrue(failures)
             self.assertEqual(type(result[0]).__name__, "EmitEvent")
+            config.write_text("{}")
             empty, _ = build_launch_description(share, config_path=config)
-            self.assertEqual(len(empty.args[0]), len(actions))
+            self.assertEqual(
+                [
+                    dict(item.kwargs["launch_arguments"])
+                    for item in empty.args[0]
+                    if type(item).__name__ == "IncludeLaunchDescription"
+                ],
+                [{}, {}],
+            )
 
     def test_installed_style_module_help_needs_no_ros(self):
         environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")

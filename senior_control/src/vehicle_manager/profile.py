@@ -27,6 +27,7 @@ class VehicleProfile(BaseModel):
     project_dir: Path | None = None
     container: str | None = None
     lidar_overlay: Path | None = None
+    car_mode: str | None = None
     camera_enabled: bool | None = None
     camera_depth_enabled: bool | None = None
     robot_id: str | None = None

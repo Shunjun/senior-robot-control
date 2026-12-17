@@ -11,6 +11,7 @@
   "scan_topic": "/scan",
   "odom_topic": "/odom",
   "twist_topic": "/cmd_vel",
+  "car_mode": "senior_4wd_dl",
   "vehicle_dimensions": {"length_m": 0.60, "width_m": 0.55},
   "scan_sectors": {
     "yaw_offset_rad": 0.0,
