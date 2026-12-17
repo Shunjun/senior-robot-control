@@ -226,7 +226,7 @@ def supervisor_state(profile: VehicleProfile, directory: Path) -> tuple[bool, li
     script = profile.project_dir / "deploy/vehicle-supervise.py"
     supervisor = ModuleType("vehicle_supervisor")
     # A read-only preflight must not create __pycache__ in installed assets.
-    exec(compile(script.read_bytes(), str(script), "exec"), supervisor.__dict__)
+    exec(compile(script.read_bytes(), str(script), "exec", dont_inherit=True), supervisor.__dict__)
     locked = False
     try:
         fd = os.open(directory / "owner.lock", os.O_RDWR | os.O_NOFOLLOW)
