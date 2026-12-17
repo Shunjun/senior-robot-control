@@ -1,16 +1,23 @@
 import asyncio
 import json
+import tempfile
 import unittest
+from contextlib import AsyncExitStack
 from http import HTTPStatus
+from itertools import chain, repeat
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from senior_contracts.wire import validate_frame
+from senior_contracts.mapping import MapRefPayload
+from senior_contracts.snapshot import RobotPosePayload
+from senior_contracts.wire import DEVICE_REVOKED_CLOSE_CODE, validate_frame
 from websockets.asyncio.server import serve
 
-from minimal_vehicle.agent import Agent, AuthenticationError
+from minimal_vehicle.agent import Agent, AuthenticationError, run_vehicle
 from minimal_vehicle.drive import ChassisLink, Drive, DriveConfig, Velocity
 from minimal_vehicle.protocol import ControlSession
+from minimal_vehicle.telemetry import Telemetry
 
 
 def frame(kind, seq, payload=None, *, epoch=5, session="browser", generation=1):
@@ -173,7 +180,327 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unsupported.error.value, "unavailable")
 
 
+class MemorySocket:
+    """In-memory transport for the Agent's real send, receive and reconnect tasks."""
+
+    def __init__(self):
+        self.inbound = asyncio.Queue()
+        self.outbound = asyncio.Queue()
+        self.closed = asyncio.Event()
+        self.close_code = None
+        self.response = SimpleNamespace(headers=Mock(get_all=Mock(return_value=["5"])))
+
+    async def send(self, raw):
+        self.outbound.put_nowait(json.loads(raw))
+
+    async def receive(self, kind):
+        async def matching_message():
+            while (message := await self.outbound.get())["type"] != kind:
+                continue
+            return message
+
+        return await asyncio.wait_for(matching_message(), 2)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self.inbound.get()
+
+    async def wait_closed(self):
+        await self.closed.wait()
+
+    async def close(self, code=1000, reason=""):
+        self.close_code = code
+        self.closed.set()
+
+
 class AgentTests(unittest.IsolatedAsyncioTestCase):
+    def start_agent(self, stack, *, heartbeat_interval=0.05, **options):
+        socket = MemorySocket()
+        transport = AsyncMock()
+        transport.__aenter__.return_value = socket
+        connector = stack.enter_context(
+            patch("minimal_vehicle.agent.connect", return_value=transport)
+        )
+        stack.enter_context(
+            patch("minimal_vehicle.agent.HEARTBEAT_INTERVAL_SECONDS", heartbeat_interval)
+        )
+        drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda _: None)
+        task = asyncio.create_task(
+            Agent("ws://local", "robot", "test-token", drive, **options).run()
+        )
+        stack.push_async_callback(self.cancel_agent, task)
+        return socket, drive, connector
+
+    async def cancel_agent(self, task):
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+    async def test_periodic_snapshot_recovers_after_construction_and_encoding_failures(self):
+        build_snapshot = ControlSession.snapshot
+        attempts = 0
+
+        def snapshot(control):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ValueError("private snapshot input")
+            result = build_snapshot(control)
+            return result.model_copy(update={"seq": -1}) if attempts == 2 else result
+
+        async with AsyncExitStack() as stack:
+            stack.enter_context(patch.object(ControlSession, "snapshot", snapshot))
+            logs = stack.enter_context(self.assertLogs("minimal_vehicle", level="WARNING"))
+            socket, drive, connector = self.start_agent(stack)
+            first = await socket.receive("heartbeat.request")
+            socket.inbound.put_nowait(
+                json.dumps({**first, "type": "heartbeat.reply", "server_time": 100})
+            )
+            socket.inbound.put_nowait(frame("control.acquire", 1))
+            reply = await socket.receive("response")
+            socket.inbound.put_nowait(intent(2, reply["payload"]["data"]["authority_id"]))
+            self.assertNotEqual(
+                (await socket.receive("heartbeat.request"))["nonce"], first["nonce"]
+            )
+            recovered = await socket.receive("snapshot")
+            validate_frame(json.dumps(recovered).encode(), "robot")
+            self.assertEqual(recovered["connection_epoch"], 5)
+            self.assertEqual(drive.velocity, Velocity(1, 0))
+            self.assertIsNone(socket.close_code)
+            connector.assert_called_once()
+            self.assertEqual(len(logs.output), 2)
+            self.assertNotIn("private snapshot input", "\n".join(logs.output))
+
+    async def test_scan_clear_retries_poll_and_encoding_failures_before_next_heartbeat(self):
+        telemetry = Telemetry()
+        build_snapshot = ControlSession.snapshot
+        attempts = 0
+
+        def snapshot(control):
+            nonlocal attempts
+            attempts += 1
+            result = build_snapshot(control)
+            return result.model_copy(update={"seq": -1}) if attempts == 2 else result
+
+        async with AsyncExitStack() as stack:
+            stack.enter_context(
+                patch.object(
+                    telemetry,
+                    "has_recent_scan",
+                    side_effect=chain((True, ValueError("private scan input")), repeat(False)),
+                )
+            )
+            stack.enter_context(patch.object(ControlSession, "snapshot", snapshot))
+            logs = stack.enter_context(self.assertLogs("minimal_vehicle", level="WARNING"))
+            socket, _, connector = self.start_agent(
+                stack, heartbeat_interval=1.0, telemetry=telemetry
+            )
+            await socket.receive("snapshot")
+            cleared = await asyncio.wait_for(socket.outbound.get(), 2)
+            self.assertEqual(cleared["type"], "snapshot")
+            self.assertEqual(cleared["seq"], 3)
+            self.assertIsNone(socket.close_code)
+            connector.assert_called_once()
+            self.assertEqual(len(logs.output), 2)
+            self.assertNotIn("private scan input", "\n".join(logs.output))
+
+    async def test_snapshot_transport_failure_still_closes_connection(self):
+        socket = MemorySocket()
+        drive = Drive(DriveConfig(0.4, 1, 0.5, 1.5, 0.3), lambda _: None)
+        agent = Agent("ws://local", "robot", "test-token", drive)
+
+        async def send(raw):
+            if json.loads(raw)["type"] == "snapshot":
+                raise RuntimeError("transport send failed")
+
+        with patch.object(socket, "send", send):
+            with self.assertRaisesRegex(RuntimeError, "transport send failed"):
+                await asyncio.wait_for(agent._connected(socket, asyncio.Event()), 2)
+        self.assertEqual(socket.close_code, 1000)
+
+    async def test_safety_replies_survive_optional_report_failures_without_reexecution(self):
+        build_snapshot = ControlSession.snapshot
+        faults = {1: "construct", 2: "encode"}
+        navigation = Mock()
+        navigation.state.phase = "running"
+        navigation.view.return_value = None
+        navigation.ready = True
+        navigation.chassis_paused = False
+        navigation.block_reason = None
+
+        def snapshot(control):
+            fault = faults.pop(control.drive.estop_revision, None)
+            if fault == "construct":
+                raise ValueError("private safety input")
+            if fault == "encode":
+                return build_snapshot(control).model_copy(update={"seq": -1})
+            return build_snapshot(control)
+
+        async with AsyncExitStack() as stack:
+            stack.enter_context(patch.object(ControlSession, "snapshot", snapshot))
+            logs = stack.enter_context(self.assertLogs("minimal_vehicle", level="WARNING"))
+            socket, drive, connector = self.start_agent(stack, navigation=navigation)
+            await socket.receive("snapshot")
+            with (
+                patch.object(drive, "estop", wraps=drive.estop) as stop,
+                patch.object(drive, "reset_estop", wraps=drive.reset_estop) as reset,
+            ):
+                for command in (
+                    frame("safety.estop", 3),
+                    frame("safety.estop.reset", 4, {"revision": 1}),
+                ):
+                    socket.inbound.put_nowait(command)
+                    receipt = await socket.receive("response")
+                    self.assertTrue(receipt["payload"]["ok"])
+                    socket.inbound.put_nowait(command)
+                    self.assertEqual(await socket.receive("response"), receipt)
+                stop.assert_called_once()
+                reset.assert_called_once_with(1)
+            self.assertFalse(drive.estop_latched)
+            self.assertEqual(drive.estop_revision, 2)
+            self.assertEqual(drive.velocity, Velocity())
+            await socket.receive("snapshot")
+            self.assertIsNone(socket.close_code)
+            connector.assert_called_once()
+            self.assertEqual(len(logs.output), 2)
+            self.assertNotIn("private safety input", "\n".join(logs.output))
+
+    async def test_revoked_cloud_link_preserves_accepted_navigation_and_ros_until_shutdown(self):
+        from minimal_vehicle.raster import Geometry, Raster
+
+        ros = Mock()
+        ros_probe, ros_alive, ros_stopped = (asyncio.Event() for _ in range(3))
+        mapping_stop = asyncio.Event()
+        accepted = asyncio.Event()
+        finish = asyncio.Event()
+        socket = MemorySocket()
+        transport = AsyncMock()
+        transport.__aenter__.return_value = socket
+        transport_exited = asyncio.Event()
+        transport.__aexit__.side_effect = lambda *_: transport_exited.set()
+
+        async def run_ros(*args, **kwargs):
+            try:
+                await ros_probe.wait()
+                ros_alive.set()
+                await asyncio.Future()
+            finally:
+                ros_stopped.set()
+
+        async def execute(target, stopped, accept):
+            run = mapping.navigation.drive.start_navigation()
+            try:
+                accept()
+                accepted.set()
+                await finish.wait()
+                return not stopped()
+            finally:
+                run.revoke()
+
+        ros.run = run_ros
+        mapping = SimpleNamespace(
+            ref=MapRefPayload(map_id="map", reference_revision=1),
+            raster=Raster.build(Geometry(10, 10, 1, 0, 0, 0), bytes(100), version=1),
+            generation="map:1",
+            home=(None, 0),
+            observation=SimpleNamespace(
+                source_id="source", pose=RobotPosePayload(x=1, y=1, yaw=0), scan=None
+            ),
+            open_reads=Mock(),
+            close_reads=Mock(),
+            close=AsyncMock(side_effect=mapping_stop.set),
+        )
+
+        async def run_mapping(**kwargs):
+            await mapping_stop.wait()
+
+        mapping.run = AsyncMock(side_effect=run_mapping)
+        action = Mock(check_task=None, block_reason=None, execute=execute)
+        slam = Mock()
+        config = dict(
+            driving=dict(
+                low_linear_mps=0.4,
+                high_linear_mps=1,
+                low_angular_rps=0.5,
+                high_angular_rps=1.5,
+                reverse_linear_mps=0.3,
+            ),
+            scan_sectors=dict(yaw_offset_rad=0, front_half_angle_rad=0.5, rear_half_angle_rad=0.5),
+            scan_topic="/scan",
+            twist_topic="/cmd_vel",
+            mapping={},
+        )
+        async with AsyncExitStack() as stack:
+            directory = stack.enter_context(tempfile.TemporaryDirectory())
+            stack.enter_context(patch("minimal_vehicle.agent.RosIO", return_value=ros))
+            stack.enter_context(patch("minimal_vehicle.agent.SlamConfig"))
+            stack.enter_context(patch("minimal_vehicle.agent.SlamIO", return_value=slam))
+            stack.enter_context(patch("minimal_vehicle.agent.Mapping.open", return_value=mapping))
+            stack.enter_context(patch("minimal_vehicle.nav2.Nav2Action", return_value=action))
+            stack.enter_context(patch("minimal_vehicle.agent.HEARTBEAT_INTERVAL_SECONDS", 0.05))
+            connector = stack.enter_context(
+                patch("minimal_vehicle.agent.connect", return_value=transport)
+            )
+            task = asyncio.create_task(
+                run_vehicle(config, "ws://local", "robot", "test-token", Path(directory) / "unused")
+            )
+            try:
+                await socket.receive("snapshot")
+                goal = dict(
+                    operation_id="accepted-task",
+                    body=dict(
+                        map_id="map",
+                        reference_revision=1,
+                        grid_id="grid",
+                        map_generation="map:1",
+                        x=2,
+                        y=2,
+                        yaw=0,
+                    ),
+                )
+                socket.inbound.put_nowait(frame("navigation.goal", 1, goal))
+                self.assertTrue((await socket.receive("response"))["payload"]["ok"])
+                await asyncio.wait_for(accepted.wait(), 2)
+                drive = mapping.navigation.drive
+                nav_output = drive.navigation
+                self.assertIsNotNone(nav_output)
+                with (
+                    patch.object(
+                        ControlSession,
+                        "snapshot",
+                        side_effect=ValueError("private navigation input"),
+                    ) as failed_snapshot,
+                    self.assertLogs("minimal_vehicle.protocol", level="WARNING"),
+                ):
+                    await socket.receive("heartbeat.request")
+                    await socket.receive("heartbeat.request")
+                    failed_snapshot.assert_called()
+                await socket.receive("snapshot")
+                self.assertEqual(mapping.navigation.state.phase, "running")
+                self.assertIs(drive.navigation, nav_output)
+                with self.assertLogs("minimal_vehicle.agent", level="ERROR") as logs:
+                    await socket.close(DEVICE_REVOKED_CLOSE_CODE)
+                    await asyncio.wait_for(transport_exited.wait(), 2)
+                    ros_probe.set()
+                    await asyncio.wait_for(ros_alive.wait(), 2)
+                self.assertTrue(any("authentication" in message.lower() for message in logs.output))
+                self.assertFalse(task.done())
+                self.assertFalse(mapping_stop.is_set())
+                connector.assert_called_once()
+                self.assertEqual(mapping.navigation.state.phase, "running")
+                self.assertIs(drive.navigation, nav_output)
+                finish.set()
+                await asyncio.wait_for(asyncio.shield(mapping.navigation.worker), 2)
+                self.assertEqual(mapping.navigation.state.phase, "succeeded")
+            finally:
+                finish.set()
+                await self.cancel_agent(task)
+            self.assertTrue(ros_stopped.is_set())
+            self.assertTrue(mapping_stop.is_set())
+            ros.close.assert_called_once()
+
     async def test_video_is_scoped_to_the_current_offer_and_agent_epoch(self):
         connected = asyncio.Queue()
         opened = asyncio.Queue()
