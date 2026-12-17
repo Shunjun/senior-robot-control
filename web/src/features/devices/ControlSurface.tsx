@@ -736,6 +736,7 @@ export function ControlSurface({
               toolbarTarget:
                 cameraOn && view === "video" ? null : toolbarTarget,
               robot: displayedRobot,
+              followPose: mappedRobot,
               home: displayedHome,
               robotDimensions: snapshot.vehicle_dimensions,
               showDetails: false,
@@ -747,6 +748,7 @@ export function ControlSurface({
               mini: cameraOn && view === "video",
               map,
               robot: displayedRobot,
+              followPose: mappedRobot,
               home: displayedHome,
               robotDimensions: snapshot.vehicle_dimensions,
               detailsTarget: mapDetailsTarget,
