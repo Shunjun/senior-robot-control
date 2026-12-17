@@ -331,6 +331,28 @@ struct CellSupport {
 };
 using Supports = std::map<std::string, CellSupport>;
 
+//Compatible: stage only changed supports at the first v5 write. A refused
+// frame leaves the old checkpoint and its terminal proof untouched.
+void stage_unique_cells(const Supports& originals, Supports& staged) {
+    for (const auto& [id, support] : originals) {
+        const auto& geometry = support.member.geometry;
+        Cells seen;
+        for (std::size_t i = 0; i < geometry.local_cells.size(); ++i) {
+            const auto cell = geometry.local_cells[i];
+            if (seen.insert(cell).second) continue;
+            auto& copy = staged.emplace(id, support).first->second.member.geometry;
+            copy.local_cells.resize(i);
+            copy.local_endpoints.resize(i);
+            for (++i; i < geometry.local_cells.size(); ++i) {
+                if (!seen.insert(geometry.local_cells[i]).second) continue;
+                copy.local_cells.push_back(geometry.local_cells[i]);
+                copy.local_endpoints.push_back(geometry.local_endpoints[i]);
+            }
+            break;
+        }
+    }
+}
+
 struct MemberScore {
     int units = 6;
     Point tangent{};  // in the original anchor frame
@@ -558,7 +580,8 @@ void score_crossings(const CrossingContext& ctx, const FreeFrame& frame, const F
     const FixedProjection local(ctx.size, {0,0});
     for (const auto& id : ids) {
         if (removed.count(id)) continue;
-        const auto& support = originals.at(id);
+        const auto migrated = staged.find(id);
+        const auto& support = migrated == staged.end() ? originals.at(id) : migrated->second;
         const auto& member = support.member;
         const auto& g = member.geometry;
         const Transform installed(ctx.graph.anchors.at(member.anchor_id));
@@ -613,14 +636,13 @@ void score_crossings(const CrossingContext& ctx, const FreeFrame& frame, const F
             removed.insert(id);
             continue;
         }
-        auto& replacement = staged.emplace(id, support).first->second.member.geometry;
-        replacement.local_cells.clear();
-        replacement.local_endpoints.clear();
+        SupportGeometry replacement{g.resolution_m, {}, {}};
         for (std::size_t i = 0; i < g.local_cells.size(); ++i) {
             if (std::binary_search(retire.begin(), retire.end(), i)) continue;
             replacement.local_cells.push_back(g.local_cells[i]);
             replacement.local_endpoints.push_back(g.local_endpoints[i]);
         }
+        staged.try_emplace(id, support).first->second.member.geometry = std::move(replacement);
     }
 }
 
@@ -672,6 +694,8 @@ struct CellEvidence::State {
     Candidates candidates;
     Cells candidate_world;
     Supports supports;
+    //Compatible: pre-v5 records must keep their original geometry through replay.
+    bool repeated_cells = false;
     std::optional<std::uint64_t> last_stamp;
     std::uint64_t persistent_revision = 0;
     std::uint64_t evidence_revision = 0;
@@ -783,6 +807,12 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
     // Stage only edited support records. Unrelated archived geometry is not
     // copied on every scan; node transfer publishes edits after raster commit.
     Supports supports;
+    const bool unique_cells = scan.map_write_version >= 5;
+    bool repeated_cells = s.repeated_cells;
+    if (unique_cells && repeated_cells) {
+        stage_unique_cells(s.supports, supports);
+        repeated_cells = false;
+    }
     auto identity = s.identity;
     CellTrackFrame tracks;
     const auto geometry = tracker.update(scan, profile, now, historical_deadline, &tracks);
@@ -1221,6 +1251,16 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                 }
                 if (!supports.count(support_id)) supports.emplace(support_id, s.supports.at(support_id));
                 auto& support = supports.at(support_id).member.geometry;
+                // A later track can confirm another endpoint in an already owned
+                // anchor cell. Keep its original geometry and single confidence.
+                if (std::find(support.local_cells.begin(), support.local_cells.end(), cell.local_cell)
+                    != support.local_cells.end()) {
+                    if (unique_cells) {
+                        cell.units = 0;
+                        continue;
+                    }
+                    repeated_cells = true;
+                }
                 support.local_cells.push_back(cell.local_cell);
                 support.local_endpoints.push_back(cell.local_point);
                 if (scored) {
@@ -1292,6 +1332,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
             s.supports.erase(id);
         }
         s.supports.merge(supports);
+        s.repeated_cells = repeated_cells;
         if (scored) scores.publish(s.scores, removed);
         s.scored = scored;
         s.last_sequence = scan.key.sequence;
@@ -1431,11 +1472,16 @@ std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheck
             || support.profile_id.empty() || support.profile_id.size() > 128 || !digest_valid(support.evidence_digest))
             throw std::invalid_argument("invalid cell support metadata");
         const auto& geometry = support.member.geometry;
-        Cells covered;
-        for (auto p : geometry.local_endpoints) covered.insert(local.cell_at(p));
-        const Cells saved(geometry.local_cells.begin(), geometry.local_cells.end());
-        if (geometry.resolution_m != .03 || saved.empty() || saved != covered || saved.size() != geometry.local_cells.size())
+        if (geometry.resolution_m != .03 || geometry.local_cells.empty()
+            || geometry.local_cells.size() != geometry.local_endpoints.size())
             throw std::invalid_argument("invalid cell support geometry");
+        Cells seen;
+        for (std::size_t i = 0; i < geometry.local_cells.size(); ++i) {
+            const auto cell = geometry.local_cells[i];
+            if (!(local.cell_at(geometry.local_endpoints[i]) == cell))
+                throw std::invalid_argument("invalid cell support geometry");
+            if (!seen.insert(cell).second) s.repeated_cells = true;
+        }
         batch.supports.push_back({id, support.member});
         s.supports.emplace(id, CellSupport{support.member, support.profile_id, support.evidence_digest});
     }

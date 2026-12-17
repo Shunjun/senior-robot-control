@@ -1,6 +1,7 @@
 """Launch serial and installation TF. The supervisor owns localization."""
 
 import argparse
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -24,10 +25,14 @@ def build_launch_description(
     from launch.launch_description_sources import PythonLaunchDescriptionSource
 
     launch_dir = vendor_share / "launch"
+    car_mode = json.loads(config_path.read_bytes()).get("car_mode")
+    # //Compatible: profiles without a model use the vendor YAML in both launches.
+    arguments = {"car_mode": car_mode} if car_mode is not None else {}
 
     def include(filename):
         return IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(launch_dir / filename)),
+            launch_arguments=arguments.items(),
         )
 
     failures: list[str] = []
@@ -53,7 +58,6 @@ def build_launch_description(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    # //Compatible: existing supervisor passes this path; no calibration is applied.
     parser.add_argument("--config", required=True, type=Path)
     args = parser.parse_args()
     try:

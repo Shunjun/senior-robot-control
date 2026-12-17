@@ -1021,6 +1021,50 @@ void check_candidate_display_is_independent_of_durable_cut() {
     }
 }
 
+void check_repeated_support_cell() {
+    Episode e;
+    for (unsigned i = 0; i < 10; ++i) e.wall({0,0});
+    auto cp = e.core.capture_checkpoint();
+    require(!cp.supports.empty(), "missing stable support");
+    auto clean = CellEvidence::restore_checkpoint(cp, cp.graph);
+    auto& g = cp.supports.begin()->second.member.geometry;
+    const auto cell = g.local_cells.front();
+    g.local_cells.push_back(cell);
+    g.local_endpoints.push_back({(cell.x + .25) * .03, (cell.y + .75) * .03});
+    auto restored = CellEvidence::restore_checkpoint(decode_checkpoint(encode_checkpoint(cp)), cp.graph);
+    cp.cut_revision = 0;
+    require(semantic_checkpoint(*restored) == encode_checkpoint(cp), "terminal proof changed before write");
+    require(restored->persistent_pixels() == e.core.persistent_pixels(), "duplicate changed occupancy");
+    e.wall({0,0});
+    const auto advance = [&](CellEvidence& owner) {
+        require(owner.consume(owner.revision(), {1,"a",e.pose}, e.scan, &n10plus_geometry_profile,
+                              e.scan.sample_steady_ns).status == StableFrameStatus::applied,
+                "restored owner refused continuation");
+    };
+    e.scan.map_write_version = 4;
+    advance(*clean);
+    advance(*restored);
+    const auto old = restored->capture_checkpoint();
+    require(old.supports.at(cp.supports.begin()->first).member.geometry.local_cells == g.local_cells,
+            "old journal replay changed recorded geometry");
+    e.wall({0,0});
+    e.scan.map_write_version = current_map_write_version;
+    advance(*clean);
+    advance(*restored);
+    const auto next = restored->capture_checkpoint();
+    require(semantic_checkpoint(*restored) == semantic_checkpoint(*clean), "duplicate survived first write");
+    const CellRuntimeBinding binding{"map", 1, 12, std::string(64, 'b'), "epoch"};
+    const auto runtime = restored->capture_runtime().encode(binding, 8*1024*1024);
+    auto reopened = CellEvidence::restore_checkpoint(next, next.graph, runtime, binding, 8*1024*1024);
+    require(semantic_checkpoint(*reopened) == semantic_checkpoint(*clean), "reopened map diverged");
+
+    g.local_endpoints.back().x += .03;
+    try {
+        CellEvidence::restore_checkpoint(cp, cp.graph);
+        throw std::runtime_error("invalid duplicate endpoint hidden by merge");
+    } catch (const std::invalid_argument&) {}
+}
+
 void check_v4_same_cut_roundtrip_and_watermarks() {
     Episode e;
     for (unsigned i = 0; i < 3; ++i)
@@ -1175,6 +1219,7 @@ void check_late_capacity_failure_keeps_staged_confirmation_out_of_archive() {
 int main() {
     using Test = std::pair<const char*,void(*)()>;
     const Test tests[] = {
+        {"repeated_support_cell",check_repeated_support_cell},
         {"moving",check_moving_offset},
         {"map_write",check_map_write},
         {"wall_edge_free", check_wall_edge_free},
