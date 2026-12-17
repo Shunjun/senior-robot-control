@@ -349,6 +349,11 @@ function parseSnapshotPayload(value: unknown): SnapshotPayload | null {
   if (navigationBlockReason !== null && !isText(navigationBlockReason, 256)) return null;
   const navigationReady = value["navigation_ready"];
   if (navigationReady !== undefined && typeof navigationReady !== "boolean") return null;
+  const chassisLink = value["chassis_link"];
+  if (chassisLink !== undefined && chassisLink !== "disabled" && chassisLink !== "awaiting_status" &&
+      chassisLink !== "disconnected" && chassisLink !== "connected") return null;
+  const chassisPaused = value["chassis_paused"];
+  if (chassisPaused !== undefined && typeof chassisPaused !== "boolean") return null;
   const mapGeneration = value["map_generation"];
   const mapGridId = value["map_grid_id"];
   if (mapGridId !== undefined && !isText(mapGridId, 128)) return null;
@@ -378,6 +383,8 @@ function parseSnapshotPayload(value: unknown): SnapshotPayload | null {
     ...(mapGeneration === undefined ? {} : { map_generation: mapGeneration }),
     ...(mapGridId === undefined ? {} : { map_grid_id: mapGridId }),
     ...(navigationReady === undefined ? {} : { navigation_ready: navigationReady }),
+    ...(chassisLink === undefined ? {} : { chassis_link: chassisLink }),
+    ...(chassisPaused === undefined ? {} : { chassis_paused: chassisPaused }),
     ...(route === undefined || route.map_generation !== mapGeneration ? {} : { route_progress: route }),
     connected: value["connected"],
     localized: value["localized"],

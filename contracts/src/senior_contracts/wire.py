@@ -611,6 +611,8 @@ _SNAPSHOT_OMISSIONS: tuple[ConditionalOmission, ...] = (
     ConditionalOmission("payload.robot_pose", "none"),
     ConditionalOmission("payload.scan_points", "empty"),
     ConditionalOmission("payload.navigation_ready", "unset"),
+    ConditionalOmission("payload.chassis_link", "none"),
+    ConditionalOmission("payload.chassis_paused", "none"),
     ConditionalOmission("payload.tasks.*.name", "none"),
     ConditionalOmission("payload.vehicle_ui.observation", "unset"),
     ConditionalOmission("payload.vehicle_ui.module_faults", "unset"),

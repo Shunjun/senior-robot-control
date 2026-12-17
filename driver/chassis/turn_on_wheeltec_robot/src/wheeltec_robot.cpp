@@ -1,5 +1,15 @@
 #include "turn_on_wheeltec_robot/wheeltec_robot.h"
 
+#include <algorithm>
+#include <thread>
+
+namespace {
+constexpr auto reconnect_interval = std::chrono::seconds(1);
+// Bound a blocking serial operation to one existing 20 Hz control interval.
+constexpr int io_timeout_ms = 50;
+constexpr char link_topic[] = "/minimal_vehicle/chassis_link";
+}
+
 
 /**************************************
 Date: January 28, 2021
@@ -55,6 +65,7 @@ float turn_on_robot::Odom_Trans(uint8_t Data_High,uint8_t Data_Low)
 //设置灯带颜色
 void turn_on_robot::Set_LightRgb_Callback(const std_msgs::msg::UInt8MultiArray::SharedPtr msg)
 {
+  if (!Cmd_Vel_Sub) return;
     // 检查数据长度是否为 4
     if (msg->data.size() != 4) {
       RCLCPP_ERROR(this->get_logger(), "Data length error. It must be 4. Got %zu elements.", msg->data.size());
@@ -78,14 +89,7 @@ void turn_on_robot::Set_LightRgb_Callback(const std_msgs::msg::UInt8MultiArray::
   Send_Data.tx[8] = 0;
   Send_Data.tx[9]=Calculate_BCC(Send_Data.tx, SEND_DATA_SIZE - 2); //BCC check byte //BCC校验位
   Send_Data.tx[10]=FRAME_TAIL; //frame tail 0x7D //帧尾0X7D
-  try
-  {
-    Stm32_Serial.write(Send_Data.tx,sizeof (Send_Data.tx)); //Sends data to the downloader via serial port //通过串口向下位机发送数据
-  }
-  catch (serial::IOException& e)
-  {
-    RCLCPP_ERROR(this->get_logger(),("Unable to send data through serial port")); //If sending data fails, an error message is printed //如果发送数据失败，打印错误信息
-  }
+  write_frame(Send_Data.tx, sizeof(Send_Data.tx));
 }
 
 
@@ -96,6 +100,7 @@ Function: The speed topic subscription Callback function, according to the subsc
 ***************************************/
 void turn_on_robot::Cmd_Vel_Callback(const geometry_msgs::msg::Twist::SharedPtr ori_twist)
 {
+  if (!Cmd_Vel_Sub) return;
   short  transition;  //intermediate variable //中间变量
 
   Send_Data.tx[0]=FRAME_HEADER; //frame head 0x7B //帧头0X7B
@@ -125,14 +130,7 @@ void turn_on_robot::Cmd_Vel_Callback(const geometry_msgs::msg::Twist::SharedPtr 
 
   Send_Data.tx[9]=Calculate_BCC(Send_Data.tx, SEND_DATA_SIZE - 2); //BCC check byte //BCC校验位
   Send_Data.tx[10]=FRAME_TAIL; //frame tail 0x7D //帧尾0X7D
-  try
-  {
-    Stm32_Serial.write(Send_Data.tx,sizeof (Send_Data.tx)); //Sends data to the downloader via serial port //通过串口向下位机发送数据
-  }
-  catch (serial::IOException& e)
-  {
-    RCLCPP_ERROR(this->get_logger(),("Unable to send data through serial port")); //If sending data fails, an error message is printed //如果发送数据失败，打印错误信息
-  }
+  write_frame(Send_Data.tx, sizeof(Send_Data.tx));
 }
 
 
@@ -148,8 +146,9 @@ void turn_on_robot::Cmd_Vel_Callback(const geometry_msgs::msg::Twist::SharedPtr 
  */
 void turn_on_robot::arm_cmd_Callback(const std_msgs::msg::Float32MultiArray arm_cmd_msg)
 {
+  if (!Cmd_Vel_Sub || arm_cmd_msg.data.size() < 4) return;
   //  printf("joint_states_Callback \n");
-       if(fabs(last_A-arm_cmd_msg.data[0])>0.01||
+       if(!arm_command_sent || fabs(last_A-arm_cmd_msg.data[0])>0.01||
         fabs(last_B-arm_cmd_msg.data[1])>0.01||
         fabs(last_C-arm_cmd_msg.data[2])>0.01||
            last_grap!=arm_cmd_msg.data[3] )
@@ -176,15 +175,7 @@ void turn_on_robot::arm_cmd_Callback(const std_msgs::msg::Float32MultiArray arm_
       Send_Data.tx[9]=0xBB;
 
 
-  try
-  {
-    Stm32_Serial.write(Send_Data.tx,sizeof (Send_Data.tx)); //向串口发数据
-    //ROS_INFO_STREAM("New control command");//显示受到了新的控制指令
-  }
-  catch (serial::IOException& e)
-  {
-    RCLCPP_ERROR(this->get_logger(),("Unable to send data through serial port")); //If sending data fails, an error message is printed //如果发送数据失败，打印错误信息
-  }
+  arm_command_sent = write_frame(Send_Data.tx, sizeof(Send_Data.tx));
 
 }
 
@@ -385,6 +376,7 @@ Function: Subscription robot recharge flag bit topic, used to tell the lower mac
 ***************************************/
 void turn_on_robot::Recharge_Flag_Callback(const std_msgs::msg::Int8::SharedPtr Recharge_Flag)
 {
+  if (!Cmd_Vel_Sub) return;
   //设置自动回充标志位
   AutoRecharge=Recharge_Flag->data;
 
@@ -400,14 +392,7 @@ void turn_on_robot::Recharge_Flag_Callback(const std_msgs::msg::Int8::SharedPtr 
   Send_Data.tx[7] = 0;Send_Data.tx[8] = 0;
   Send_Data.tx[9]=Calculate_BCC(Send_Data.tx, SEND_DATA_SIZE - 2); //BCC check byte //BCC校验位
   Send_Data.tx[10]=FRAME_TAIL; //frame tail 0x7D //帧尾0X7D
-  try
-  {
-    Stm32_Serial.write(Send_Data.tx,sizeof (Send_Data.tx)); //Sends data to the downloader via serial port //通过串口向下位机发送数据
-  }
-  catch (...)
-  {
-    RCLCPP_ERROR(this->get_logger(),("Unable to send data through serial port")); //If sending data fails, an error message is printed //如果发送数据失败，打印错误信息
-  }
+  if (!write_frame(Send_Data.tx, sizeof(Send_Data.tx))) return;
 
   //旧版本协议
   if( AutoRecharge==0 )
@@ -420,14 +405,7 @@ void turn_on_robot::Recharge_Flag_Callback(const std_msgs::msg::Int8::SharedPtr 
     Send_Data.tx[7] = 0;Send_Data.tx[8] = 0;
     Send_Data.tx[9]=Calculate_BCC(Send_Data.tx, SEND_DATA_SIZE - 2); //BCC check byte //BCC校验位
     Send_Data.tx[10]=FRAME_TAIL; //frame tail 0x7D //帧尾0X7D
-    try
-    {
-      Stm32_Serial.write(Send_Data.tx,sizeof (Send_Data.tx)); //Sends data to the downloader via serial port //通过串口向下位机发送数据
-    }
-    catch (...)
-    {
-      RCLCPP_ERROR(this->get_logger(),("Unable to send data through serial port")); //If sending data fails, an error message is printed //如果发送数据失败，打印错误信息
-    }
+    write_frame(Send_Data.tx, sizeof(Send_Data.tx));
   }
 
 }
@@ -435,6 +413,7 @@ void turn_on_robot::Recharge_Flag_Callback(const std_msgs::msg::Int8::SharedPtr 
 //底盘安全开启或关闭的标志位
 void turn_on_robot::Security_Callback(const std_msgs::msg::Int8 &Security_Flag)
 {
+  if (!Cmd_Vel_Sub) return;
   SecurityPLY = Security_Flag.data;
 
   //新版本协议
@@ -447,15 +426,9 @@ void turn_on_robot::Security_Callback(const std_msgs::msg::Int8 &Security_Flag)
   Send_Data.tx[3] = 0;Send_Data.tx[4] = 0;
   Send_Data.tx[5] = 0;Send_Data.tx[6] = 0;
   Send_Data.tx[7] = 0;Send_Data.tx[8] = 0;
-  Send_Data.tx[9]=Calculate_BCC(Send_Data.tx, SEND_DATA_SIZE - 2); //BCC check byte //BCC校验位  Send_Data.tx[10]=FRAME_TAIL; //frame tail 0x7D //帧尾0X7D
-  try
-  {
-    Stm32_Serial.write(Send_Data.tx,sizeof (Send_Data.tx)); //Sends data to the downloader via serial port //通过串口向下位机发送数据
-  }
-  catch (...)
-  {
-    RCLCPP_ERROR(this->get_logger(),("Unable to send data through serial port")); //If sending data fails, an error message is printed //如果发送数据失败，打印错误信息
-  }
+  Send_Data.tx[9]=Calculate_BCC(Send_Data.tx, SEND_DATA_SIZE - 2); //BCC check byte //BCC校验位
+  Send_Data.tx[10]=FRAME_TAIL;
+  if (!write_frame(Send_Data.tx, sizeof(Send_Data.tx))) return;
 
   //旧版本协议
   Send_Data.tx[0] = FRAME_HEADER; //frame head 0x7B //帧头0X7B
@@ -466,14 +439,7 @@ void turn_on_robot::Security_Callback(const std_msgs::msg::Int8 &Security_Flag)
   Send_Data.tx[7] = 0;Send_Data.tx[8] = 0;
   Send_Data.tx[9]=Calculate_BCC(Send_Data.tx, SEND_DATA_SIZE - 2); //BCC check byte //BCC校验位
   Send_Data.tx[10]=FRAME_TAIL; //frame tail 0x7D //帧尾0X7D
-  try
-  {
-    Stm32_Serial.write(Send_Data.tx,sizeof (Send_Data.tx)); //Sends data to the downloader via serial port //通过串口向下位机发送数据
-  }
-  catch (...)
-  {
-    RCLCPP_ERROR(this->get_logger(),("Unable to send data through serial port")); //If sending data fails, an error message is printed //如果发送数据失败，打印错误信息
-  }
+  write_frame(Send_Data.tx, sizeof(Send_Data.tx));
 }
 
 
@@ -486,10 +452,13 @@ Function: Read and verify the data sent by the lower computer frame by frame thr
 bool turn_on_robot::Get_Sensor_Data()
 {
   short transition_16=0; //Intermediate variable //中间变量
-  uint8_t check=0,check2=0,check3=0, error=1,error2=1,error3=1,Receive_Data_Pr[1]; //Temporary variable to save the data of the lower machine //临时变量，保存下位机数据
-  static int count,count2,count3; //Static variable for counting //静态变量，用于计数
-  static uint8_t Last_Receive;
-  Stm32_Serial.read(Receive_Data_Pr,sizeof(Receive_Data_Pr)); //Read the data sent by the lower computer through the serial port //通过串口读取下位机发送过来的数据
+  uint8_t check=0,check2=0,check3=0, error=1,error2=1,error3=1,Receive_Data_Pr[1]{};
+  if (Stm32_Serial.read(Receive_Data_Pr, sizeof(Receive_Data_Pr)) != sizeof(Receive_Data_Pr))
+    return false;  // An idle read leaves the in-progress frames intact.
+
+  auto& count = motion_bytes;
+  auto& count2 = distance_bytes;
+  auto& count3 = charge_bytes;
 
   Receive_Data.rx[count] = Receive_Data_Pr[0]; //Fill the array with serial data //串口数据填入数组
   Receive_AutoCharge_Data.rx[count3] = Receive_Data_Pr[0];
@@ -499,27 +468,28 @@ bool turn_on_robot::Get_Sensor_Data()
   Receive_Data.Frame_Tail = Receive_Data.rx[23];  //The last bit of data is frame tail 0X7D //数据的最后一位是帧尾0X7D
 
   //基础数据包接收( 7F 7B 或 7D 7B )
-  if( ((Last_Receive==AutoCharge_TAIL || Last_Receive==FRAME_TAIL ) && Receive_Data_Pr[0] == FRAME_HEADER) ||
+  if( ((!received_byte || last_byte==AutoCharge_TAIL || last_byte==FRAME_TAIL ) && Receive_Data_Pr[0] == FRAME_HEADER) ||
         count>0 )
     count++;
   else
     count=0;
 
   //自动回充数据包接收(FC 7C 或 7D 7C)
-  if( ((Last_Receive==Distance_TAIL || Last_Receive==FRAME_TAIL ) && Receive_Data_Pr[0] == AutoCharge_HEADER) ||
+  if( ((!received_byte || last_byte==Distance_TAIL || last_byte==FRAME_TAIL ) && Receive_Data_Pr[0] == AutoCharge_HEADER) ||
         count3>0 )
     count3++;
   else
     count3=0;
 
   //超声波数据接收( 7D FA )
-  if( (Last_Receive==FRAME_TAIL && Receive_Data_Pr[0] == Distance_HEADER) ||
+  if( ((!received_byte || last_byte==FRAME_TAIL) && Receive_Data_Pr[0] == Distance_HEADER) ||
         count2>0 )
     count2++;
   else
     count2=0;
 
-  Last_Receive = Receive_Data_Pr[0]; //保存本次接收到的数据
+  last_byte = Receive_Data_Pr[0];
+  received_byte = true;
 
   //自动回充数据处理
   if(count3 == AutoCharge_DATA_SIZE)
@@ -639,19 +609,25 @@ Function: Loop access to the lower computer data and issue topics
 ***************************************/
 void turn_on_robot::Control()
 {
-  _Last_Time = this->now();
-  while(rclcpp::ok())
+  while (rclcpp::ok())
   {
+      if (!Cmd_Vel_Sub) {
+          if (SerialClock::now() >= serial_retry_at) open_serial();
+          if (!Cmd_Vel_Sub) {
+              rclcpp::spin_some(get_node_base_interface());
+              std::this_thread::sleep_until(
+                  std::min(serial_retry_at, SerialClock::now() + std::chrono::milliseconds(io_timeout_ms)));
+              continue;
+          }
+      }
       try
       {
-          _Now = this->now();
-            Sampling_Time = (_Now - _Last_Time).seconds();  //Retrieves time interval, which is used to integrate velocity to obtain displacement (mileage)
-                                                      //获取时间间隔，用于积分速度获得位移(里程)
-          if (true == Get_Sensor_Data()) //The serial port reads and verifies the data sent by the lower computer, and then the data is converted to international units
-                                        //通过串口读取并校验下位机发送过来的数据，然后数据转换为国际单位
+          if (Get_Sensor_Data())
           {
-
-
+            _Now = this->now();
+            Sampling_Time = have_feedback
+                ? std::max(0.0, (_Now - _Last_Time).seconds()) : 0.0;
+            have_feedback = true;
             //Odometer error correction //里程计误差修正
             Robot_Vel.X = Robot_Vel.X*odom_x_scale;
             Robot_Vel.Y = Robot_Vel.Y*odom_y_scale;
@@ -693,6 +669,18 @@ void turn_on_robot::Control()
               distance_flag = false;
           }
           rclcpp::spin_some(this->get_node_base_interface());   //The loop waits for the callback function //循环等待回调函数
+      }
+      catch (const serial::IOException& error)
+      {
+          serial_failed(error.what());
+      }
+      catch (const serial::SerialException& error)
+      {
+          serial_failed(error.what());
+      }
+      catch (const serial::PortNotOpenedException& error)
+      {
+          serial_failed(error.what());
       }
       catch (const rclcpp::exceptions::RCLError & e )
       {
@@ -807,43 +795,122 @@ turn_on_robot::turn_on_robot():rclcpp::Node ("wheeltec_robot")
   range_e_publisher_ = create_publisher<sensor_msgs::msg::Range>("ultrasonic_data_E", 10);
   range_f_publisher_ = create_publisher<sensor_msgs::msg::Range>("ultrasonic_data_F", 10);
 
-  //回充订阅者
-  Recharge_Flag_Sub = create_subscription<std_msgs::msg::Int8>(
-      "robot_recharge_flag", 10, std::bind(&turn_on_robot::Recharge_Flag_Callback, this,std::placeholders::_1));
-  //回充服务提供
-  //SetCharge_Service=this->create_service<turtlesim::srv::Spawn>("/set_charge",std::bind(&turn_on_robot::Set_Charge_Callback,this,std::placeholders::_1 ,std::placeholders::_2));
-  arm_cmd_Sub = create_subscription<std_msgs::msg::Float32MultiArray>(
-        "arm_cmd", 10, std::bind(&turn_on_robot::arm_cmd_Callback, this,std::placeholders::_1));
-  SetRgb_Sub = create_subscription<std_msgs::msg::UInt8MultiArray>(
-      "set_rgb_color", 5, std::bind(&turn_on_robot::Set_LightRgb_Callback, this,std::placeholders::_1));
+  managed_commands = std::getenv("SENIOR_STARTUP_RUN") != nullptr;
+  const auto started = SerialClock::now().time_since_epoch().count();
+  connection_prefix = "c" + std::to_string(::getpid()) + "_" + std::to_string(started);
+  auto link_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
+  const auto* owner = std::getenv("SENIOR_VEHICLE_GROUP");
+  // //Compatible: independent launches still publish on the original link topic.
+  const auto status_topic = managed_commands && owner != nullptr
+      ? std::string(link_topic) + "/g" + owner : std::string(link_topic);
+  link_publisher = create_publisher<std_msgs::msg::String>(status_topic, link_qos);
+  publish_link(false);
+}
 
+void turn_on_robot::publish_link(bool connected)
+{
+  if (!rclcpp::ok()) return;
+  std_msgs::msg::String state;
+  state.data = connection_prefix + "_" + std::to_string(connection_number)
+      + (connected ? " connected" : " disconnected");
+  link_publisher->publish(state);
+}
 
-  Cmd_Vel_Sub = create_subscription<geometry_msgs::msg::Twist>(
-      "/cmd_vel", 2, std::bind(&turn_on_robot::Cmd_Vel_Callback, this, std::placeholders::_1));
+void turn_on_robot::close_serial() noexcept
+{
+  try {
+    if (Stm32_Serial.isOpen()) Stm32_Serial.close();
+  } catch (const std::exception& error) {
+    RCLCPP_WARN(get_logger(), "Closing chassis serial: %s", error.what());
+  }
+}
 
-  //底盘安全防护关闭话题订阅
-  Security_Sub = create_subscription<std_msgs::msg::Int8>("chassis_security",2, std::bind(&turn_on_robot::Security_Callback, this,std::placeholders::_1));
+void turn_on_robot::serial_failed(const char* reason)
+{
+  RCLCPP_WARN(get_logger(), "Chassis serial %s: %s; retry in 1s",
+              usart_port_name.c_str(), reason);
+  const bool was_connected = static_cast<bool>(Cmd_Vel_Sub);
+  Cmd_Vel_Sub.reset();
+  Recharge_Flag_Sub.reset();
+  arm_cmd_Sub.reset();
+  SetRgb_Sub.reset();
+  Security_Sub.reset();
+  close_serial();
+  serial_retry_at = SerialClock::now() + reconnect_interval;
+  motion_bytes = distance_bytes = charge_bytes = 0;
+  received_byte = false;
+  last_byte = 0;
+  Receive_Data = {};
+  Distance_Data = {};
+  Receive_AutoCharge_Data = {};
+  Send_Data = {};
+  check_AutoCharge_data = distance_flag = charge_set_state = false;
+  have_feedback = false;
+  AutoRecharge = 0;
+  // Keep the explicit security setting and applied calibration across reconnects.
+  arm_command_sent = false;
+  if (was_connected && !shutting_down) publish_link(false);
+}
 
-  RCLCPP_INFO(this->get_logger(),"wheeltec_robot Data ready"); //Prompt message //提示信息
+bool turn_on_robot::write_frame(const uint8_t* data, std::size_t size)
+{
+  if (!Stm32_Serial.isOpen()) return false;
+  try {
+    if (Stm32_Serial.write(data, size) == size) return true;
+  } catch (const std::exception& error) {
+    serial_failed(error.what());
+    return false;
+  }
+  serial_failed("short write");
+  return false;
+}
 
-  try
-  {
-    //Attempts to initialize and open the serial port //尝试初始化与开启串口
-    Stm32_Serial.setPort(usart_port_name); //Select the serial port number to enable //选择要开启的串口号
-    Stm32_Serial.setBaudrate(serial_baud_rate); //Set the baud rate //设置波特率
-    serial::Timeout _time = serial::Timeout::simpleTimeout(2000); //Timeout //超时等待
-    Stm32_Serial.setTimeout(_time);
-    Stm32_Serial.open(); //Open the serial port //开启串口
+void turn_on_robot::open_serial()
+{
+  if (Stm32_Serial.isOpen()) {
+    // Some serial implementations retain their open flag when close throws.
+    // Do not reconfigure or write to the descriptor left behind by that failure.
+    serial_retry_at = SerialClock::now() + reconnect_interval;
+    return;
+  }
+  try {
+    Stm32_Serial.setPort(usart_port_name);
+    Stm32_Serial.setBaudrate(serial_baud_rate);
+    auto timeout = serial::Timeout::simpleTimeout(io_timeout_ms);
+    Stm32_Serial.setTimeout(timeout);
+    Stm32_Serial.open();
     Stm32_Serial.flushInput();
+    Stm32_Serial.flushOutput();
+  } catch (const std::exception& error) {
+    serial_failed(error.what());
+    return;
   }
-  catch (serial::IOException& e)
-  {
-    RCLCPP_ERROR(this->get_logger(),"wheeltec_robot can not open serial port,Please check the serial port cable! "); //If opening the serial port fails, an error message is printed //如果开启串口失败，打印错误信息
-  }
-  if(Stm32_Serial.isOpen())
-  {
-    RCLCPP_INFO(this->get_logger(),"wheeltec_robot serial port opened"); //Serial port opened successfully //串口开启成功提示
-  }
+
+  // No command reader is enabled until the first write on this connection is zero.
+  uint8_t zero[SEND_DATA_SIZE]{};
+  zero[0] = FRAME_HEADER;
+  zero[2] = SecurityPLY;
+  zero[SEND_DATA_SIZE - 2] = Calculate_BCC(zero, SEND_DATA_SIZE - 2);
+  zero[SEND_DATA_SIZE - 1] = FRAME_TAIL;
+  if (!write_frame(zero, sizeof(zero))) return;
+
+  ++connection_number;
+  // //Compatible: standalone and legacy hardware launches retain /cmd_vel.
+  const auto topic = managed_commands
+      ? "/cmd_vel/" + connection_prefix + "_" + std::to_string(connection_number)
+      : "/cmd_vel";
+  Cmd_Vel_Sub = create_subscription<geometry_msgs::msg::Twist>(
+      topic, 1, std::bind(&turn_on_robot::Cmd_Vel_Callback, this, std::placeholders::_1));
+  Recharge_Flag_Sub = create_subscription<std_msgs::msg::Int8>(
+      "robot_recharge_flag", 10, std::bind(&turn_on_robot::Recharge_Flag_Callback, this, std::placeholders::_1));
+  arm_cmd_Sub = create_subscription<std_msgs::msg::Float32MultiArray>(
+      "arm_cmd", 10, std::bind(&turn_on_robot::arm_cmd_Callback, this, std::placeholders::_1));
+  SetRgb_Sub = create_subscription<std_msgs::msg::UInt8MultiArray>(
+      "set_rgb_color", 5, std::bind(&turn_on_robot::Set_LightRgb_Callback, this, std::placeholders::_1));
+  Security_Sub = create_subscription<std_msgs::msg::Int8>(
+      "chassis_security", 2, std::bind(&turn_on_robot::Security_Callback, this, std::placeholders::_1));
+  publish_link(true);
+  RCLCPP_INFO(get_logger(), "Chassis serial opened: %s", usart_port_name.c_str());
 }
 /**************************************
 Date: January 28, 2021
@@ -852,6 +919,8 @@ Function: Destructor, executed only once and called by the system when an object
 ***************************************/
 turn_on_robot::~turn_on_robot()
 {
+  if (!Cmd_Vel_Sub) return;
+  shutting_down = true;
   //Sends the stop motion command to the lower machine before the turn_on_robot object ends
   //对象turn_on_robot结束前向下位机发送停止运动命令
   Send_Data.tx[0]=FRAME_HEADER;
@@ -871,14 +940,7 @@ turn_on_robot::~turn_on_robot()
   Send_Data.tx[7] = 0;
   Send_Data.tx[9]=Calculate_BCC(Send_Data.tx, SEND_DATA_SIZE - 2); //BCC check byte //BCC校验位
   Send_Data.tx[10]=FRAME_TAIL;
-  try
-  {
-    Stm32_Serial.write(Send_Data.tx,sizeof (Send_Data.tx)); //Send data to the serial port //向串口发数据
-  }
-  catch (serial::IOException& e)
-  {
-    RCLCPP_ERROR(this->get_logger(),"Unable to send data through serial port"); //If sending data fails, an error message is printed //如果发送数据失败,打印错误信息
-  }
+  write_frame(Send_Data.tx, sizeof(Send_Data.tx));
 
   // Sends the stop motion command to the lower machine before the turn_on_robot object ends
   // 对象turn_on_robot结束前向下位机发送停止运动命令
@@ -898,15 +960,8 @@ turn_on_robot::~turn_on_robot()
   Send_Data.tx[8]=Calculate_BCC(Send_Data.tx, 8); //BCC check byte //BCC校验位
   Send_Data.tx[9]=0xBB;
 
-  try
-  {
-    Stm32_Serial.write(Send_Data.tx,sizeof (Send_Data.tx)); //Send data to the serial port //向串口发数据
-  }
-  catch (serial::IOException& e)
-  {
-    RCLCPP_ERROR(this->get_logger(),"Unable to send data through serial port"); //If sending data fails, an error message is printed //如果发送数据失败,打印错误信息
-  }
+  write_frame(Send_Data.tx, sizeof(Send_Data.tx));
 
-  Stm32_Serial.close(); //Close the serial port //关闭串口
+  close_serial();
   RCLCPP_INFO(this->get_logger(),"Shutting down"); //Prompt message //提示信息
 }

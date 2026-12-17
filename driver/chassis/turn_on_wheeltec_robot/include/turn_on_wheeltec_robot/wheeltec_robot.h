@@ -2,6 +2,8 @@
 #ifndef __WHEELTEC_ROBOT_H_
 #define __WHEELTEC_ROBOT_H_
 
+#include <chrono>
+#include <cstdint>
 #include <iostream>
 #include "turn_on_wheeltec_robot/msg/imu_calibration.hpp"
 #include <string.h>
@@ -30,6 +32,7 @@
 #include <std_msgs/msg/float32.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <geometry_msgs/msg/pose.hpp>
+#include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/vector3.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include "wheeltec_robot_msg/msg/data.hpp"
@@ -201,8 +204,25 @@ class turn_on_robot : public rclcpp::Node
 		turn_on_robot();  //Constructor //构造函数
 		~turn_on_robot(); //Destructor //析构函数
 		void Control();   //Loop control code //循环控制代码
-		serial::Serial Stm32_Serial; //Declare a serial object //声明串口对象
 	private:
+        using SerialClock = std::chrono::steady_clock;
+        serial::Serial Stm32_Serial;
+        SerialClock::time_point serial_retry_at = SerialClock::now();
+        std::string connection_prefix;
+        std::uint64_t connection_number = 0;
+        bool managed_commands = false;
+        bool shutting_down = false;
+        rclcpp::Publisher<std_msgs::msg::String>::SharedPtr link_publisher;
+        int motion_bytes = 0, distance_bytes = 0, charge_bytes = 0;
+        uint8_t last_byte = 0;
+        bool received_byte = false, have_feedback = false;
+        bool arm_command_sent = false;
+        void open_serial();
+        void close_serial() noexcept;
+        void serial_failed(const char* reason);
+        void publish_link(bool connected);
+        bool write_frame(const uint8_t* data, std::size_t size);
+
         using Calibration = turn_on_wheeltec_robot::msg::ImuCalibration;
         Calibration active_calibration;
         bool calibration_active = false;

@@ -330,11 +330,13 @@ async def run_vehicle(
         else None
     )
     sectors = ScanSectors(**config["scan_sectors"])
+    chassis_required = "SENIOR_STARTUP_RUN" in os.environ
     ros = RosIO(
         scan_topic=config["scan_topic"],
         twist_topic=config["twist_topic"],
         odom_topic=config.get("odom_topic"),
         sectors=sectors,
+        chassis_required=chassis_required,
     )
     slam = None
     mapping = None
@@ -344,7 +346,7 @@ async def run_vehicle(
     try:
         if os.environ.get("SENIOR_STARTUP_RUN"):
             startup = ros.observe_startup(config)
-        drive = Drive(drive_config(driving), ros.publish)
+        drive = Drive(drive_config(driving), ros.publish, chassis_required=chassis_required)
         settings = DrivingSettings(
             database.path, driving, drive, robot_id=robot_id, maximum=maximum
         )
@@ -400,6 +402,8 @@ async def run_vehicle(
                 drive,
                 telemetry,
                 raw_witness=slam.raw_witness if slam else None,
+                chassis_interrupted=navigation.chassis_interrupted if navigation else None,
+                startup=startup,
             )
         )
         agent_task = asyncio.create_task(agent.run())
@@ -465,7 +469,7 @@ def main() -> None:
         )
         if settings_path.resolve() == config_path:
             raise ValueError("driving_settings_path must differ from the vehicle configuration")
-        token = os.environ["SENIOR_VEHICLE_TOKEN"]
+        token = os.environ.pop("SENIOR_VEHICLE_TOKEN")
         url = config["cloud_url"]
         robot_id = config["robot_id"]
     except (OSError, KeyError, ValueError, TypeError) as exc:

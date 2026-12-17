@@ -10,11 +10,13 @@ import secrets
 import signal
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
 from math import atan2, cos, isfinite, sin
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from typing import TYPE_CHECKING
 
 from senior_contracts.snapshot import RobotPosePayload
@@ -54,9 +56,10 @@ def navigation_session(
     if not all(topic and topic.startswith("/") for topic in (scan_topic, odom_topic)):
         raise ValueError("absolute scan and odometry topics required")
     run = secrets.token_hex(16)
-    with TemporaryDirectory(prefix="vehicle-nav2-") as directory:
+    directory = TemporaryDirectory(prefix="vehicle-nav2-")
+    try:
         params = prepare_vehicle_parameters(
-            Path(directory) / "params.yaml",
+            Path(directory.name) / "params.yaml",
             map_topic=MAP_TOPIC,
             scan_topic=scan_topic,
             odom_topic=odom_topic,
@@ -90,6 +93,12 @@ def navigation_session(
             yield process, vehicle_velocity_topic(run), (planning, arrival)
         finally:
             _close_group(process)
+    finally:
+        try:
+            directory.cleanup()
+        except OSError:
+            # Filesystem cleanup cannot mask an outstanding process obligation.
+            logging.getLogger(__name__).exception("Nav2 temporary directory cleanup failed")
 
 
 def navigation_preflight(config, dimensions, overlay):
@@ -192,7 +201,12 @@ def _installed_navigation(overlay):
 
 
 class Nav2CleanupError(RuntimeError):
-    """The previous process could not be proven to have exited."""
+    """Unconfirmed cleanup, with a continuation for the same owned process."""
+
+    def __init__(self, message: str, *, retry: Callable[[Event], None] | None = None):
+        super().__init__(message)
+        self.retry = retry
+        self.goal_succeeded = False
 
 
 def _leader_exited(process):
@@ -203,47 +217,77 @@ def _leader_exited(process):
     try:
         return identity(process.pid).zombie
     except (OSError, ValueError, IndexError) as exc:
-        raise Nav2CleanupError("Nav2 leader identity unavailable") from exc
+        raise RuntimeError("Nav2 leader identity unavailable") from exc
 
 
-def _close_group(process):
+def _close_group(process, halt: Event | None = None, *, birth: int | None = None):
     from vehicle_core.owned_processes import collect_process_table
 
     def live_members() -> set[int]:
-        try:
-            rows = collect_process_table(strict=True)
-            leader = rows.get(process.pid)
-            if leader is None or leader.group != process.pid:
-                raise Nav2CleanupError("Nav2 leader ownership unavailable")
-            return {pid for pid, row in rows.items() if row.group == process.pid and not row.zombie}
-        except (OSError, ValueError, IndexError) as exc:
-            raise Nav2CleanupError("Nav2 group exit unproven") from exc
+        nonlocal birth
+        # The unreaped Popen child reserves the PGID. Never signal a reaped PID,
+        # and keep the original observed birth across cleanup attempts.
+        if process.returncode is not None:
+            raise Nav2CleanupError("Nav2 leader was reaped before group exit was confirmed")
+        rows = collect_process_table(strict=True)
+        leader = rows.get(process.pid)
+        if (
+            leader is None
+            or leader.group != process.pid
+            or leader.parent != os.getpid()
+            or (birth is not None and leader.birth != birth)
+        ):
+            raise Nav2CleanupError("Nav2 leader ownership unavailable")
+        birth = leader.birth
+        return {pid for pid, row in rows.items() if row.group == process.pid and not row.zombie}
 
-    # Launch forwards SIGINT to its nodes. Give it the configured 2.5 + 0.5 s
-    # escalation window and time to reap them before intervening as group owner.
-    for send, sig, grace in (
-        (os.kill, signal.SIGINT, 4.0),
-        (os.killpg, signal.SIGTERM, 1.0),
-        (os.killpg, signal.SIGKILL, 2.0),
-    ):
-        live = live_members()
-        if not live:
-            break
-        if sig == signal.SIGINT and process.pid not in live:
-            continue
-        try:
-            send(process.pid, sig)
-        except ProcessLookupError:
-            pass
-        deadline = time.monotonic() + grace
-        while live_members() and time.monotonic() < deadline:
-            time.sleep(0.02)
-    if live_members():
-        raise Nav2CleanupError("Nav2 group did not exit before cleanup deadline")
+    try:
+        # Launch forwards SIGINT and has 2.5 + 0.5 s to escalate and reap its nodes.
+        for send, sig, grace in (
+            (os.kill, signal.SIGINT, 4.0),
+            (os.killpg, signal.SIGTERM, 1.0),
+            (os.killpg, signal.SIGKILL, 2.0),
+        ):
+            if halt is not None and halt.is_set():
+                return
+            live = live_members()
+            if not live:
+                break
+            if sig == signal.SIGINT and process.pid not in live:
+                continue
+            if halt is not None and halt.is_set():
+                return
+            try:
+                send(process.pid, sig)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + grace
+            while live_members() and time.monotonic() < deadline:
+                if halt is None:
+                    time.sleep(0.02)
+                elif halt.wait(0.02):
+                    return
+        else:
+            if live_members():
+                raise Nav2CleanupError("Nav2 group did not exit before cleanup deadline")
+    except (Nav2CleanupError, OSError, ValueError, IndexError) as exc:
+        raise Nav2CleanupError(
+            "Nav2 group exit unproven", retry=partial(_close_group, process, birth=birth)
+        ) from exc
+    _reap_leader(process, halt)
+
+
+def _reap_leader(process, halt: Event | None = None):
+    # Group exit was already proven while its leader was still reserved.
+    # A retry here must only reap the child and never recheck/signal the group.
+    if halt is not None and halt.is_set():
+        return
     try:
         process.wait(timeout=0.5)
-    except subprocess.TimeoutExpired as exc:
-        raise Nav2CleanupError("Nav2 leader could not be reaped") from exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Nav2CleanupError(
+            "Nav2 leader could not be reaped", retry=partial(_reap_leader, process)
+        ) from exc
 
 
 class Nav2Canceled(RuntimeError):
@@ -338,6 +382,7 @@ class Nav2Action:
 
         context = navigation_session(self.config, **self.options)
         process, topic, tolerances = await asyncio.to_thread(context.__enter__)
+        goal_succeeded = False
         try:
             deadline = asyncio.get_running_loop().time() + _ACTION_TIMEOUT
             with ExitStack() as stack:
@@ -366,12 +411,14 @@ class Nav2Action:
                 response = await self._request(
                     process, client, goal, target, stopped, deadline, topic, accepted
                 )
-                return response is not None and response.status == _SUCCEEDED
+                goal_succeeded = response is not None and response.status == _SUCCEEDED
+                return goal_succeeded
         finally:
             try:
                 await asyncio.to_thread(context.__exit__, None, None, None)
-            except Exception as exc:
-                raise Nav2CleanupError("Nav2 process cleanup failed") from exc
+            except Nav2CleanupError as exc:
+                exc.goal_succeeded = goal_succeeded
+                raise
 
     async def _plan(self, process, client, target, stopped):
         from nav2_msgs.action import ComputePathToPose

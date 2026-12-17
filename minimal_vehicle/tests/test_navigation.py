@@ -1,15 +1,19 @@
 """Offline wire and lifecycle tests; action double is not ROS acceptance evidence."""
 
 import asyncio
+import os
 import signal
+import subprocess
 import unittest
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 from senior_contracts.mapping import MapRefPayload
 from senior_contracts.snapshot import RobotPosePayload
+from senior_contracts.wire import SnapshotEnvelope, serialize_envelope, validate_frame
 from test_agent import frame
 
-from minimal_vehicle.drive import Drive, DriveConfig
+from minimal_vehicle.drive import ChassisLink, Drive, DriveConfig, Velocity
 from minimal_vehicle.navigation import Navigation
 from minimal_vehicle.protocol import ControlSession
 from minimal_vehicle.raster import Geometry, Raster
@@ -131,6 +135,192 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertEqual(len(self.action.calls), 2)
         self.assertEqual(self.navigation.state.epoch, 2)
+
+    async def test_chassis_disconnect_pauses_and_reconnect_requires_explicit_resume(self):
+        self.drive.update_chassis_link(ChassisLink("first", True))
+        self.drive.observe(5, 5)
+        self.action.accept.set()
+        self.assertTrue(self.goal().ok)
+        original = await self.next_move()
+        grant = self.drive.start_navigation()
+        grant.receive(0.2, 0)
+        self.assertEqual(self.drive.velocity, Velocity(0.2, 0))
+
+        self.drive.update_chassis_link(ChassisLink("first", False))
+        self.navigation.chassis_interrupted()
+        self.assertFalse(grant.active)
+        grant.receive(0.2, 0)
+        self.assertEqual(self.drive.velocity, Velocity())
+        await self.navigation.worker
+        self.assertEqual(self.navigation.query("op")["phase"], "paused")
+        self.assertEqual(self.navigation.block_reason, "chassis_serial_disconnected")
+        disconnected = self.chassis_snapshot()
+        self.assertEqual(disconnected.chassis_link, "disconnected")
+        self.assertTrue(disconnected.chassis_paused)
+        self.assertFalse(disconnected.navigation_ready)
+        self.assertEqual(disconnected.vehicle_ui.task.task_id, "op")
+        self.assertEqual(disconnected.vehicle_ui.task.phase, "paused")
+
+        def resume(seq):
+            payload = dict(
+                request_id=f"resume-{seq}",
+                expected_version=self.navigation.state.version,
+                task_id="op",
+                action="resume",
+            )
+            return self.session.receive(frame("task.execution.command", seq, payload))[0].payload
+
+        self.assertFalse(resume(4).data.accepted)
+        self.drive.update_chassis_link(ChassisLink("second", True))
+        self.mapping.localization_block_reason = "localization_matching"
+        self.navigation.map_changed()
+        self.assertFalse(resume(5).data.accepted)
+        self.assertTrue(self.navigation.chassis_paused)
+        recovering = self.chassis_snapshot()
+        self.assertEqual(recovering.chassis_link, "connected")
+        self.assertTrue(recovering.chassis_paused)
+        self.assertFalse(recovering.navigation_ready)
+        self.assertEqual(recovering.navigation_block_reason, "localization_matching")
+        self.assertEqual(self.action.calls, [original])
+        self.mapping.localization_block_reason = None
+        ready = self.chassis_snapshot()
+        self.assertTrue(ready.navigation_ready)
+        self.assertTrue(ready.chassis_paused)
+        self.assertEqual(ready.execution_status, "paused")
+        self.assertTrue(resume(6).data.accepted)
+        self.assertEqual(await self.next_move(), original)
+        self.assertEqual(self.navigation.state.task_id, "op")
+        self.assertEqual(self.navigation.state.epoch, 2)
+        self.assertFalse(self.navigation.chassis_paused)
+
+    async def test_cleanup_recovery_allows_new_goal_without_automatic_motion(self):
+        from minimal_vehicle.nav2 import Nav2CleanupError
+
+        attempts = []
+
+        def retry(halt):
+            attempts.append(halt)
+            if len(attempts) == 1:
+                raise Nav2CleanupError("temporary process table failure")
+
+        async def fail(*args):
+            raise Nav2CleanupError("exit unproven", retry=retry)
+
+        with patch.object(self.action, "execute", fail):
+            self.assertTrue(self.goal().ok)
+            await self.navigation.worker
+        self.assertEqual(self.navigation.block_reason, "navigation_cleanup_unconfirmed")
+        self.assertFalse(self.goal("too-early").ok)
+        self.drive.set_input(1, 0, "high")
+        self.assertGreater(self.drive.velocity.linear, 0)
+        self.action.block_reason = "navigation_preflight_pending"
+        await asyncio.wait_for(self.navigation._cleanup_task, 3)
+        self.assertEqual(len(attempts), 2)
+        self.assertIsNone(self.navigation._cleanup_task)
+        self.assertEqual(self.navigation.state.phase, "canceled")
+        self.assertEqual(self.action.calls, [])
+        self.assertEqual(self.navigation.block_reason, "navigation_preflight_pending")
+        self.action.block_reason = None
+        self.drive.stop()
+        self.assertTrue(self.goal("new").ok)
+        await self.next_move()
+
+    async def test_verified_cleanup_keeps_a_completed_goal_result(self):
+        from minimal_vehicle.nav2 import Nav2CleanupError
+
+        def retry(halt):
+            pass
+
+        async def finish(target, stopped, accepted):
+            accepted()
+            error = Nav2CleanupError("exit unproven", retry=retry)
+            error.goal_succeeded = True
+            raise error
+
+        with patch.object(self.action, "execute", finish):
+            self.assertTrue(self.goal().ok)
+            await self.navigation.worker
+        self.assertEqual(self.navigation.state.phase, "running")
+        await asyncio.wait_for(self.navigation._cleanup_task, 2)
+        self.assertEqual(self.navigation.state.phase, "succeeded")
+        self.assertEqual(self.navigation.query("op")["completed"], ["goal"])
+
+    async def test_chassis_pause_waits_for_cleanup_then_explicitly_resumes_same_goal(self):
+        from minimal_vehicle.nav2 import Nav2CleanupError
+
+        def retry(halt):
+            pass
+
+        async def fail_after_pause(target, stopped, accepted):
+            accepted()
+            self.drive.update_chassis_link(ChassisLink("first", False))
+            self.navigation.chassis_interrupted()
+            raise Nav2CleanupError("exit unproven", retry=retry)
+
+        self.drive.update_chassis_link(ChassisLink("first", True))
+        with patch.object(self.action, "execute", fail_after_pause):
+            self.assertTrue(self.goal().ok)
+            await self.navigation.worker
+        target = self.navigation.target
+        self.drive.update_chassis_link(ChassisLink("second", True))
+        self.assertEqual(self.navigation.state.phase, "revoking")
+        self.assertEqual(self.navigation.state.stopped_for, "pause")
+        payload = dict(task_id="op", action="resume")
+        early = dict(payload, request_id="early", expected_version=self.navigation.state.version)
+        self.assertFalse(
+            self.session.receive(frame("task.execution.command", 2, early))[0].payload.ok
+        )
+        await asyncio.wait_for(self.navigation._cleanup_task, 2)
+        self.assertEqual(self.navigation.state.phase, "paused")
+        self.assertEqual(self.action.calls, [])
+        later = dict(payload, request_id="later", expected_version=self.navigation.state.version)
+        response = self.session.receive(frame("task.execution.command", 3, later))[0].payload
+        self.assertTrue(response.data.accepted)
+        self.assertEqual(await self.next_move(), target)
+
+    async def test_explicit_close_stops_unconfirmed_retry_without_acknowledging(self):
+        from minimal_vehicle.nav2 import Nav2CleanupError
+
+        entered = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def retry(halt):
+            loop.call_soon_threadsafe(entered.set)
+            halt.wait(5)
+
+        async def fail(*args):
+            raise Nav2CleanupError("unknown owner", retry=retry)
+
+        with patch.object(self.action, "execute", fail):
+            self.assertTrue(self.goal().ok)
+            await self.navigation.worker
+        self.navigation.stop("cancel")
+        pending = self.navigation.state.pending
+        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(self.navigation.close(), 1)
+        self.assertTrue(self.navigation.blocked)
+        self.assertEqual(self.navigation.state.pending, pending)
+        self.assertIsNone(self.navigation._cleanup_task)
+        self.assertFalse(self.goal("after-close").ok)
+
+    def chassis_snapshot(self):
+        envelope = validate_frame(serialize_envelope(self.session.snapshot()), "robot")
+        self.assertIsInstance(envelope, SnapshotEnvelope)
+        return envelope.payload
+
+    async def test_chassis_snapshot_distinguishes_disabled_and_waiting(self):
+        self.assertEqual(self.chassis_snapshot().chassis_link, "disabled")
+        self.drive.chassis_link = ChassisLink("", False)
+        waiting = self.chassis_snapshot()
+        self.assertEqual(waiting.chassis_link, "awaiting_status")
+        self.assertFalse(waiting.chassis_paused)
+        self.assertEqual(waiting.execution_status, "idle")
+        self.drive.update_chassis_link(ChassisLink("first", False))
+        self.drive.estop()
+        stopped = self.chassis_snapshot()
+        self.assertEqual(stopped.chassis_link, "disconnected")
+        self.assertEqual(stopped.vehicle_ui.confirmed_estop_status, "software_latched")
+        self.assertIn("estop_reset", stopped.vehicle_ui.allowed_actions)
 
     async def test_cancel_late_accept_and_switch_map(self):
         self.goal()
@@ -385,8 +575,8 @@ class Nav2BoundaryTests(unittest.IsolatedAsyncioTestCase):
 
         from minimal_vehicle.nav2 import _close_group
 
-        process = NS(pid=123, wait=Mock(return_value=0))
-        leader = NS(group=123, zombie=False)
+        process = NS(pid=123, returncode=None, wait=Mock(return_value=0))
+        leader = NS(group=123, parent=os.getpid(), birth=1, zombie=False)
         child = NS(group=123, zombie=False)
 
         def interrupt(pid, sig):
@@ -417,9 +607,13 @@ class Nav2BoundaryTests(unittest.IsolatedAsyncioTestCase):
 
         from minimal_vehicle.nav2 import Nav2CleanupError, _close_group
 
-        process = NS(pid=123, wait=lambda **kwargs: self.fail("must not reap unconfirmed group"))
+        process = NS(
+            pid=123,
+            returncode=None,
+            wait=lambda **kwargs: self.fail("must not reap unconfirmed group"),
+        )
         rows = {
-            123: NS(group=123, zombie=True),
+            123: NS(group=123, parent=os.getpid(), birth=1, zombie=True),
             124: NS(group=123, zombie=False),
             999: NS(group=999, zombie=False),
         }
@@ -456,3 +650,130 @@ class Nav2BoundaryTests(unittest.IsolatedAsyncioTestCase):
                 _close_group(process)
             notify.assert_not_called()
             kill.assert_not_called()
+
+    def test_cleanup_retry_keeps_original_birth_and_does_not_signal_reused_pid(self):
+        from threading import Event
+        from unittest.mock import Mock
+
+        from minimal_vehicle.nav2 import Nav2CleanupError, _close_group
+
+        process = NS(pid=123, returncode=None, wait=Mock())
+        original = NS(group=123, parent=os.getpid(), birth=1, zombie=False)
+        replacement = NS(group=123, parent=os.getpid(), birth=2, zombie=False)
+        with (
+            patch(
+                "vehicle_core.owned_processes.collect_process_table",
+                side_effect=[
+                    {123: original},
+                    PermissionError(),
+                    {123: replacement},
+                    {123: NS(group=123, parent=os.getpid(), birth=1, zombie=True)},
+                ],
+            ),
+            patch("minimal_vehicle.nav2.os.kill") as notify,
+            patch("minimal_vehicle.nav2.os.killpg") as group,
+        ):
+            with self.assertRaises(Nav2CleanupError) as failure:
+                _close_group(process)
+            with self.assertRaises(Nav2CleanupError) as unknown:
+                failure.exception.retry(Event())
+            notify.assert_called_once_with(123, signal.SIGINT)
+            group.assert_not_called()
+            process.wait.assert_not_called()
+            # Once the original identity is visible again and all members are gone,
+            # a later retry confirms cleanup on the retained handle.
+            unknown.exception.retry(Event())
+            process.wait.assert_called_once()
+
+    def test_reap_retry_does_not_check_or_signal_an_already_verified_group(self):
+        from threading import Event
+        from unittest.mock import Mock
+
+        from minimal_vehicle.nav2 import Nav2CleanupError, _close_group
+
+        process = NS(
+            pid=123,
+            returncode=None,
+            wait=Mock(
+                side_effect=[
+                    subprocess.TimeoutExpired("nav2", 0.5),
+                    0,
+                ]
+            ),
+        )
+        leader = NS(group=123, parent=os.getpid(), birth=1, zombie=True)
+        with (
+            patch(
+                "vehicle_core.owned_processes.collect_process_table", return_value={123: leader}
+            ) as check,
+            patch("minimal_vehicle.nav2.os.kill") as notify,
+            patch("minimal_vehicle.nav2.os.killpg") as group,
+        ):
+            with self.assertRaises(Nav2CleanupError) as failure:
+                _close_group(process)
+            checks_before = check.call_count
+            failure.exception.retry(Event())
+            self.assertEqual(check.call_count, checks_before)
+            self.assertEqual(process.wait.call_count, 2)
+            notify.assert_not_called()
+            group.assert_not_called()
+
+    def test_session_exit_keeps_process_obligation_if_temporary_cleanup_also_fails(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from threading import Event
+        from unittest.mock import Mock
+
+        from minimal_vehicle.nav2 import Nav2CleanupError, navigation_session
+
+        def parameters(path, **_):
+            path.write_text(
+                "planner_server: {ros__parameters: {GridBased: {tolerance: 0.1}}}\n"
+                "controller_server: {ros__parameters: {general_goal_checker: "
+                "{xy_goal_tolerance: 0.1}}}\n"
+            )
+            return path
+
+        config = NS(
+            odom_frame="odom_combined",
+            tf_topic="/tf",
+            tf_static_topic="/tf_static",
+            map_frame="map",
+            base_frame="base",
+        )
+        for inaccessible in (True, False):
+            with self.subTest(inaccessible=inaccessible), TemporaryDirectory() as directory:
+                temporary = NS(name=directory, cleanup=Mock(side_effect=OSError("directory")))
+                process = NS(pid=123, returncode=None, wait=Mock())
+                leader = NS(group=123, parent=os.getpid(), birth=1, zombie=True)
+                rows = {123: leader}
+                with (
+                    patch("minimal_vehicle.nav2.TemporaryDirectory", return_value=temporary),
+                    patch("minimal_vehicle.nav2.subprocess.Popen", return_value=process),
+                    patch("senior_navigation.parameters.prepare_vehicle_parameters", parameters),
+                    patch(
+                        "vehicle_core.owned_processes.collect_process_table",
+                        side_effect=[PermissionError(), rows] if inaccessible else [rows],
+                    ),
+                    patch("minimal_vehicle.nav2.os.kill") as notify,
+                    patch("minimal_vehicle.nav2.os.killpg") as group,
+                ):
+                    context = navigation_session(
+                        config,
+                        scan_topic="/scan",
+                        odom_topic="/odom_combined",
+                        dimensions=NS(length_m=0.5, width_m=0.5),
+                    )
+                    if inaccessible:
+                        with self.assertRaises(Nav2CleanupError) as failure, context as session:
+                            self.assertIs(session[0], process)
+                        process.wait.assert_not_called()
+                        failure.exception.retry(Event())
+                    else:
+                        with context:
+                            pass
+                    self.assertTrue((Path(directory) / "params.yaml").is_file())
+                    process.wait.assert_called_once()
+                    temporary.cleanup.assert_called_once()
+                    notify.assert_not_called()
+                    group.assert_not_called()

@@ -47,6 +47,14 @@ class Velocity:
 COMMAND_TIMEOUT_SECONDS = 0.25
 
 
+@dataclass(frozen=True)
+class ChassisLink:
+    """Serial readiness and identity of the driver's current connection."""
+
+    generation: str
+    connected: bool
+
+
 class NavigationRun:
     """One revocable output grant. Never reuse it for a resumed goal."""
 
@@ -76,7 +84,13 @@ class NavigationRun:
 class Drive:
     """Own the held command, last scan distances and process-local software estop."""
 
-    def __init__(self, config: DriveConfig, publish: Callable[[Velocity], None]) -> None:
+    def __init__(
+        self,
+        config: DriveConfig,
+        publish: Callable[[Velocity], None],
+        *,
+        chassis_required: bool = False,
+    ) -> None:
         self.config = config
         self.publish = publish
         self.front_m: float | None = None
@@ -88,6 +102,22 @@ class Drive:
         self.navigation: NavigationRun | None = None
         self._scan_deadline = 0.0
         self._command_deadline = 0.0
+        self.chassis_link = ChassisLink("", False) if chassis_required else None
+
+    @property
+    def chassis_available(self) -> bool:
+        return self.chassis_link is None or self.chassis_link.connected
+
+    def update_chassis_link(self, link: ChassisLink) -> bool:
+        """Discard output on an edge, including a missed disconnect between generations."""
+        if link == self.chassis_link:
+            return False
+        self.chassis_link = link
+        self._held_input = None
+        self._command_deadline = 0.0
+        self.navigation = None
+        self.refresh()
+        return True
 
     def _new_command(self) -> None:
         """Only a new sample from the selected source extends its lifetime."""
@@ -101,7 +131,12 @@ class Drive:
 
     def start_navigation(self) -> NavigationRun:
         """Grant output after the task owner has checked manual authority."""
-        if self.estop_latched or self._held_input is not None or self.navigation is not None:
+        if (
+            self.estop_latched
+            or not self.chassis_available
+            or self._held_input is not None
+            or self.navigation is not None
+        ):
             raise RuntimeError("drive unavailable for navigation")
         self.navigation = NavigationRun(self)
         return self.navigation
@@ -114,7 +149,7 @@ class Drive:
 
     def set_input(self, linear: float, turn: float, gear: Gear) -> None:
         """Convert a normalized input into the requested velocity."""
-        if self.estop_latched:
+        if self.estop_latched or not self.chassis_available:
             return
         self.revoke_navigation()
         if not math.isfinite(linear) or not math.isfinite(turn):
@@ -129,7 +164,7 @@ class Drive:
         self.refresh()
 
     def _requested_velocity(self) -> Velocity:
-        if self.estop_latched or self.command_expired:
+        if self.estop_latched or not self.chassis_available or self.command_expired:
             return Velocity()
         run = self.navigation
         if run is not None:

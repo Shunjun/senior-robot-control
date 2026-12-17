@@ -204,12 +204,14 @@ export function VehicleStateView({ port, showTaskControls = true }: VehicleState
 interface TaskExecutionControlsProps {
   port: VehiclePort | undefined;
   compact?: boolean;
+  resumeBlocked?: boolean;
   definitionId?: string;
   unmatchedIds?: readonly string[];
 }
 export function TaskExecutionControls({
   port,
   compact = false,
+  resumeBlocked = false,
   definitionId,
   unmatchedIds,
 }: TaskExecutionControlsProps): ReactElement | null {
@@ -271,6 +273,7 @@ export function TaskExecutionControls({
               !view.connected ||
               !view.available ||
               busy ||
+              (action === "resume" && resumeBlocked) ||
               !frame.capabilities.includes("task.execution.v1")
             }
             onClick={() => void command(action)}

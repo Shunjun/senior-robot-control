@@ -13,10 +13,16 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
-# Reuse the camera demand retry interval after a failed start or a settled exit.
-CAMERA_RETRY_SECONDS = 2
+# Reuse the existing optional capture retry interval for process recovery.
+RETRY_SECONDS = 2
+SCOPE_ENV = "SENIOR_VEHICLE_GROUP"
+START_DEPENDENCIES = {
+    "lidar": ("chassis", "agent"),
+    "localization": ("chassis", "agent", "lidar"),
+}
 
 
 class ProcessCheckError(OSError):
@@ -100,15 +106,22 @@ def main_matches(pid: int, marker: bytes) -> bool:
     return result.returncode == 0 and marker in result.stdout.split()
 
 
-def stage_ready(name: str, receipt: dict, run_id: str) -> bool:
-    if name in {"chassis", "agent"}:
+def stage_ready(
+    name: str, receipt: dict, run_id: str, *, readiness_since: int | None = None
+) -> bool:
+    if name in {"chassis", "agent", "camera"}:
         return True
     if receipt.get("run_id") != run_id:
+        return False
+    if readiness_since is not None and receipt.get("readiness_since") != readiness_since:
+        return False
+    inputs = receipt.get("inputs")
+    if not isinstance(inputs, list) or not all(isinstance(item, str) for item in inputs):
         return False
     required = {"wheel", "imu", "installation"}
     if name == "localization":
         required.add("raw")
-    return required <= set(receipt.get("inputs", []))
+    return required <= set(inputs)
 
 
 def lidar_command(overlay: Path, serial_port: str) -> list[str]:
@@ -257,23 +270,19 @@ def credentials(control: Path, config: dict, credential_file: Path | None = None
     return value["device_token"]
 
 
-def group_exists(group: int) -> bool:
-    try:
-        os.killpg(group, 0)
-        return True
-    except ProcessLookupError:
-        return False
-
-
 def group_has_live_members(group: int) -> bool:
     """One shutdown-boundary snapshot, including descendants after leader exit.
 
     No runtime-wide polling. Zombies have exited and hold no hardware resources.
     This proves membership only in the tracked group, never a detached session.
     """
-    if not group_exists(group):
-        return False
     if sys.platform == "linux":
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit():
                 continue
@@ -294,95 +303,103 @@ def group_has_live_members(group: int) -> bool:
     )
 
 
-def stop_group(child: subprocess.Popen, first_signal: int) -> None:
-    # The session/group was created by this supervisor. Keep its PGID even after poll() reaps
-    # the launch leader: descendants can still own the same group and hardware descriptors.
-    for number, grace in ((first_signal, 6), (signal.SIGTERM, 2), (signal.SIGKILL, 2)):
-        child.poll()
-        if not group_has_live_members(child.pid):
-            child.wait()
-            return
+def marked_pids(variable: str, value: str) -> set[int]:
+    """Find inherited ownership at cleanup boundaries, including independent Nav2 sessions."""
+    marker = f"{variable}={value}".encode()
+    if sys.platform != "linux":
+        # //Compatible: portable process fixtures inspect the BSD process table.
+        rows = subprocess.run(
+            ["ps", "eww", "-axo", "pid=,uid=,stat=,command="],
+            check=True,
+            capture_output=True,
+        ).stdout.splitlines()
+        return {
+            int(fields[0])
+            for row in rows
+            if len(fields := row.split()) >= 4
+            and int(fields[1]) == os.geteuid()
+            and not fields[2].startswith(b"Z")
+            and marker in fields[3:]
+        }
+
+    pids = set()
+    for process in Path("/proc").iterdir():
+        if not process.name.isdigit():
+            continue
         try:
-            os.killpg(child.pid, number)
-        except ProcessLookupError:
-            pass
+            if process.stat().st_uid != os.geteuid():
+                continue
+            fields = (process / "stat").read_bytes().rpartition(b")")[2].split()
+            if fields[0] not in {b"Z", b"X", b"x"} and marker in (
+                process / "environ"
+            ).read_bytes().split(b"\0"):
+                pids.add(int(process.name))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            # Other same-UID programs can be non-dumpable. Vehicle children
+            # run with ordinary process credentials and inherit this marker.
+            continue
+    return pids
+
+
+def signal_member(pid: int, marker: bytes, number: int) -> None:
+    try:
+        if sys.platform == "linux":
+            # A pidfd pins the target between the exact marker check and signal.
+            descriptor = os.pidfd_open(pid)
+            try:
+                if marker in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+                    signal.pidfd_send_signal(descriptor, number)
+            finally:
+                os.close(descriptor)
+        else:
+            # //Compatible: macOS fixtures recheck ownership immediately before signaling.
+            result = subprocess.run(
+                ["ps", "eww", "-p", str(pid), "-o", "command="],
+                capture_output=True,
+            )
+            if result.returncode == 0 and marker in result.stdout.split():
+                os.kill(pid, number)
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+
+
+def stop_group(child: subprocess.Popen, owner: str, first_signal: int) -> None:
+    marker = f"{SCOPE_ENV}={owner}".encode()
+    for stage, (number, grace) in enumerate(
+        ((first_signal, 6), (signal.SIGTERM, 2), (signal.SIGKILL, 2))
+    ):
+        child.poll()
+        live = marked_pids(SCOPE_ENV, owner)
+        # Let an intact launch leader forward the first signal and reap its nodes.
+        targets = {child.pid} if stage == 0 and child.pid in live else live
+        for pid in targets:
+            signal_member(pid, marker, number)
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
-            child.poll()
-            if not group_exists(child.pid):
-                child.wait()
+            if (
+                child.poll() is not None
+                and not marked_pids(SCOPE_ENV, owner)
+                and not group_has_live_members(child.pid)
+            ):
                 return
             time.sleep(0.05)
-    child.poll()
-    if group_has_live_members(child.pid):
-        raise RuntimeError("tracked process group shutdown unconfirmed")
-    child.wait()
+    raise RuntimeError("tracked process group shutdown unconfirmed")
 
 
-class CameraCapture:
-    """Track one optional process group, including asynchronous cleanup before replacement."""
+@dataclass
+class Group:
+    command: list[str] | None
+    child: subprocess.Popen | None = None
+    owner: str = ""
+    started_at: int = 0
+    retry_at: float = 0
+    cleanup: Future | None = None
 
-    def __init__(self, project: Path, environment: dict[str, str], *, depth: bool) -> None:
-        self.project = project
-        self.environment = environment
-        self.depth = depth
-        self.child: subprocess.Popen | None = None
-        self.cleanup: Future | None = None
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="camera-stop")
-        self.retry_at = 0.0
-        self.reported_start_error = False
-
-    def _stop(self) -> None:
+    def begin_cleanup(self, executor: ThreadPoolExecutor, first_signal: int) -> None:
         if self.child is not None and self.cleanup is None:
-            self.cleanup = self.executor.submit(stop_group, self.child, signal.SIGINT)
-
-    def poll(self, groups: list[int]) -> bool:
-        """Return whether the persisted group list needs to be updated."""
-        now = time.monotonic()
-        if self.child is not None:
-            if self.cleanup is None and self.child.poll() is not None and now >= self.retry_at:
-                print("Optional ASTRA capture exited; cleaning its group.", file=sys.stderr)
-                self._stop()
-            if self.cleanup is None or not self.cleanup.done():
-                return False
-            try:
-                self.cleanup.result()
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                print("Optional ASTRA group exit unconfirmed; retrying cleanup.", file=sys.stderr)
-            else:
-                groups.remove(self.child.pid)
-                self.child = None
-            self.cleanup = None
-            self.retry_at = now + CAMERA_RETRY_SECONDS
-            return self.child is None
-        if now < self.retry_at:
-            return False
-        try:
-            self.child = subprocess.Popen(
-                camera_command(self.project, depth=self.depth),
-                cwd=self.project,
-                env=self.environment,
-                start_new_session=True,
-            )
-        except (ImportError, OSError, LookupError, ValueError):
-            if not self.reported_start_error:
-                print("Optional ASTRA capture unavailable; retrying.", file=sys.stderr)
-                self.reported_start_error = True
-            self.retry_at = now + CAMERA_RETRY_SECONDS
-            return False
-        self.reported_start_error = False
-        groups.append(self.child.pid)
-        return True
-
-    def begin_shutdown(self) -> None:
-        self._stop()
-
-    def finish_shutdown(self) -> None:
-        try:
-            if self.cleanup is not None:
-                self.cleanup.result()
-        finally:
-            self.executor.shutdown()
+            self.cleanup = executor.submit(stop_group, self.child, self.owner, first_signal)
 
 
 def supervise(
@@ -397,10 +414,27 @@ def supervise(
     project_dir: Path | None = None,
 ) -> int:
     run_id = uuid.uuid4().hex
-    children: list[tuple[str, subprocess.Popen]] = []
-    current = {"run_id": run_id, "groups": []}
+    groups: dict[str, Group] = {}
+    started = set()
+    owners = {}
+    current = {
+        "run_id": run_id,
+        "groups": [],
+        "owners": owners,
+        "readiness_since": time.time_ns(),
+    }
     stopping = False
-    camera = None
+    executor = ThreadPoolExecutor(thread_name_prefix="vehicle-stop")
+
+    def stop_requested():
+        return stopping or read_runtime_record(directory / "request.json").get("run_id") == run_id
+
+    def save_current():
+        current["groups"] = [group.child.pid for group in groups.values() if group.child]
+        current["waiting_for"] = next(
+            (name for name in groups if name != "camera" and name not in owners), None
+        )
+        write_json(directory / "current.json", current)
 
     def request_stop(*_):
         nonlocal stopping
@@ -413,7 +447,6 @@ def supervise(
     try:
         config_path = config_path or control / "config.json"
         config = read_json(config_path)
-        token = credentials(control, config, credential_file)
         # //Compatible: hand-installed runtime still reads its original control config.
         domain = (
             ros_domain
@@ -438,12 +471,11 @@ def supervise(
         environment["SENIOR_STARTUP_RUN"] = run_id
         environment["SENIOR_STARTUP_TIME"] = str(time.time())
         environment["SENIOR_STARTUP_RECEIPT"] = str(directory / "ready.json")
+        environment["SENIOR_STARTUP_STATE"] = str(directory / "current.json")
         environment["SENIOR_STARTUP_LIDAR_PARAMETERS"] = str(overlay / "live-n10plus.yaml")
         localization = (
             project_dir or live
         ) / "native-install/libexec/minimal_vehicle/vehicle_telemetry_node"
-        if not localization.is_file():
-            raise RuntimeError("missing localization executable")
         wheel = config.get("odom_topic") or "/odom"
         if wheel.lstrip("/") == "odom_combined":
             raise ValueError("wheel odometry cannot be the fused output")
@@ -489,67 +521,139 @@ def supervise(
                 ],
             ),
         ]
+        groups = {name: Group(command) for name, command in commands}
         if config.get("camera_enabled", True) is not False:
-            camera = CameraCapture(
-                project_dir or live,
-                environment,
-                depth=config.get("camera_depth_enabled", True) is not False,
-            )
-        pending = iter(commands)
-        next_child = next(pending, None)
-        while not stopping:
-            if read_runtime_record(directory / "request.json").get("run_id") == run_id:
-                break
-            if any(child.poll() is not None for _, child in children):
-                raise RuntimeError("required vehicle child exited")
-            if next_child is None:
-                if camera is not None and camera.poll(current["groups"]):
-                    write_json(directory / "current.json", current)
-                time.sleep(0.1)
-                continue
-            name, command = next_child
-            receipt = read_runtime_record(directory / "ready.json")
-            if not stage_ready(name, receipt, run_id):
-                time.sleep(0.1)
-                continue
-            child_environment = dict(environment)
-            if name == "agent":
-                child_environment["SENIOR_VEHICLE_TOKEN"] = token
-            if name == "lidar":
-                command = command + body_filter_args(config.get("vehicle_dimensions"), receipt)
-            child = subprocess.Popen(
-                command, cwd=project_dir or live, env=child_environment, start_new_session=True
-            )
-            children.append((name, child))
-            current["groups"].append(child.pid)
-            next_child = next(pending, None)
-            current["waiting_for"] = next_child[0] if next_child is not None else None
-            write_json(directory / "current.json", current)
-            if name == "agent":
-                del token
+            groups["camera"] = Group(None)
+        while not stop_requested():
+            now = time.monotonic()
+            for name, group in groups.items():
+                if group.child is None or group.child.poll() is None:
+                    continue
+                if name in owners:
+                    del owners[name]
+                    if name != "camera":
+                        current["readiness_since"] = time.time_ns()
+                    save_current()
+                    print(f"Vehicle {name} exited; recovering its group.", file=sys.stderr)
+                if group.cleanup is None and now >= group.retry_at:
+                    group.begin_cleanup(
+                        executor, signal.SIGTERM if name == "agent" else signal.SIGINT
+                    )
+                if group.cleanup is None or not group.cleanup.done():
+                    continue
+                try:
+                    group.cleanup.result()
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    print(f"Vehicle {name} cleanup unconfirmed; retrying.", file=sys.stderr)
+                else:
+                    group.child = None
+                    save_current()
+                group.cleanup = None
+                group.retry_at = now + RETRY_SECONDS
+
+            try:
+                observed = read_runtime_record(directory / "current.json")
+            except OSError:
+                observed = None
+            receipt = {}
+            if observed != current:
+                # Publish a new observation boundary after an unreadable or damaged record.
+                current["readiness_since"] = time.time_ns()
+                try:
+                    save_current()
+                except OSError:
+                    # An unrecordable replacement cannot be supervised safely.
+                    time.sleep(0.1)
+                    continue
+            else:
+                try:
+                    receipt = read_runtime_record(directory / "ready.json")
+                except OSError:
+                    pass
+            for name, group in groups.items():
+                if stop_requested():
+                    break
+                if group.child is not None or now < group.retry_at:
+                    continue
+                if (
+                    name == "camera"
+                    and not {"chassis", "agent", "lidar", "localization"} <= started
+                ):
+                    continue
+                if any(
+                    required not in owners or groups[required].child.poll() is not None
+                    for required in START_DEPENDENCIES.get(name, ())
+                ):
+                    continue
+                if not stage_ready(
+                    name, receipt, run_id, readiness_since=current["readiness_since"]
+                ):
+                    continue
+
+                child_environment = {**environment, SCOPE_ENV: uuid.uuid4().hex}
+                try:
+                    command = group.command
+                    if name == "agent":
+                        child_environment["SENIOR_VEHICLE_TOKEN"] = credentials(
+                            control, config, credential_file
+                        )
+                    elif name == "lidar":
+                        command = command + body_filter_args(
+                            config.get("vehicle_dimensions"), receipt
+                        )
+                    elif name == "camera":
+                        command = camera_command(
+                            project_dir or live,
+                            depth=config.get("camera_depth_enabled", True) is not False,
+                        )
+                    if stop_requested():
+                        break
+                    group.started_at = time.time_ns()
+                    group.child = subprocess.Popen(
+                        command,
+                        cwd=project_dir or live,
+                        env=child_environment,
+                        start_new_session=True,
+                    )
+                except (ImportError, LookupError, OSError, ValueError, subprocess.SubprocessError):
+                    print(f"Vehicle {name} start failed; retrying.", file=sys.stderr)
+                    group.retry_at = now + RETRY_SECONDS
+                    continue
+                finally:
+                    child_environment.pop("SENIOR_VEHICLE_TOKEN", None)
+                group.owner = child_environment[SCOPE_ENV]
+                owners[name] = {
+                    "started_at": group.started_at,
+                    "pid": group.child.pid,
+                    "generation": group.owner,
+                }
+                started.add(name)
+                save_current()
+            time.sleep(0.1)
     except (OSError, ValueError, RuntimeError):
         # Never include credential contents or arbitrary JSON parse errors in journald.
         print("Vehicle runtime failed; shutting down tracked groups.", file=sys.stderr, flush=True)
         code = 1
     finally:
         confirmed = True
+        camera = groups.get("camera")
         if camera is not None:
-            camera.begin_shutdown()
-        # Reverse spawn order: Agent must exit while chassis can still accept its zero speed.
-        ordered = sorted(
-            children,
-            key=lambda entry: {"agent": 0, "localization": 1, "lidar": 2, "chassis": 3}[entry[0]],
-        )
-        for name, child in ordered:
+            camera.begin_cleanup(executor, signal.SIGINT)
+        # Stop Agent first so the chassis can still receive its zero speed.
+        for name in ("agent", "localization", "lidar", "chassis", "camera"):
+            group = groups.get(name)
+            if group is None or group.child is None:
+                continue
             try:
-                stop_group(child, signal.SIGTERM if name == "agent" else signal.SIGINT)
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                group.begin_cleanup(executor, signal.SIGTERM if name == "agent" else signal.SIGINT)
+                group.cleanup.result()
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                print(
+                    f"Vehicle {name} shutdown unconfirmed ({type(error).__name__}).",
+                    file=sys.stderr,
+                )
                 confirmed = False
-        if camera is not None:
-            try:
-                camera.finish_shutdown()
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                confirmed = False
+        executor.shutdown()
         if not confirmed:
             print(
                 "Tracked group shutdown unconfirmed; preserve runtime evidence.",
@@ -579,6 +683,9 @@ def stop(directory: Path, lock: int) -> int:
                 return 1
             # The lock serializes this check with a replacement. Confirm actual
             # group exit, including descendants of any leader already reaped.
+            if "owners" in settled:
+                return int(bool(marked_pids("SENIOR_STARTUP_RUN", run_id)))
+            # //Compatible: historical records have only process-group IDs.
             return int(any(group_has_live_members(pid) for pid in recorded_pids(settled)))
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
@@ -638,8 +745,14 @@ def main() -> int:
             if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
                 raise ValueError("invalid legacy exclusion lock")
             fcntl.flock(legacy_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if live_main_pids(read_runtime_record(directory / "current.json")):
-                raise RuntimeError("previous vehicle main process still running")
+            previous = read_runtime_record(directory / "current.json")
+            previous_run = previous.get("run_id")
+            if live_main_pids(previous) or (
+                isinstance(previous_run, str)
+                and previous_run
+                and marked_pids("SENIOR_STARTUP_RUN", previous_run)
+            ):
+                raise RuntimeError("previous vehicle process still running")
             return supervise(
                 args.live_dir,
                 args.control_dir,

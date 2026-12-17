@@ -15,7 +15,7 @@ from senior_contracts.wire import DEVICE_REVOKED_CLOSE_CODE, validate_frame
 from websockets.asyncio.server import serve
 
 from minimal_vehicle.agent import Agent, AuthenticationError, run_vehicle
-from minimal_vehicle.drive import Drive, DriveConfig, Velocity
+from minimal_vehicle.drive import ChassisLink, Drive, DriveConfig, Velocity
 from minimal_vehicle.protocol import ControlSession
 from minimal_vehicle.telemetry import Telemetry
 
@@ -128,6 +128,28 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.session.receive(intent(3, authority, generation=2))
         self.drive.observe(None, None)
         self.assertEqual(self.outputs[-1], Velocity(0, 0))
+
+    def test_chassis_disconnect_preserves_manual_authority_and_gesture(self):
+        self.drive.update_chassis_link(ChassisLink("first", True))
+        authority = self.acquire()
+        self.session.receive(intent(2, authority))
+        self.assertEqual(self.outputs[-1], Velocity(1, 0))
+
+        self.drive.update_chassis_link(ChassisLink("first", False))
+        self.session.receive(intent(3, authority))
+        self.assertEqual(self.drive.velocity, Velocity())
+        self.drive.update_chassis_link(ChassisLink("second", True))
+        self.session.receive(intent(4, authority, sample_seq=3))  # Old gesture sample.
+        self.assertEqual(self.drive.velocity, Velocity())
+        self.assertEqual(self.session.authority.identifier, authority)
+        self.session.receive(intent(5, authority))
+        self.assertEqual(self.drive.velocity, Velocity(1, 0))
+
+        self.drive.estop()
+        self.drive.update_chassis_link(ChassisLink("third", True))
+        self.session.receive(intent(6, authority))
+        self.assertTrue(self.drive.estop_latched)
+        self.assertEqual(self.drive.velocity, Velocity())
 
     async def test_estop_revision_and_intent_timeout(self):
         authority = self.acquire()
@@ -305,6 +327,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         navigation.state.phase = "running"
         navigation.view.return_value = None
         navigation.ready = True
+        navigation.chassis_paused = False
         navigation.block_reason = None
 
         def snapshot(control):

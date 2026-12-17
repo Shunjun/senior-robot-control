@@ -24,6 +24,7 @@ import { FIVE_STATE_PALETTE, type OccupancySnapshot, type Pose } from "../map/Ma
 import { useWorkspaceMap } from "../map/useWorkspaceMap";
 import { PosePicker, type MapGoal, type PoseHint } from "../map/PosePicker";
 import { StatusOverlay } from "./StatusOverlay";
+import { TaskExecutionControls } from "./VehicleStateView";
 import { Switch } from "../../components/ui/Switch";
 
 import { IconButton } from "../../components/ui/IconButton";
@@ -260,12 +261,18 @@ function navigationUnavailableMessage(
     "heartbeat or control authority unavailable":
       "车辆心跳或控制权限尚未就绪。",
     "navigation unavailable": "车端导航尚未就绪。",
+    chassis_serial_disconnected: "底盘串口异常，正在重连。",
+    current_map_localization_unavailable: "当前地图或定位尚未就绪。",
+    localization_matching: "车辆正在重新定位。",
+    localization_pending_calibration: "车辆需要校准位置。",
+    software_latched: "软件急停已锁存。",
+    navigation_cleanup_unconfirmed: "等待确认旧导航已停止。",
   };
   const sensorPrefix = "safety status unavailable (";
   const explanation =
     reason.startsWith(sensorPrefix) && reason.endsWith(")")
       ? reason === "safety status unavailable (scan stale)" ? "传感器安全检查尚未通过：scan stale。" : "传感器安全检查尚未通过。"
-      : (explanations[reason] ?? "车端导航尚未就绪。");
+      : (explanations[reason] ?? `车端导航尚未就绪（${reason}）。`);
   return `无法导航：${explanation}`;
 }
 
@@ -312,6 +319,13 @@ export function ControlSurface({
   );
   const linkConnected = useControlConnected(link.vehicle, snapshot.connected);
   const connected = panelConnected ?? linkConnected;
+  const live = connected && snapshot.connected && !snapshot.stale;
+  const chassisPaused = snapshot.chassis_paused === true;
+  const chassisNotice = !live ? null
+    : snapshot.chassis_link === "disconnected" ? "底盘串口异常，正在重连"
+    : snapshot.chassis_link === "awaiting_status" ? "等待底盘串口连接状态"
+    : null;
+  const resumeBlocked = !live || snapshot.navigation_ready !== true;
   const localObservations = useLocalObservations(snapshot, connected);
   const [localCamera, setLocalCamera] = useState(false);
   useEffect(() => { setLocalCamera(false); }, [robotId, snapshot.display_order?.epoch, snapshot.module_recovery?.service_run_id]);
@@ -386,7 +400,6 @@ export function ControlSurface({
   const mappingEdits = snapshot.mapping_protocol_version === 2;
   const matching = snapshot.navigation_block_reason === "localization_matching";
   const needsHint = snapshot.navigation_block_reason === "localization_pending_calibration";
-  const live = connected && snapshot.connected && !snapshot.stale;
   const [hintAccepted, setHintAccepted] = useControlFeedback(false, [
     robotId, link, live, refKey, recoveryScope, snapshot.display_order?.generation, snapshot.display_order?.epoch,
   ]);
@@ -710,6 +723,7 @@ export function ControlSurface({
     <TaskList
       snapshot={snapshot}
       link={link}
+      showTaskExecution={!chassisPaused}
       onPickStart={() => { setView("map"); onStatusChange?.(false); }}
       workspace={workspace}
       map={map}
@@ -808,6 +822,11 @@ export function ControlSurface({
             <div className={ui.notice}>
               <ControlStatusOutlet workspaceRef={workspaceElement} compact />
             </div>
+            {chassisNotice && (
+              <span role="status" className="rounded-md bg-amber-wash px-2 py-1 text-xs">
+                {chassisNotice}
+              </span>
+            )}
             <div className={ui.grow} />
             <Switch
               label="状态"
@@ -883,6 +902,18 @@ export function ControlSurface({
             className={ui.operations}
             data-manual={mode === "manual"}
           >
+            {chassisPaused && (
+              <>
+                <p className="mb-2 text-xs">
+                  {!live ? "最后已知状态：导航任务因底盘串口异常暂停"
+                    : snapshot.execution_status === "revoking" ? "正在暂停导航任务，目标已保留"
+                    : snapshot.navigation_block_reason === "chassis_serial_disconnected" ? "导航任务已暂停，目标已保留"
+                    : resumeBlocked ? navigationUnavailableMessage(snapshot.navigation_block_reason)
+                    : "导航已就绪，等待手动继续任务"}
+                </p>
+                <TaskExecutionControls port={link.vehicle} compact resumeBlocked={resumeBlocked} />
+              </>
+            )}
             <div hidden={mode !== "manual"}>
               <DriveView
                 robotId={robotId}
