@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from rclpy.time import Time
     from sensor_msgs.msg import LaserScan
     from std_msgs.msg import String
+    from tf2_msgs.msg import TFMessage
 
 
 # Match the native ledger capacity. Each record adds a sequence and JSON framing.
@@ -388,8 +389,14 @@ class SlamIO:
         self._time_type = Time
         self._transform_error = TransformException
         self._tf = Buffer()
-        self._tf_listener = TransformListener(self._tf, self.node)
         self._active: SlamSession | None = None
+
+        class NavigationListener(TransformListener):
+            def callback(listener, data: TFMessage) -> None:
+                super().callback(data)
+                self._receive_dynamic_tf(data)
+
+        self._tf_listener = NavigationListener(self._tf, self.node)
         self._preview: deque = deque(maxlen=1)
         # Native SLAM consumes the complete sweep directly. Preview and
         # stock SDK need only the already projected circle-end LaserScan.
@@ -596,6 +603,32 @@ class SlamIO:
             return self._tf.lookup_transform(target, frame, stamp).transform
         except (self._transform_error, ValueError):
             return None
+
+    def _receive_dynamic_tf(self, data: TFMessage) -> None:
+        session = self.active
+        if session is None or (navigation := session._navigation) is None:
+            return
+        for tf in data.transforms:
+            if (
+                tf.header.frame_id == self.config.odom_frame
+                and tf.child_frame_id == self.config.base_frame
+            ):
+                self.loop.call_soon_threadsafe(
+                    self._forward_odometry, session, navigation, tf.header.stamp
+                )
+
+    def _forward_odometry(
+        self, session: SlamSession, navigation: NavigationMap, stamp: TimeMessage
+    ) -> None:
+        # Deselecting or reanchoring can replace the publisher while queued.
+        if (
+            session is self.active
+            and navigation is session._navigation
+            and session.alive
+            and not session._recovering_pose
+            and not session.journal_poisoned
+        ):
+            navigation.publish_odometry(stamp)
 
     def _update_observation(self) -> None:
         session = self.active

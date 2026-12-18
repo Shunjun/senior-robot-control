@@ -27,6 +27,9 @@ class NavigationMap:
         self._tf = io.node.create_publisher(io.tf_message_type, "/tf", 100)
         self._last_stamp = 0
         self._revision = (0, 0)
+        self._anchor: RobotPosePayload | None = None
+        self._published_ns = 0
+        self._initial_odom: Time | None = None
 
     def publish_cells(self, display: CellDisplay) -> None:
         if self._grid is None:
@@ -59,6 +62,29 @@ class NavigationMap:
             or (ns == self._last_stamp and revision == self._revision)
         ):
             return
+        # Order corrections by their observation time, independently of the
+        # newer EKF samples already available to the controller.
+        self._last_stamp = ns
+        self._revision = revision
+        self._anchor = anchor
+        if ns >= self._published_ns:
+            self._publish_transform(stamp, ns, anchor)
+        if self._initial_odom is not None:
+            self.publish_odometry(self._initial_odom)
+            self._initial_odom = None
+
+    def publish_odometry(self, stamp: Time) -> None:
+        ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        if self._tf is None or ns <= self._published_ns:
+            return
+        if self._anchor is None:
+            previous = self._initial_odom
+            if previous is None or ns > previous.sec * 1_000_000_000 + previous.nanosec:
+                self._initial_odom = stamp
+            return
+        self._publish_transform(stamp, ns, self._anchor)
+
+    def _publish_transform(self, stamp: Time, ns: int, anchor: RobotPosePayload) -> None:
         transform = self._io._transform_type()
         transform.header.frame_id = self._io.config.map_frame
         transform.header.stamp = stamp
@@ -68,8 +94,7 @@ class NavigationMap:
         transform.transform.rotation.z = sin(anchor.yaw / 2)
         transform.transform.rotation.w = cos(anchor.yaw / 2)
         self._tf.publish(self._io.tf_message_type(transforms=[transform]))
-        self._last_stamp = ns
-        self._revision = revision
+        self._published_ns = ns
 
     def close(self) -> None:
         self._io.node.destroy_publisher(self._grid)
