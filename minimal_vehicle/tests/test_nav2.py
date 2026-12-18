@@ -615,3 +615,85 @@ def test_selected_overlay_resources_and_plugin_binaries(tmp_path):
             _installed_navigation(tmp_path)
         with pytest.raises(ValueError, match="outside selected overlay"):
             _installed_navigation(tmp_path / "other")
+
+
+def test_navigation_tf_tracks_ekf_between_slow_slam_corrections():
+    from minimal_vehicle.nav2_map import NavigationMap
+    from minimal_vehicle.slam_io import SlamIO
+
+    def stamp(ns):
+        return SimpleNamespace(sec=1797511941, nanosec=ns)
+
+    def transform(parent="odom_combined", child="base_footprint", ns=788725000):
+        return SimpleNamespace(
+            header=SimpleNamespace(frame_id=parent, stamp=stamp(ns)),
+            child_frame_id=child,
+            transform=SimpleNamespace(translation=SimpleNamespace(), rotation=SimpleNamespace()),
+        )
+
+    messages = []
+    queued = []
+    io = SlamIO.__new__(SlamIO)
+    io.config = SimpleNamespace(
+        map_frame="map", odom_frame="odom_combined", base_frame="base_footprint"
+    )
+    io.node = SimpleNamespace(
+        create_publisher=lambda *_: SimpleNamespace(publish=messages.append),
+        destroy_publisher=lambda _: None,
+    )
+    io.grid_type = io.grid_qos = None
+    io.tf_message_type = SimpleNamespace
+    io._transform_type = transform
+    io.loop = SimpleNamespace(call_soon_threadsafe=lambda *args: queued.append(args))
+    nav = NavigationMap(io)
+    session = SimpleNamespace(
+        _navigation=nav, alive=True, _recovering_pose=False, journal_poisoned=False
+    )
+    io._active = session
+
+    def flush():
+        while queued:
+            callback, *args = queued.pop(0)
+            callback(*args)
+
+    def outputs():
+        return [
+            (tf.header.stamp.nanosec, tf.transform.translation.x)
+            for message in messages
+            for tf in message.transforms
+        ]
+
+    first = SimpleNamespace(x=1.0, y=0.0, yaw=0.0)
+    corrected = SimpleNamespace(x=2.0, y=0.0, yaw=0.0)
+    nav.publish_anchor(stamp(781831000), first, (1, 1))
+    io._receive_dynamic_tf(SimpleNamespace(transforms=[transform()]))
+    flush()
+    assert outputs() == [(781831000, 1.0), (788725000, 1.0)]
+    io._receive_dynamic_tf(messages[-1])
+    assert not queued
+    # A delayed correction is newer than SLAM's last sample, behind the EKF.
+    nav.publish_anchor(stamp(784000000), corrected, (1, 2))
+    nav.publish_anchor(stamp(783000000), first, (1, 3))
+    io._receive_dynamic_tf(
+        SimpleNamespace(
+            transforms=[transform(ns=788725000), transform(ns=786000000), transform(ns=905186000)]
+        )
+    )
+    flush()
+    assert outputs() == [(781831000, 1.0), (788725000, 1.0), (905186000, 2.0)]
+    io._receive_dynamic_tf(SimpleNamespace(transforms=[transform(ns=915000000)]))
+    session._recovering_pose = True
+    flush()
+    assert len(messages) == 3
+    session._recovering_pose = False
+    io._receive_dynamic_tf(SimpleNamespace(transforms=[transform(ns=925000000)]))
+    nav.close()
+    session._navigation = NavigationMap(io)
+    flush()
+    assert len(messages) == 3
+    # The replacement has its own time history and needs its own correction.
+    io._receive_dynamic_tf(SimpleNamespace(transforms=[transform(ns=945000000)]))
+    flush()
+    assert len(messages) == 3
+    session._navigation.publish_anchor(stamp(935000000), first)
+    assert outputs()[3:] == [(935000000, 1.0), (945000000, 1.0)]
