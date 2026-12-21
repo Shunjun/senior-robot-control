@@ -21,7 +21,20 @@ class Projector {
     Point origin_,right_,down_,forward_;
 public:
     Projector(Camera, Pose mount, Pose body);
+    Point pixel(Point) const; // rectified u, v and optical depth
     Point operator()(double u,double v,double metres) const;
+};
+
+// Built only for calibrated headroom checks, from this frame's valid returns.
+class RayImage {
+    Projector project_;
+    std::uint32_t width_,height_;
+    std::vector<double> depth_;
+    bool inside(Point) const;
+    std::size_t pixel(Point) const;
+public:
+    RayImage(Projector,std::uint32_t width,std::uint32_t height,const std::vector<Point>&);
+    bool clears(Point ground,double height) const;
 };
 
 class History {
@@ -47,6 +60,7 @@ enum class Clearance { unknown, insufficient, sufficient };
 struct Surface : Observation {
     Clearance clearance_state=Clearance::unknown;
     double clearance=std::numeric_limits<double>::quiet_NaN();
+    double ray_clearance=0; // lower bound, not an underside return
     bool risk=false, occluded=false;
 };
 
@@ -63,10 +77,13 @@ struct Frame {
 // Compare both generation and datum before combining samples. Heights share a local datum only.
 class Window {
 public:
+    static constexpr int radius=167, width=2*radius+1;
+    const std::vector<int>& touched() const { return touched_; }
+    const Surface& surface(int index) const { return slots_.at(index).latest; }
     Window();
     void reset();
     bool update(Time,double x,double y,const std::vector<Point>&,
-                std::optional<double> required_clearance=std::nullopt);
+                std::optional<double> required_clearance=std::nullopt,const RayImage* rays=nullptr);
     std::optional<Frame> frame_at(Time) const;
     std::optional<Surface> at(Time,double x,double y) const;
     // Historical geometry only. No instantaneous risk or clearance information.
@@ -83,7 +100,7 @@ private:
         Observation support;
         double body_x=0,body_y=0;
     };
-    static constexpr int radius=167, width=2*radius+1;
+    std::vector<int> touched_;
     int cx_=0,cy_=0;
     Frame frame_,previous_frame_;
     Time last_=0;

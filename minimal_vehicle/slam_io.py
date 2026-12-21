@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
@@ -70,7 +71,8 @@ def _replay_chunks(
             length = len(record.payload)
             if length > MAX_RECORD:
                 raise SlamError("oversized observation record")
-            if index - start >= 128 or size + length > MAX_RECORD:
+            # //Compatible Keep the 1 MiB replay batch; send a larger v4 record alone.
+            if size and (index - start >= 128 or size + length > 1 << 20):
                 yield batch[start:index]
                 start, size = index, 0
             size += length
@@ -366,6 +368,11 @@ class SlamIO:
         )
         self._passive_scans: deque = deque(maxlen=4)
         self.sweep_type = CompensatedSweep
+        self.terrain_topic = os.environ.get("SENIOR_TERRAIN_SWEEP", "")
+        if self.terrain_topic:
+            from lslidar_msgs.msg import TerrainSweep
+
+            self.terrain_type = TerrainSweep
         self.scan_type = LaserScan
         self.scan_qos = qos_profile_sensor_data
         self.pose_type = PoseWithCovarianceStamped
@@ -401,7 +408,10 @@ class SlamIO:
         # Native SLAM consumes the complete sweep directly. Preview and
         # stock SDK need only the already projected circle-end LaserScan.
         self.node.create_subscription(
-            LaserScan, "/lidar/body_scan", self._receive_preview, self.scan_qos
+            LaserScan,
+            "/lidar/match_scan" if self.terrain_topic else "/lidar/body_scan",
+            self._receive_preview,
+            self.scan_qos,
         )
         self.node.create_timer(0.05, self._update_observation)
         self._executor = SingleThreadedExecutor()
@@ -440,13 +450,15 @@ class SlamIO:
         """Qualify a stationary, same-host-clock handoff using passive scans and exact TF."""
         # //Compatible Only the old v3 witness check needs the sensor
         # installation in live sweeps. Never keep that subscription running.
-        if RECORD_HEADER.unpack_from(payload)[1] != 3:
+        if RECORD_HEADER.unpack_from(payload)[1] < 3:
             return await self._confirm_continuation(payload, sequence, self._passive_scans)
         witnesses: deque = deque(maxlen=4)
         sub = self.node.create_subscription(
-            self.sweep_type,
-            "/lidar/compensated_sweep",
-            lambda msg: witnesses.append((time.monotonic_ns(), msg)),
+            self.terrain_type if self.terrain_topic else self.sweep_type,
+            self.terrain_topic or "/lidar/compensated_sweep",
+            lambda msg: witnesses.append(
+                (time.monotonic_ns(), msg.sweep if self.terrain_topic else msg)
+            ),
             self.scan_qos,
         )
         try:
@@ -459,8 +471,14 @@ class SlamIO:
         _, version, _, metadata_len, scan_len, _, _ = RECORD_HEADER.unpack_from(payload)
         offset = RECORD_HEADER.size + metadata_len
         source = payload[offset : offset + scan_len]
-        if version == 3:
-            terminal = self._deserialize_message(source, self.sweep_type)
+        if version >= 3:
+            if version == 4:
+                from lslidar_msgs.msg import TerrainSweep
+
+                terminal = self._deserialize_message(source, TerrainSweep).sweep
+            else:
+                # //Compatible v3 carries the original CDR.
+                terminal = self._deserialize_message(source, self.sweep_type)
             saved = terminal.projection
         else:
             # //Compatible v1/v2 use physical sensor scans for passive witnesses.
@@ -477,7 +495,7 @@ class SlamIO:
             or not hasattr(time, "CLOCK_BOOTTIME")
             or recorded_mount.header.frame_id != self.config.base_frame
             or recorded_mount.child_frame_id
-            != (meta["laser_frame"] if version == 3 else saved.header.frame_id)
+            != (meta["laser_frame"] if version >= 3 else saved.header.frame_id)
         ):
             raise SlamError("missing matching source clock or installation geometry")
         raw = meta["raw_odom"]
@@ -497,7 +515,7 @@ class SlamIO:
         witnesses = []
         while monotonic() < deadline:
             for received, item in tuple(passive):
-                if version == 3:
+                if version >= 3:
                     if (
                         item.raw.frame_id != terminal.raw.frame_id
                         or item.body_from_sensor != terminal.body_from_sensor
@@ -558,7 +576,7 @@ class SlamIO:
                     message.transform = transform
                     return self._serialize_message(message).hex()
 
-                if version == 3:
+                if version >= 3:
                     # The SDK has a private child at the physical body origin.
                     scan = deepcopy(scan)
                     scan.header.frame_id = recorded_mount.child_frame_id
@@ -813,6 +831,8 @@ class SlamSession:
         }
         if self._io.native:
             parameters["compensated_input"] = "true"
+            if topic := getattr(self._io, "terrain_topic", ""):
+                parameters["terrain_sweep_topic"] = topic
         if graph is not None and self._deserialize is None:
             parameters.update(map_file_name=str(graph), map_start_at_dock="true")
         arguments = [

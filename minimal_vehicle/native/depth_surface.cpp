@@ -41,6 +41,66 @@ Point Projector::operator()(double u,double v,double z) const {
             origin_.z+x*right_.z+y*down_.z+z*forward_.z};
 }
 
+Point Projector::pixel(Point p) const {
+    auto dot=[&](Point axis) {
+        return (p.x-origin_.x)*axis.x+(p.y-origin_.y)*axis.y+(p.z-origin_.z)*axis.z;
+    };
+    const double z=dot(forward_);
+    if (!(z>0)) return {0,0,0};
+    return {camera_.cx+camera_.fx*dot(right_)/z,camera_.cy+camera_.fy*dot(down_)/z,z};
+}
+
+bool RayImage::inside(Point p) const {
+    return p.z>0 && std::isfinite(p.z) && p.x>=-.5 && p.y>=-.5 &&
+        p.x<width_-.5 && p.y<height_-.5;
+}
+
+std::size_t RayImage::pixel(Point p) const {
+    return std::size_t(p.y+.5)*width_+std::size_t(p.x+.5);
+}
+
+RayImage::RayImage(Projector project,std::uint32_t width,std::uint32_t height,
+                   const std::vector<Point>& points)
+    :project_(project),width_(width),height_(height),depth_(std::size_t(width)*height) {
+    for (auto point:points) {
+        const auto p=project_.pixel(point);
+        if (!inside(p)) continue;
+        auto& z=depth_[pixel(p)];
+        if (!z || p.z<z) z=p.z;
+    }
+}
+
+// Walk only pixels intersecting the projected vertical segment. Inverse
+// optical depth is affine along its image. Each pixel must see through
+// the farthest end of its interval, including the measured foot.
+bool RayImage::clears(Point ground,double height) const {
+    const auto a=project_.pixel(ground);
+    ground.z+=height;
+    const auto b=project_.pixel(ground);
+    if (!inside(a) || !inside(b) || pixel(a)==pixel(b)) return false;
+    // At an exact pixel boundary the final DDA interval may have zero length.
+    if (depth_[pixel(b)]<b.z) return false;
+    const double du=b.x-a.x,dv=b.y-a.y;
+    int u=int(a.x+.5),v=int(a.y+.5);
+    auto crossing=[](int i,double start,double delta) {
+        return delta ? (i+(delta>0?.5:-.5)-start)/delta : 2.;
+    };
+    double t=0;
+    for (;;) {
+        const double x=crossing(u,a.x,du),y=crossing(v,a.y,dv);
+        const double next=std::min({1.,x,y});
+        const double far=a.z>=b.z?t:next;
+        if (u<0 || v<0 || unsigned(u)>=width_ || unsigned(v)>=height_) return false;
+        const double z=depth_[std::size_t(v)*width_+u];
+        if (!z || z*((1-far)/a.z+far/b.z)<1-16*std::numeric_limits<double>::epsilon())
+            return false;
+        if (next>=1) return true;
+        if (x<=y) u+=du>0?1:-1;
+        if (y<=x) v+=dv>0?1:-1;
+        t=next;
+    }
+}
+
 void History::add(Time t,std::optional<Pose> pose) {
     if(t<=0 || (!samples_.empty() && samples_.back().t>=t)) return;
     samples_.push_back({t,pose});
@@ -64,6 +124,7 @@ Window::Window(): slots_(width*width) {}
 void Window::reset() {
     if(last_) std::fill(slots_.begin(),slots_.end(),Slot{});
     delta_.clear();
+    touched_.clear();
     frame_=previous_frame_={};
     last_=0;
     offset_=0;
@@ -157,25 +218,34 @@ void Window::fit(Surface& s) const {
 // patch has its own zero and cannot silently move an existing patch.
 Window::Alignment Window::align(Time t,double x,double y,const std::vector<int>& touched,
         std::vector<std::pair<double,double>>& offsets) const {
-    const Slot* anchor=nullptr;
+    // A visible floor beneath a measured underside is usable for
+    // registration only. Never expose it as a traversable reference.
+    auto reference_floor=[&](const Slot& slot)->const Observation& {
+        const auto& s=slot.latest;
+        if (s.stamp==frame_.stamp && s.fitted && !s.occluded && !s.edge &&
+            s.clearance_state==Clearance::insufficient) return s;
+        return slot.support;
+    };
+    const Observation* anchor=nullptr;
     for(int k:touched) {
-        const auto& slot=slots_[k];
-        if(slot.support.stamp && (!anchor || slot.support.stamp>anchor->support.stamp))
-            anchor=&slot;
+        const auto& floor=reference_floor(slots_[k]);
+        if(floor.stamp && (!anchor || floor.stamp>anchor->stamp)) anchor=&floor;
     }
     if(!anchor) return {t,0,0};
-    const auto datum=anchor->support.datum;
+    const auto datum=anchor->datum;
     for(int k:touched) {
         const auto& slot=slots_[k];
-        const auto& old=slot.support;
+        const auto& old=reference_floor(slot);
         if(old.datum!=datum) continue;
         const auto p=slot.low;
         const double offset=old.height(p.x,p.y)-p.z;
         // The body can move from a ramp onto a landing. Compare observed
         // vertical motion with both local slopes and the measured XY travel.
-        const double vx=x-slot.body_x, vy=y-slot.body_y;
+        const double bx=old.stamp==frame_.stamp ? frame_.body_x : slot.body_x;
+        const double by=old.stamp==frame_.stamp ? frame_.body_y : slot.body_y;
+        const double vx=x-bx, vy=y-by;
         const double local=old.dx*vx+old.dy*vy;
-        const auto start=reference(old.stamp,slot.body_x,slot.body_y);
+        const auto start=reference(old.stamp,bx,by);
         const double initial=start && start->datum==datum ? start->dx*vx+start->dy*vy : local;
         const double rise=offset-old.origin_z;
         const double expected=std::clamp(rise,std::min({0.,local,initial}),
@@ -183,7 +253,7 @@ Window::Alignment Window::align(Time t,double x,double y,const std::vector<int>&
         if(exceeds(rise-expected,std::abs(offset)+std::abs(old.origin_z))) continue;
         offsets.emplace_back(vx==0 && vy==0 ? old.origin_z : offset,old.error);
     }
-    if(offsets.empty()) return {0,anchor->support.origin_z,std::numeric_limits<double>::infinity()};
+    if(offsets.empty()) return {0,anchor->origin_z,std::numeric_limits<double>::infinity()};
 
     // Already ordered (including uniform) offsets need only a linear scan.
     auto median=[&] {
@@ -197,10 +267,11 @@ Window::Alignment Window::align(Time t,double x,double y,const std::vector<int>&
 }
 
 bool Window::update(Time t,double x,double y,const std::vector<Point>& points,
-                    std::optional<double> required) {
+                    std::optional<double> required,const RayImage* rays) {
     if(t<=last_ || !valid(x) || !valid(y)) return false;
     delta_.clear();
-    std::vector<int> touched;
+    touched_.clear();
+    auto& touched=touched_;
     std::vector<std::pair<double,double>> offsets;
     const auto limit=std::min(points.size(),slots_.size());
     touched.reserve(limit);
@@ -275,7 +346,11 @@ bool Window::update(Time t,double x,double y,const std::vector<Point>& points,
     for(int k:touched) {
         auto& slot=slots_[k];
         auto& s=slot.latest;
-        if(required && *required>0 && std::isfinite(*required) && std::isfinite(s.clearance)) {
+        if (rays && required && *required>0 && s.fitted && !s.occluded &&
+            !std::isfinite(s.clearance) && rays->clears(slot.low,*required+s.error)) {
+            s.ray_clearance=*required+s.error;
+            s.clearance_state=Clearance::sufficient;
+        } else if(required && *required>0 && std::isfinite(*required) && std::isfinite(s.clearance)) {
             s.clearance_state=s.clearance<*required ? Clearance::insufficient : Clearance::sufficient;
             if(s.clearance_state==Clearance::insufficient) s.risk=true;
         }

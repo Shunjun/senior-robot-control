@@ -2,3 +2,5 @@
 # Use endpoints directly, never reconstruct from raw_mm or origin_yaw.
 CompensatedSweep sweep
 BeamDecision[] decisions
+uint64 generation
+TerrainFrame[] depth

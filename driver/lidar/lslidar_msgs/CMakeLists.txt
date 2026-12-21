@@ -16,6 +16,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/CompensatedBeam.msg"
   "msg/CompensatedSweep.msg"
   "msg/BeamDecision.msg"
+  "msg/TerrainFrame.msg"
   "msg/TerrainSweep.msg"
   "srv/AngleDistortionCorrection.srv"
   "srv/FrameRate.srv"

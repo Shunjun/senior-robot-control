@@ -94,6 +94,7 @@ public:
     std::uint64_t evidence_revision() const noexcept;
     const std::shared_ptr<const FixedGrid>& display_grid() const;
     std::vector<std::uint8_t> persistent_pixels() const;
+    std::optional<std::vector<std::uint8_t>> depth_pixels() const;
     StableCheckpoint capture_checkpoint() const;
     void interrupt_confirmation();
     void begin_epoch();
@@ -121,6 +122,7 @@ public:
     const RasterCommit& raster() const;
     const std::shared_ptr<const FixedGrid>& preview_grid() const;
     std::vector<std::uint8_t> persistent_pixels() const;
+    std::optional<std::vector<std::uint8_t>> depth_pixels() const;
     StableCheckpoint capture_checkpoint() const;
     void interrupt_confirmation();
     void begin_epoch();

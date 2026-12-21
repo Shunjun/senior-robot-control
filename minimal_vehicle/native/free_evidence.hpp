@@ -66,6 +66,9 @@ struct FreeFrame {
     std::vector<Cell> protected_obstacles{};
     //Compatible Through v2 the entire uncertainty footprint counted as hits.
     bool protection_as_hits = false;
+    // Separate physical return from the excluded end of a measured prefix.
+    bool bounded = false;
+    std::vector<Cell> physical_hits{};
 };
 
 inline constexpr std::int64_t max_ray_distance = 8190;

@@ -346,6 +346,27 @@ class ObservationCheckpointTests(unittest.TestCase):
             invalid = data.replace(b'"algorithm_version": 1', b'"algorithm_version": 2')
             with self.assertRaises(ValueError):
                 observation_metadata(invalid + sha256(invalid).digest(), 2)
+            terrain = invalid[:8] + (4).to_bytes(4, "little") + invalid[12:]
+            with self.assertRaises(ValueError):
+                observation_metadata(terrain + sha256(terrain).digest(), 2)
+            for stamp in (99, 101):
+                encoded = json.dumps(
+                    dict(
+                        meta,
+                        algorithm_version=2,
+                        depth_generation=0,
+                        depth_through_ns=stamp,
+                        map_write_version=5,
+                    )
+                ).encode()
+                prefix = RECORD_HEADER.pack(b"MVOBSRC\0", 4, 2, len(encoded), 5, 1, 1)
+                terrain = prefix + encoded + b"sweepol"
+                sealed = terrain + sha256(terrain).digest()
+                if stamp > 100:
+                    with self.assertRaises(ValueError):
+                        observation_metadata(sealed, 2)
+                else:
+                    self.assertEqual(observation_metadata(sealed, 2)["algorithm_version"], 2)
             other = data.replace(b"sweep", b"other")
             with self.assertRaises(ValueError):
                 frozen.journal_cut.bind_record(other + sha256(other).digest())
