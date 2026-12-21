@@ -184,7 +184,7 @@ class FixedCheckpoint:
 
 
 RECORD_HEADER = Struct("<8sIQ4I")
-MAX_RECORD = 1 << 20
+MAX_RECORD = 16 << 20  # Native outbox, including v4 terrain records.
 MAX_RECEIPT = 32 << 10
 MAX_RUNTIME = 32 << 20
 
@@ -205,7 +205,7 @@ def _anchor_valid(meta: dict[str, object], sequence: int, version: int) -> bool:
         or bridge.get("id") != meta.get("evidence_epoch_id")
         or type(bridge.get("frames")) is not int
         or bridge["frames"] != 3
-        or meta.get("algorithm_version") != 1
+        or meta.get("algorithm_version") not in (1, 2)
     ):
         return False
 
@@ -335,7 +335,8 @@ def observation_metadata(payload: bytes, sequence: int) -> dict:
         raise ValueError("invalid native observation size")
     magic, version, source, meta, scan, odom, laser = RECORD_HEADER.unpack_from(payload)
     if (
-        version != 3
+        version not in (3, 4)
+        or (version == 3 and len(payload) > 1 << 20)  # //Compatible
         or (magic, source) != (b"MVOBSRC\0", sequence)
         or (
             not min(meta, scan, odom, laser)
@@ -352,7 +353,7 @@ def observation_metadata(payload: bytes, sequence: int) -> dict:
         sha256(memoryview(payload)[:-32]).digest() != payload[-32:]
         or not isinstance(continuation, dict)
         or type(metadata.get("algorithm_version")) is not int
-        or metadata["algorithm_version"] != 1
+        or metadata["algorithm_version"] != version - 2
         or metadata.get("laser_frame") != "mv_circle_end_projection"
         or type(metadata.get("projection_bins")) is not int
         or not 0 < metadata["projection_bins"] <= 65535
@@ -370,6 +371,14 @@ def observation_metadata(payload: bytes, sequence: int) -> dict:
         )
     ):
         raise ValueError("invalid compensated observation identity or digest")
+    if version == 4 and (
+        type(metadata.get("depth_generation")) is not int
+        or not 0 <= metadata["depth_generation"] < 1 << 64
+        or type(metadata.get("depth_through_ns")) is not int
+        or not 0 <= metadata["depth_through_ns"] <= metadata["source_stamp_ns"]
+        or metadata.get("map_write_version") != 5
+    ):
+        raise ValueError("invalid terrain observation frontier")
     cut_version = 5 if "reanchor" in continuation else 4 if "bridge" in continuation else 3
     if not _anchor_valid(metadata, sequence, cut_version):
         raise ValueError("missing observation metadata")

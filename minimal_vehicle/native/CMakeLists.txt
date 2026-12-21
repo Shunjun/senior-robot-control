@@ -115,3 +115,7 @@ target_include_directories(depth_surface PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 add_executable(depth_surface_test tests/depth_surface_test.cpp)
 target_link_libraries(depth_surface_test PRIVATE depth_surface)
 add_test(NAME depth_surface COMMAND depth_surface_test)
+
+add_executable(terrain_evidence_test tests/terrain_evidence_test.cpp)
+target_link_libraries(terrain_evidence_test PRIVATE depth_surface cell_evidence)
+add_test(NAME terrain_evidence COMMAND terrain_evidence_test)

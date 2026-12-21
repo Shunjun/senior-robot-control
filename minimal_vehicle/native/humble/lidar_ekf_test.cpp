@@ -1,5 +1,5 @@
 #include "sweep_fusion.hpp"
-#include "../sweep_geometry.hpp"
+#include "../terrain_record.hpp"
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -538,7 +538,7 @@ void test_bias_evidence() {
 }
 
 auto terrain_record(const deskew::Result& result,const std::vector<BeamDecision>& d) {
-    struct Raw : deskew::Beam { enum { HIT=1 }; int state; };
+    struct Raw : deskew::Beam { enum { HIT=1, CLEAR=2 }; int state; };
     struct XY { int state; bool geometry_valid; double origin_x,origin_y,endpoint_x,endpoint_y,position_uncertainty; };
     struct Record {
         struct {
@@ -632,10 +632,20 @@ void test_terrain_firings(bool mixed) {
     const auto sparse=classify(sweep,still,input);
     check(!sparse.decisions[0].ground && sparse.decisions[0].obstacle &&
           sparse.decisions[0].generation!=d[0].generation && !sparse.decisions[4].free_m);
+    const auto hazards=project_obstacles(*sparse.geometry,540,sparse.decisions);
+    check(std::isfinite(hazards.ranges[bearing_bin(sparse.geometry->beams[0].endpoint.x,
+        sparse.geometry->beams[0].endpoint.y,hazards)]));
     poses.clear();
     auto record=terrain_record(*frame->result,d);
     const auto rays=native::terrain_geometry(record,[](double x,double y){return native::Point{x,y};});
     check(rays.size()==(mixed?1:2));
+    const auto identity=[](double x,double y){return native::Point{x,y};};
+    const auto match=native::terrain_view(record,identity,true);
+    const auto map=native::terrain_view(record,identity,false);
+    check(match.size()==3 && map.size()==3 && match[0].kind==native::BeamKind::invalid);
+    check((match[1].kind==native::BeamKind::hit)==!mixed && match[2].kind==native::BeamKind::invalid);
+    check(map[2].kind==native::BeamKind::clear && map[2].index==4);
+    if (!mixed) check(map[1].index==3 && map[1].prefix->free_end.has_value());
     if(!mixed) check(rays[0].match && rays[0].hit && rays[0].obstacle && rays[0].index==3);
     const auto& clear=rays.back();
     check(clear.index==4 && !clear.match && !clear.hit && clear.free_end && clear.revoke_end);

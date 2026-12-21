@@ -14,7 +14,8 @@ inline size_t bearing_bin(double x, double y, const sm::LaserScan& scan) {
 
 // Quantize once to the float fields of the downstream body LaserScan.
 inline sm::LaserScan project_hits(const deskew::Result& result, uint16_t bins,
-        const std::vector<BeamDecision>* decisions=nullptr) {
+        const std::vector<BeamDecision>* decisions=nullptr,
+        bool BeamDecision::*use=&BeamDecision::match) {
     if (!lslidar_driver::supported_projection_bins(bins))
         throw std::invalid_argument("invalid N10Plus projection size");
     constexpr double pi = 3.141592653589793;
@@ -25,7 +26,7 @@ inline sm::LaserScan project_hits(const deskew::Result& result, uint16_t bins,
     scan.range_max = 100;  // Body range can exceed the original sensor range.
     scan.ranges.assign(bins, std::numeric_limits<double>::quiet_NaN());
     for (size_t i=0; i<result.beams.size(); ++i) {
-        if (decisions && !decisions->at(i).match) continue;
+        if (decisions && !(decisions->at(i).*use)) continue;
         const auto& b=result.beams[i];
         if (!b.geometry_valid || b.state != deskew::State::hit || !b.raw.raw_mm) continue;
         const auto& p = b.endpoint;
@@ -36,6 +37,11 @@ inline sm::LaserScan project_hits(const deskew::Result& result, uint16_t bins,
         if (!std::isfinite(bucket) || range < bucket) bucket = range;
     }
     return scan;
+}
+
+inline sm::LaserScan project_obstacles(const deskew::Result& result, uint16_t bins,
+                                      const std::vector<BeamDecision>& decisions) {
+    return project_hits(result,bins,&decisions,&BeamDecision::obstacle);
 }
 
 struct SweepWindow {

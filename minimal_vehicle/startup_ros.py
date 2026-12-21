@@ -185,9 +185,23 @@ class StartupObserver:
                 self._imu,
             )
             subscribe("raw", TimedSweep, "/lidar/timed_sweep", self._raw)
-            subscribe(
-                "compensated", CompensatedSweep, "/lidar/compensated_sweep", self._compensated
-            )
+            topic = os.environ.get("SENIOR_TERRAIN_SWEEP")
+            if topic:
+                from lslidar_msgs.msg import TerrainSweep
+
+                def terrain(record):
+                    sweep = record.sweep
+                    when, valid = self._compensated(sweep)
+                    return when, valid and sweep.algorithm_version == 2 and len(
+                        record.decisions
+                    ) == len(sweep.beams)
+
+                subscribe("compensated", TerrainSweep, topic, terrain)
+            else:
+                # //Compatible Original projection channel and message type.
+                subscribe(
+                    "compensated", CompensatedSweep, "/lidar/compensated_sweep", self._compensated
+                )
             subscribe(
                 "fused_odom",
                 Odometry,

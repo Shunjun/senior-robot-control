@@ -59,6 +59,34 @@ struct TrackingRoom {
     }
 };
 
+void check_terrain_cut() {
+    Episode e;
+    e.scan.depth.emplace();
+    GeometryBeam beam{0, BeamKind::hit,{.015,.015},Point{2.115,.015}};
+    beam.prefix=BeamPrefix{Point{.915,.015},Point{.615,.015},beam.endpoint_odom};
+    for (int i=0;i<12;++i)
+        require(e.send({beam},&n10plus_geometry_profile)==StableFrameStatus::applied,"prefix scan");
+    require(e.core.cell({10,0}).measured && !e.core.cell({45,0}).measured,"hit extended free");
+    const auto before=e.core.persistent_revision(), version=e.core.display_grid()->version;
+    e.scan.depth->push_back({{.315,.015},3});
+    e.send({beam},&n10plus_geometry_profile);
+    require(e.core.persistent_revision()>before && e.core.display_grid()->version>version,"depth-only revision");
+    auto cp=e.core.capture_checkpoint();
+    require(cp.format_version==5 && std::count_if(cp.packed_cells.begin(),cp.packed_cells.end(),
+        [](auto c){return c>>4==3;})==1,"edge missing or spread");
+    CellRuntimeBinding binding{"map",1,13,std::string(64,'e'),"boot"};
+    auto restored=CellEvidence::restore_checkpoint(cp,e.graph,
+        e.core.capture_runtime().encode(binding,32<<20),binding,32<<20);
+    require(semantic_checkpoint(*restored)==semantic_checkpoint(e.core),"dual restoration");
+    e.graph.sequence++;
+    e.graph.anchors.at("a").translation.x+=1;
+    e.graph.anchor_digest=std::string(64,'f');
+    require(restored->apply_graph(restored->revision(),e.graph),"anchor move");
+    auto moved=restored->capture_checkpoint();
+    require(std::none_of(moved.packed_cells.begin(),moved.packed_cells.end(),
+        [](auto c){return c>>4;}),"stale edge");
+}
+
 void check_moving_offset() {
     TrackingRoom room;
     TrackingConsistency tracking;
@@ -1241,6 +1269,7 @@ int main() {
     using Test = std::pair<const char*,void(*)()>;
     const Test tests[] = {
         {"repeated_support_cell",check_repeated_support_cell},
+        {"terrain",check_terrain_cut},
         {"moving",check_moving_offset},
         {"map_write",check_map_write},
         {"wall_edge_free", check_wall_edge_free},

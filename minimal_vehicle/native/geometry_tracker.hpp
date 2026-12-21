@@ -9,6 +9,11 @@ namespace minimal_vehicle::native {
 
 enum class BeamKind { hit, self, invalid, clear };
 
+struct BeamPrefix {
+    std::optional<Point> free_end, revoke_end, obstacle;
+};
+struct DepthCell { Point odom; std::uint8_t state; std::int64_t stamp=0; };
+
 struct GeometryBeam {
     std::size_t index;
     BeamKind kind;
@@ -17,6 +22,16 @@ struct GeometryBeam {
     // Current-frame free-space and view tests only. View errors are persisted
     // independently. //Compatible Historical contours retain their old layout.
     std::optional<double> position_error_m{};
+    // Current frame only. Archived contours never grant free space.
+    std::optional<BeamPrefix> prefix{};
+    std::optional<Point> measured_end() const {
+        if (kind == BeamKind::clear) return {};
+        return prefix ? prefix->free_end : kind==BeamKind::hit ? endpoint_odom : std::nullopt;
+    }
+    std::optional<Point> crossing_end() const {
+        if (kind == BeamKind::clear) return {}; // inferred rays cannot retire walls
+        return prefix ? prefix->revoke_end : measured_end();
+    }
     template<class A> void runtime_fields(A& a) { a(index,kind,origin_odom,endpoint_odom); }
 };
 
@@ -51,6 +66,7 @@ struct GeometryScan {
     std::vector<GeometryBeam> beams;
     GeometryAssociation association = GeometryAssociation::direct_overlap;
     std::uint64_t map_write_version = current_map_write_version;
+    std::optional<std::vector<DepthCell>> depth{};
 };
 
 // Pass an explicit, owner-supplied profile. These are evidence parameters,

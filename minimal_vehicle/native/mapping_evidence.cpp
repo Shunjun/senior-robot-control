@@ -13,7 +13,7 @@ std::unique_ptr<MappingEvidence> MappingEvidence::historical_empty() {
         std::make_unique<StableEvidence>(Point{0, 0}, RasterExtent{{0, 0}, {1, 1}})));
 }
 std::unique_ptr<MappingEvidence> MappingEvidence::restore_checkpoint(const StableCheckpoint& cp, const StableGraphCut& loaded) {
-    if (!cp.cell_format()) throw std::invalid_argument("unsupported fixed checkpoint version");
+    if (!cp.cell_layout()) throw std::invalid_argument("unsupported fixed checkpoint version");
     return std::unique_ptr<MappingEvidence>(new MappingEvidence(CellEvidence::restore_checkpoint(cp, loaded)));
 }
 void MappingEvidence::interrupt_confirmation() {
@@ -29,7 +29,7 @@ CellRuntimeCut MappingEvidence::capture_runtime() const {
 }
 std::unique_ptr<MappingEvidence> MappingEvidence::restore_checkpoint(const StableCheckpoint& cp,const StableGraphCut& graph,
     const std::vector<std::uint8_t>& bytes,const CellRuntimeBinding& binding,std::size_t budget) {
-    if (!cp.cell_format()) throw std::invalid_argument("runtime restore requires a cell checkpoint");
+    if (!cp.cell_layout()) throw std::invalid_argument("runtime restore requires a cell checkpoint");
     return std::unique_ptr<MappingEvidence>(new MappingEvidence(CellEvidence::restore_checkpoint(cp,graph,bytes,binding,budget)));
 }
 bool MappingEvidence::cell_mode() const noexcept { return std::holds_alternative<std::unique_ptr<CellEvidence>>(owner_); }
@@ -47,6 +47,10 @@ const std::shared_ptr<const FixedGrid>& MappingEvidence::preview_grid() const {
 std::vector<std::uint8_t> MappingEvidence::persistent_pixels() const {
     if (const auto cell = std::get_if<std::unique_ptr<CellEvidence>>(&owner_)) return (*cell)->persistent_pixels();
     return std::get<std::unique_ptr<StableEvidence>>(owner_)->raster().grid->pixels;
+}
+std::optional<std::vector<std::uint8_t>> MappingEvidence::depth_pixels() const {
+    if (const auto cell=std::get_if<std::unique_ptr<CellEvidence>>(&owner_)) return (*cell)->depth_pixels();
+    return {};
 }
 StableCheckpoint MappingEvidence::capture_checkpoint() const {
     return std::visit([](const auto& p) { return p->capture_checkpoint(); }, owner_);

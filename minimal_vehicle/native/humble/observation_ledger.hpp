@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../observation_limits.hpp"
 #include <openssl/sha.h>
 #include <cstdint>
 #include <cstring>
@@ -44,16 +45,15 @@ inline std::string observation_text(const std::string& text) {
 inline void observation_integer(ObservationBytes& out, std::uint64_t value, unsigned bytes) {
     for (unsigned i = 0; i < bytes; ++i) out.push_back(static_cast<std::uint8_t>(value >> (i * 8)));
 }
-inline constexpr std::size_t observation_limit = 1024 * 1024;
 inline void encode_observation(ObservationBytes& out, std::uint64_t sequence,
                                const std::string& metadata, const ObservationBytes& scan,
                                const ObservationBytes& odom, const ObservationBytes& laser, unsigned version=1) {
     //Compatible v1/v2 store LaserScan. In v3 the same slot holds the entire
     // CompensatedSweep CDR, including projection. Seal all fields together.
-    if (version < 1 || version > 3 || !sequence || metadata.empty() || metadata.size() > 8192 ||
+    if (version < 1 || version > 4 || !sequence || metadata.empty() || metadata.size() > 8192 ||
         scan.empty() || odom.empty() || laser.empty()) throw std::invalid_argument("record fields");
-    const std::size_t size = (version == 3 ? SHA256_DIGEST_LENGTH : 0) + 8 + 4 + 8 + 4 * 4 + metadata.size() + scan.size() + odom.size() + laser.size();
-    if (size > out.capacity() || size > observation_limit) throw std::length_error("observation reservation exceeded");
+    const std::size_t size = (version >= 3 ? SHA256_DIGEST_LENGTH : 0) + 8 + 4 + 8 + 4 * 4 + metadata.size() + scan.size() + odom.size() + laser.size();
+    if (size > out.capacity() || size > (version==4 ? observation_limit : legacy_limit)) throw std::length_error("observation reservation exceeded");
     out.clear();
     for (const auto ch : std::string("MVOBSRC\0", 8)) out.push_back(ch);
     observation_integer(out, version, 4);
@@ -61,7 +61,7 @@ inline void encode_observation(ObservationBytes& out, std::uint64_t sequence,
     for (auto count : {metadata.size(), scan.size(), odom.size(), laser.size()}) observation_integer(out, count, 4);
     out.insert(out.end(), metadata.begin(), metadata.end());
     for (const auto* input : {&scan, &odom, &laser}) out.insert(out.end(), input->begin(), input->end());
-    if (version == 3) {
+    if (version >= 3) {
         unsigned char digest[SHA256_DIGEST_LENGTH];
         SHA256(out.data(), out.size(), digest);
         out.insert(out.end(), digest, digest + sizeof digest);
@@ -72,7 +72,7 @@ inline void encode_observation(ObservationBytes& out, std::uint64_t sequence,
 // writer may acknowledge after its file and directory synchronization succeeds.
 class ObservationLedger {
 public:
-    static constexpr std::size_t max_records = 4096, max_bytes = 16 * 1024 * 1024;
+    static constexpr std::size_t max_records = 4096, max_bytes = observation_limit;
     static constexpr std::size_t max_record_bytes = observation_limit;
     explicit ObservationLedger(std::string owner) : owner_(std::move(owner)) {}
     struct Entry { std::uint64_t sequence; ObservationBytes payload; bool ready = false; };
@@ -191,10 +191,11 @@ inline DecodedObservation decode_observation(const ObservationBytes& payload) {
     //Compatible: original v1 observations use the identity odometry frame.
     DecodedObservation result;
     result.version = integer(4);
-    if(result.version!=1 && result.version!=2 && result.version!=3) throw std::invalid_argument("record version");
+    if(result.version!=1 && result.version!=2 && result.version!=3 && result.version!=4) throw std::invalid_argument("record version");
+    if(result.version<4 && payload.size()>legacy_limit) throw std::invalid_argument("legacy record size");
     result.sequence=integer(8);
     const auto m=integer(4), s=integer(4), o=integer(4), l=integer(4);
-    const auto trailer = result.version == 3 ? SHA256_DIGEST_LENGTH : 0;
+    const auto trailer = result.version >= 3 ? SHA256_DIGEST_LENGTH : 0;
     if(!result.sequence || !m || m>8192 || !s || !o || !l || m+s+o+l+trailer != payload.size()-offset)
         throw std::invalid_argument("record lengths");
     if (trailer) {

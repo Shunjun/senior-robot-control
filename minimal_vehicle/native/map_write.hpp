@@ -30,7 +30,16 @@ inline void apply_map_write(GeometryScan& scan, AnchorPose2D delta) {
             throw std::invalid_argument("nonfinite map write");
         return q;
     };
+    if (scan.depth) for (auto& cell : *scan.depth) cell.odom=transform(cell.odom);
     for (auto& beam : scan.beams) {
+        if (beam.prefix) {
+            auto& p=*beam.prefix;
+            for (auto* end : {&p.free_end,&p.revoke_end,&p.obstacle})
+                if (*end) *end=transform(**end);
+            beam.origin_odom=transform(beam.origin_odom);
+            if (beam.endpoint_odom) beam.endpoint_odom=transform(*beam.endpoint_odom);
+            continue;
+        }
         if (!beam.endpoint_odom || (beam.kind != BeamKind::hit && beam.kind != BeamKind::clear)) continue;
         beam.origin_odom = transform(beam.origin_odom);
         beam.endpoint_odom = transform(*beam.endpoint_odom);
