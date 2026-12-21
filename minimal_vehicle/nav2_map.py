@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from senior_contracts.snapshot import RobotPosePayload
 
-from minimal_vehicle.raster import CellDisplay
+from minimal_vehicle.raster import CellDisplay, navigation_cells
 
 if TYPE_CHECKING:
     from builtin_interfaces.msg import Time
@@ -18,6 +18,10 @@ if TYPE_CHECKING:
 MAP_TOPIC = "/minimal_vehicle/nav2/map"
 # U, M, I, C, S in native byte order. int8 reads 0xff as -1.
 _OCCUPANCY = bytes.maketrans(bytes(range(5)), bytes([255, 0, 0, 100, 100]))
+
+
+def occupancy(display: CellDisplay) -> array:
+    return array("b", navigation_cells(display).translate(_OCCUPANCY))
 
 
 class NavigationMap:
@@ -46,7 +50,7 @@ class NavigationMap:
         origin.position.y = geometry.y
         origin.orientation.z = sin(geometry.yaw / 2)
         origin.orientation.w = cos(geometry.yaw / 2)
-        grid.data = array("b", display.cells.translate(_OCCUPANCY))
+        grid.data = occupancy(display)
         self._grid.publish(grid)
 
     def publish_anchor(

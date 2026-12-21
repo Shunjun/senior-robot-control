@@ -7,4 +7,6 @@
   <class type="senior_navigation::BodyScanLayer" base_class_type="nav2_costmap_2d::Layer">
     <description>Latest body-frame hit projection without clearing rays.</description>
   </class>
+  <class type="senior_navigation::TerrainLayer" base_class_type="nav2_costmap_2d::Layer"/>
+  <class type="senior_navigation::TerrainController" base_class_type="nav2_core::Controller"/>
 </library>

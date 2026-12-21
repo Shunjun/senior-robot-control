@@ -55,6 +55,8 @@ def navigation_session(
         raise ValueError("navigation requires the TF topics used by NavigationMap")
     if not all(topic and topic.startswith("/") for topic in (scan_topic, odom_topic)):
         raise ValueError("absolute scan and odometry topics required")
+    from minimal_vehicle.drive import COMMAND_TIMEOUT_SECONDS
+
     run = secrets.token_hex(16)
     directory = TemporaryDirectory(prefix="vehicle-nav2-")
     try:
@@ -67,6 +69,8 @@ def navigation_session(
             odom_frame=config.odom_frame,
             base_frame=config.base_frame,
             footprint=_footprint(dimensions),
+            velocity_topic=vehicle_velocity_topic(run),
+            command_timeout=COMMAND_TIMEOUT_SECONDS,
         )
         # Read exactly the file passed to this launch, including overlay changes.
         import yaml
@@ -168,6 +172,16 @@ def _installed_navigation(overlay):
         },
         "senior_navigation": {"senior_navigation::BodyScanLayer"},
     }
+    if os.environ.get("SENIOR_TERRAIN_SWEEP"):
+        if not prefix("lslidar_msgs").is_relative_to(overlay):
+            raise ValueError("lslidar_msgs outside selected overlay")
+        messages = import_module("lslidar_msgs.msg")
+        for msg in ("TerrainFrame", "TerrainRisk", "TerrainCommand"):
+            if not hasattr(messages, msg):
+                raise ValueError("missing lslidar_msgs/" + msg)
+        expected["senior_navigation"].update(
+            {"senior_navigation::TerrainLayer", "senior_navigation::TerrainController"}
+        )
     for name, required in expected.items():
         root = prefix(name)
         classes = set()

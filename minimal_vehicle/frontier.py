@@ -1,6 +1,7 @@
 """On-demand geometry on an immutable five-state raster. Coordinates in cells locally."""
 
 from dataclasses import dataclass
+from functools import cached_property
 from math import atan2, ceil, cos, floor, hypot, inf, isfinite, pi, sin, ulp
 
 import numpy as np
@@ -93,16 +94,29 @@ class Score:
 
 class Frontier:
     def __init__(self, raster: Raster, dimensions):
-        if raster.version != 2:
-            raise ValueError("frontier requires five-state cells")
         self.grid = raster.geometry
-        self.cells = raster.cells_view()
+        if raster.version not in (2, 3):
+            raise ValueError("frontier requires five-state cells")
+        self.raster = raster
+        self._blocked = None
         self.half_length, self.half_width = (
             v / self.grid.resolution for v in half_extents(dimensions)
         )
-        self.blocked = self.cells >= 3
-        self.has_obstacles = self.blocked.any()
         self.roundoff = _roundoff(self.grid)
+
+    @cached_property
+    def cells(self):
+        return self.raster.navigation_view()
+
+    @property
+    def blocked(self):
+        if self._blocked is None:
+            self._blocked = self.cells >= 3
+        return self._blocked
+
+    @cached_property
+    def has_obstacles(self):
+        return self.blocked.any()
 
     def fits(self, pose):
         """Separating axes of the body and the obstacle cells, including their area."""
@@ -121,9 +135,14 @@ class Frontier:
         ):
             return False
         left, bottom = max(0, floor(x - dx + eps)), max(0, floor(y - dy + eps))
-        rows, cols = np.nonzero(
-            self.blocked[bottom : ceil(y + dy - eps), left : ceil(x + dx - eps)]
+        region = np.s_[bottom : ceil(y + dy - eps), left : ceil(x + dx - eps)]
+        # Arrival runs on the task loop. Decode only the footprint window
+        # unless scoring has already materialized an obstruction map.
+        blocked = self._blocked
+        window = (
+            blocked[region] if blocked is not None else self.raster.navigation_view(region) >= 3
         )
+        rows, cols = np.nonzero(window)
         u, v = cols + 0.5 + left - x, rows + 0.5 + bottom - y
         radius = (abs(c) + abs(s)) / 2
         return not np.any(
@@ -296,6 +315,24 @@ class Frontier:
             x, y = u, v
         return best * self.grid.resolution
 
+    def _swept_fits(self, path):
+        radius = hypot(self.half_length, self.half_width)
+        for a, b in zip(path[:-1], path[1:], strict=True):
+            angle = atan2(sin(b.yaw - a.yaw), cos(b.yaw - a.yaw))
+            travel = distance(a, b) / self.grid.resolution + abs(angle) * radius
+            steps = max(1, ceil(2 * travel))
+            for i in range(steps):
+                t = i / steps
+                if not self.fits(
+                    RobotPosePayload(
+                        x=a.x + (b.x - a.x) * t,
+                        y=a.y + (b.y - a.y) * t,
+                        yaw=a.yaw + angle * t,
+                    )
+                ):
+                    return False
+        return True
+
     def score(self, path, proposal, final, tolerance):
         """Compare metres travelled plus metres remaining. Break ties by fit and clearance."""
         if not isfinite(tolerance) or tolerance < 0:
@@ -311,5 +348,7 @@ class Frontier:
         # Every orientation contains this disc. Nav2 still checks the full footprint.
         radius = min(self.half_length, self.half_width) - self.roundoff
         if clearance == 0 or clearance < radius * self.grid.resolution:
+            return None
+        if self.raster.version == 3 and self.has_obstacles and not self._swept_fits(path):
             return None
         return Score(length + distance(end, final), deviation, -clearance)

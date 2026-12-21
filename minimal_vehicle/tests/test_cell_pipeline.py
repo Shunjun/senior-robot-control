@@ -34,6 +34,17 @@ def display_packet(cells, *, revision=1, resolution=0.03):
 
 
 class CellDisplayTests(unittest.TestCase):
+    def test_dual_navigation_preserves_wall_candidate_and_edge(self):
+        from minimal_vehicle.frontier import Frontier
+        from minimal_vehicle.nav2_map import occupancy
+
+        packet = bytearray(display_packet([0x14, 0x13, 0x10, 0x31, 0x22, 0]))
+        packet[8] = 2
+        display = decode_cell_display(bytes(packet))
+        front = Frontier(cell_raster(display), NS(length_m=0.01, width_m=0.01))
+        self.assertEqual(front.cells.tolist(), [[4, 3, 1, 4, 4, 0]])
+        self.assertEqual(list(occupancy(display)), [100, 100, 0, 100, 100, -1])
+
     def test_candidate_only_change_has_distinct_typed_tile_identity(self):
         before = cell_raster(decode_cell_display(display_packet([0, 1, 2, 0, 4])))
         after = cell_raster(

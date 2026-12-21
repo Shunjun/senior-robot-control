@@ -24,6 +24,12 @@ TILE_SIZE = 32
 CELL_VALUES = bytes(range(101)) + b"\xff"
 _LIDAR = bytes(value & 15 for value in range(256))
 _DEPTH = bytes(value >> 4 for value in range(256))
+# C1 has already excluded proven ground returns. Preserve lidar C/S even
+# over support, and make depth hazards impassable for every lidar state.
+_NAV = np.array(
+    [4 if b >> 4 >= 2 else 1 if b == 0x10 else b & 15 for b in range(256)],
+    dtype=np.uint8,
+)
 _DUAL_DOMAIN = b"mv-lidar-depth-v1\0"
 _CELL_DISPLAY = Struct("<8sIQQIIdddd")
 
@@ -35,6 +41,14 @@ class CellDisplay:
     geometry: "Geometry"
     cells: bytes
     depth: bytes | None = None
+
+
+def navigation_cells(display: CellDisplay) -> bytes:
+    if display.depth is None:
+        return display.cells
+    packed = np.frombuffer(display.depth, dtype=np.uint8) << 4
+    packed |= np.frombuffer(display.cells, dtype=np.uint8)
+    return _NAV[packed].tobytes()
 
 
 def decode_cell_display(payload: bytes) -> CellDisplay:
@@ -201,6 +215,12 @@ class Raster:
     @cached_property
     def _depth(self) -> bytes:
         return self._cells.translate(_DEPTH)
+
+    def navigation_view(self, region=Ellipsis) -> np.ndarray:
+        if self.version == 1:
+            raise ValueError("navigation requires five-state cells")
+        cells = self._view(self._cells)[region]
+        return _NAV[cells] if self.version == 3 else cells
 
     def cells_view(self) -> np.ndarray:
         """Occupancy for v1, lidar alone for classified grids."""

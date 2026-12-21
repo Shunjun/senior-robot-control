@@ -27,7 +27,7 @@ def _opening(raster, pose, radius):
     n = ceil(radius / g.resolution)
     # A measured/inferred transition or a candidate becoming a stable wall
     # changes no traversability. Treat map growth as open until walls appear.
-    window = raster.cells_view()[max(0, y - n) : y + n + 1, max(0, x - n) : x + n + 1]
+    window = raster.navigation_view(np.s_[max(0, y - n) : y + n + 1, max(0, x - n) : x + n + 1])
     rows, cols = np.nonzero(window >= 3)
     # Store occupied offsets rather than pixels from a particular grid revision.
     return (g.resolution, (rows - min(y, n)).tobytes(), (cols - min(x, n)).tobytes())
@@ -94,15 +94,20 @@ class _FrontierSelection:
                         continue
                 return None
             point, path = result
-            if latest is not self.raster:
+            checked = self.raster
+            while latest is not checked:
                 viable = await asyncio.to_thread(self._viable, latest, point, path, tolerance)
                 if self.stopped():
                     return None
                 if not viable:
-                    self.owner.attempts.append((point, _opening(latest, point, self.radius)))
-                    continue
-            self.chosen = point, _opening(latest, point, self.radius)
-            return point
+                    # Replan on the new dual map. This opening may still have a detour.
+                    if latest.version != 3:
+                        self.owner.attempts.append((point, _opening(latest, point, self.radius)))
+                    break
+                checked, latest = latest, mapping.raster
+            else:
+                self.chosen = point, _opening(latest, point, self.radius)
+                return point
         return None
 
     def _viable(self, raster, point, path, tolerance):
@@ -336,6 +341,11 @@ class Navigation:
             return True
         return False
 
+    def _arrival_clear(self):
+        return Frontier(self.mapping.raster, self.action.dimensions).fits(
+            self.mapping.observation.pose
+        )
+
     async def _segments(self, run):
         def accepted():
             if not self._stopped(run) and self.state.pending == run:
@@ -349,7 +359,12 @@ class Navigation:
 
         while not stopped():
             if final_visible():
-                return await self.action.execute(self.target, stopped, accepted)
+                ok = await self.action.execute(self.target, stopped, accepted)
+                if not ok or stopped():
+                    return False
+                # Nav2 may succeed within tolerance on a prior static revision.
+                # Check the actual arrival footprint, including unknown goal centres.
+                return self.mapping.raster.version != 3 or self._arrival_clear()
 
             switching = False
 

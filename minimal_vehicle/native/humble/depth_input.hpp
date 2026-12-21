@@ -1,6 +1,6 @@
 #pragma once
 #include "../depth_image.hpp"
-#include "../terrain_evidence.hpp"
+#include "../live_support.hpp"
 #include <functional>
 #include <map>
 #include <rclcpp/rclcpp.hpp>
@@ -84,11 +84,15 @@ class DepthInput {
         std::optional<depth::RayImage> rays;
         if (capability && !points.empty())
             rays.emplace(depth::Projector(camera,mount,*pose),img.width,img.height,points);
-        if (window.update(t,pose->x,pose->y,points,clearance_,rays?&*rays:nullptr) && on_frame)
-            on_frame(previous);
+        const bool measured=window.update(t,pose->x,pose->y,points,clearance_,rays?&*rays:nullptr);
+        if (on_frame && window.last_stamp()==t)
+            on_frame(previous,measured,{depth::Projector(camera,mount,*pose),
+                double(img.width),double(img.height)});
     }
 public:
-    std::function<void(depth::Time)> on_frame;
+    std::function<void(depth::Time,bool,const depth::OutsideImage&)> on_frame;
+    std::function<void()> on_reset;
+    depth::Time epoch_start=0;
     std::optional<depth::Capability> capability;
     depth::History poses;
     depth::Window window;
@@ -118,13 +122,23 @@ public:
     void reset() {
         poses.clear();
         window.reset();
+        epoch_start=0;
+        if (on_reset) {
+            try { on_reset(); }
+            catch (const std::exception& e) {
+                RCLCPP_WARN(node_.get_logger(),"Skipped terrain epoch notice: %s",e.what());
+            }
+        }
         latest_=0;
         image_.clear();
         info_.clear();
     }
     void observe(depth::Time t,std::optional<depth::Pose> pose,bool continuous) {
         if(t<=latest_) return;
-        if(!continuous && latest_) reset();
+        if(!continuous && latest_) {
+            reset();
+            epoch_start=t;
+        }
         poses.add(t,pose);
         latest_=t;
         consume();
