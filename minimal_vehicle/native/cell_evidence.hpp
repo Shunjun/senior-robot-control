@@ -7,7 +7,9 @@ namespace minimal_vehicle::native {
 
 enum class CellClass { unknown = 0, measured_free = 1, inferred_free = 2, candidate_obstacle = 3, stable_obstacle = 4 };
 
-std::vector<std::uint8_t> encode_cell_display(const FixedGrid& grid, double resolution, std::uint64_t graph_sequence);
+std::vector<std::uint8_t> encode_cell_display(const FixedGrid& grid, double resolution,
+                                              std::uint64_t graph_sequence,
+                                              const std::vector<std::uint8_t>* depth = nullptr);
 
 // Core-only classifications. These are evidence bits, never ROS occupancy values.
 struct CellEvidenceBits {

@@ -4,8 +4,8 @@ import { mapInvalidation, subscribeMapInvalidation } from "../../api/mapping";
 
 import type { RobotLink } from "../../api/client";
 import type { MapRef, RobotSnapshot } from "../../api/protocol";
-import { getMapManifest, listWaypoints, type MapManifest, type WorkspaceWaypoint } from "../../api/workspace";
-import type { OccupancySnapshot } from "./MapCanvas";
+import { displayCell, getMapManifest, listWaypoints, type MapManifest, type WorkspaceWaypoint } from "../../api/workspace";
+import type { GridPage, GridTile, OccupancySnapshot } from "./MapCanvas";
 
 interface MapResult {
   availability?: "loading" | "missing_reference" | "disconnected" | "raster_unavailable" | "display_only" | "waypoints_unavailable" | "ready";
@@ -66,8 +66,9 @@ function sameLayout(a: MapManifest, b: MapManifest): boolean {
     a.origin.y === b.origin.y && a.origin.yaw === b.origin.yaw;
 }
 
-// Apply only to a private copy. A short or out-of-order batch cannot corrupt the cache.
-function applyBatch(manifest: MapManifest, values: Int8Array, hashes: string[]): number {
+// Pages cover strictly increasing, disjoint tile ranges. No prior snapshot is mutated.
+function decodeBatch(manifest: MapManifest, previous: GridPage | undefined): GridPage {
+  const tiles: GridTile[] = [];
   const { width, height, tile_size: size, batchBytes: bytes, batchEnd: end, raster_batch: batch } = manifest;
   if (!batch || !bytes || end === undefined) throw new Error("缺少地图数据");
   const columns = Math.ceil(width / size);
@@ -85,19 +86,27 @@ function applyBatch(manifest: MapManifest, values: Int8Array, hashes: string[]):
     const h = Math.min(size, height - y);
     const limit = pos + w * h;
     if (limit > bytes.length) throw new Error("地图图块不完整");
-    for (let j = pos; j < limit; j++) {
-      const cell = bytes[j]!;
-      if (manifest.raster_version === 2 ? cell < 0 || cell > 4 : cell < -1 || cell > 100)
-        throw new Error("地图栅格值错误");
-    }
-    for (let row = 0; row < h; row++, pos += w)
-      values.set(bytes.subarray(pos, pos + w), (y + row) * width + x);
-    // The renderer only needs a stable per-tile change token.
-    hashes[index] = batch.read_id;
+    const values = new Int8Array(w * h);
+    for (let i = 0; i < values.length; i++)
+      values[i] = displayCell(bytes[pos++]!, manifest.raster_version!);
+    tiles.push({ index, x, y, width: w, height: h, values });
     expected = index + 1;
   }
   if (batch.base_grid_id === null && expected !== end) throw new Error("地图缺少图块");
-  return end;
+  return { previous, tiles, readId: batch.read_id };
+}
+
+// Materialize once after the entire read has validated.
+function mergePages(page: GridPage, width: number, values: Int8Array, hashes: string[]): void {
+  for (let part: GridPage | undefined = page; part; part = part.previous) {
+    for (const tile of part.tiles) {
+      for (let row = 0; row < tile.height; row++) {
+        const start = row * tile.width;
+        values.set(tile.values.subarray(start, start + tile.width), (tile.y + row) * width + tile.x);
+      }
+      hashes[tile.index] = part.readId;
+    }
+  }
 }
 
 function preview(value: MapResult | undefined): MapResult {
@@ -156,25 +165,33 @@ export function useWorkspaceMap(link: RobotLink, snapshot: RobotSnapshot, { enab
             (!base || base.manifest.grid_id !== batch.base_grid_id || !sameLayout(base.manifest, manifest)))
           throw new Error("地图增量基准不匹配");
         const total = Math.ceil(width / size) * Math.ceil(height / size);
-        let values = base?.values ?? new Int8Array(width * height).fill(manifest.raster_version === 2 ? 0 : -1);
+        const displayVersion = manifest.raster_version === 1 ? 1 : 2;
+        let values = base?.values ?? new Int8Array(width * height).fill(displayVersion === 2 ? 0 : -1);
         let hashes = base?.hashes ?? Array<string>(total).fill("");
         let page = manifest;
         let offset = 0;
         let map = base?.map;
+        let pages: GridPage | undefined;
         while (true) {
           const part = page.raster_batch;
           if (!part || part.read_id !== readId || part.offset !== offset ||
               part.map_generation !== batch.map_generation || part.base_grid_id !== batch.base_grid_id ||
               page.grid_id !== gridId || !sameLayout(manifest, page)) throw new Error("地图读取版本已变化");
-          if (map && page.batchBytes?.length) {
-            values = values.slice();
-            hashes = hashes.slice();
+          const decoded = decodeBatch(page, pages);
+          offset = page.batchEnd!;
+          if (decoded.tiles.length) pages = decoded;
+          if (offset === total && pages) {
+            // A cached base or a published preview still owns the original arrays.
+            if (map) {
+              values = values.slice();
+              hashes = hashes.slice();
+            }
+            mergePages(pages, width, values, hashes);
           }
-          offset = applyBatch(page, values, hashes);
-          if (!map || page.batchBytes?.length) {
+          if (!map || pages) {
             map = { map_ref: mapRef, resolution, origin, cells: [], grid: {
-              width, height, values, rasterVersion: manifest.raster_version!,
-              tiles: { size, hashes, scope },
+              width, height, values, rasterVersion: displayVersion,
+              tiles: { size, hashes, scope, pages: offset === total ? undefined : pages },
             } };
           }
           if (offset === total) break;

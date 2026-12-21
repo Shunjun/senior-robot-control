@@ -69,6 +69,41 @@ class ObservationCheckpointTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.fixed(5).validate_raster(self.raster)
 
+    def test_bound_depth_receipt_rejects_changed_pixel_and_candidate(self):
+        for pixel in (0x34, 0x13, 0x40):
+            original = self.fixed(5)
+            payload = bytearray(original.payload)
+            checksum = 14695981039346656037
+            for byte in (5, 4, pixel):
+                checksum = ((checksum ^ byte) * 1099511628211) & ((1 << 64) - 1)
+            payload[-20:-12] = pack("<Q", checksum)
+            payload.extend((4, pixel))
+            payload[12:20] = pack("<Q", len(payload))
+            self.prefix.with_suffix(".fixed").write_bytes(payload)
+
+            def write_grid(value, payload=payload, original=original):
+                grid = bytes([value])
+                self.prefix.with_suffix(".fixed-grid").write_bytes(grid)
+                self.prefix.with_suffix(".fixed-proof").write_bytes(
+                    sha256(payload).digest()
+                    + original.proof.posegraph_sha256
+                    + original.proof.scan_data_sha256
+                    + sha256(grid).digest()
+                )
+
+            write_grid(pixel)
+            if pixel != 0x34:
+                with self.assertRaises(ValueError):
+                    FixedCapture.read(self.prefix)
+                continue
+            capture = FixedCapture.read(self.prefix)
+            self.assertEqual(capture.raster.cells_view().item(), 4)
+            self.assertEqual(capture.raster.depth_view().item(), 3)
+            self.assertEqual(capture.fixed.restore_raster(), capture.raster)
+            write_grid(0x24)
+            with self.assertRaises(ValueError):
+                FixedCapture.read(self.prefix)
+
     def save(self, watermark, *, expected=None, selection=1):
         return self.storage.save_fixed(
             "a",

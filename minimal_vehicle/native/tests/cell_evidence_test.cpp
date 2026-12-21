@@ -1080,8 +1080,29 @@ void check_v4_same_cut_roundtrip_and_watermarks() {
     auto decoded = decode_checkpoint(bytes);
     require(decoded.format_version == 4 && decoded.resolution_m == .03 && decoded.inferred_rays.empty(),
             "v4 format failed to isolate cell evidence from historical ray sources");
+    const auto lidar = e.core.persistent_pixels();
+    std::vector<std::uint8_t> depth(lidar.size());
+    depth.back() = 3;
+    auto dual = bind_depth(cp, lidar, depth);
+    auto packet = encode_checkpoint(dual);
+    if (const auto output = std::getenv("MV_CELL_CUT")) {
+        std::ofstream payload(std::string(output) + "-dual.fixed", std::ios::binary);
+        payload.write(reinterpret_cast<const char*>(packet.data()), packet.size());
+        const auto display = encode_cell_display(*e.core.display_grid(), .03, e.graph.sequence, &depth);
+        std::ofstream live(std::string(output) + "-dual.display", std::ios::binary);
+        live.write(reinterpret_cast<const char*>(display.data()), display.size());
+    }
+    auto layers = split_checkpoint(decode_checkpoint(packet));
+    require(layers.second == depth && encode_checkpoint(layers.first) == bytes, "lost depth or lidar binding");
+    require(CellEvidence::restore_checkpoint(layers.first, e.graph)->persistent_pixels() == lidar,
+            "reconstructed lidar changed");
+    packet.back() ^= 0x10;
+    try {
+        decode_checkpoint(packet);
+        throw std::runtime_error("changed depth accepted");
+    } catch (const std::invalid_argument&) {}
     auto unknown = bytes;
-    unknown[8] = 5;  // First byte of the little-endian format version.
+    unknown[8] = 6;  // First byte of the little-endian format version.
     try {
         decode_checkpoint(unknown);
         throw std::runtime_error("unknown fixed format admitted");
