@@ -1,3 +1,4 @@
+#include "depth_input.hpp"
 #include "sweep_fusion.hpp"
 #include <lslidar_msgs/msg/compensated_sweep.hpp>
 #include <nav_msgs/msg/odometry.hpp>
@@ -115,9 +116,20 @@ public:
         imu_ = create_subscription<sensor_msgs::msg::Imu>(
             declare_parameter<std::string>("raw_imu_topic", "/imu/data_raw"),
             rclcpp::SensorDataQoS().keep_last(128),
-            [this](sensor_msgs::msg::Imu::ConstSharedPtr message) { observe_imu(*message); });
+            [this](sensor_msgs::msg::Imu::ConstSharedPtr message) {
+                observe_imu(*message);
+                if (depth_) observe_depth_pose(*message);
+            });
         if (std::string(imu_->get_topic_name()) == "/minimal_vehicle/imu_corrected")
             throw std::invalid_argument("localization requires raw IMU");
+        try {
+            auto image = declare_parameter<std::string>("depth_topic", "");
+            auto info = declare_parameter<std::string>("depth_info_topic", "");
+            if (!image.empty() && !info.empty())
+                depth_ = std::make_unique<DepthInput>(*this, buffer_, sample_.body_frame, image, info);
+        } catch (const std::exception& e) {
+            RCLCPP_WARN(get_logger(), "Optional depth input unavailable: %s", e.what());
+        }
     }
 private:
     using Odometry = nav_msgs::msg::Odometry;
@@ -128,6 +140,7 @@ private:
             order_.rewind_clock();
             fusion_ = {};
             filter_ = {};
+            if (depth_) depth_->reset();
             display_yaw_.rewind_clock();
             matcher_.reset();
             sample_ = {};
@@ -170,7 +183,25 @@ private:
         broadcaster_->sendTransform(tf);
     }
 
+    std::unique_ptr<DepthInput> depth_;
+    bool pose_updated_ = false;
+    void observe_depth_pose(const sensor_msgs::msg::Imu& msg) {
+        const auto t = nanos(msg.header.stamp);
+        if (t <= 0 || t > last_clock_ || last_clock_ - t >= depth::history_ns) return;
+        std::optional<depth::Pose> pose;
+        if (pose_updated_ && sample_.attitude) {
+            const auto& a = *sample_.attitude;
+            pose = depth::Pose{filter_.pose.x, filter_.pose.y, 0, a.roll, a.pitch, filter_.pose.yaw};
+        }
+        try {
+            depth_->observe(t, pose, !pose_updated_ || filter_.continuous_pose());
+        } catch (const std::exception& e) {
+            RCLCPP_WARN(get_logger(), "Skipped depth pose: %s", e.what());
+        }
+    }
+
     void observe_imu(const sensor_msgs::msg::Imu& message) {
+        pose_updated_ = false;
         sample_.attitude.reset();
         if (message.header.frame_id.empty() || !fresh(nanos(message.header.stamp))) return;
         // ROS Imu's explicit unavailable sentinel is an absent formula input, not a quality gate.
@@ -192,6 +223,7 @@ private:
                     display_yaw_.observe(stamp, filter_.rates.wz, Clock::now());
                     drain();
                     publish_pose(message.header.stamp);
+                    pose_updated_ = true;
                 }
             }
         } catch (const tf2::TransformException&) {
