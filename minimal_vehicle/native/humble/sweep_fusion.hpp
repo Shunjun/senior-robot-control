@@ -1,5 +1,6 @@
 #pragma once
 #include "lidar_ekf.hpp"
+#include "../terrain_beams.hpp"
 #include <lslidar_driver/scan_builder_geometry.hpp>
 #include <limits>
 
@@ -12,7 +13,8 @@ inline size_t bearing_bin(double x, double y, const sm::LaserScan& scan) {
 }
 
 // Quantize once to the float fields of the downstream body LaserScan.
-inline sm::LaserScan project_hits(const deskew::Result& result, uint16_t bins) {
+inline sm::LaserScan project_hits(const deskew::Result& result, uint16_t bins,
+        const std::vector<BeamDecision>* decisions=nullptr) {
     if (!lslidar_driver::supported_projection_bins(bins))
         throw std::invalid_argument("invalid N10Plus projection size");
     constexpr double pi = 3.141592653589793;
@@ -22,7 +24,9 @@ inline sm::LaserScan project_hits(const deskew::Result& result, uint16_t bins) {
     scan.range_min = 0;
     scan.range_max = 100;  // Body range can exceed the original sensor range.
     scan.ranges.assign(bins, std::numeric_limits<double>::quiet_NaN());
-    for (const auto& b : result.beams) {
+    for (size_t i=0; i<result.beams.size(); ++i) {
+        if (decisions && !decisions->at(i).match) continue;
+        const auto& b=result.beams[i];
         if (!b.geometry_valid || b.state != deskew::State::hit || !b.raw.raw_mm) continue;
         const auto& p = b.endpoint;
         const float range = std::hypot(p.x, p.y);
@@ -88,6 +92,7 @@ struct FusedSweep {
     sm::LaserScan projection;
     sm::MatchResult match;
     std::optional<ScanMotion> motion;
+    std::optional<std::vector<BeamDecision>> decisions;
 };
 
 class SweepFusion {
@@ -97,18 +102,31 @@ public:
     template<class Matcher, class Compensate = decltype(&deskew::compensate)>
     std::optional<FusedSweep> process(LidarEkf& filter, Matcher& matcher,
             const deskew::Sweep& sweep, SweepWindow w, const deskew::Pose& mount,
-            Compensate compensate = deskew::compensate) {
+            Compensate compensate = deskew::compensate, const TerrainInput* terrain=nullptr) {
         const auto prediction = filter.freeze_prediction(w.oldest, w.latest, sweep.end_time);
         if (!prediction) return std::nullopt;
-        const auto result = compensate(sweep, *prediction, mount);
-        auto projection = project_hits(*result, w.bins);
-        if (source_ != sweep.source || bins_ != w.bins ||
-            mount_.x != mount.x || mount_.y != mount.y || mount_.yaw != mount.yaw) {
+        std::shared_ptr<const deskew::Result> result;
+        std::optional<std::vector<BeamDecision>> decisions;
+        if (terrain) {
+            auto frozen=classify(sweep,*prediction,*terrain);
+            result=std::move(frozen.geometry);
+            decisions=std::move(frozen.decisions);
+        } else {
+            //Compatible: v1 projection and v3 journal remain paired.
+            result=compensate(sweep,*prediction,mount);
+        }
+        auto projection = project_hits(*result,w.bins,decisions ? &*decisions : nullptr);
+        const auto installation=terrain ? terrain->mount : depth::Pose{mount.x,mount.y,0,0,0,mount.yaw};
+        if (terrain_ != bool(terrain) || mount_.z != installation.z ||
+            mount_.roll != installation.roll || mount_.pitch != installation.pitch ||
+            source_ != sweep.source || bins_ != w.bins ||
+            mount_.x != installation.x || mount_.y != installation.y || mount_.yaw != installation.yaw) {
             matcher.reset();
             previous_.reset();
             source_ = sweep.source;
             bins_ = w.bins;
-            mount_ = mount;
+            mount_ = installation;
+            terrain_ = bool(terrain);
         }
         if (!previous_) origin_ = w.end_ns;
         projection.stamp = (w.end_ns-origin_)*1e-9;
@@ -127,12 +145,13 @@ public:
         } else {
             previous_.reset();
         }
-        return FusedSweep{result, std::move(projection), std::move(match), motion};
+        return FusedSweep{result, std::move(projection), std::move(match), motion, std::move(decisions)};
     }
 private:
     std::string source_;
     uint16_t bins_ = 0;
-    deskew::Pose mount_;
+    depth::Pose mount_;
+    bool terrain_ = false;
     int64_t origin_ = 0;
     std::optional<int64_t> previous_;
 };

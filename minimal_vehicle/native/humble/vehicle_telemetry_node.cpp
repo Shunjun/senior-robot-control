@@ -1,6 +1,6 @@
 #include "depth_input.hpp"
 #include "sweep_fusion.hpp"
-#include <lslidar_msgs/msg/compensated_sweep.hpp>
+#include <lslidar_msgs/msg/terrain_sweep.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include <chrono>
@@ -22,21 +22,23 @@ std::int64_t nanos(const builtin_interfaces::msg::Time& stamp) {
 }
 using TimedSweep = lslidar_msgs::msg::TimedSweep;
 using CompensatedSweep = lslidar_msgs::msg::CompensatedSweep;
+using TerrainSweep = lslidar_msgs::msg::TerrainSweep;
 using LaserScan = sensor_msgs::msg::LaserScan;
 using Transform = geometry_msgs::msg::TransformStamped;
 using Clock = std::chrono::steady_clock;
 constexpr size_t queue_depth = 16;  // More than one second at the driver's 12 Hz maximum.
 
-std::optional<deskew::Pose> planar(const geometry_msgs::msg::Transform& t) {
+std::optional<depth::Pose> extrinsic(const geometry_msgs::msg::Transform& t, bool terrain) {
     const auto& q = t.rotation;
     const tf2::Quaternion rotation(q.x, q.y, q.z, q.w);
     if (!(std::abs(rotation.length2()-1) < 1e-5)) return std::nullopt;
     double roll, pitch, yaw;
     tf2::Matrix3x3(rotation).getRPY(roll, pitch, yaw);
-    deskew::Pose mount{t.translation.x, t.translation.y, yaw};
-    if (!deskew::finite(mount) || !std::isfinite(t.translation.z) ||
-        std::abs(roll) > 1e-6 || std::abs(pitch) > 1e-6) return std::nullopt;
-    return mount;
+    if (!std::isfinite(t.translation.x) || !std::isfinite(t.translation.y) ||
+        !std::isfinite(t.translation.z)) return std::nullopt;
+    //Compatible: planar installation is part of the v1 geometry contract.
+    if (!terrain && (std::abs(roll)>1e-6 || std::abs(pitch)>1e-6)) return std::nullopt;
+    return depth::Pose{t.translation.x,t.translation.y,t.translation.z,roll,pitch,yaw};
 }
 
 deskew::Sweep decode(const TimedSweep& raw) {
@@ -60,7 +62,7 @@ CompensatedSweep encode_sweep(const TimedSweep& raw, const Transform& installati
     out.body_from_sensor = installation.transform;
     out.prediction_source = prediction_source;
     out.prediction_version = fused.result->prediction_version;
-    out.algorithm_version = 1;
+    out.algorithm_version = fused.decisions ? 2 : 1;
     out.beams.reserve(fused.result->beams.size());
     for (const auto& b : fused.result->beams) {
         auto& item = out.beams.emplace_back();
@@ -85,6 +87,29 @@ CompensatedSweep encode_sweep(const TimedSweep& raw, const Transform& installati
     scan.ranges.assign(p.ranges.begin(), p.ranges.end());
     return out;
 }
+
+TerrainSweep encode_terrain(CompensatedSweep message, const std::vector<BeamDecision>& decisions) {
+    TerrainSweep record;
+    record.sweep=std::move(message);
+    record.decisions.reserve(decisions.size());
+    for (const auto& d : decisions) {
+        auto& item=record.decisions.emplace_back();
+        item.body_return=d.body_return;
+        item.lidar_only=d.lidar_only;
+        item.selected=d.selected;
+        item.attitude=d.attitude;
+        item.ground=d.ground;
+        item.match=d.match;
+        item.hit=d.hit;
+        item.obstacle=d.obstacle;
+        item.free_m=d.free_m;
+        item.revoke_m=d.revoke_m;
+        item.stamp=d.stamp;
+        item.datum=d.datum;
+        item.generation=d.generation;
+    }
+    return record;
+}
 }
 class VehicleTelemetry final : public rclcpp::Node {
 public:
@@ -107,7 +132,13 @@ public:
         } catch (const rclcpp::exceptions::RCLError& e) {
             RCLCPP_WARN(get_logger(), "Display telemetry unavailable: %s", e.what());
         }
-        compensated_ = create_publisher<CompensatedSweep>("/lidar/compensated_sweep", queue_depth);
+        // Opt in only with the corresponding C2 consumer. Never publish v2
+        // geometry to a v1 map writer, or feed both channels for one circle.
+        const auto topic=declare_parameter<std::string>("terrain_sweep_topic","");
+        if (topic.empty())
+            compensated_ = create_publisher<CompensatedSweep>("/lidar/compensated_sweep", queue_depth);
+        else
+            terrain_ = create_publisher<TerrainSweep>(topic,queue_depth);
         projection_ = create_publisher<LaserScan>("/lidar/body_scan", rclcpp::SensorDataQoS());
         scan_ = create_subscription<TimedSweep>(
             declare_parameter<std::string>("timed_sweep_topic", "/lidar/timed_sweep"),
@@ -118,17 +149,31 @@ public:
             rclcpp::SensorDataQoS().keep_last(128),
             [this](sensor_msgs::msg::Imu::ConstSharedPtr message) {
                 observe_imu(*message);
-                if (depth_) observe_depth_pose(*message);
+                if (depth_ && (!terrain_ || !pose_updated_)) observe_depth_pose(*message);
             });
         if (std::string(imu_->get_topic_name()) == "/minimal_vehicle/imu_corrected")
             throw std::invalid_argument("localization requires raw IMU");
+        if (terrain_) {
+            depth_=std::make_unique<DepthInput>(*this,buffer_,sample_.body_frame);
+            try {
+                // Same body_filter_args and min_range as this run's driver.
+                body_frame_=declare_parameter<std::string>("body_filter_frame","");
+                min_range_=declare_parameter<double>("min_range",.15);
+                body_filter_=declare_parameter<std::vector<double>>("body_filter",std::vector<double>{});
+            } catch (const std::exception& e) {
+                RCLCPP_WARN(get_logger(),"Body filter unavailable: %s",e.what());
+            }
+        }
         try {
             auto image = declare_parameter<std::string>("depth_topic", "");
             auto info = declare_parameter<std::string>("depth_info_topic", "");
-            if (!image.empty() && !info.empty())
-                depth_ = std::make_unique<DepthInput>(*this, buffer_, sample_.body_frame, image, info);
+            if (!image.empty() && !info.empty()) {
+                if (!depth_) depth_=std::make_unique<DepthInput>(*this,buffer_,sample_.body_frame);
+                depth_->subscribe(image,info);
+            }
         } catch (const std::exception& e) {
             RCLCPP_WARN(get_logger(), "Optional depth input unavailable: %s", e.what());
+            if (!terrain_) depth_.reset();
         }
     }
 private:
@@ -184,6 +229,9 @@ private:
     }
 
     std::unique_ptr<DepthInput> depth_;
+    std::string body_frame_;
+    std::vector<double> body_filter_;
+    double min_range_=.15;
     bool pose_updated_ = false;
     void observe_depth_pose(const sensor_msgs::msg::Imu& msg) {
         const auto t = nanos(msg.header.stamp);
@@ -221,9 +269,11 @@ private:
                 if (filter_.gyro(stamp,z)) {
                     // drain() can publish pending sweeps and apply scan corrections.
                     display_yaw_.observe(stamp, filter_.rates.wz, Clock::now());
+                    pose_updated_ = true;
+                    // Freeze attitude and camera support before this circle can correct the EKF.
+                    if (terrain_) observe_depth_pose(message);
                     drain();
                     publish_pose(message.header.stamp);
-                    pose_updated_ = true;
                 }
             }
         } catch (const tf2::TransformException&) {
@@ -257,7 +307,7 @@ private:
         drain();
     }
 
-    // Vendor installation is a fixed planar TF. Check both ends of the
+    // Vendor installation is a fixed TF. Check both ends of the
     // acquisition interval at explicit ROS times, never fall back to latest.
     std::optional<Transform> installation(const Pending& p) {
         const auto& frame = p.raw->frame_id;
@@ -289,13 +339,28 @@ private:
             }
             const auto tf = installation(p);
             if (!tf) return;
-            const auto mount = planar(tf->transform);
+            const auto mount = extrinsic(tf->transform,bool(terrain_));
             if (!mount) return;
-            const auto fused = fusion_.process(filter_, matcher_, p.sweep, p.times, *mount);
+            std::optional<TerrainInput> input;
+            if (terrain_) {
+                input.emplace(TerrainInput{depth_->poses,depth_->window,*mount});
+                if (body_frame_==p.raw->frame_id) {
+                    input->filter=installed_filter(body_filter_,*mount);
+                    input->min_range=min_range_;
+                }
+            }
+            const auto fused = fusion_.process(filter_,matcher_,p.sweep,p.times,
+                {mount->x,mount->y,mount->yaw},deskew::compensate,input ? &*input : nullptr);
             if (!fused) return;
-            const auto message = encode_sweep(*p.raw, *tf, *fused, sample_.source_id);
-            compensated_->publish(message);
-            projection_->publish(message.projection);
+            auto message = encode_sweep(*p.raw, *tf, *fused, sample_.source_id);
+            if (terrain_) {
+                const auto record=encode_terrain(std::move(message),*fused->decisions);
+                terrain_->publish(record);
+                projection_->publish(record.sweep.projection);
+            } else {
+                compensated_->publish(message);
+                projection_->publish(message.projection);
+            }
             display(*fused, p.times.end_ns);
             pending_.pop_front();
         }
@@ -329,6 +394,7 @@ private:
     SweepOrder order_;
     SweepFusion fusion_;
     std::deque<Pending> pending_;
+    rclcpp::Publisher<TerrainSweep>::SharedPtr terrain_;
     rclcpp::Publisher<CompensatedSweep>::SharedPtr compensated_;
     rclcpp::Publisher<LaserScan>::SharedPtr projection_;
     rclcpp::Publisher<Odometry>::SharedPtr odom_;

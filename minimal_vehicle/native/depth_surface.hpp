@@ -14,6 +14,7 @@ constexpr Time history_ns = 1000000000; // telemetry ingress and EKF trajectory 
 constexpr Time live_age_ns = 1000000000; // existing live expiry, never applied to reference()
 struct Pose { double x=0,y=0,z=0,roll=0,pitch=0,yaw=0; };
 struct Point { double x,y,z; };
+Point transform(Point,Pose);
 struct Camera { double fx,fy,cx,cy; };
 class Projector {
     Camera camera_;
@@ -49,6 +50,15 @@ struct Surface : Observation {
     bool risk=false, occluded=false;
 };
 
+struct Frame {
+    Time stamp=0, datum=0;
+    double body_x=0, body_y=0, origin_z=0;
+    std::optional<double> required_clearance;
+    // Motion between independently aligned captures in the same datum.
+    Point travel{};
+    double alignment_error=0,travel_error=0;
+};
+
 // delta() contains geometry candidates only. Stability requires independent evidence.
 // Compare both generation and datum before combining samples. Heights share a local datum only.
 class Window {
@@ -57,6 +67,7 @@ public:
     void reset();
     bool update(Time,double x,double y,const std::vector<Point>&,
                 std::optional<double> required_clearance=std::nullopt);
+    std::optional<Frame> frame_at(Time) const;
     std::optional<Surface> at(Time,double x,double y) const;
     // Historical geometry only. No instantaneous risk or clearance information.
     std::optional<Observation> reference(Time,double x,double y) const;
@@ -74,6 +85,7 @@ private:
     };
     static constexpr int radius=167, width=2*radius+1;
     int cx_=0,cy_=0;
+    Frame frame_,previous_frame_;
     Time last_=0;
     std::uint64_t generation_=0;
     double offset_=0;

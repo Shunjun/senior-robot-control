@@ -66,17 +66,20 @@ class DepthInput {
 public:
     depth::History poses;
     depth::Window window;
-    DepthInput(rclcpp::Node& node,tf2_ros::Buffer& buffer,std::string body,
-               const std::string& image,const std::string& info):node_(node),buffer_(buffer),body_(std::move(body)) {
-        const double height=node.declare_parameter<double>("depth_required_clearance_m",0.);
+    DepthInput(rclcpp::Node& node,tf2_ros::Buffer& buffer,std::string body)
+        :node_(node),buffer_(buffer),body_(std::move(body)) {}
+
+    void subscribe(const std::string& image,const std::string& info) {
+        const double height=node_.declare_parameter<double>("depth_required_clearance_m",0.);
         if(height>0 && std::isfinite(height)) clearance_=height;
         auto qos=rclcpp::SensorDataQoS().keep_last(1);
-        images_=node.create_subscription<Image>(image,qos,[this](Image::ConstSharedPtr msg){
+        auto images=node_.create_subscription<Image>(image,qos,[this](Image::ConstSharedPtr msg){
             receive(image_,std::move(msg));
         });
-        infos_=node.create_subscription<Info>(info,qos,[this](Info::ConstSharedPtr msg){
+        infos_=node_.create_subscription<Info>(info,qos,[this](Info::ConstSharedPtr msg){
             receive(info_,std::move(msg));
         });
+        images_=std::move(images);
     }
     void reset() {
         poses.clear();
