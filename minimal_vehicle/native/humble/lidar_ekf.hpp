@@ -37,6 +37,7 @@ public:
     // The reference defaults to the window end for sweeps with no later receipts.
     std::optional<deskew::Prediction> freeze_prediction(
         double oldest, double latest, std::optional<double> reference = std::nullopt) const;
+    bool continuous_pose() const { return trajectory_.size()>1; }
     double bias() const { return bias_.value; }
     Pose pose{};
     Rates rates{};

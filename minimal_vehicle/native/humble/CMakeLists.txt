@@ -54,7 +54,7 @@ target_include_directories(vehicle_telemetry_core PUBLIC "${CMAKE_CURRENT_SOURCE
 ament_target_dependencies(vehicle_telemetry_core lslidar_driver)
 add_executable(vehicle_telemetry_node vehicle_telemetry_node.cpp)
 ament_target_dependencies(vehicle_telemetry_node lslidar_msgs rclcpp nav_msgs sensor_msgs std_msgs tf2 tf2_ros)
-target_link_libraries(vehicle_telemetry_node vehicle_telemetry_core vehicle_scan_matcher)
+target_link_libraries(vehicle_telemetry_node vehicle_telemetry_core vehicle_scan_matcher depth_surface)
 add_executable(scan_matcher_replay "${motion_source}/src/scan_matcher_replay.cpp")
 target_compile_definitions(scan_matcher_replay PRIVATE MATCH_DIAGNOSTICS)
 target_link_libraries(scan_matcher_replay vehicle_scan_matcher)
