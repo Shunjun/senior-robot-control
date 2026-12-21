@@ -583,6 +583,38 @@ def test_selected_overlay_resources_and_plugin_binaries(tmp_path):
         assert not layer["scan"]["inf_is_valid"]
 
     with (
+        patch.dict(
+            os.environ,
+            SENIOR_TERRAIN_SWEEP="/lidar/terrain_sweep",
+            SENIOR_TERRAIN_BRAKE_MPS2="0.45",
+            SENIOR_TERRAIN_YAW_BRAKE_RPS2="0.6",
+        ),
+        patch.object(parameters, "_package_share", return_value=source),
+    ):
+        projected = parameters.prepare_vehicle_parameters(
+            tmp_path / "terrain.yaml",
+            map_topic="/minimal_vehicle/nav2/map",
+            scan_topic="/lidar/body_scan",
+            odom_topic="/odom_combined",
+            map_frame="map",
+            odom_frame="odom_combined",
+            base_frame="base_footprint",
+            footprint="[]",
+            velocity_topic="/run/cmd_vel",
+            command_timeout=0.25,
+        )
+    terrain = yaml.safe_load(projected.read_text())
+    for role in ("global_costmap", "local_costmap"):
+        layer = terrain[role][role]["ros__parameters"]["obstacle_layer"]
+        assert layer["plugin"] == "senior_navigation::TerrainLayer"
+        assert layer["scan_topic"] == "/terrain/risk"
+    controller = terrain["controller_server"]["ros__parameters"]["FollowPath"]
+    assert controller["plugin"] == "senior_navigation::TerrainController"
+    assert terrain["local_costmap"]["local_costmap"]["ros__parameters"]["resolution"] == 0.05
+    assert (controller["linear_brake"], controller["angular_brake"]) == (0.45, 0.6)
+    assert controller["checked_topic"] == "/run/cmd_vel/checked"
+
+    with (
         patch.dict(sys.modules, modules),
         patch.object(parameters, "__file__", str(tmp_path / "parameters.py")),
         patch("ctypes.CDLL") as load,

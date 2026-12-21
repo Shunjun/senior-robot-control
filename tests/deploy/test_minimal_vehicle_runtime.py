@@ -258,6 +258,20 @@ class StartupObserverTest(unittest.TestCase):
         self.assertIn("depth_topic:=/camera/depth/image_raw", terrain)
         self.assertIn("depth_info_topic:=/camera/depth/camera_info", terrain)
         self.assertEqual(module.terrain_args("", args, 0.27), [])
+        env = {"SENIOR_TERRAIN_BRAKE_MPS2": "999"}
+        config = dict(
+            terrain_enabled=True, terrain_braking=dict(linear_mps2=0.45, angular_rps2=0.6)
+        )
+        self.assertEqual(module.terrain_environment(config, env), "/lidar/terrain_sweep")
+        self.assertEqual(env["SENIOR_TERRAIN_BRAKE_MPS2"], "0.45")
+        self.assertEqual(env["SENIOR_TERRAIN_YAW_BRAKE_RPS2"], "0.6")
+        config["terrain_braking"]["linear_mps2"] = 10**400
+        with patch("sys.stderr") as err:
+            module.terrain_environment(config, env)
+            self.assertIn("terrain_braking.linear_mps2", str(err.write.call_args_list))
+        self.assertNotIn("SENIOR_TERRAIN_BRAKE_MPS2", env)
+        module.terrain_environment({}, env)
+        self.assertEqual(env, {"SENIOR_TERRAIN_SWEEP": ""})
         values = json.loads(
             next(arg.split(":=")[1] for arg in args if arg.startswith("body_filter:="))
         )

@@ -1,6 +1,7 @@
 """Startup-owned, shared planner/controller parameter overlay and run binding."""
 
 import json
+import math
 import os
 import secrets
 from pathlib import Path
@@ -224,6 +225,8 @@ def prepare_vehicle_parameters(
     odom_frame: str,
     base_frame: str,
     footprint: str,
+    velocity_topic: str = "",
+    command_timeout: float = 0.0,
 ) -> Path:
     """Full maps and native LaserScan layers, without legacy process contracts."""
     share = _package_share()
@@ -231,6 +234,24 @@ def prepare_vehicle_parameters(
     data = yaml.safe_load(base.read_text())
     _resolve_resources(data, base, share)
     data.pop("navigation_adapter")
+    terrain = bool(os.environ.get("SENIOR_TERRAIN_SWEEP"))
+    if terrain:
+
+        def calibration(key):
+            try:
+                value = float(os.environ.get(key, ""))
+            except ValueError:
+                return 0.0
+            return value if math.isfinite(value) and value > 0 else 0.0
+
+        controller = data["controller_server"]["ros__parameters"]["FollowPath"]
+        controller.update(
+            plugin="senior_navigation::TerrainController",
+            checked_topic=velocity_topic + "/checked",
+            command_timeout=command_timeout,
+            linear_brake=calibration("SENIOR_TERRAIN_BRAKE_MPS2"),
+            angular_brake=calibration("SENIOR_TERRAIN_YAW_BRAKE_RPS2"),
+        )
     for name, frame in (("global_costmap", map_frame), ("local_costmap", odom_frame)):
         params = data[name][name]["ros__parameters"]
         params.update(
@@ -247,6 +268,19 @@ def prepare_vehicle_parameters(
             map_subscribe_transient_local=True,
             subscribe_to_updates=False,
         )
+        if terrain:
+            # Keep the original rolling resolution. TerrainLayer checks the
+            # entire transformed cell against the fine static grid.
+            if name == "global_costmap":
+                params["resolution"] = 0.03
+            params["obstacle_layer"] = dict(
+                plugin="senior_navigation::TerrainLayer",
+                scan_topic="/terrain/risk",
+                body=base_frame,
+                map_frame=map_frame,
+                obstacle_max_range=params["obstacle_layer"]["scan"]["obstacle_max_range"],
+            )
+            continue
         obstacle = params["obstacle_layer"]
         obstacle["plugin"] = "senior_navigation::BodyScanLayer"
         # A virtual body origin cannot supply physical clearing rays.

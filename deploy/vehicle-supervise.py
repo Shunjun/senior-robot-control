@@ -177,6 +177,36 @@ def camera_command(project: Path, *, depth: bool) -> list[str]:
     ]
 
 
+def positive_calibration(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value) and value > 0
+    except OverflowError:
+        return False
+
+
+def terrain_environment(config, environment):
+    topic = "/lidar/terrain_sweep" if config.get("terrain_enabled") is True else ""
+    environment["SENIOR_TERRAIN_SWEEP"] = topic
+    braking = config.get("terrain_braking")
+    for axis, key in (
+        ("linear_mps2", "SENIOR_TERRAIN_BRAKE_MPS2"),
+        ("angular_rps2", "SENIOR_TERRAIN_YAW_BRAKE_RPS2"),
+    ):
+        environment.pop(key, None)
+        if not topic:
+            continue
+        value = braking.get(axis) if isinstance(braking, dict) else None
+        if positive_calibration(value):
+            environment[key] = str(float(value))
+        else:
+            print(
+                f"Terrain navigation missing terrain_braking.{axis}, axis unavailable",
+                file=sys.stderr,
+                flush=True,
+            )
+    return topic
+
+
 def terrain_args(topic, body_args, minimum, capability=None):
     if not topic:
         return []
@@ -184,7 +214,7 @@ def terrain_args(topic, body_args, minimum, capability=None):
     if (
         isinstance(capability, list)
         and len(capability) == 4
-        and all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in capability)
+        and all(positive_calibration(v) for v in capability)
     ):
         calibrated = ["-p", "terrain_capability:=" + json.dumps(list(map(float, capability)))]
     return [
@@ -511,8 +541,7 @@ def supervise(
         environment["SENIOR_STARTUP_RECEIPT"] = str(directory / "ready.json")
         environment["SENIOR_STARTUP_STATE"] = str(directory / "current.json")
         environment["SENIOR_STARTUP_LIDAR_PARAMETERS"] = str(overlay / "live-n10plus.yaml")
-        terrain_topic = "/lidar/terrain_sweep" if config.get("terrain_enabled") is True else ""
-        environment["SENIOR_TERRAIN_SWEEP"] = terrain_topic
+        terrain_topic = terrain_environment(config, environment)
         installed_args = []
         localization = (
             project_dir or live

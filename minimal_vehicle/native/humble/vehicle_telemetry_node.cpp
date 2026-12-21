@@ -2,6 +2,7 @@
 #include "../observation_limits.hpp"
 #include "sweep_fusion.hpp"
 #include <lslidar_msgs/msg/terrain_sweep.hpp>
+#include <lslidar_msgs/msg/terrain_risk.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include <chrono>
@@ -24,6 +25,7 @@ std::int64_t nanos(const builtin_interfaces::msg::Time& stamp) {
 using TimedSweep = lslidar_msgs::msg::TimedSweep;
 using CompensatedSweep = lslidar_msgs::msg::CompensatedSweep;
 using TerrainFrame = lslidar_msgs::msg::TerrainFrame;
+using TerrainRisk = lslidar_msgs::msg::TerrainRisk;
 using TerrainSweep = lslidar_msgs::msg::TerrainSweep;
 using LaserScan = sensor_msgs::msg::LaserScan;
 using Transform = geometry_msgs::msg::TransformStamped;
@@ -159,10 +161,30 @@ public:
             depth_=std::make_unique<DepthInput>(*this,buffer_,sample_.body_frame);
             match_projection_=create_publisher<LaserScan>("/lidar/match_scan",rclcpp::SensorDataQoS());
             live_depth_=create_publisher<TerrainFrame>("/terrain/live",rclcpp::SensorDataQoS());
-            depth_->on_frame=[this](depth::Time previous) {
+            risk_=create_publisher<TerrainRisk>("/terrain/risk",rclcpp::SensorDataQoS());
+            depth_->on_reset=[this] {
+                TerrainRisk retired;
+                retired.source=sample_.source_id;
+                retired.generation=depth_->window.generation();
+                retired.epoch_only=true;
+                retired.scan.header.stamp=now();
+                risk_->publish(retired);
+            };
+            depth_->on_frame=[this](depth::Time previous,bool measured,const depth::OutsideImage& outside) {
                 TerrainFrame live,stable;
-                depth::observe_frame(depth_->window,witnesses_,previous,sample_.source_id,depth_->capability,live,stable);
-                if (!stable.cells.empty()) enqueue(std::move(stable));
+                const auto& window=depth_->window;
+                if (measured) {
+                    depth::observe_frame(window,witnesses_,previous,sample_.source_id,depth_->capability,live,stable);
+                    if (!stable.cells.empty()) enqueue(std::move(stable));
+                    if (depth_->capability)
+                        support_.annotate(window,*depth_->capability,live,outside);
+                } else {
+                    live.source=sample_.source_id;
+                    live.generation=window.generation();
+                    live.stamp=window.last_stamp();
+                    live.previous=previous;
+                    support_={};
+                }
                 live_depth_->publish(live);
             };
             try {
@@ -426,6 +448,18 @@ private:
             const auto risks=project_obstacles(*fused->result,p.times.bins,*fused->decisions);
             live.ranges.assign(risks.ranges.begin(),risks.ranges.end());
             projection_->publish(live);
+            // A pending sweep can complete after an odometry reset. Never
+            // relabel a pre-reset projection as evidence of the new epoch.
+            if (p.times.end_ns>=depth_->epoch_start) {
+                TerrainRisk risk;
+                risk.source=record.sweep.prediction_source;
+                risk.generation=record.generation;
+                risk.scan=std::move(live);
+                try { risk_->publish(risk); }
+                catch (const std::exception& e) {
+                    RCLCPP_WARN(get_logger(),"Skipped terrain projection: %s",e.what());
+                }
+            }
         } else {
             compensated_->publish(message);
             projection_->publish(message.projection);
@@ -462,6 +496,8 @@ private:
     SweepOrder order_;
     SweepFusion fusion_;
     std::deque<Pending> pending_;
+    depth::LiveSupport support_;
+    rclcpp::Publisher<TerrainRisk>::SharedPtr risk_;
     rclcpp::Publisher<TerrainFrame>::SharedPtr live_depth_;
     rclcpp::Publisher<TerrainSweep>::SharedPtr terrain_;
     rclcpp::Publisher<CompensatedSweep>::SharedPtr compensated_;

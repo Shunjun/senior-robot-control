@@ -110,6 +110,100 @@ class DriveTests(unittest.TestCase):
         self.assertEqual(vars(self.messages[-1].angular), {"x": 0, "y": 0, "z": 1.5})
 
     @patch("time.monotonic", return_value=10)
+    def test_projected_slope_and_real_wall_on_selected_arc(self, clock):
+        import sys
+
+        ros = RosIO.__new__(RosIO)
+        ros._node = Mock()
+        ros._node.get_clock().now().nanoseconds = 10**10
+        ros._scan_type = ros._twist_type = object
+        ros._sectors, ros._scan_qos = self.sectors, 1
+        topic = "/minimal_vehicle/nav2/run_" + "a" * 32 + "/cmd_vel"
+        self.drive.observe(0.08, 5)
+        with (
+            patch.dict("os.environ", SENIOR_TERRAIN_SWEEP="/test"),
+            patch.dict(
+                sys.modules,
+                {"lslidar_msgs.msg": SimpleNamespace(TerrainRisk=object, TerrainCommand=object)},
+            ),
+            ros.navigation_output(self.drive, topic),
+        ):
+            project, permit, receive = [
+                call.args[2] for call in ros._node.create_subscription.call_args_list
+            ]
+            twist = SimpleNamespace(linear=SimpleNamespace(x=0.2), angular=SimpleNamespace(z=0.4))
+            scan = SimpleNamespace(
+                angle_min=0.0,
+                angle_increment=math.pi,
+                range_min=0.0,
+                range_max=100.0,
+                ranges=[math.nan, 5.0],
+            )
+            scan.header = SimpleNamespace(
+                frame_id="base_footprint", stamp=SimpleNamespace(sec=9, nanosec=900000000)
+            )
+            projection = SimpleNamespace(scan=scan, source="a", generation=1, epoch_only=False)
+            project(projection)
+            receive(twist)
+            self.assertEqual(self.messages[-1], Velocity())
+            decision = SimpleNamespace(
+                sequence=1,
+                issued=10**10,
+                deadline=10100000000,
+                source="a",
+                generation=1,
+                lidar_stamp=9900000000,
+                depth_stamp=9900000000,
+                twist=twist,
+            )
+            permit(decision)
+            self.assertEqual(self.messages[-1], Velocity(0.2, 0.4))
+            receive(SimpleNamespace(linear=SimpleNamespace(x=0.0), angular=SimpleNamespace(z=0.0)))
+            receive(twist)
+            permit(decision)
+            decision.sequence += 1
+            permit(decision)  # unseen older decision delivered after the server's zero
+            self.assertEqual(self.messages[-1], Velocity())
+            ros._node.get_clock().now().nanoseconds += 1
+            decision.issued += 1
+            decision.sequence += 1
+            permit(decision)
+            self.assertEqual(self.messages[-1], Velocity(0.2, 0.4))
+            projection.generation += 1
+            projection.epoch_only = True
+            project(projection)
+            self.assertEqual(self.messages[-1], Velocity())
+            projection.epoch_only = False
+            project(projection)
+            decision.sequence += 1
+            permit(decision)
+            self.assertEqual(self.messages[-1], Velocity())
+            decision.generation += 1
+            decision.sequence += 1
+            permit(decision)
+            self.assertEqual(self.messages[-1], Velocity(0.2, 0.4))
+            scan.ranges = [0.1, 5.0]
+            scan.header.stamp.nanosec += 1
+            project(projection)
+            self.assertEqual(self.messages[-1], Velocity())
+            scan.ranges = [math.nan, 5.0]
+            scan.header.stamp.nanosec += 1
+            project(projection)
+            self.assertEqual(self.messages[-1], Velocity())
+            decision.sequence += 1
+            permit(decision)
+            self.assertEqual(self.messages[-1], Velocity())
+            decision.sequence += 1
+            decision.lidar_stamp += 2
+            permit(decision)
+            self.assertEqual(self.messages[-1], Velocity(0.2, 0.4))
+            clock.return_value += 0.11
+            self.drive.refresh()
+            self.assertEqual(self.messages[-1], Velocity())
+        self.drive.set_input(1, 0, "high")
+        self.assertEqual(self.messages[-1], Velocity())
+
+    @patch("time.monotonic", return_value=10)
     def test_private_twist_units_limits_and_expiry(self, clock):
         ros = RosIO.__new__(RosIO)
         ros._node = Mock()
