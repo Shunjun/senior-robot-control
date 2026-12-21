@@ -12,6 +12,73 @@
 
 namespace minimal_vehicle::native {
 
+// Replay a TerrainSweep without asking a newer window or recomputing a
+// deskew. Keep the physical endpoint separate from both prefix endpoints.
+struct TerrainRay {
+    std::size_t index;
+    Point origin;
+    std::optional<Point> match,hit,free_end,revoke_end,obstacle;
+};
+
+template<class Record,class ToOdom>
+std::vector<TerrainRay> terrain_geometry(const Record& record,ToOdom to_odom) {
+    const auto& sweep=record.sweep;
+    const auto& raw=sweep.raw.beams;
+    if(sweep.algorithm_version!=2 || raw.size()!=sweep.beams.size() ||
+       raw.size()!=record.decisions.size())
+        throw std::invalid_argument("unpaired terrain sweep");
+    std::vector<TerrainRay> rays;
+    for(std::size_t i=0;i<raw.size();++i) {
+        const auto& d=record.decisions[i];
+        const auto& b=sweep.beams[i];
+        const auto& r=raw[i];
+        if(d.body_return && (d.selected || !r.raw_mm || r.state!=0))
+            throw std::invalid_argument("invalid body mask");
+        if(!d.selected) {
+            if(d.match || d.hit || d.obstacle || d.ground || d.free_m || d.revoke_m)
+                throw std::invalid_argument("unselected echo supplied evidence");
+            continue;
+        }
+        // Check the frozen choice without reclassifying against today's map.
+        for(auto j : {i-1,i+1}) {
+            if(j>=raw.size() || raw[j].packet!=r.packet || raw[j].group!=r.group) continue;
+            const bool masked=record.decisions[j].body_return && r.state==r.HIT &&
+                raw[j].angle==r.angle && raw[j].time==r.time;
+            if(record.decisions[j].selected || (!masked && raw[j].raw_mm && raw[j].raw_mm<r.raw_mm))
+                throw std::invalid_argument("conflicting terrain echoes");
+        }
+        const bool physical=r.state==r.HIT && r.raw_mm;
+        const bool clear=i+1<raw.size() &&
+            lslidar_driver::deskew::clear_pair(r,raw[i+1],sweep.raw.end_time);
+        const double length=std::hypot(b.endpoint_x-b.origin_x,b.endpoint_y-b.origin_y);
+        const double range=physical ? r.raw_mm*.001 : lslidar_driver::deskew::inferred_range_m;
+        if(!d.match && !d.hit && !d.obstacle && !d.free_m && !d.revoke_m) continue;
+        if(!b.geometry_valid || b.state!=r.state || d.ground ||
+           (d.free_m && !d.lidar_only && (!d.attitude || !d.datum || d.stamp<=0)) ||
+           d.stamp>std::llround(r.time*1e9L) ||
+           (!physical && (!clear || d.match || d.hit || d.obstacle)) ||
+           !std::isfinite(b.position_uncertainty) || b.position_uncertainty<0 ||
+           !(length<=range+1e-6) || !(d.free_m>=0 && d.free_m<=length+1e-6) ||
+           !(d.revoke_m>=0 && d.revoke_m<=d.free_m))
+            throw std::invalid_argument("invalid terrain evidence");
+        auto& ray=rays.emplace_back();
+        ray.index=i;
+        ray.origin=to_odom(b.origin_x,b.origin_y);
+        const auto point=to_odom(b.endpoint_x,b.endpoint_y);
+        if(d.match) ray.match=point;
+        if(d.hit) ray.hit=point;
+        if(d.obstacle) ray.obstacle=point;
+        auto prefix=[&](double distance) {
+            const double f=std::min(distance,length)/length;
+            return to_odom(b.origin_x+f*(b.endpoint_x-b.origin_x),
+                           b.origin_y+f*(b.endpoint_y-b.origin_y));
+        };
+        if(d.free_m && length) ray.free_end=prefix(d.free_m);
+        if(d.revoke_m && length) ray.revoke_end=prefix(d.revoke_m);
+    }
+    return rays;
+}
+
 // v3 stores both compensated echoes. They must describe the same firing,
 // including the direction and uncertainty of its inferred endpoint.
 template<class Sweep>

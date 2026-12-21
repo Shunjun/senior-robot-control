@@ -1,4 +1,5 @@
 #include "sweep_fusion.hpp"
+#include "../sweep_geometry.hpp"
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -536,7 +537,263 @@ void test_bias_evidence() {
     }
 }
 
+auto terrain_record(const deskew::Result& result,const std::vector<BeamDecision>& d) {
+    struct Raw : deskew::Beam { enum { HIT=1 }; int state; };
+    struct XY { int state; bool geometry_valid; double origin_x,origin_y,endpoint_x,endpoint_y,position_uncertainty; };
+    struct Record {
+        struct {
+            int algorithm_version=2;
+            struct { std::vector<Raw> beams; double end_time; } raw;
+            std::vector<XY> beams;
+        } sweep;
+        std::vector<BeamDecision> decisions;
+    } record;
+    record.sweep.raw.end_time=result.reference_time;
+    record.decisions=d;
+    for(const auto& b:result.beams) {
+        record.sweep.raw.beams.push_back({b.raw,int(b.raw.state)});
+        record.sweep.beams.push_back({int(b.state),b.geometry_valid,b.origin.x,b.origin.y,
+                                     b.endpoint.x,b.endpoint.y,b.position_uncertainty});
+    }
+    return record;
+}
+
+void test_terrain_firings(bool mixed) {
+    namespace depth=minimal_vehicle::depth;
+    namespace native=minimal_vehicle::native;
+    depth::Window ground;
+    depth::History poses;
+    const double pitch=-std::atan(.2);
+    poses.add(80000000,depth::Pose{0,0,0,0,pitch-.02});
+    poses.add(100000000,depth::Pose{0,0,0,0,pitch+.02});
+    std::vector<depth::Point> samples;
+    // Only the three strips crossed by the rays.
+    for(int i=mixed?-166:-40;i<=75;++i) for(int j=-55;j<=3;++j) {
+        if(j<-3 && std::abs(i+1)>4) continue;
+        const double x=(i+.5)*depth::cell;
+        samples.push_back({x,(j+.5)*depth::cell,.2*x});
+    }
+    // Mixed case has support even beyond the reliable height band.
+    const auto height=mixed ? std::optional<double>(.26) : std::nullopt;
+    check(ground.update(85000000,0,0,samples,height));
+    check(ground.update(95000000,0,0,samples)); // future frame already received
+    const TerrainInput input{poses,ground,{0,0,.2,0,std::asin(.1),0}};
+    deskew::Sweep sweep{"terrain",1,.1,{}};
+    auto pair=[&](int angle,int first,int second) {
+        for(int echo:{0,1}) {
+            const auto mm=uint16_t(echo?second:first);
+            const auto state=!first && !second ? deskew::State::clear :
+                mm>=100 ? deskew::State::hit : deskew::State::unknown;
+            sweep.beams.push_back({uint64_t(angle+1),0,echo,angle,angle+100,mm,0,
+                deskew::bearing(angle),.09,.09,.003,state});
+        }
+    };
+    pair(0,2000,0); // the inclined laser meets the ramp
+    pair(9000,mixed?50:0,1500);
+    pair(18000,0,0); // crest or rising above the configured height
+    struct Matcher {
+        int hits=0;
+        void reset() {}
+        sm::MatchResult update(const sm::LaserScan& scan) {
+            for(double r:scan.ranges) if(std::isfinite(r)) ++hits;
+            return {};
+        }
+    } matcher;
+    LidarEkf filter;
+    for(int i=1;i<=10;++i) {
+        filter.wheel(i*10000000,0,0,0);
+        check(filter.gyro(i*10000000,0));
+    }
+    SweepFusion fusion;
+    const auto frame=fusion.process(filter,matcher,sweep,*window(sweep,540),{},
+                                    deskew::compensate,&input);
+    check(frame && matcher.hits==(mixed?0:1));
+    const auto& d=*frame->decisions;
+    const auto& beams=frame->result->beams;
+    for(size_t i=0;i<d.size();++i) {
+        check(beams[i].raw.raw_mm==sweep.beams[i].raw_mm &&
+              beams[i].raw.state==sweep.beams[i].state);
+    }
+    check(d[0].selected && d[0].ground && !d[0].match && !d[0].hit && !d[0].obstacle);
+    check(d[0].stamp==85000000 && !d[0].free_m && !d[0].revoke_m && !d[1].selected);
+    check(std::abs(beams[0].endpoint.x-beams[0].origin.x)<2);
+    check(d[2].selected==mixed && !d[2].match && !d[2].free_m);
+    check(d[3].selected==!mixed && d[3].match==!mixed && d[3].hit==!mixed && d[3].obstacle==!mixed);
+    check(d[4].selected && !d[5].selected && !d[4].match && !d[4].hit && !d[4].obstacle);
+    check(d[4].free_m>0 && d[4].free_m<1.3 && d[4].revoke_m<=d[4].free_m);
+    if(mixed) check(d[4].free_m>.45 && d[4].free_m<.6);
+    else check(d[3].free_m>1.4);
+
+    // Replay the serialized fields alone, after the source window has reset.
+    ground.reset();
+    check(!ground.frame_at(90000000));
+    const deskew::Prediction still{2,{{.08,{}},{.1,{}}}};
+    check(ground.update(85000000,0,0,{{beams[0].endpoint.x,0,beams[0].endpoint.x*.2}}));
+    const auto sparse=classify(sweep,still,input);
+    check(!sparse.decisions[0].ground && sparse.decisions[0].obstacle &&
+          sparse.decisions[0].generation!=d[0].generation && !sparse.decisions[4].free_m);
+    poses.clear();
+    auto record=terrain_record(*frame->result,d);
+    const auto rays=native::terrain_geometry(record,[](double x,double y){return native::Point{x,y};});
+    check(rays.size()==(mixed?1:2));
+    if(!mixed) check(rays[0].match && rays[0].hit && rays[0].obstacle && rays[0].index==3);
+    const auto& clear=rays.back();
+    check(clear.index==4 && !clear.match && !clear.hit && clear.free_end && clear.revoke_end);
+    check(std::abs(clear.free_end->x-clear.origin.x+d[4].free_m)<1e-8);
+    if(!mixed) check(std::abs(clear.free_end->x+1.2)<1e-8);
+    record.decisions[4].match=true;
+    bool rejected=false;
+    try {
+        native::terrain_geometry(record,[](double x,double y){return native::Point{x,y};});
+    } catch(const std::invalid_argument&) { rejected=true; }
+    check(rejected);
+    const auto degraded=classify(sweep,still,input);
+    check(!degraded.decisions[0].attitude && degraded.decisions[0].obstacle &&
+          !degraded.decisions[0].match && !degraded.decisions[4].free_m);
+}
+
+void test_forward_strip() {
+    namespace depth=minimal_vehicle::depth;
+    depth::History poses;
+    depth::Window window;
+    const auto pitch=-std::atan(.2);
+    const auto strip=[](double x,int end,double step=0.) {
+        std::vector<depth::Point> points;
+        for(int k=20;k<end;++k) for(int j=-3;j<=3;++j) {
+            const double u=(k+.5)*depth::cell;
+            points.push_back({u,(j+.5)*depth::cell,.2*(u-x)+(k>=55?step:0)});
+        }
+        return points;
+    };
+    const auto run=[&](double x,depth::Pose mount,unsigned mm) {
+        deskew::Beam b{1,0,0,0,100,uint16_t(mm),0,0,.95,.95,.003,
+                       mm ? deskew::State::hit : deskew::State::clear};
+        auto second=b;
+        second.echo=1;
+        const double speed=x>0 ? 1. : 0.;
+        const deskew::Prediction p{1,{{.94,{x-.01*speed,0,0}},{.95,{x,0,0}},{1,{x+.05*speed,0,0}}}};
+        const auto result=classify({"test",1,1,{b,second}},p,{poses,window,mount});
+        if(!mm && result.decisions.front().lidar_only) {
+            namespace native=minimal_vehicle::native;
+            const auto record=terrain_record(*result.geometry,result.decisions);
+            const auto rays=native::terrain_geometry(record,[](double x,double y){return native::Point{x,y};});
+            check(rays.size()==1 && rays[0].free_end && rays[0].revoke_end && !rays[0].match);
+        }
+        return result.decisions.front();
+    };
+    for(bool attitude:{false,true}) {
+        if(attitude) poses.add(950000000,depth::Pose{});
+        auto wall=run(0,{0,0,.2},2000), clear=run(0,{0,0,.2},0);
+        check(wall.hit && wall.match && wall.obstacle && wall.free_m==2 && wall.lidar_only);
+        check(!clear.match && !clear.hit && clear.free_m==5 && clear.revoke_m==5 && clear.lidar_only);
+    }
+    const auto vertical=run(0,{0,0,.2,0,90*degree},2000);
+    check(vertical.obstacle && !vertical.match && !vertical.hit && !vertical.free_m);
+    for(bool moving:{false,true}) {
+        window.reset();
+        poses.clear();
+        for(int i:{0,1}) {
+            const double x=moving?.1*i:0;
+            const auto stamp=800000000+i*100000000;
+            poses.add(stamp,depth::Pose{x,0,0,0,pitch});
+            check(window.update(stamp,x,0,strip(x,90),.3));
+        }
+        const double x=moving?.15:0;
+        poses.add(950000000,depth::Pose{x,0,0,0,pitch});
+        check(!window.at(950000000,x,0));
+        const auto wall=run(x,{0,0,.2},1500);
+        check(wall.hit && wall.match && wall.obstacle && wall.free_m>1.4);
+        const auto clear=run(x,{0,0,.2},0);
+        check(clear.free_m>2.5 && clear.free_m<2.8 && !clear.hit && !clear.match);
+        const auto ground=run(x,{0,0,.2,0,std::asin(.1)},2000);
+        check(ground.ground && !ground.hit && !ground.match && !ground.obstacle);
+        const auto high=run(x,{0,0,.2,0,-std::asin(.1)},2000);
+        check(!high.hit && !high.match && high.obstacle && high.free_m<1);
+        const auto behind=run(x,{0,0,.2},3500);
+        check(behind.obstacle && !behind.match && !behind.hit && behind.free_m<2.8);
+
+        check(window.update(930000000,x,0,strip(x,90,.001),.3));
+        const auto noisy=run(x,{0,0,.2,0,std::asin(.1)},2000);
+        check(!noisy.ground && !noisy.hit && !noisy.match && noisy.obstacle);
+
+        // A previous live frame still covers the far strip. It may not
+        // fill a missing segment in this frame's view after the crest.
+        check(window.update(940000000,x,0,strip(x,55),.3));
+        const auto gap=run(x,{0,0,.2},0);
+        check(gap.free_m>1 && gap.free_m<1.75);
+        // A current discontinuity must cut off both the inferred ray and
+        // the physical wall behind it, even with older support still present.
+        check(window.update(950000000,x,0,strip(x,90,-.2),.3));
+        const auto cut=run(x,{0,0,.2},0);
+        check(cut.free_m>1 && cut.free_m<1.7 && cut.revoke_m<=cut.free_m);
+        const auto beyond=run(x,{0,0,.2},2000);
+        check(beyond.obstacle && !beyond.hit && !beyond.match);
+    }
+}
+
+void test_masked_return() {
+    namespace depth=minimal_vehicle::depth;
+    depth::History poses;
+    depth::Window window;
+    const deskew::Prediction p{1,{{.08,{}},{.1,{}}}};
+    deskew::Beam near{1,0,0,0,100,200,0,0,.09,.09,.003,deskew::State::unknown};
+    auto far=near;
+    far.echo=1;
+    far.state=deskew::State::hit;
+    far.raw_mm=1500;
+    const auto run=[&](const TerrainInput& input) {
+        return classify({"test",1,.1,{near,far}},p,input);
+    };
+    TerrainInput input{poses,window,{0,0,.2}};
+    check(!run(input).decisions[1].hit);
+    const std::vector<double> geometry{.55,.55,0,0,1,0,0,1};
+    input.filter=installed_filter(geometry,input.mount);
+    check(!installed_filter(geometry,{.1,0,.2}));
+    const auto external=run(input);
+    check(external.decisions[0].body_return && !external.decisions[0].selected);
+    check(external.decisions[1].hit && external.decisions[1].match &&
+          external.decisions[1].obstacle && external.decisions[1].free_m==1.5);
+    namespace native=minimal_vehicle::native;
+    auto record=terrain_record(*external.geometry,external.decisions);
+    const auto identity=[](double x,double y){return native::Point{x,y};};
+    const auto rays=native::terrain_geometry(record,identity);
+    check(rays.size()==1 && rays[0].index==1 && rays[0].hit && rays[0].match && rays[0].free_end);
+    record.decisions[0].body_return=false;
+    bool rejected=false;
+    try { native::terrain_geometry(record,identity); }
+    catch(const std::invalid_argument&) { rejected=true; }
+    check(rejected);
+    near.raw_mm=50;
+    check(!run(input).decisions[1].hit);
+    near.raw_mm=300;
+    check(!run(input).decisions[1].match);
+}
+
+void test_terrain_motion() {
+    namespace depth=minimal_vehicle::depth;
+    depth::Window ground;
+    depth::History poses;
+    const double half_pi=90*degree;
+    poses.add(90000000,depth::Pose{0,0,0,half_pi,0,0});
+    const TerrainInput input{poses,ground,{.1,.2,.3,half_pi,0,half_pi}};
+    const deskew::Prediction prediction{4,{{.08,{1,2,half_pi}},{.09,{1,2,half_pi}},{.1,{2,2,0}}}};
+    deskew::Beam beam{1,0,0,0,100,1000,0,0,.09,.09,.003,deskew::State::hit};
+    const auto result=classify({"driver",1,.1,{beam}},prediction,input);
+    const auto& b=result.geometry->beams[0];
+    // The sensor X ray rotates into vertical. Only the rotated lever arm
+    // and one translation from acquisition to the end body remain in XY.
+    check(std::abs(b.origin.x+.7)<1e-8 && std::abs(b.origin.y-.1)<1e-8);
+    check(std::abs(b.endpoint.x-b.origin.x)<1e-8 && std::abs(b.endpoint.y-b.origin.y)<1e-8);
+    check(result.decisions[0].attitude && result.decisions[0].obstacle && !result.decisions[0].free_m);
+    check(!result.decisions[0].hit && !result.decisions[0].match);
+}
+
 int main() {
+    test_masked_return();
+    test_forward_strip();
+    test_terrain_motion();
+    test_terrain_firings(false);
+    test_terrain_firings(true);
     test_bias_evidence();
     test_high_bias();
     test_qualified_yaw_steps();

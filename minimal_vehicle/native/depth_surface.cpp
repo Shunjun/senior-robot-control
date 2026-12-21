@@ -3,7 +3,6 @@
 #include <cmath>
 
 namespace minimal_vehicle::depth {
-namespace {
 Point transform(Point p,Pose a) {
     auto rotate=[](double& x,double& y,double angle) {
         const double c=std::cos(angle),s=std::sin(angle),u=x;
@@ -15,6 +14,7 @@ Point transform(Point p,Pose a) {
     rotate(p.x,p.y,a.yaw);
     return {p.x+a.x,p.y+a.y,p.z+a.z};
 }
+namespace {
 int grid(double x) { return static_cast<int>(std::floor(x/cell)); }
 bool valid(double x) {
     // Leave room for window and stencil offsets before converting to int.
@@ -64,6 +64,7 @@ Window::Window(): slots_(width*width) {}
 void Window::reset() {
     if(last_) std::fill(slots_.begin(),slots_.end(),Slot{});
     delta_.clear();
+    frame_=previous_frame_={};
     last_=0;
     offset_=0;
     ++generation_;
@@ -92,6 +93,12 @@ const Window::Slot* Window::find(double x,double y) const {
     const int i=grid(x),j=grid(y);
     if(std::abs(Time(i)-cx_)>radius || std::abs(Time(j)-cy_)>radius) return nullptr;
     return &slots_[index(i,j)];
+}
+
+std::optional<Frame> Window::frame_at(Time t) const {
+    const auto& f=frame_.stamp<=t ? frame_ : previous_frame_;
+    if(!f.stamp || f.stamp>t || t-f.stamp>=live_age_ns) return {};
+    return f;
 }
 
 std::optional<Surface> Window::at(Time t,double x,double y) const {
@@ -219,6 +226,13 @@ bool Window::update(Time t,double x,double y,const std::vector<Point>& points,
     if(touched.empty()) return false;
     const auto alignment=align(t,x,y,touched,offsets);
     offset_=alignment.offset;
+    previous_frame_=frame_;
+    frame_={t,alignment.datum,x,y,offset_,required};
+    frame_.alignment_error=alignment.error;
+    if(frame_.datum && frame_.datum==previous_frame_.datum) {
+        frame_.travel={x-previous_frame_.body_x,y-previous_frame_.body_y,offset_-previous_frame_.origin_z};
+        frame_.travel_error=previous_frame_.alignment_error+alignment.error;
+    }
     for(int k:touched) {
         auto& slot=slots_[k];
         const auto p=slot.low;
