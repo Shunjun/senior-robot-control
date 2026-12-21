@@ -79,3 +79,46 @@ class RasterTests(unittest.TestCase):
         self.assertIsNone(self.manifest(self.first, other, source=8)[1])
         self.reads.select("another")
         self.assertEqual(self.manifest(self.first, other, source=8)[1], ErrorCode.CONFLICT)
+
+
+def test_depth_only_edge_delta_and_binary_binding():
+    import pytest
+    from senior_contracts.raster_binary import decode_batch, encode_batch
+    from senior_contracts.responses import TypedResponseEnvelope
+
+    case = RasterTests()
+    case.setUp()
+    geometry = Geometry(33, 35, 0.03, 0, 0, 0)
+    lidar = bytes(1154) + b"\x04"
+    first = Raster.from_layers(geometry, lidar, bytes(1155))
+    assert first.grid_id != Raster.build(geometry, lidar, version=2).grid_id
+    full, _ = case.manifest(first, {})
+    case.manifest(first, {"read_id": full.manifest.raster_batch.read_id, "release": True})
+    second = first.with_layers(depth=bytes(1154) + b"\x03")
+    assert second.grid_id != first.grid_id and second.hashes[:-32] == first.hashes[:-32]
+    assert second.hashes[-32:] != first.hashes[-32:]
+    assert second.cells_view()[-1, -1] == 4
+    assert second.with_layers(lidar=bytes(1155)).depth_view()[-1, -1] == 3
+    delta, _ = case.manifest(second, {"base_grid_id": first.grid_id})
+    assert delta.indices == [3] and delta.tiles[3] == bytes([0, 0, 0x34])
+    reply = TypedResponseEnvelope.model_validate(
+        dict(
+            v=1,
+            type="response",
+            robot_id="robot",
+            session_id="session",
+            connection_epoch=5,
+            seq=1,
+            request_id="1",
+            expires_at=1.0,
+            payload=dict(request_type="map.manifest", ok=True, data=delta.manifest),
+        )
+    )
+    raw = encode_batch(reply, delta.tiles, delta.indices)
+    assert raw.endswith(bytes([0, 0, 0, 3, 0, 0, 0x34]))
+    assert decode_batch(raw, "robot").payload.data.raster_version == 3
+    for bad in (0x40, 0x15):
+        with pytest.raises(ValueError):
+            decode_batch(raw[:-1] + bytes([bad]), "robot")
+        with pytest.raises(ValueError):
+            Raster.build(geometry, bytes(1154) + bytes([bad]), version=3)

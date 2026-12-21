@@ -115,7 +115,8 @@ export function decodeMapManifest(value: unknown): MapManifest {
     (display_only === undefined || typeof display_only === "boolean") &&
     (waypoint_writes === undefined || typeof waypoint_writes === "boolean") &&
     (navigation_ready === undefined || typeof navigation_ready === "boolean"));
-  valid(raster_version === undefined || raster_version === 1 || raster_version === 2);
+  valid(raster_version === undefined || raster_version === 1 || raster_version === 2 ||
+    (raster_version === 3 && resolution === .03));
   const batch = data.raster_batch;
   let packed: Pick<MapManifest, "raster_batch" | "batchBytes" | "batchEnd"> = {};
   if (batch !== undefined) {
@@ -139,16 +140,28 @@ export function decodeMapManifest(value: unknown): MapManifest {
   };
 }
 
+// Display projection only. Leave both evidence layers untouched on the wire.
+export function displayCell(cell: number, version: 1 | 2 | 3): number {
+  if (version === 3) {
+    valid(isInteger(cell, 0, 0x34) && (cell & 15) <= 4);
+    const lidar = cell & 15;
+    const depth = cell >> 4;
+    if (depth >= 2) return 4;
+    return depth === 1 && lidar < 3 ? 1 : lidar;
+  }
+  valid(version === 2 ? isInteger(cell, 0, 4) : isInteger(cell, -1, 100));
+  return cell;
+}
+
 //Compatible: absent/v1 metadata retains occupancy probabilities, never five-state classes.
-export function decodeMapTile(value: unknown, rasterVersion: 1 | 2 = 1): MapTile {
+export function decodeMapTile(value: unknown, rasterVersion: 1 | 2 | 3 = 1): MapTile {
   const data = decodeWorkspaceIdentity(value);
   const tileX = data["tile_x"], tileY = data["tile_y"];
   valid(isInteger(tileX, 0) && isInteger(tileY, 0));
   const { width, height, cells } = data;
   valid(isInteger(width, 1, TILE_SIZE) && isInteger(height, 1, TILE_SIZE) &&
-    Array.isArray(cells) && cells.length === width * height &&
-    cells.every((cell: unknown) => rasterVersion === 2 ? isInteger(cell, 0, 4) : isInteger(cell, -1, 100)));
-  return { ...data, tile_x: tileX, tile_y: tileY, width, height, cells };
+    Array.isArray(cells) && cells.length === width * height);
+  return { ...data, tile_x: tileX, tile_y: tileY, width, height, cells: cells.map(cell => displayCell(cell, rasterVersion)) };
 }
 
 function isWaypoint(value: unknown): value is WorkspaceWaypoint {

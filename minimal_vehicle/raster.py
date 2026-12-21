@@ -2,6 +2,7 @@
 
 from bisect import bisect_left
 from dataclasses import dataclass, field
+from functools import cached_property
 from hashlib import sha256
 from struct import Struct, pack
 from typing import Literal
@@ -10,6 +11,7 @@ from uuid import uuid4
 import numpy as np
 from senior_contracts.errors import ErrorCode
 from senior_contracts.mapping import MapRefPayload
+from senior_contracts.raster_binary import DUAL_CELLS
 from senior_contracts.workspace import (
     MapManifestData,
     MapManifestRequest,
@@ -20,6 +22,9 @@ from senior_contracts.workspace import (
 
 TILE_SIZE = 32
 CELL_VALUES = bytes(range(101)) + b"\xff"
+_LIDAR = bytes(value & 15 for value in range(256))
+_DEPTH = bytes(value >> 4 for value in range(256))
+_DUAL_DOMAIN = b"mv-lidar-depth-v1\0"
 _CELL_DISPLAY = Struct("<8sIQQIIdddd")
 
 
@@ -29,10 +34,11 @@ class CellDisplay:
     revision: int
     geometry: "Geometry"
     cells: bytes
+    depth: bytes | None = None
 
 
 def decode_cell_display(payload: bytes) -> CellDisplay:
-    """Decode only the private stable_cells_v1 byte channel, never OccupancyGrid."""
+    """Decode the private stable_cells_v1 byte channel, never OccupancyGrid."""
     if len(payload) < _CELL_DISPLAY.size:
         raise ValueError("truncated private cell display")
     magic, version, graph, revision, width, height, resolution, x, y, yaw = (
@@ -41,7 +47,7 @@ def decode_cell_display(payload: bytes) -> CellDisplay:
     cells = payload[_CELL_DISPLAY.size :]
     if (
         magic != b"MVCELLS\0"
-        or version != 1
+        or version not in (1, 2)
         or not graph
         or not revision
         or resolution != 0.03
@@ -49,14 +55,22 @@ def decode_cell_display(payload: bytes) -> CellDisplay:
         or not 0 < height <= 65536
         or width * height > 1_048_576
         or len(cells) != width * height
-        or cells.translate(None, bytes(range(5)))
+        or cells.translate(None, DUAL_CELLS if version == 2 else bytes(range(5)))
     ):
         raise ValueError("invalid private cell display")
     MapOrigin(x=x, y=y, yaw=yaw)
-    return CellDisplay(graph, revision, Geometry(width, height, resolution, x, y, yaw), cells)
+    geometry = Geometry(width, height, resolution, x, y, yaw)
+    if version == 2:
+        return CellDisplay(
+            graph, revision, geometry, cells.translate(_LIDAR), cells.translate(_DEPTH)
+        )
+    # //Compatible Private schema 1 contains lidar classes only.
+    return CellDisplay(graph, revision, geometry, cells)
 
 
 def cell_raster(display: CellDisplay, previous: "Raster | None" = None) -> "Raster":
+    if display.depth is not None:
+        return Raster.from_layers(display.geometry, display.cells, display.depth, previous)
     return Raster.build(display.geometry, display.cells, previous, version=2)
 
 
@@ -77,8 +91,31 @@ class Raster:
     columns: int
     tiles: tuple[bytes, ...]
     hashes: bytes
-    version: Literal[1, 2] = 1
+    version: Literal[1, 2, 3] = 1
     _cells: bytes = field(default=b"", repr=False, compare=False)
+
+    @classmethod
+    def from_layers(
+        cls, geometry: Geometry, lidar: bytes, depth: bytes, previous: "Raster | None" = None
+    ) -> "Raster":
+        if (
+            len(lidar) != len(depth)
+            or lidar.translate(None, bytes(range(5)))
+            or depth.translate(None, bytes(range(4)))
+        ):
+            raise ValueError("invalid layer dimensions or class")
+        packed = (np.frombuffer(depth, dtype=np.uint8) << 4) | np.frombuffer(lidar, dtype=np.uint8)
+        return cls.build(geometry, packed.tobytes(), previous, version=3)
+
+    def with_layers(self, *, lidar: bytes | None = None, depth: bytes | None = None) -> "Raster":
+        if self.version == 1:
+            raise ValueError("occupancy grid does not contain lidar classes")
+        return Raster.from_layers(
+            self.geometry,
+            self._lidar if lidar is None else lidar,
+            self._depth if depth is None else depth,
+            self,
+        )
 
     @classmethod
     def build(
@@ -87,9 +124,10 @@ class Raster:
         cells: bytes,
         previous: "Raster | None" = None,
         *,
-        version: Literal[1, 2] = 1,
+        version: Literal[1, 2, 3] = 1,
     ) -> "Raster":
-        """Cut ROS row-major int8 bytes into compact tiles, including edge tiles."""
+        """Cut row-major bytes into compact tiles, including edge tiles."""
+        cells = bytes(cells)
         width, height = geometry.width, geometry.height
         if not (0 < width <= 65536 and 0 < height <= 65536 and len(cells) == width * height):
             raise ValueError("invalid occupancy grid dimensions")
@@ -103,6 +141,10 @@ class Raster:
         digest = sha256(header)
         if version == 2:
             digest.update(b"mv-five-state-v1\0")
+        elif version == 3:
+            if geometry.resolution != 0.03 or cells.translate(None, DUAL_CELLS):
+                raise ValueError("invalid dual-layer grid")
+            digest.update(_DUAL_DOMAIN)
         elif version != 1:
             raise ValueError("unsupported raster version")
         digest.update(cells)
@@ -142,12 +184,35 @@ class Raster:
             top, left = row * TILE_SIZE, column * TILE_SIZE
             tile = values[top : top + TILE_SIZE, left : left + TILE_SIZE].tobytes()
             tiles[index] = tile
-            hashes[32 * index : 32 * (index + 1)] = sha256(tile).digest()
+            hashes[32 * index : 32 * (index + 1)] = sha256(
+                _DUAL_DOMAIN + tile if version == 3 else tile
+            ).digest()
         return cls(geometry, grid_id, columns, tuple(tiles), bytes(hashes), version, cells)
 
+    @property
+    def encoded_cells(self) -> bytes:
+        """Row-major bytes for checkpoint binding, never occupancy input."""
+        return self._cells
+
+    @cached_property
+    def _lidar(self) -> bytes:
+        return self._cells.translate(_LIDAR)
+
+    @cached_property
+    def _depth(self) -> bytes:
+        return self._cells.translate(_DEPTH)
+
     def cells_view(self) -> np.ndarray:
-        """Read-only row-major view backed by the original immutable bytes."""
-        return np.frombuffer(self._cells, dtype=np.uint8).reshape(
+        """Occupancy for v1, lidar alone for classified grids."""
+        return self._view(self._lidar if self.version == 3 else self._cells)
+
+    def depth_view(self) -> np.ndarray:
+        if self.version != 3:
+            raise ValueError("no depth layer")
+        return self._view(self._depth)
+
+    def _view(self, cells: bytes) -> np.ndarray:
+        return np.frombuffer(cells, dtype=np.uint8).reshape(
             self.geometry.height, self.geometry.width
         )
 

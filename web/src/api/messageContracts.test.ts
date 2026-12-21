@@ -148,9 +148,16 @@ request = json.loads(sys.argv[1])
 data = dict(robot_id=request['robot_id'], map_ref=dict(map_id=sys.argv[2], reference_revision=2),
             grid_id='grid', origin=dict(x=0,y=0,yaw=0), resolution=.03,width=2,height=1,tile_size=32,
             raster_version=2,raster_batch=dict(read_id='cut',offset=0,map_generation='map:1',base_grid_id=None))
+tiles, indices = (bytes([1,4]),), [0]
+base = request["payload"]["raster_read"].get("base_grid_id")
+if base:
+    # Same 33x35 depth-only edge as test_raster.py, including the two unmodified rows.
+    data.update(width=33, height=35, raster_version=3, grid_id="edge")
+    data["raster_batch"].update(base_grid_id=base, read_id="edge")
+    tiles, indices = (bytes(1024), bytes(32), bytes(96), bytes([0,0,0x34])), [3]
 request.update(type='response',payload=dict(request_type='map.manifest',ok=True,data=data))
 frame = validate_frame(json.dumps(request).encode(),request['robot_id'])
-print(base64.b64encode(encode_batch(frame,(bytes([1,4]),),[0])).decode())`, JSON.stringify(sent), mapId]);
+print(base64.b64encode(encode_batch(frame,tiles,indices)).decode())`, JSON.stringify(sent), mapId]);
       socket.onmessage?.({ data: Uint8Array.from(atob(encoded), c => c.charCodeAt(0)).buffer });
     };
     try {
@@ -160,6 +167,11 @@ print(base64.b64encode(encode_batch(frame,(bytes([1,4]),),[0])).decode())`, JSON
       const batch = await pending;
       expect(batch.batchEnd).toBe(1);
       expect(batch.batchBytes).toEqual(new Int8Array([0,0,0,0,1,4]));
+      const edge = getMapManifest(client, 'fixture-robot', reference, { base_grid_id: 'full' });
+      await Promise.resolve(); await Promise.resolve();
+      respond(reference.map_id);
+      expect(await edge).toMatchObject({ raster_version: 3, batchEnd: 4,
+        batchBytes: new Int8Array([0,0,0,3,0,0,0x34]) });
       const changed = getMapManifest(client, 'fixture-robot', reference, {});
       await Promise.resolve(); await Promise.resolve();
       respond('another-map');
