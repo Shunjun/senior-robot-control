@@ -34,6 +34,17 @@ def display_packet(cells, *, revision=1, resolution=0.03):
 
 
 class CellDisplayTests(unittest.TestCase):
+    def test_dual_navigation_preserves_wall_candidate_and_edge(self):
+        from minimal_vehicle.frontier import Frontier
+        from minimal_vehicle.nav2_map import occupancy
+
+        packet = bytearray(display_packet([0x14, 0x13, 0x10, 0x31, 0x22, 0]))
+        packet[8] = 2
+        display = decode_cell_display(bytes(packet))
+        front = Frontier(cell_raster(display), NS(length_m=0.01, width_m=0.01))
+        self.assertEqual(front.cells.tolist(), [[4, 3, 1, 4, 4, 0]])
+        self.assertEqual(list(occupancy(display)), [100, 100, 0, 100, 100, -1])
+
     def test_candidate_only_change_has_distinct_typed_tile_identity(self):
         before = cell_raster(decode_cell_display(display_packet([0, 1, 2, 0, 4])))
         after = cell_raster(
@@ -922,6 +933,48 @@ class NativeCellSessionTests(unittest.IsolatedAsyncioTestCase):
     os.getenv("MV_CELL_CUT"), "requires an explicitly generated current native v3 cut"
 )
 class NativeCellCaptureTests(unittest.TestCase):
+    def test_native_dual_checkpoint_and_live_display(self):
+        source = Path(os.environ["MV_CELL_CUT"] + "-dual")
+        live = decode_cell_display(source.with_suffix(".display").read_bytes())
+        self.assertEqual(live.depth[-1], 3)
+        payload = source.with_suffix(".fixed").read_bytes()
+        with tempfile.TemporaryDirectory() as root:
+            prefix = Path(root) / "cut"
+            graph, scans = graph_files(prefix)
+            graph.write_bytes(b"graph")
+            scans.write_bytes(b"scans")
+            pixels = payload[-len(live.cells) :]
+            prefix.with_suffix(".fixed").write_bytes(payload)
+            prefix.with_suffix(".fixed-grid").write_bytes(pixels)
+            prefix.with_suffix(".fixed-proof").write_bytes(
+                b"".join(sha256(data).digest() for data in (payload, b"graph", b"scans", pixels))
+            )
+            capture = FixedCapture.read(prefix)
+            self.assertEqual(capture.raster.depth_view().tobytes(), live.depth)
+            self.assertNotIn(3, capture.raster.cells_view().tobytes())
+            storage = MapStorage(Path(root))
+            storage.open()
+            storage.change("map", Receipt("create", "create", 1), create=("map", "Depth"))
+            storage.save_fixed(
+                "map",
+                capture.raster,
+                prefix,
+                capture.fixed,
+                expected_generation=1,
+                expected_checkpoint_id=None,
+            )
+            saved = storage.read_checkpoint("map")
+            restored = saved.fixed.restore_raster(expected_grid_id=saved.grid_id)
+            self.assertEqual(restored.grid_id, saved.grid_id)
+            with self.assertRaises(ValueError):
+                saved.fixed.restore_raster(expected_grid_id="other")
+            archive = next(
+                path for path in Path(root).rglob("*.fixed") if path != prefix.with_suffix(".fixed")
+            )
+            archive.write_bytes(payload[:-1] + bytes([payload[-1] ^ 0x10]))
+            with self.assertRaises(ValueError):
+                storage.read_checkpoint("map")
+
     def test_native_same_cut_installs_v3_pair_and_rejects_candidate_archive(self):
         source = Path(os.environ["MV_CELL_CUT"])
         live = decode_cell_display(source.with_suffix(".display").read_bytes())

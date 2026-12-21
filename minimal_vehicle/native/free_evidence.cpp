@@ -379,8 +379,10 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
             }
             if (!(cell == segment.back())) free[cell].measured = true;
         }
-        hits.insert(segment.back());
+        if (!frame.bounded) hits.insert(segment.back()); //Compatible full-range return
+
     }
+    hits.insert(frame.physical_hits.begin(),frame.physical_hits.end());
     std::vector<std::vector<Cell>> clear_paths;
     if (mode_ == Mode::legacy_rays) clear_paths.reserve(frame.clears.size());
     for (const auto& clear : frame.clears) {
@@ -392,6 +394,7 @@ FreeUpdate FreeEvidence::update(const FreeFrame& frame, const InitialBelief& ini
         const Point direction = length > 0 ? Point{(clear.endpoint.x - clear.origin.x) / length,
                                                    (clear.endpoint.y - clear.origin.y) / length} : Point{};
         for (Cell cell : segment) {
+            if (frame.bounded && cell==segment.back()) continue;
             auto& observation = free[cell];
             if (mode_ == Mode::cells) {
                 const double radius = std::hypot((cell.x + .5) * resolution_ - clear.origin.x,

@@ -12,7 +12,7 @@ from minimal_vehicle.checkpoint_files import read_regular
 from minimal_vehicle.raster import Geometry, Raster
 
 # //Compatible Native code verifies v3 and v4 projections against the same envelope.
-CELL_FORMATS = (3, 4)
+CELL_FORMATS = (3, 4, 5)
 _HEADER = Struct("<8sIQQ")
 _TEXT_LENGTH = Struct("<I")
 _GRID = Struct("<ddd4q4Q")
@@ -89,9 +89,10 @@ class FixedCheckpoint:
             _native_header(self.payload)[2],
         )
 
-    def validate(self, posegraph: bytes, scan_data: bytes) -> None:
+    def _verified_geometry(self) -> Geometry:
         proof = self.proof
-        if _native_header(self.payload)[0] != (
+        identity, geometry, _, _ = _native_header(self.payload)
+        if identity != (
             proof.graph_sequence,
             proof.reference_generation,
             proof.anchor_digest,
@@ -99,24 +100,54 @@ class FixedCheckpoint:
             raise ValueError("native checkpoint and graph proof describe different cuts")
         if sha256(self.payload).digest() != proof.payload_sha256:
             raise ValueError("stable checkpoint payload checksum differs")
+        return geometry
+
+    def validate(self, posegraph: bytes, scan_data: bytes) -> None:
+        self._verified_geometry()
+        proof = self.proof
         if (sha256(posegraph).digest(), sha256(scan_data).digest()) != (
             proof.posegraph_sha256,
             proof.scan_data_sha256,
         ):
             raise ValueError("graph files differ from the fixed checkpoint proof")
 
+    def restore_raster(
+        self, previous: Raster | None = None, *, expected_grid_id: str | None = None
+    ) -> Raster:
+        """Rebuild a v5 grid from the authenticated checkpoint, without a sidecar."""
+        geometry = self._verified_geometry()
+        if self.format_version != 5:
+            raise ValueError("no packed raster in this checkpoint version")
+        pixels = self.payload[-(geometry.width * geometry.height) :]
+        raster = Raster.build(geometry, pixels, previous, version=3)
+        self.validate_raster(raster)
+        if expected_grid_id is not None and expected_grid_id != raster.grid_id:
+            raise ValueError("packed raster differs from stored grid id")
+        return raster
+
     def validate_raster(self, raster: Raster) -> None:
         _, geometry, _, expected = _native_header(self.payload)
-        if raster.geometry != geometry or raster.version != 2:
+        dual = self.format_version == 5
+        if raster.geometry != geometry or raster.version != (3 if dual else 2):
             raise ValueError("cell raster geometry or semantic version differs from native cut")
         value = 14695981039346656037
+        if dual:
+            marker = len(self.payload) - len(raster.encoded_cells) - 1
+            if (
+                marker < 0
+                or self.payload[marker] not in (3, 4)
+                or not self.payload.endswith(raster.encoded_cells)
+            ):
+                raise ValueError("packed grid differs from stable checkpoint")
+            for byte in (5, self.payload[marker]):
+                value = ((value ^ byte) * 1099511628211) & ((1 << 64) - 1)
         # Tile rows are traversed in native row-major order without a second dense BLOB.
         for y in range(geometry.height):
             for x in range(raster.columns):
                 width = min(32, geometry.width - x * 32)
                 tile = raster.tiles[(y // 32) * raster.columns + x]
                 for cell in tile[(y % 32) * width : (y % 32 + 1) * width]:
-                    if cell not in (0, 1, 2, 4):
+                    if (cell & 15) not in (0, 1, 2, 4) or cell >> 4 > (3 if dual else 0):
                         raise ValueError("candidate or invalid class in durable cell raster")
                     value = ((value ^ cell) * 1099511628211) & ((1 << 64) - 1)
         if value != expected:
@@ -153,7 +184,7 @@ class FixedCheckpoint:
 
 
 RECORD_HEADER = Struct("<8sIQ4I")
-MAX_RECORD = 1 << 20
+MAX_RECORD = 16 << 20  # Native outbox, including v4 terrain records.
 MAX_RECEIPT = 32 << 10
 MAX_RUNTIME = 32 << 20
 
@@ -174,7 +205,7 @@ def _anchor_valid(meta: dict[str, object], sequence: int, version: int) -> bool:
         or bridge.get("id") != meta.get("evidence_epoch_id")
         or type(bridge.get("frames")) is not int
         or bridge["frames"] != 3
-        or meta.get("algorithm_version") != 1
+        or meta.get("algorithm_version") not in (1, 2)
     ):
         return False
 
@@ -304,7 +335,8 @@ def observation_metadata(payload: bytes, sequence: int) -> dict:
         raise ValueError("invalid native observation size")
     magic, version, source, meta, scan, odom, laser = RECORD_HEADER.unpack_from(payload)
     if (
-        version != 3
+        version not in (3, 4)
+        or (version == 3 and len(payload) > 1 << 20)  # //Compatible
         or (magic, source) != (b"MVOBSRC\0", sequence)
         or (
             not min(meta, scan, odom, laser)
@@ -321,7 +353,7 @@ def observation_metadata(payload: bytes, sequence: int) -> dict:
         sha256(memoryview(payload)[:-32]).digest() != payload[-32:]
         or not isinstance(continuation, dict)
         or type(metadata.get("algorithm_version")) is not int
-        or metadata["algorithm_version"] != 1
+        or metadata["algorithm_version"] != version - 2
         or metadata.get("laser_frame") != "mv_circle_end_projection"
         or type(metadata.get("projection_bins")) is not int
         or not 0 < metadata["projection_bins"] <= 65535
@@ -339,6 +371,14 @@ def observation_metadata(payload: bytes, sequence: int) -> dict:
         )
     ):
         raise ValueError("invalid compensated observation identity or digest")
+    if version == 4 and (
+        type(metadata.get("depth_generation")) is not int
+        or not 0 <= metadata["depth_generation"] < 1 << 64
+        or type(metadata.get("depth_through_ns")) is not int
+        or not 0 <= metadata["depth_through_ns"] <= metadata["source_stamp_ns"]
+        or metadata.get("map_write_version") != 5
+    ):
+        raise ValueError("invalid terrain observation frontier")
     cut_version = 5 if "reanchor" in continuation else 4 if "bridge" in continuation else 3
     if not _anchor_valid(metadata, sequence, cut_version):
         raise ValueError("missing observation metadata")
@@ -531,16 +571,19 @@ class FixedCapture:
         payload = prefix.with_suffix(".fixed").read_bytes()
         fixed = FixedCheckpoint.from_storage(payload, *digests[:3], graph, scans)
         geometry = _native_header(payload)[1]
-        if 3 in pixels:
+        if fixed.format_version == 5:
+            raster = fixed.restore_raster(previous)
+            if pixels != raster.encoded_cells:
+                raise ValueError("fixed grid differs from packed checkpoint")
+        # //Compatible v3/v4 carry five-state pixels in the sidecar only.
+        elif 3 in pixels:
             raise ValueError("runtime candidate in durable native cut")
+        else:
+            raster = Raster.build(geometry, pixels, previous, version=2)
         cut = None
         if journal:
             with prefix.with_suffix(".journal-cut").open("rb") as stream:
                 cut = NativeJournalCut.decode(stream.read(MAX_RECEIPT + 1), fixed, digests[3])
             if cut.runtime is not None:
                 cut.runtime.read(prefix.with_suffix(".runtime"))
-        return cls(
-            fixed,
-            Raster.build(geometry, pixels, previous, version=2),
-            cut,
-        )
+        return cls(fixed, raster, cut)

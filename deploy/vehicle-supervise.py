@@ -177,6 +177,74 @@ def camera_command(project: Path, *, depth: bool) -> list[str]:
     ]
 
 
+def positive_calibration(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value) and value > 0
+    except OverflowError:
+        return False
+
+
+def terrain_environment(config, environment):
+    topic = "/lidar/terrain_sweep" if config.get("terrain_enabled") is True else ""
+    environment["SENIOR_TERRAIN_SWEEP"] = topic
+    braking = config.get("terrain_braking")
+    for axis, key in (
+        ("linear_mps2", "SENIOR_TERRAIN_BRAKE_MPS2"),
+        ("angular_rps2", "SENIOR_TERRAIN_YAW_BRAKE_RPS2"),
+    ):
+        environment.pop(key, None)
+        if not topic:
+            continue
+        value = braking.get(axis) if isinstance(braking, dict) else None
+        if positive_calibration(value):
+            environment[key] = str(float(value))
+        else:
+            print(
+                f"Terrain navigation missing terrain_braking.{axis}, axis unavailable",
+                file=sys.stderr,
+                flush=True,
+            )
+    return topic
+
+
+def terrain_args(topic, body_args, minimum, capability=None):
+    if not topic:
+        return []
+    calibrated = []
+    if (
+        isinstance(capability, list)
+        and len(capability) == 4
+        and all(positive_calibration(v) for v in capability)
+    ):
+        calibrated = ["-p", "terrain_capability:=" + json.dumps(list(map(float, capability)))]
+    return [
+        *body_args,
+        *calibrated,
+        "-p",
+        f"min_range:={float(minimum)}",
+        "-p",
+        f"terrain_sweep_topic:={topic}",
+        "-p",
+        "depth_topic:=/camera/depth/image_raw",
+        "-p",
+        "depth_info_topic:=/camera/depth/camera_info",
+    ]
+
+
+def driver_minimum(path):
+    import yaml
+
+    params = yaml.safe_load(path.read_text())
+    if not isinstance(params, dict):
+        raise ValueError("invalid lidar parameters")
+    # The launch fixes both the namespace and the driver node name.
+    namespace = params.get("x10", params.get("/x10", {}))
+    node = namespace.get("lslidar_driver_node", params.get("lslidar_driver_node", {}))
+    node = params.get("/x10/lslidar_driver_node", node)
+    defaults = params.get("/**", {}).get("ros__parameters", {})
+    return node.get("ros__parameters", {}).get("min_range", defaults.get("min_range", 0.15))
+
+
 def body_filter_args(dimensions, receipt: dict) -> list[str]:
     """Bind this run's measured rectangle and static installation to the driver."""
     projection = receipt.get("body_from_lidar_xy")
@@ -473,6 +541,8 @@ def supervise(
         environment["SENIOR_STARTUP_RECEIPT"] = str(directory / "ready.json")
         environment["SENIOR_STARTUP_STATE"] = str(directory / "current.json")
         environment["SENIOR_STARTUP_LIDAR_PARAMETERS"] = str(overlay / "live-n10plus.yaml")
+        terrain_topic = terrain_environment(config, environment)
+        installed_args = []
         localization = (
             project_dir or live
         ) / "native-install/libexec/minimal_vehicle/vehicle_telemetry_node"
@@ -598,9 +668,17 @@ def supervise(
                             control, config, credential_file
                         )
                     elif name == "lidar":
-                        command = command + body_filter_args(
-                            config.get("vehicle_dimensions"), receipt
-                        )
+                        body_args = body_filter_args(config.get("vehicle_dimensions"), receipt)
+                        command = command + body_args
+                        if terrain_topic:
+                            installed_args = terrain_args(
+                                terrain_topic,
+                                body_args,
+                                driver_minimum(overlay / "live-n10plus.yaml"),
+                                config.get("terrain_capability"),
+                            )
+                    elif name == "localization":
+                        command = command + installed_args
                     elif name == "camera":
                         command = camera_command(
                             project_dir or live,

@@ -54,8 +54,19 @@ struct StableCheckpoint {
     //Compatible: v1/v2 are always 5cm; v3/v4 share the 3cm cell layout.
     double resolution_m = free_cell_size_m;
 
+    // v5 carries only persistent classes, in the same row order as .fixed-grid.
+    std::vector<std::uint8_t> packed_cells{};
+    std::uint8_t lidar_format = 0;  // Preserve v3 whole-cell vs v4 center projection.
+
+    // Only a split lidar checkpoint may enter a single-layer restore.
     bool cell_format() const noexcept { return format_version == 3 || format_version == 4; }
+    bool cell_layout() const noexcept { return cell_format() || format_version == 5; }
 };
+
+StableCheckpoint bind_depth(StableCheckpoint lidar_cut, const std::vector<std::uint8_t>& lidar,
+                            const std::vector<std::uint8_t>& stable_depth);
+// Restore the returned lidar cut against the loaded graph before installing depth.
+std::pair<StableCheckpoint, std::vector<std::uint8_t>> split_checkpoint(StableCheckpoint cut);
 
 std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint);
 StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes);

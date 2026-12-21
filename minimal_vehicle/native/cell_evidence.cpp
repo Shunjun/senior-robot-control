@@ -295,8 +295,21 @@ void revoke_crossed(Candidates& candidates, const GeometryScan& scan, const Geom
     std::size_t ray_number = 0;
     for (const auto& beam : scan.beams) {
         ++ray_number;
-        if (beam.kind != BeamKind::hit || !beam.endpoint_odom) continue;
-        const auto end = *beam.endpoint_odom;
+        // A suspected return still shields a candidate from other rays.
+        // A truncated prefix by itself is never a physical endpoint.
+        if (beam.prefix && beam.prefix->obstacle) {
+            const auto hit=*beam.prefix->obstacle;
+            const auto bucket=buckets.find(bins.cell_at(hit));
+            const auto margin=error_at(profile,distance(beam.origin_odom,hit),beam);
+            if (bucket!=buckets.end()) for (auto index:bucket->second) {
+                auto& probe=probes[index];
+                if (distance(probe.cell->odom_point,hit)<=std::min(padding,margin))
+                    probe.nearby_hit=true;
+            }
+        }
+        const auto crossing=beam.crossing_end();
+        if (!crossing) continue;
+        const auto end = *crossing;
         const auto range = distance(beam.origin_odom, end);
         const auto margin = error_at(profile, range, beam);
         if (detail::evidence_cells({beam.origin_odom, end}, width, path) != FrameStatus::applied)
@@ -310,7 +323,7 @@ void revoke_crossed(Candidates& candidates, const GeometryScan& scan, const Geom
                 // intersection and endpoint protection need testing once per ray.
                 if (p.last_ray == ray_number) continue;
                 p.last_ray = ray_number;
-                if (distance(p.cell->odom_point, end) <= std::min(padding, margin)) p.nearby_hit = true;
+                if (!beam.prefix && distance(p.cell->odom_point, end) <= std::min(padding, margin)) p.nearby_hit = true;
                 if (p.crossed || p.nearby_hit) continue;
                 p.crossed = penetrates({p.anchor->inverse(beam.origin_odom), p.anchor->inverse(end)},
                     p.cell->local_cell, size, margin + (p.cell->first_view ? p.cell->first_view->error : size));
@@ -558,11 +571,16 @@ void score_crossings(const CrossingContext& ctx, const FreeFrame& frame, const F
     if (!ctx.profile || originals.empty() || current.hit_pages.empty()) return;
     struct Ray { Point origin, end; double margin; };
     std::vector<Ray> rays;
+    std::vector<std::pair<Point,double>> obstacles;
+    const auto world = [&](Point p) { return ctx.anchor.apply(ctx.odom.inverse(p)); };
     for (const auto& beam : ctx.scan.beams) {
-        if (beam.kind != BeamKind::hit || !beam.endpoint_odom) continue;
-        const auto world = [&](Point p) { return ctx.anchor.apply(ctx.odom.inverse(p)); };
-        const auto range = distance(beam.origin_odom, *beam.endpoint_odom);
-        rays.push_back({world(beam.origin_odom), world(*beam.endpoint_odom),
+        const auto hit=beam.prefix ? beam.prefix->obstacle : beam.measured_end();
+        if (hit) obstacles.emplace_back(world(*hit),
+            error_at(*ctx.profile,distance(beam.origin_odom,*hit),beam)+ctx.size);
+        if (!beam.measured_end()) continue;
+        const auto end=beam.crossing_end().value_or(beam.origin_odom);
+        const auto range = distance(beam.origin_odom, end);
+        rays.push_back({world(beam.origin_odom), world(end),
                         error_at(*ctx.profile, range, beam) + ctx.size});
     }
     std::map<Cell, std::vector<std::size_t>, CellOrder> pages;
@@ -611,8 +629,8 @@ void score_crossings(const CrossingContext& ctx, const FreeFrame& frame, const F
                     }
                 }
             }
-            if (!crossed || std::any_of(rays.begin(), rays.end(), [&](const Ray& ray) {
-                return distance(p, ray.end) <= ray.margin;
+            if (!crossed || std::any_of(obstacles.begin(), obstacles.end(), [&](const auto& hit) {
+                return distance(p, hit.first) <= hit.second;
             })) continue;
             auto& members = scores.edit(id);
             auto& score = members[cell];
@@ -677,7 +695,12 @@ struct CellRuntimeCut::Data {
     std::optional<RasterExtent> minimum_extent;
 };
 
+using DepthMap = std::map<Cell,std::uint8_t,CellOrder>;
 struct CellEvidence::State {
+    // Coordinates are valid for this immutable anchor table and lattice.
+    // Adding an anchor preserves old poses. Moving one invalidates the layer.
+    std::optional<DepthMap> depth;
+    mutable bool depth_dirty=false;
     bool scored = false;
     std::uint64_t last_sequence = 0;
     Scores scores;
@@ -752,7 +775,11 @@ bool CellEvidence::apply_graph(std::uint64_t expected, const StableGraphCut& gra
     batch.anchor_poses = graph.anchors;
     batch.minimum_extent = graph.minimum_extent;
     if (!s.raster.commit(batch)) return false;
-    if (s.raster.current().content_changed) s.persistent_revision = ++s.evidence_revision;
+    if (reset && s.depth && !s.depth->empty()) {
+        s.depth->clear();
+        s.depth_dirty=s.display_dirty=true;
+        s.persistent_revision=++s.evidence_revision;
+    } else if (s.raster.current().content_changed) s.persistent_revision = ++s.evidence_revision;
     s.display_dirty |= s.raster.current().content_changed || (reset && !s.candidate_world.empty());
     s.graph.emplace(std::move(staged));
     if (reset) {
@@ -833,6 +860,9 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
     frame.protection_as_hits = scan.map_write_version < 3;
     std::vector<Cell> local_revocations;
     bool unresolved = false;
+    DepthMap changes;
+    std::map<Cell,std::int64_t,CellOrder> captures;
+    bool depth_changed=scan.depth && !s.depth;
     try {
         std::optional<RasterExtent> extent;
         const auto include = [&](Point p) {
@@ -843,6 +873,19 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         };
         std::vector<Cell> path;
         for (const auto& beam : scan.beams) {
+            if (beam.prefix) {
+                frame.bounded=true;
+                if (auto end=beam.measured_end()) {
+                    include(world(beam.origin_odom));
+                    include(world(*end));
+                    frame.hits.push_back({odom.inverse(beam.origin_odom),odom.inverse(*end)});
+                }
+                if (beam.prefix->obstacle && beam.kind!=BeamKind::hit) {
+                    const auto cell=local.cell_at(odom.inverse(*beam.prefix->obstacle));
+                    frame.protected_cells.push_back(cell);
+                    frame.protected_obstacles.push_back(cell);
+                }
+            }
             if (!beam.endpoint_odom || (beam.kind != BeamKind::hit && beam.kind != BeamKind::clear)) continue;
             if (beam.position_error_m && (!std::isfinite(*beam.position_error_m) || *beam.position_error_m < 0))
                 throw std::invalid_argument("invalid beam uncertainty");
@@ -852,7 +895,8 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
             const RaySegment ray{odom.inverse(beam.origin_odom), odom.inverse(*beam.endpoint_odom)};
             if (beam.kind == BeamKind::clear) frame.clears.push_back(ray);
             else {
-                frame.hits.push_back(ray);
+                if (beam.prefix) frame.physical_hits.push_back(local.cell_at(ray.endpoint));
+                else frame.hits.push_back(ray); //Compatible old hits grant the complete segment
                 batch.transient_hits.push_back(s.projection.cell_at(endpoint));
                 if (profile) {
                     const auto range = distance(ray.origin, ray.endpoint);
@@ -877,7 +921,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
                     }
                 }
                 const double length = distance(origin, endpoint);
-                if (length > 0 && length <= 5) {
+                if (!beam.prefix && length > 0 && length <= 5) {
                     const Point end{origin.x + 5 * (endpoint.x - origin.x) / length,
                                     origin.y + 5 * (endpoint.y - origin.y) / length};
                     const RaySegment tail{{endpoint.x - s.lattice_origin.x, endpoint.y - s.lattice_origin.y},
@@ -913,6 +957,20 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         if (timing) {
             timing->protected_unique = frame.protected_cells.size();
             timing->transient_unique = batch.transient_hits.size();
+        }
+        if (scan.depth) for (const auto& sample : *scan.depth) {
+            const auto point=world(sample.odom);
+            const auto cell=s.projection.cell_at(point);
+            if (sample.state>3) throw std::invalid_argument("unknown stable terrain state");
+            if (!sample.state) continue; // Unknown never revokes a confirmed class.
+            include(point);
+            auto& state=changes[cell];
+            // Decode preserves capture order. Only simultaneous samples
+            // compete by severity when reprojection collapses cells.
+            auto& stamp=captures[cell];
+            if (sample.stamp>stamp) state=sample.state;
+            else if (sample.stamp==stamp) state=std::max(state,sample.state);
+            stamp=std::max(stamp,sample.stamp);
         }
         batch.minimum_extent = extent;
         free.revoke_inferred(local_revocations);
@@ -1336,7 +1394,23 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         if (scored) scores.publish(s.scores, removed);
         s.scored = scored;
         s.last_sequence = scan.key.sequence;
-        s.display_dirty |= candidate_change || s.raster.current().content_changed;
+        if (scan.depth) {
+            if (!s.depth) s.depth.emplace();
+            for (auto it=changes.begin();it!=changes.end();) {
+                const auto old=s.depth->find(it->first);
+                if (old!=s.depth->end()) {
+                    if (old->second!=it->second) {
+                        depth_changed=true;
+                        old->second=it->second;
+                    }
+                    it=changes.erase(it);
+                } else ++it;
+            }
+            depth_changed |= !changes.empty();
+            s.depth->merge(changes);
+            s.depth_dirty |= depth_changed;
+        }
+        s.display_dirty |= depth_changed || candidate_change || s.raster.current().content_changed;
         s.candidate_world.swap(candidate_world);
     } catch (const CandidateTraversalLimit&) {
         return {StableFrameStatus::capacity, geometry.status, unresolved, "candidate_ray"};
@@ -1346,7 +1420,7 @@ StableFrameResult CellEvidence::consume(std::uint64_t expected, const StableBasi
         return {StableFrameStatus::capacity, geometry.status, unresolved, "raster_extent"};
     }
     ++s.evidence_revision;
-    if (s.raster.current().content_changed) s.persistent_revision = s.evidence_revision;
+    if (depth_changed || s.raster.current().content_changed) s.persistent_revision = s.evidence_revision;
     s.tracker.swap(tracker);
     s.free = std::move(free);
     s.candidates.swap(candidates);
@@ -1408,6 +1482,19 @@ std::uint64_t CellEvidence::evidence_revision() const noexcept { return state_->
 
 std::vector<std::uint8_t> CellEvidence::persistent_pixels() const { return state_->raster.classified_pixels(); }
 
+std::optional<std::vector<std::uint8_t>> CellEvidence::depth_pixels() const {
+    if (!state_->depth) return {};
+    const auto& grid=*state_->raster.current().grid;
+    const auto lo=grid.extent.lower, hi=grid.extent.upper;
+    std::vector<std::uint8_t> pixels(grid.pixels.size());
+    for (const auto& [cell,value] : *state_->depth) {
+        if (cell.x<lo.x || cell.x>=hi.x || cell.y<lo.y || cell.y>=hi.y)
+            throw std::logic_error("depth outside committed lattice");
+        pixels[(cell.y-lo.y)*(hi.x-lo.x)+cell.x-lo.x]=value;
+    }
+    return pixels;
+}
+
 const std::shared_ptr<const FixedGrid>& CellEvidence::display_grid() const {
     auto& s = *state_;
     if (!s.display_dirty && s.display) return s.display;
@@ -1420,11 +1507,11 @@ const std::shared_ptr<const FixedGrid>& CellEvidence::display_grid() const {
         auto& pixel = pixels[(cell.y - occupied.extent.lower.y) * width + cell.x - occupied.extent.lower.x];
         if (pixel != 4) pixel = 3;
     }
-    if (!s.display || !(s.display->extent == occupied.extent) || s.display->pixels != pixels) {
+    if (s.depth_dirty || !s.display || !(s.display->extent == occupied.extent) || s.display->pixels != pixels) {
         s.display = std::make_shared<FixedGrid>(FixedGrid{occupied.extent, occupied.origin,
             s.display ? s.display->version + 1 : 1, std::move(pixels)});
     }
-    s.display_dirty = false;
+    s.depth_dirty = s.display_dirty = false;
     return s.display;
 }
 
@@ -1443,10 +1530,21 @@ StableCheckpoint CellEvidence::capture_checkpoint() const {
         record.evidence_digest = support.evidence_digest;
         cp.supports.emplace(id, std::move(record));
     }
+    if (auto layer=depth_pixels()) return bind_depth(std::move(cp),persistent_pixels(),*layer);
     return cp;
 }
 
 std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheckpoint& cp, const StableGraphCut& loaded) {
+    if (cp.format_version==5) {
+        auto [lidar,depth]=split_checkpoint(cp);
+        auto result=restore_checkpoint(lidar,loaded);
+        auto& layer=result->state_->depth.emplace();
+        const auto lo=cp.extent.lower;
+        const auto width=cp.extent.upper.x-lo.x;
+        for (std::int64_t i=0;i<static_cast<std::int64_t>(depth.size());++i)
+            if (depth[i]) layer.emplace(Cell{lo.x+i%width,lo.y+i/width},depth[i]);
+        return result;
+    }
     if (!cp.cell_format() || cp.resolution_m != .03 || !cp.inferred_rays.empty()
         || !cp.graph.sequence || !loaded.sequence
         || cp.graph.anchors.empty() || !digest_valid(cp.graph.anchor_digest)
@@ -1505,6 +1603,7 @@ std::unique_ptr<CellEvidence> CellEvidence::restore_checkpoint(const StableCheck
 
 CellRuntimeCut CellEvidence::capture_runtime() const {
     const auto& s = *state_;
+    if (s.depth_dirty) display_grid(); // freeze the matching display revision too
     auto cp = capture_checkpoint();
     cp.cut_revision = 0;
     auto data = std::make_shared<CellRuntimeCut::Data>();

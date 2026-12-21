@@ -66,7 +66,10 @@ describe("versioned workspace raster", () => {
       expect(decodeMapManifest({ ...manifest, ...(version === undefined ? {} : { raster_version: version }) }).resolution).toBe(.03);
       expect(decodeMapTile({ ...tile, cells: [-1, 0, 3, 50, 100] }, version).cells).toEqual([-1, 0, 3, 50, 100]);
     }
-    expect(() => decodeMapManifest({ ...manifest, raster_version: 3 })).toThrow();
+    expect(decodeMapManifest({ ...manifest, raster_version: 3 }).raster_version).toBe(3);
+    expect(decodeMapTile({ ...tile, cells: [0, 0x14, 0x21, 0x34, 0x13] }, 3).cells).toEqual([0, 4, 4, 4, 3]);
+    expect(() => decodeMapTile({ ...tile, cells: [0, 0x40, 0, 0, 0] }, 3)).toThrow();
+    expect(() => decodeMapManifest({ ...manifest, raster_version: 4 })).toThrow();
   });
 });
 
@@ -1004,6 +1007,88 @@ it("pins v2 reads, isolates cached versions and fetches only the candidate tile 
   expect(result.current.map?.grid?.values[32]).toBe(1);
   expect(link.sent.filter(entry => entry.type === "map.manifest" &&
     (entry.payload as { raster_read?: { release?: boolean } }).raster_read?.release)).toHaveLength(4);
+});
+
+it("previews each 33×35 batch, preserves old frames and discards a bad edge delta", async () => {
+  const link = new FakeLink();
+  const putImageData = vi.fn();
+  const context = { putImageData, drawImage: vi.fn(), setTransform: vi.fn(), clearRect: vi.fn(),
+    createImageData: (width: number, height: number) =>
+      ({ data: new Uint8ClampedArray(width * height * 4), width, height }) };
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context as unknown as CanvasRenderingContext2D);
+  const tile = (index: number, count: number, last: number) => [0, 0, 0, index, ...Array(count - 1).fill(0), last];
+  const reads = {
+    full: { base: null, batches: [
+      { end: 1, bytes: tile(0, 1024, 0) },
+      { end: 2, bytes: tile(1, 32, 1) },
+      { end: 4, bytes: [...tile(2, 96, 0), ...tile(3, 3, 4)] },
+    ] },
+    // Same edge and illegal high nibble as the Python binary round trip.
+    edge: { base: "full", batches: [{ end: 4, bytes: tile(3, 3, 0x34) }] },
+    bad: { base: "edge", batches: [
+      { end: 2, bytes: tile(1, 32, 4) },
+      { end: 4, bytes: tile(3, 3, 0x40) },
+    ] },
+  };
+  let resume!: () => void;
+  let read: keyof typeof reads = "full";
+  link.requestImpl = async (_type, payload) => {
+    const { raster_read: cursor } = payload as { raster_read: { offset?: number; release?: boolean } };
+    if (cursor.release) return { ok: true };
+    const offset = cursor.offset ?? 0;
+    const { base, batches } = reads[read];
+    const batch = batches.find(part => part.end > offset)!;
+    if (offset) await new Promise<void>(resolve => { resume = resolve; });
+    return { data: { robot_id: "robot-alpha", map_ref: MAP_REF, grid_id: read,
+      width: 33, height: 35, resolution: .03, origin: { x: 0, y: 0, yaw: 0 }, tile_size: 32,
+      raster_version: 3, batchBytes: new Int8Array(batch.bytes), batchEnd: batch.end,
+      raster_batch: { read_id: read, map_generation: "reference", offset, base_grid_id: base } } };
+  };
+  const snap = snapshot({ map_generation: "reference" });
+  const { result, rerender } = renderHook(({ refresh }) => useWorkspaceMap(link, snap,
+    { enabled: true, catalog: false, refresh }), { initialProps: { refresh: 0 } });
+  await flush();
+  const first = result.current.map!;
+  const canvas = (map: OccupancySnapshot) => <MapCanvas stale={false} view={VIEW} map={map} />;
+  const view = render(canvas(first));
+  putImageData.mockClear();
+  await act(async () => resume());
+  const second = result.current.map!;
+  expect(second).not.toBe(first);
+  expect(second.grid?.values).toBe(first.grid?.values);
+  expect(second.grid?.tiles?.hashes).toBe(first.grid?.tiles?.hashes);
+  expect(result.current.availability).toBe("loading");
+  view.rerender(canvas(second));
+  expect(putImageData).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ width: 1, height: 32 }), 32, 0);
+  putImageData.mockClear();
+  await act(async () => resume());
+  expect(result.current.availability).toBe("ready");
+  view.rerender(canvas(result.current.map!));
+  expect(putImageData.mock.calls.map(([, x, y]) => [x, y])).toEqual([[0, 32], [32, 32]]);
+  expect(result.current.map?.grid?.values).toHaveLength(33 * 35);
+  expect(result.current.map?.grid?.tiles?.pages).toBeUndefined();
+  read = "edge";
+  rerender({ refresh: 1 });
+  await flush();
+  const complete = result.current.map!;
+  expect(complete.grid?.tiles?.hashes).toEqual(["full", "full", "full", "edge"]);
+  expect(complete.grid?.values.at(-1)).toBe(4);
+  view.rerender(canvas(complete));
+  read = "bad";
+  rerender({ refresh: 2 });
+  await flush();
+  view.rerender(canvas(result.current.map!));
+  await act(async () => resume());
+  expect(result.current.availability).toBe("raster_unavailable");
+  expect(result.current.map).toBe(complete);
+  expect(complete.grid?.values[31 * 33 + 32]).toBe(1);
+  view.rerender(canvas(complete));
+  const lastPixel = () => [...putImageData.mock.calls.at(-1)![0].data.slice(-4)];
+  expect(lastPixel()).toEqual([216, 211, 203, 255]);
+  view.rerender(canvas(first));
+  expect(lastPixel()).toEqual([66, 68, 73, 255]);
+  view.rerender(canvas(second));
+  expect(lastPixel()).toEqual([216, 211, 203, 255]);
 });
 
 it("rejects a raster version change between binary batches without caching the partial grid", async () => {

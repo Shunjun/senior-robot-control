@@ -85,6 +85,35 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.navigation.close()
 
+    async def test_depth_only_cliff_during_plan_leaves_side_route(self):
+        from minimal_vehicle.navigation import _FrontierSelection, _opening
+
+        g = Geometry(200, 200, 0.03, 0, 0, 0)
+        before = Raster.from_layers(g, bytes([4] + [1] * 199) * 200, bytes(40000))
+        depth = bytearray(40000)
+        depth[100 * 200 + 100] = 3
+        after = before.with_layers(depth=bytes(depth))
+        center = RobotPosePayload(x=3.0, y=3.0, yaw=0.0)
+        self.assertNotEqual(_opening(before, center, 0.3), _opening(after, center, 0.3))
+        self.mapping.raster = before
+        start = RobotPosePayload(x=1.0, y=3.0, yaw=0.0)
+        self.mapping.observation.pose = start
+        self.navigation.target = RobotPosePayload(x=7.0, y=3.0, yaw=0.0)
+        segment = _FrontierSelection(self.navigation, lambda: False)
+        await segment.prepare()
+
+        async def plan(point):
+            self.mapping.raster = after
+            return [start, point]
+
+        chosen = await segment.select(plan, 0.25, 0.25)
+        self.assertIsNotNone(chosen)
+        self.assertGreater(abs(chosen.y - 3), 0.3)
+        self.mapping.observation.pose = center
+        self.assertFalse(self.navigation._arrival_clear())
+        self.mapping.observation.pose = chosen
+        self.assertTrue(self.navigation._arrival_clear())
+
     async def test_loss_cancels_even_with_cached_pose(self):
         self.assertTrue(self.goal().ok)
         self.action.accept.set()

@@ -2,13 +2,22 @@
 
 import asyncio
 import math
+import os
 import re
+import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from minimal_vehicle.drive import ChassisLink, Drive, NavigationRun, Velocity
+from minimal_vehicle.drive import (
+    COMMAND_TIMEOUT_SECONDS,
+    ChassisLink,
+    Drive,
+    NavigationRun,
+    Velocity,
+)
+from vehicle_core.sensor_policy import default_policy
 
 if TYPE_CHECKING:
     from sensor_msgs.msg import LaserScan
@@ -128,6 +137,108 @@ def publish_twist(
     publisher.publish(twist)
 
 
+class _TerrainOutput:
+    """Match a single controller decision to its physical projection and run."""
+
+    def __init__(self, run, clock, sectors):
+        self.run = run
+        self.clock = clock
+        self.sectors = ScanSectors(0, sectors.front_half_angle_rad, sectors.rear_half_angle_rad)
+        self.source = ""
+        self.retired = set()
+        self.generation = self.latest = self.sequence = self.barrier = 0
+        self.last_clock = clock.now().nanoseconds
+
+    def now(self):
+        now = self.clock.now().nanoseconds
+        if now < self.last_clock:
+            self.latest = self.barrier = 0
+            if self.source:
+                self.retired.add(self.source)
+            self.source = ""
+            self.invalidate()
+        self.last_clock = now
+        return now
+
+    def invalidate(self):
+        self.run.permit_deadline = 0.0
+        self.run.receive(0, 0)
+
+    def stop(self):
+        self.barrier = self.now()
+        self.invalidate()
+
+    def project(self, message):
+        scan = message.scan
+        stamp = scan.header.stamp.sec * 10**9 + scan.header.stamp.nanosec
+        age = (self.now() - stamp) / 1e9
+        remaining = default_policy().hard_age_s - age
+        if (
+            not message.source
+            or message.source in self.retired
+            or stamp <= 0
+            or scan.header.stamp.nanosec >= 10**9
+            or age < 0
+            or remaining <= 0
+        ):
+            return
+        if message.source != self.source:
+            if stamp < self.latest:
+                return
+            if self.source:
+                self.retired.add(self.source)
+        elif message.generation < self.generation:
+            return
+        if (message.source, message.generation) != (self.source, self.generation):
+            self.source, self.generation = message.source, message.generation
+            self.latest = 0
+            self.invalidate()
+        if message.epoch_only or stamp <= self.latest:
+            return
+        self.latest = stamp
+        if (
+            scan.header.frame_id != "base_footprint"
+            or not scan.ranges
+            or not (
+                math.isfinite(scan.angle_min)
+                and 0 < scan.angle_increment < math.inf
+                and 0 <= scan.range_min < scan.range_max < math.inf
+            )
+        ):
+            self.invalidate()
+            self.run.observe_projection(None, None, 0.0)
+            return
+        self.run.observe_projection(*self.sectors.distances(scan), remaining)
+
+    def checked(self, decision):
+        now = self.now()
+        if decision.sequence <= self.sequence:
+            return
+        self.sequence = decision.sequence
+        v, w = decision.twist.linear.x, decision.twist.angular.z
+        if not v and not w:
+            self.stop()
+            return
+        stamp = min(decision.lidar_stamp, decision.depth_stamp)
+        until = min(
+            decision.deadline,
+            decision.issued + round(COMMAND_TIMEOUT_SECONDS * 1e9),
+            stamp + round(default_policy().hard_age_s * 1e9),
+        )
+        if not (
+            decision.source
+            and (decision.source, decision.generation) == (self.source, self.generation)
+            and self.barrier < decision.issued <= now < until
+            and 0 < decision.lidar_stamp == self.latest
+            and 0 < decision.depth_stamp <= decision.issued
+            and decision.lidar_stamp <= decision.issued
+        ):
+            self.invalidate()
+            return
+        self.run.permit_deadline = time.monotonic() + (until - now) / 1e9
+        self.run.receive(v, w)
+
+
 class RosIO:
     """Adapt the configured ROS topics without importing any existing vehicle stack."""
 
@@ -184,19 +295,41 @@ class RosIO:
             raise ValueError("expected a private Nav2 run topic")
         run = drive.start_navigation()
 
-        def receive(message: TwistMessage) -> None:
-            run.receive(message.linear.x, message.angular.z)
+        run.projected = bool(os.environ.get("SENIOR_TERRAIN_SWEEP"))
+        subscriptions = []
 
-        subscription = None
+        def receive(message: TwistMessage) -> None:
+            if not run.projected:
+                run.receive(message.linear.x, message.angular.z)
+            elif not message.linear.x and not message.angular.z:
+                # ControllerServer also publishes zero on cancellation and
+                # completion. Its unnumbered nonzero messages grant nothing.
+                output.stop()
+
         try:
-            subscription = self._node.create_subscription(self._twist_type, topic, receive, 1)
+            if run.projected:
+                from lslidar_msgs.msg import TerrainCommand, TerrainRisk
+
+                output = _TerrainOutput(run, self._node.get_clock(), self._sectors)
+
+                subscriptions.append(
+                    self._node.create_subscription(
+                        TerrainRisk, "/terrain/risk", output.project, self._scan_qos
+                    )
+                )
+                subscriptions.append(
+                    self._node.create_subscription(
+                        TerrainCommand, topic + "/checked", output.checked, 1
+                    )
+                )
+            subscriptions.append(
+                self._node.create_subscription(self._twist_type, topic, receive, 1)
+            )
             yield run
         finally:
-            try:
-                run.revoke()
-            finally:
-                if subscription is not None:
-                    self._node.destroy_subscription(subscription)
+            run.revoke()
+            for subscription in subscriptions:
+                self._node.destroy_subscription(subscription)
 
     def publish(self, velocity: Velocity) -> None:
         """Send a command to the configured Twist topic."""

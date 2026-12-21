@@ -1,7 +1,8 @@
 #include "n10plus_geometry_profile.hpp"
 #include "map_write.hpp"
 #include "observation_ledger.hpp"
-#include "sweep_geometry.hpp"
+#include "terrain_record.hpp"
+#include <lslidar_msgs/msg/terrain_sweep.hpp>
 #include "relocalization_index.hpp"
 #include "tracking_consistency.hpp"
 #include <lslidar_msgs/msg/compensated_sweep.hpp>
@@ -53,6 +54,14 @@ constexpr double no_return_clear_distance_m = 5.0;
 
 using Scan = sensor_msgs::msg::LaserScan;
 using Sweep = lslidar_msgs::msg::CompensatedSweep;
+using Terrain = lslidar_msgs::msg::TerrainSweep;
+struct SweepInput {
+    Sweep::ConstSharedPtr legacy;
+    Terrain::ConstSharedPtr terrain;
+    const Sweep* operator->() const { return terrain ? &terrain->sweep : legacy.get(); }
+    const Sweep& operator*() const { return *operator->(); }
+    explicit operator bool() const { return operator->()!=nullptr; }
+};
 // Private to the SDK buffer. Never change the parent of a physical frame.
 constexpr char virtual_laser[] = "mv_circle_end_projection";
 using Anchors = std::map<std::string, AnchorPose2D>;
@@ -62,7 +71,7 @@ using Bytes = std::vector<std::uint8_t>;
 using Digest = std::array<unsigned char, SHA256_DIGEST_LENGTH>;
 using Json = boost::property_tree::ptree;
 Json parse_json(const std::string& text) {
-    if (text.size() > 3*1024*1024) throw std::length_error("journal command bounds");
+    if (text.size() > 2*observation_limit+legacy_limit) throw std::length_error("journal command bounds");
     Json value; std::istringstream stream(text); boost::property_tree::read_json(stream,value);
     return value;
 }
@@ -343,8 +352,15 @@ public:
                         live_input_ = true;
                     }
                 });
-            sweep_sub_ = create_subscription<Sweep>("/lidar/compensated_sweep", rclcpp::SensorDataQoS(),
-                [this](Sweep::ConstSharedPtr sweep) { receive_sweep(std::move(sweep)); });
+            const auto topic=declare_parameter<std::string>("terrain_sweep_topic","");
+            if (!topic.empty()) {
+                terrain_sub_=create_subscription<Terrain>(topic,rclcpp::QoS(16),
+                    [this](Terrain::ConstSharedPtr t){ receive_sweep({{},std::move(t)}); });
+            } else {
+                //Compatible CompensatedSweep v1 retains its original topic and CDR.
+                sweep_sub_=create_subscription<Sweep>("/lidar/compensated_sweep",rclcpp::SensorDataQoS(),
+                    [this](Sweep::ConstSharedPtr s){ receive_sweep({std::move(s),{}}); });
+            }
         }
         journal_drain_ = create_service<std_srvs::srv::Trigger>("journal/drain",
             [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
@@ -394,21 +410,23 @@ private:
     bool fail_after_sdk_ = false;
 #endif
     rclcpp::Subscription<Sweep>::SharedPtr sweep_sub_;
+    rclcpp::Subscription<Terrain>::SharedPtr terrain_sub_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr input_control_;
     bool live_input_ = false;
-    Sweep::ConstSharedPtr match_sample_;
+    SweepInput match_sample_;
     std::int64_t last_match_stamp_ = 0;
-    std::deque<std::pair<Scan::ConstSharedPtr, Sweep::ConstSharedPtr>> pending_sweeps_;
+    std::deque<std::pair<Scan::ConstSharedPtr, SweepInput>> pending_sweeps_;
     struct PreparedObservation {
         Bytes scan, odom, laser;
         geometry_msgs::msg::TransformStamped laser_tf, base_laser_tf;
         AnchorPose2D raw{};
         std::uint64_t sampled=0, stamp=0;
         std::uint64_t graph_before=0, evidence_before=0, persistent_before=0;
-        Sweep::ConstSharedPtr sweep;
+        SweepInput sweep;
         std::vector<GeometryBeam> rays;
         std::optional<AnchorPose2D> local_anchor{};
         std::optional<MapWrite> write{};
+        std::uint64_t depth_through=0;
     };
     std::optional<PreparedObservation> processing_;
     bool sdk_addscan_entered_ = false;
@@ -557,7 +575,7 @@ private:
         if(record.sequence!=d || record.metadata!=last_context_ || observation_digest(bytes)!=terminal_digest_)
             throw std::invalid_argument("handoff terminal record differs");
         const auto meta=parse_json(record.metadata);
-        const auto old=record.version==3 ? projection(*stored_sweep(record,meta)) : uncdr<Scan>(record.scan);
+        const auto old=record.version>=3 ? projection(*stored_sweep(record,meta)) : uncdr<Scan>(record.scan);
         const auto odom=uncdr<Transform>(record.odom);
         const auto mount=uncdr<Transform>(observation_unhex(meta.get<std::string>("base_laser_cdr_hex"),4096));
         planar(odom);planar(mount);
@@ -636,7 +654,7 @@ private:
             throw std::logic_error("no verified localization target");
         mode_="matching";
         live_input_ = false;
-        match_sample_.reset();
+        match_sample_={};
         last_match_stamp_ = 0;
         scan_filter_->clear();
         pending_sweeps_.clear();
@@ -684,7 +702,6 @@ private:
         match_status_="waiting";
         if (!sample) return;
         const auto& sweep = *sample;
-        validate_sweep(sweep);
         check_continuity(sweep,true);
         const rclcpp::Time stamp(sweep.header.stamp,get_clock()->get_clock_type());
         if (stamp.nanoseconds() <= last_match_stamp_) return;
@@ -707,7 +724,7 @@ private:
         loc::Frame frame{sweep.raw.circle,stamp.seconds(),{raw.x,raw.y,raw.yaw},{}};
         tf2::Transform body;
         tf2::fromMsg(mount.transform,body);
-        const auto rays=sweep_geometry(sweep,[&](double x,double y) {
+        const auto rays=view(sample,true,[&](double x,double y) {
             const auto p=body*tf2::Vector3(x,y,0);
             return Point{p.x(),p.y()};
         });
@@ -727,7 +744,7 @@ private:
             matcher_.reset();
             return;
         }
-        auto proof=cdr(sweep);
+        auto proof=source_bytes(sample);
         for(const auto& tf:{cdr(odom),cdr(mount)}) proof.insert(proof.end(),tf.begin(),tf.end());
         const auto digest=hash_bytes(proof);
         match_proof_.insert(match_proof_.end(),digest.begin(),digest.end());
@@ -868,7 +885,7 @@ private:
                     throw std::invalid_argument("cut graph/fixed proof");
             }
             const auto cp=decode_checkpoint(read_bytes(prefix+".fixed"));
-            if (!cp.cell_format()) throw std::invalid_argument("journal restore requires five-state checkpoint");
+            if (!cp.cell_layout()) throw std::invalid_argument("journal restore requires five-state checkpoint");
             if(context.get<std::string>("map_id")!=map || json_u64(context,"content_generation")!=generation
                 || json_u64(context,"graph_after")!=cp.graph.sequence || json_u64(context,"evidence_after")!=cp.evidence_revision
                 || context.get<std::string>("owner_id")!=cut.get<std::string>("owner_id")
@@ -903,7 +920,7 @@ private:
             reference_=cp.graph.reference_generation;graph_->reference_generation=reference_;graph_->sequence=cp.graph.sequence;
             evidence_epoch_=saved_epoch;
             evidence_=std::move(runtime_candidate);
-            const auto pixels=evidence_->persistent_pixels();
+            const auto pixels=cp.format_version==5 ? cp.packed_cells : evidence_->persistent_pixels();
             if(observation_digest(pixels)!=cut.get<std::string>("proof_sha256.fixed_grid"))
                 throw std::invalid_argument("cut raster proof");
             if(persistent_state_digest()!=context.get<std::string>("persistent_state_sha256"))
@@ -994,7 +1011,7 @@ private:
         const bool reanchor=changed && next_bridge->reanchor;
         if(record_epoch.empty() || (sequence!=1 && (record_epoch!=evidence_epoch_)!=reanchor))
             throw std::invalid_argument("unconfirmed evidence runtime epoch transition");
-        if((value.version!=3 && (bool(next_bridge)!=(value.version==2) || reanchor)) || (bridge_&&!next_bridge))
+        if((value.version<3 && (bool(next_bridge)!=(value.version==2) || reanchor)) || (bridge_&&!next_bridge))
             throw std::invalid_argument("journal bridge version");
         if(changed) {
             if(next_bridge->through!=sequence-1 || next_bridge->previous!=(bridge_?bridge_->id:"")
@@ -1034,6 +1051,10 @@ private:
             throw std::runtime_error("record TF insertion failed");
         const auto sampled=json_u64(metadata,"sampled_steady_ns");
         processing_=prepare_observation(*scan,sampled,true,sweep);
+        if (sweep.terrain && (json_u64(metadata,"depth_generation")!=sweep.terrain->generation ||
+            json_u64(metadata,"depth_through_ns")!=processing_->depth_through ||
+            json_u64(metadata,"map_write_version")!=current_map_write_version))
+            throw std::invalid_argument("terrain replay frontier differs");
         const auto same_physical_transform=[&](const auto& reconstructed,const auto& original) {
             if(reconstructed.header!=original.header || reconstructed.child_frame_id!=original.child_frame_id)
                 throw std::invalid_argument("record reconstructed TF identity/time differs");
@@ -1060,7 +1081,7 @@ private:
         // lookup's rounded coordinates. SDK acceptance and every fixed proof stay exact.
         processing_->scan=value.scan;processing_->odom=value.odom;processing_->laser=value.laser;
         processing_->laser_tf=laser;processing_->base_laser_tf=extrinsic;
-        if (sweep) processing_->rays=circle_rays(*sweep,laser);
+        if (sweep) processing_->rays=circle_rays(sweep,laser);
         processing_->raw={{raw[0],raw[1]},raw[2]};
         processing_replay_=true;
         registered_.reset();sdk_addscan_entered_=false;sdk_raw_=processing_->raw;fixed_status_=4;
@@ -1232,7 +1253,12 @@ private:
         return scan;
     }
 
-    static void validate_sweep(const Sweep& s) {
+    static Bytes source_bytes(const SweepInput& input) {
+        return input.terrain ? cdr(*input.terrain) : cdr(*input);
+    }
+
+    static void validate_sweep(const SweepInput& input) {
+        const auto& s=*input;
         const auto& raw = s.raw;
         const auto& scan = s.projection;
         const auto name = [](const std::string& value) {
@@ -1242,7 +1268,7 @@ private:
         if (!name(raw.source) || !name(s.prediction_source) || !name(raw.frame_id) ||
             !name(s.header.frame_id) || s.header.frame_id == raw.frame_id ||
             s.header.frame_id == virtual_laser || raw.frame_id == virtual_laser ||
-            !raw.circle || !s.prediction_version || s.algorithm_version != 1 ||
+            !raw.circle || !s.prediction_version || s.algorithm_version != (input.terrain ? 2 : 1) ||
             !(raw.end_time >= 1e-9 && raw.end_time < 2147483648.) ||
             std::llround(raw.end_time*1e9L) != rclcpp::Time(s.header.stamp).nanoseconds() ||
             scan.header != s.header || s.beams.empty() || s.beams.size() != raw.beams.size() ||
@@ -1258,7 +1284,13 @@ private:
             })) throw std::invalid_argument("invalid compensated sweep identity or projection");
         Transform physical;
         physical.transform = s.body_from_sensor;
-        planar(physical);
+        if (!input.terrain) return planar(physical); //Compatible planar v1 only
+        const auto& q=physical.transform.rotation;
+        const auto& p=physical.transform.translation;
+        if (!(std::abs(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w-1)<1e-5) ||
+            !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+            throw std::invalid_argument("invalid terrain mount");
+        validate_terrain(*input.terrain);
     }
 
     static std::string sweep_metadata(const Sweep& s) {
@@ -1275,17 +1307,19 @@ private:
         return out.str();
     }
 
-    static Sweep::ConstSharedPtr stored_sweep(const DecodedObservation& value, const Json& metadata) {
-        if (value.version != 3) {
+    static SweepInput stored_sweep(const DecodedObservation& value, const Json& metadata) {
+        if (value.version < 3) {
             //Compatible v1/v2 have no compensation identity.
             if (metadata.count("algorithm_version")) throw std::invalid_argument("record version mismatch");
             return {};
         }
-        auto s = std::make_shared<Sweep>(uncdr<Sweep>(value.scan));
-        validate_sweep(*s);
+        SweepInput s;
+        if (value.version==4) s.terrain=std::make_shared<Terrain>(uncdr<Terrain>(value.scan));
+        else s.legacy=std::make_shared<Sweep>(uncdr<Sweep>(value.scan)); //Compatible
+        validate_sweep(s);
         if (metadata.get<std::string>("laser_frame") != virtual_laser ||
             json_u64(metadata,"source_stamp_ns") != static_cast<std::uint64_t>(rclcpp::Time(s->header.stamp).nanoseconds()) ||
-            cdr(*s).size() != value.scan.size())
+            source_bytes(s).size() != value.scan.size())
             throw std::invalid_argument("record sweep stamp or size");
         if (metadata.get<std::string>("source") != s->raw.source ||
             json_u64(metadata,"circle") != s->raw.circle ||
@@ -1326,9 +1360,23 @@ private:
             throw std::invalid_argument("installation changed or stale source circle");
     }
 
-    void receive_sweep(Sweep::ConstSharedPtr sweep) {
+    void receive_sweep(SweepInput sweep) {
         std::lock_guard<OwnerGate> lock(gate_);
         if (journal_.poisoned()) return;
+        if (mode_!="matching" && (mode_!="live" || !live_input_)) return;
+        try {
+            validate_sweep(sweep);
+            if (sweep.terrain) {
+                const auto mount=tf_->lookupTransform(sweep->header.frame_id,sweep->raw.frame_id,
+                    rclcpp::Time(sweep->header.stamp,get_clock()->get_clock_type()));
+                if (mount.transform!=sweep->body_from_sensor)
+                    throw std::invalid_argument("terrain installation differs from acquisition TF");
+            }
+        }
+        catch (const std::exception& e) {
+            RCLCPP_WARN(get_logger(),"Skipped invalid circle: %s",e.what());
+            return;
+        }
         if (mode_ == "matching" && matcher_) {
             // The command consumes the newest sample exactly once. Only the
             // attempt identity crosses the process boundary, never the scan.
@@ -1340,7 +1388,6 @@ private:
         }
         if (mode_ != "live" || !live_input_) return;
         try {
-            validate_sweep(*sweep);
             if (managed_restore_ && graph_ && last_context_!="{}") {
                 const auto previous=parse_json(last_context_);
                 const auto prediction=epoch_boundary() ? match_prediction_ :
@@ -1372,11 +1419,18 @@ private:
         }
     }
 
-    std::vector<GeometryBeam> circle_rays(const Sweep& sweep, const Transform& laser) const {
+    template<class ToOdom>
+    static std::vector<GeometryBeam> view(const SweepInput& input,bool matching,ToOdom to_odom) {
+        if (input.terrain) return terrain_view(*input.terrain,to_odom,matching);
+        return sweep_geometry(*input,to_odom); //Compatible v1
+    }
+
+    std::vector<GeometryBeam> circle_rays(const SweepInput& sweep, const Transform& laser,
+                                          bool matching=true) const {
         tf2::Transform odom_from_body;
         tf2::fromMsg(laser.transform, odom_from_body);
         if (bridge_) odom_from_body = rigid(bridge_->pose) * odom_from_body;
-        return sweep_geometry(sweep, [&](double x,double y) {
+        return view(sweep,matching,[&](double x,double y) {
             const auto p = odom_from_body * tf2::Vector3(x,y,0);
             return Point{p.x(),p.y()};
         });
@@ -1401,7 +1455,7 @@ private:
     }
 
     PreparedObservation prepare_observation(const Scan& scan, std::uint64_t sampled, bool historical=false,
-                                            Sweep::ConstSharedPtr sweep={}) {
+                                            SweepInput sweep={}) {
         if(sweep) check_continuity(*sweep);
         else if(last_context_!="{}" && parse_json(last_context_).get<std::string>("laser_frame")!=scan.header.frame_id)
             throw std::invalid_argument("observation sensor frame changed within content stream");
@@ -1426,13 +1480,26 @@ private:
         if (sweep) check_projection_mount(*sweep,base_laser);
         // Decode and validate the echoes before a live SDK mutation. During
         // replay use the stored transform after its physical proof is checked.
-        auto rays = sweep && !historical ? circle_rays(*sweep,laser) : std::vector<GeometryBeam>{};
+        auto rays = sweep && !historical ? circle_rays(sweep,laser) : std::vector<GeometryBeam>{};
         Bytes source;
-        if (!historical) source = sweep ? cdr(*sweep) : cdr(scan);
+        if (!historical) source = sweep ? source_bytes(sweep) : cdr(scan);
+        std::uint64_t through=0;
+        if (sweep.terrain) {
+            std::uint64_t generation=0;
+            if (!epoch_boundary() && last_context_!="{}") {
+                const auto prior=parse_json(last_context_);
+                if (prior.get<std::string>("prediction_source","")==sweep->prediction_source &&
+                    prior.get<unsigned>("algorithm_version",0)==2) {
+                    generation=json_u64(prior,"depth_generation");
+                    through=json_u64(prior,"depth_through_ns");
+                }
+            }
+            through=depth::advance_watermark(*sweep.terrain,generation,through);
+        }
         return {std::move(source), cdr(odom), cdr(laser), std::move(laser), std::move(base_laser),
                 anchor_pose(raw), sampled,
                 static_cast<std::uint64_t>(stamp.nanoseconds()), graph_ ? graph_->sequence : 0,
-                evidence_->evidence_revision(), evidence_->persistent_revision(), std::move(sweep), std::move(rays)};
+                evidence_->evidence_revision(), evidence_->persistent_revision(), std::move(sweep), std::move(rays),{},{},through};
     }
     std::string continuation() const {
         std::ostringstream out;
@@ -1496,6 +1563,9 @@ private:
             << ",\"anchor_digest\":" << observation_text(graph_?graph_->anchor_digest:"")
             << ",\"legacy\":" << (legacy_ ? "true" : "false")
             << ",\"fixed_protocol\":1,\"fixed_status\":" << fixed_status_;
+        if (input.sweep.terrain)
+            out << ",\"depth_generation\":" << input.sweep.terrain->generation
+                << ",\"depth_through_ns\":" << input.depth_through;
         if (const auto& write = input.write) {
             out << ",\"map_write_version\":" << write->version << ",\"map_write\":{\"graph\":" << write->graph
                 << ",\"anchor\":" << write->anchor << ",\"delta\":";
@@ -1629,7 +1699,7 @@ private:
             const auto watermark = journal_.completed();
             const auto running = evidence_->evidence_revision();
             const auto captured = evidence_->capture_checkpoint();
-            const auto pixels = evidence_->persistent_pixels();
+            const auto pixels = captured.format_version==5 ? captured.packed_cells : evidence_->persistent_pixels();
             const auto freeze_started=std::chrono::steady_clock::now();
             //Compatible: ordinary pre-journal SDK callers have no map/generation binding.
             // Their existing v2 receipt remains diagnostic, never a managed restore cut.
@@ -1713,8 +1783,9 @@ private:
                     if (proof != fixed_proof(prefix, payload)) {
                         throw std::invalid_argument("fixed payload and SDK files differ from restore proof");
                     }
-                    auto candidate = MappingEvidence::restore_checkpoint(decode_checkpoint(payload), *graph_);
-                    write_fixed(prefix, payload, candidate->persistent_pixels());
+                    const auto cp=decode_checkpoint(payload);
+                    auto candidate = MappingEvidence::restore_checkpoint(cp, *graph_);
+                    write_fixed(prefix, payload, cp.format_version==5 ? cp.packed_cells : candidate->persistent_pixels());
                     evidence_ = std::move(candidate);
                     fixed_ = true;
                     legacy_ = false;
@@ -1767,7 +1838,7 @@ private:
     void laserCallback(Scan::ConstSharedPtr scan) override {
         std::lock_guard<OwnerGate> lock(gate_);
         //Compatible Only standalone legacy fixtures use the raw SDK subscription.
-        if (!sweep_sub_) return process_scan(scan, {});
+        if (!sweep_sub_ && !terrain_sub_) return process_scan(scan, {});
         if (!live_input_) return;
         const auto it = std::find_if(pending_sweeps_.begin(), pending_sweeps_.end(),
             [&](const auto& pair) { return pair.first == scan; });
@@ -1818,7 +1889,7 @@ private:
         publish_observation("local_correction", input.stamp, false, input.rays.size(), hits, nullptr, fit);
     }
 
-    void process_scan(Scan::ConstSharedPtr scan, Sweep::ConstSharedPtr sweep) {
+    void process_scan(Scan::ConstSharedPtr scan, SweepInput sweep) {
         //Compatible: historical stock/v1/v2 owners have no incremental consumer.
         // They must never reserve unacknowledged journal entries or hit its budget.
         if(!evidence_->cell_mode()) {
@@ -1831,7 +1902,7 @@ private:
                     PreparedObservation input;
                     input.sweep=sweep;
                     input.laser_tf=tf_->lookupTransform(odom_frame_,scan->header.frame_id,rclcpp::Time(scan->header.stamp,get_clock()->get_clock_type()));
-                    if (sweep) input.rays=circle_rays(*sweep,input.laser_tf);
+                    if (sweep) input.rays=circle_rays(sweep,input.laser_tf);
                     processing_=std::move(input);consume_scan(*scan,static_cast<std::uint64_t>(sampled));processing_.reset();
                 }
                 if(refresh_graph()) publish_observation("historical_scan",rclcpp::Time(scan->header.stamp).nanoseconds(),
@@ -1898,7 +1969,14 @@ private:
                 }
                 processing_->local_anchor = step.anchor;
             }
-            entry = &journal_.begin(input.scan.size() + input.odom.size() + input.laser.size() + 8192 + 36 + SHA256_DIGEST_LENGTH);
+            if (sweep.terrain && !graph_ && std::none_of(input.rays.begin(),input.rays.end(),
+                    [](const auto& ray){ return ray.kind==BeamKind::hit; })) {
+                processing_.reset(); // no physical basis for an initial map anchor
+                return;
+            }
+            const auto reservation=input.scan.size()+input.odom.size()+input.laser.size()+8192+36+SHA256_DIGEST_LENGTH;
+            if (!sweep.terrain && reservation>legacy_limit) throw std::length_error("legacy record size");
+            entry = &journal_.begin(reservation);
         } catch (const std::exception& error) {
             processing_.reset();
             RCLCPP_WARN(get_logger(), "Observation rejected before SDK: %s", error.what());
@@ -1935,7 +2013,7 @@ private:
                     static_cast<unsigned long long>(entry->sequence), fixed_rejection_.c_str(), int(bool(registered_)));
             }
             last_context_ = metadata;
-            encode_observation(entry->payload, entry->sequence, metadata, processing_->scan, processing_->odom, processing_->laser,sweep?3:(bridge_?2:1));
+            encode_observation(entry->payload, entry->sequence, metadata, processing_->scan, processing_->odom, processing_->laser,sweep.terrain?4:sweep?3:(bridge_?2:1));
             terminal_digest_=observation_digest(entry->payload);
             journal_.finish(clean);
             const auto event = !clean ? "journal_failed" :
@@ -1987,7 +2065,13 @@ private:
             frame.key.bridge_gid = sweep->prediction_source;
             frame.key.sequence = sweep->raw.circle;
             frame.geometry_id = sweep->raw.frame_id;
-            frame.beams = std::move(processing_->rays);
+            if (sweep.terrain) {
+                frame.beams=circle_rays(sweep,processing_->laser_tf,false);
+                frame.depth=depth::decode_frames(*sweep.terrain,stamp.nanoseconds(),[&](double x,double y) {
+                    const auto pose=canonical(Pose{x,y,0});
+                    return Point{pose.x,pose.y};
+                });
+            } else frame.beams = std::move(processing_->rays);
             for (const auto& beam : frame.beams) hits += beam.kind == BeamKind::hit;
         } else {
             auto laser = processing_->laser_tf.transform;
@@ -2067,7 +2151,8 @@ private:
         }
         if (evidence_->cell_mode()) {
             std_msgs::msg::UInt8MultiArray message;
-            message.data = encode_cell_display(grid, .03, graph_->sequence);
+            const auto layer=evidence_->depth_pixels();
+            message.data = encode_cell_display(grid, .03, graph_->sequence,layer ? &*layer : nullptr);
             cell_pub_->publish(message);
             published_version_ = grid.version;
             published_graph_ = graph_->sequence;

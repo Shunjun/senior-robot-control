@@ -5,6 +5,7 @@ from struct import Struct
 from senior_contracts.responses import MapManifestSuccess, TypedResponseEnvelope
 from senior_contracts.wire import MAX_MESSAGE_BYTES, serialize_envelope, validate_frame
 
+DUAL_CELLS = bytes((depth << 4) | lidar for depth in range(4) for lidar in range(5))
 MAGIC = b"MVG1"
 _PREFIX = Struct(">4sII")  # JSON byte length, exclusive tile frontier
 _INDEX = Struct(">I")
@@ -45,6 +46,8 @@ def decode_batch(raw: bytes, robot: str) -> TypedResponseEnvelope:
     batch = data.raster_batch
     if not batch or data.robot_id != robot or data.raster_page is not None:
         raise ValueError("invalid batch identity")
+    if data.raster_version == 3 and data.resolution != 0.03:
+        raise ValueError("invalid dual-layer resolution")
     size = data.tile_size
     columns = (data.width + size - 1) // size
     if not batch.offset < end <= columns * ((data.height + size - 1) // size):
@@ -57,9 +60,11 @@ def decode_batch(raw: bytes, robot: str) -> TypedResponseEnvelope:
         if not expected <= index < end or (batch.base_grid_id is None and index != expected):
             raise ValueError("invalid tile order")
         row, col = divmod(index, columns)
-        pos += _INDEX.size + min(size, data.width - col * size) * min(
-            size, data.height - row * size
-        )
+        pos += _INDEX.size
+        start = pos
+        pos += min(size, data.width - col * size) * min(size, data.height - row * size)
+        if data.raster_version == 3 and raw[start:pos].translate(None, DUAL_CELLS):
+            raise ValueError("invalid dual-layer tile")
         expected = index + 1
     if pos != len(raw) or (batch.base_grid_id is None and expected != end):
         raise ValueError("incomplete raster batch")

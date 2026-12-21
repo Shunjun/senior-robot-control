@@ -69,6 +69,41 @@ class ObservationCheckpointTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.fixed(5).validate_raster(self.raster)
 
+    def test_bound_depth_receipt_rejects_changed_pixel_and_candidate(self):
+        for pixel in (0x34, 0x13, 0x40):
+            original = self.fixed(5)
+            payload = bytearray(original.payload)
+            checksum = 14695981039346656037
+            for byte in (5, 4, pixel):
+                checksum = ((checksum ^ byte) * 1099511628211) & ((1 << 64) - 1)
+            payload[-20:-12] = pack("<Q", checksum)
+            payload.extend((4, pixel))
+            payload[12:20] = pack("<Q", len(payload))
+            self.prefix.with_suffix(".fixed").write_bytes(payload)
+
+            def write_grid(value, payload=payload, original=original):
+                grid = bytes([value])
+                self.prefix.with_suffix(".fixed-grid").write_bytes(grid)
+                self.prefix.with_suffix(".fixed-proof").write_bytes(
+                    sha256(payload).digest()
+                    + original.proof.posegraph_sha256
+                    + original.proof.scan_data_sha256
+                    + sha256(grid).digest()
+                )
+
+            write_grid(pixel)
+            if pixel != 0x34:
+                with self.assertRaises(ValueError):
+                    FixedCapture.read(self.prefix)
+                continue
+            capture = FixedCapture.read(self.prefix)
+            self.assertEqual(capture.raster.cells_view().item(), 4)
+            self.assertEqual(capture.raster.depth_view().item(), 3)
+            self.assertEqual(capture.fixed.restore_raster(), capture.raster)
+            write_grid(0x24)
+            with self.assertRaises(ValueError):
+                FixedCapture.read(self.prefix)
+
     def save(self, watermark, *, expected=None, selection=1):
         return self.storage.save_fixed(
             "a",
@@ -311,6 +346,27 @@ class ObservationCheckpointTests(unittest.TestCase):
             invalid = data.replace(b'"algorithm_version": 1', b'"algorithm_version": 2')
             with self.assertRaises(ValueError):
                 observation_metadata(invalid + sha256(invalid).digest(), 2)
+            terrain = invalid[:8] + (4).to_bytes(4, "little") + invalid[12:]
+            with self.assertRaises(ValueError):
+                observation_metadata(terrain + sha256(terrain).digest(), 2)
+            for stamp in (99, 101):
+                encoded = json.dumps(
+                    dict(
+                        meta,
+                        algorithm_version=2,
+                        depth_generation=0,
+                        depth_through_ns=stamp,
+                        map_write_version=5,
+                    )
+                ).encode()
+                prefix = RECORD_HEADER.pack(b"MVOBSRC\0", 4, 2, len(encoded), 5, 1, 1)
+                terrain = prefix + encoded + b"sweepol"
+                sealed = terrain + sha256(terrain).digest()
+                if stamp > 100:
+                    with self.assertRaises(ValueError):
+                        observation_metadata(sealed, 2)
+                else:
+                    self.assertEqual(observation_metadata(sealed, 2)["algorithm_version"], 2)
             other = data.replace(b"sweep", b"other")
             with self.assertRaises(ValueError):
                 frozen.journal_cut.bind_record(other + sha256(other).digest())

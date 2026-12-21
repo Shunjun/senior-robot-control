@@ -128,7 +128,7 @@ class StartupObserverTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         modules = {}
         for name, types in {
-            "lslidar_msgs.msg": ("CompensatedSweep", "TimedSweep"),
+            "lslidar_msgs.msg": ("CompensatedSweep", "TimedSweep", "TerrainSweep"),
             "nav_msgs.msg": ("Odometry",),
             "sensor_msgs.msg": ("Imu",),
             "tf2_msgs.msg": ("TFMessage",),
@@ -252,6 +252,26 @@ class StartupObserverTest(unittest.TestCase):
         dimensions = {"length_m": 0.6, "width_m": 0.5}
         args = module.body_filter_args(dimensions, receipt)
         self.assertIn('body_filter_frame:="laser"', args)
+        terrain = module.terrain_args("/lidar/terrain_sweep", args, 0.27)
+        self.assertEqual(terrain[: len(args)], args)
+        self.assertIn("min_range:=0.27", terrain)
+        self.assertIn("depth_topic:=/camera/depth/image_raw", terrain)
+        self.assertIn("depth_info_topic:=/camera/depth/camera_info", terrain)
+        self.assertEqual(module.terrain_args("", args, 0.27), [])
+        env = {"SENIOR_TERRAIN_BRAKE_MPS2": "999"}
+        config = dict(
+            terrain_enabled=True, terrain_braking=dict(linear_mps2=0.45, angular_rps2=0.6)
+        )
+        self.assertEqual(module.terrain_environment(config, env), "/lidar/terrain_sweep")
+        self.assertEqual(env["SENIOR_TERRAIN_BRAKE_MPS2"], "0.45")
+        self.assertEqual(env["SENIOR_TERRAIN_YAW_BRAKE_RPS2"], "0.6")
+        config["terrain_braking"]["linear_mps2"] = 10**400
+        with patch("sys.stderr") as err:
+            module.terrain_environment(config, env)
+            self.assertIn("terrain_braking.linear_mps2", str(err.write.call_args_list))
+        self.assertNotIn("SENIOR_TERRAIN_BRAKE_MPS2", env)
+        module.terrain_environment({}, env)
+        self.assertEqual(env, {"SENIOR_TERRAIN_SWEEP": ""})
         values = json.loads(
             next(arg.split(":=")[1] for arg in args if arg.startswith("body_filter:="))
         )
@@ -322,6 +342,40 @@ class StartupObserverTest(unittest.TestCase):
         self.callbacks["/lidar/compensated_sweep"](message)
         self.assertIn("compensated", self.observer.gate.inputs)
         self.assertIn("/lidar/compensated_sweep", self.destroyed)
+
+    def test_terrain_probe_is_exclusive_and_needs_no_depth_camera(self):
+        from minimal_vehicle.startup_ros import StartupObserver
+
+        self.observer.close()
+        self.callbacks.clear()
+        self.destroyed.clear()
+        with patch.dict(os.environ, {"SENIOR_TERRAIN_SWEEP": "/lidar/terrain_sweep"}):
+            observer = StartupObserver(self.node, {})
+            self.addCleanup(observer.close)
+        self.assertNotIn("/lidar/compensated_sweep", self.callbacks)
+        beam = NS(
+            geometry_valid=True,
+            state=1,
+            origin_x=0,
+            origin_y=0,
+            origin_yaw=0,
+            endpoint_x=1,
+            endpoint_y=0,
+            position_uncertainty=0,
+            yaw_uncertainty=0,
+        )
+        message = NS(
+            raw=self.raw(),
+            prediction_source="current",
+            algorithm_version=2,
+            header=NS(frame_id="base_footprint", stamp=NS(sec=102, nanosec=0)),
+            beams=[beam],
+        )
+        callback = self.callbacks["/lidar/terrain_sweep"]
+        callback(NS(sweep=message, decisions=[]))
+        self.assertNotIn("compensated", observer.gate.inputs)
+        callback(NS(sweep=message, decisions=[NS()]))
+        self.assertIn("compensated", observer.gate.inputs)
 
     def test_invalid_data_keeps_waiting_with_diagnostics_then_recovers(self):
         raw = self.raw(end=99)
@@ -483,6 +537,7 @@ def record(event):
             "token": os.environ.get("SENIOR_VEHICLE_TOKEN"),
             "retired_token": os.environ.get("MINIMAL_VEHICLE_TOKEN"),
             "domain": os.environ.get("ROS_DOMAIN_ID"), "argv": sys.argv,
+            "terrain": os.environ.get("SENIOR_TERRAIN_SWEEP"),
             "overlay": os.environ.get("TEST_OVERLAY"),
             "pythonpath": os.environ.get("PYTHONPATH"),
             "setup_input": os.environ.get("TEST_SETUP_INPUT"),
@@ -537,8 +592,12 @@ while True:
             if not os.environ.get("TEST_NO_RAW") or (root / "refresh-ready").exists():
                 inputs.append("raw")
             pending = receipt.with_suffix(".pending")
+            extra = {}
+            if os.environ.get("TEST_TERRAIN"):
+                extra = {"frames": {"lidar": "roof_laser", "body": "base_footprint"},
+                         "body_from_lidar_xy": [.2, 0, 1, 0, 0, 1]}
             pending.write_text(json.dumps({"run_id": state["run_id"], "inputs": inputs,
-                                           "readiness_since": since}))
+                                           "readiness_since": since, **extra}))
             pending.replace(receipt)
             last_receipt = since
     time.sleep(.05)
@@ -882,6 +941,36 @@ class RuntimeIntegrationTest(unittest.TestCase):
         self.assertLess(stopped.index("chassis"), stopped.index("camera"))
         self.assertEqual(self.state("current.json")["groups"], [*core, second["pid"]])
         self.assert_no_stop_receipt()
+
+    def test_terrain_launch_shares_driver_parameters_without_camera(self):
+        config = self.control / "config.json"
+        config.write_text(
+            json.dumps(
+                dict(
+                    json.loads(config.read_text()),
+                    terrain_enabled=True,
+                    camera_enabled=False,
+                    vehicle_dimensions=dict(length_m=0.6, width_m=0.5),
+                )
+            )
+        )
+        (self.overlay / "live-n10plus.yaml").write_text(
+            "x10:\n  lslidar_driver_node:\n    ros__parameters:\n"
+            "      min_range: 0.27\n      frame_id: roof_laser\n"
+        )
+        self.start(TEST_TERRAIN="1")
+        wait_until(lambda: {"agent", "lidar", "telemetry"} <= {r["role"] for r in self.events()})
+        rows = {r["role"]: r for r in self.events()}
+        telemetry = rows["telemetry"]["argv"]
+        self.assertNotIn("camera", rows)
+        self.assertEqual(rows["agent"]["terrain"], "/lidar/terrain_sweep")
+        self.assertIn("terrain_sweep_topic:=/lidar/terrain_sweep", telemetry)
+        self.assertIn("min_range:=0.27", telemetry)
+        body = [x for x in rows["lidar"]["argv"] if x.startswith("body_filter")]
+        self.assertIn('body_filter_frame:="roof_laser"', body)
+        self.assertEqual(body, [x for x in telemetry if x.startswith("body_filter")])
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertEqual(self.process.wait(timeout=5), 0)
 
     def test_pipeline_credentials_and_ordered_stop(self):
         # Catches a token passed to hardware, wrong launch params, or hardware stopped first.

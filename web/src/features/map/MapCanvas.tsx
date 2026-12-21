@@ -190,6 +190,8 @@ export interface OccupancyGrid {
     size: number;
     hashes: readonly string[];
     scope: object;
+    // During loading, values and hashes are the immutable base under these patches.
+    pages?: GridPage | undefined;
   };
 }
 
@@ -201,7 +203,20 @@ export interface OccupancySnapshot {
   grid?: OccupancyGrid;
 }
 
+export interface GridTile extends GridRectangle {
+  index: number;
+  values: Int8Array;
+}
+
+export interface GridPage {
+  readonly previous: GridPage | undefined;
+  readonly readId: string;
+  readonly tiles: readonly GridTile[];
+}
+
 interface OccupancyImage {
+  // Local to this canvas, never shared with the React snapshots.
+  hashes: string[];
   canvas: HTMLCanvasElement;
   context: CanvasRenderingContext2D;
   map: OccupancySnapshot;
@@ -223,13 +238,16 @@ export const FIVE_STATE_PALETTE = [
   { kind: "stable", label: "稳定障碍", color: [37, 43, 53] },
 ] as const;
 
-function paintGridRectangle(context: CanvasRenderingContext2D, grid: OccupancyGrid, rectangle: GridRectangle): void {
+function paintGridRectangle(
+  context: CanvasRenderingContext2D, grid: OccupancyGrid, rectangle: GridRectangle, patch?: Int8Array,
+): void {
   const { x, y, width, height } = rectangle;
   const pixels = context.createImageData(width, height);
+  const values = patch ?? grid.values;
   for (let row = 0; row < height; row += 1) {
-    const start = (y + row) * grid.width + x;
+    const start = patch ? row * width : (y + row) * grid.width + x;
     for (let column = 0; column < width; column += 1) {
-      const cell = grid.values[start + column]!;
+      const cell = values[start + column]!;
       const color = grid.rasterVersion === 2
         ? FIVE_STATE_PALETTE[cell]!.color
         //Compatible: preserve the original occupancy renderer for older rasters.
@@ -248,6 +266,16 @@ function paintGridRectangle(context: CanvasRenderingContext2D, grid: OccupancyGr
     }
   }
   context.putImageData(pixels, x, y);
+}
+
+function paintPages(image: OccupancyImage, stop?: GridPage): void {
+  // React may coalesce updates. Pages have disjoint tiles, so reverse order is safe.
+  for (let page = image.grid.tiles?.pages; page && page !== stop; page = page.previous) {
+    for (const tile of page.tiles) {
+      paintGridRectangle(image.context, image.grid, tile, tile.values);
+      image.hashes[tile.index] = page.readId;
+    }
+  }
 }
 
 function paintOccupancyImage(previous: OccupancyImage | null, map: OccupancySnapshot): OccupancyImage | null {
@@ -269,17 +297,28 @@ function paintOccupancyImage(previous: OccupancyImage | null, map: OccupancySnap
   if (compatible && map.map_ref !== null && tiles !== undefined &&
       paintedTiles?.scope === tiles.scope && paintedTiles.size === tiles.size &&
       paintedTiles.hashes.length === tiles.hashes.length) {
+    const image = { ...previous, map, grid };
+    if (tiles.pages && tiles.hashes === paintedTiles.hashes) {
+      let ancestor: GridPage | undefined = tiles.pages;
+      while (ancestor && ancestor !== paintedTiles.pages) ancestor = ancestor.previous;
+      if (ancestor === paintedTiles.pages) {
+        paintPages(image, ancestor);
+        return image;
+      }
+    }
     const { size, hashes } = tiles;
     const columns = Math.ceil(grid.width / size);
     hashes.forEach((hash, index) => {
-      if (paintedTiles.hashes[index] === hash) return;
+      if (image.hashes[index] === hash) return;
+      image.hashes[index] = hash;
       const x = (index % columns) * size;
       const y = Math.floor(index / columns) * size;
       paintGridRectangle(previous.context, grid, {
         x, y, width: Math.min(size, grid.width - x), height: Math.min(size, grid.height - y),
       });
     });
-    return { canvas: previous.canvas, context: previous.context, map, grid };
+    paintPages(image);
+    return image;
   }
 
   //Compatible: without tile identities, rebuild the complete occupancy image.
@@ -289,7 +328,9 @@ function paintOccupancyImage(previous: OccupancyImage | null, map: OccupancySnap
   const context = canvas.getContext("2d");
   if (context === null) return null;
   paintGridRectangle(context, grid, { x: 0, y: 0, width: grid.width, height: grid.height });
-  return { canvas, context, map, grid };
+  const image = { canvas, context, map, grid, hashes: tiles?.hashes.slice() ?? [] };
+  paintPages(image);
+  return image;
 }
 
 export interface SafetyZone {

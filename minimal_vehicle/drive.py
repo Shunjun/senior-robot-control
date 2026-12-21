@@ -60,6 +60,11 @@ class NavigationRun:
 
     def __init__(self, drive: "Drive") -> None:
         self._drive = drive
+        self.projected = False
+        self.ranges = (None, None)
+        self.latest_ranges = self.ranges
+        self.scan_deadline = 0.0
+        self.permit_deadline = 0.0
         self.velocity = Velocity()
 
     @property
@@ -70,10 +75,23 @@ class NavigationRun:
         if not self.active:
             return
         if math.isfinite(linear_mps) and math.isfinite(angular_rps):
+            self.ranges = self.latest_ranges
             self.velocity = Velocity(linear_mps, angular_rps)
             self._drive._new_command()
         else:
             self.velocity = Velocity()
+            self._drive.refresh()
+
+    def observe_projection(self, front, rear, remaining):
+        if self.active:
+            self.latest_ranges = (front, rear)
+            # A later projection may tighten the held command. Relax only
+            # when a new controller decision checked the corresponding scan.
+            self.ranges = tuple(
+                min((v for v in pair if v is not None), default=None)
+                for pair in zip(self.ranges, self.latest_ranges, strict=True)
+            )
+            self.scan_deadline = time.monotonic() + remaining
             self._drive.refresh()
 
     def revoke(self) -> None:
@@ -127,7 +145,11 @@ class Drive:
     @property
     def command_expired(self) -> bool:
         """Wake the output loop at expiry even between periodic publications."""
-        return time.monotonic() >= self._command_deadline
+        deadline = self._command_deadline
+        run = self.navigation
+        if run is not None and run.projected:
+            deadline = min(deadline, self._scan_deadline, run.scan_deadline, run.permit_deadline)
+        return time.monotonic() >= deadline
 
     def start_navigation(self) -> NavigationRun:
         """Grant output after the task owner has checked manual authority."""
@@ -174,6 +196,18 @@ class Drive:
             distance = self.rear_m if linear < 0 else self.front_m
             if distance is None or not math.isfinite(distance) or distance < 0:
                 return Velocity()
+            if run.projected:
+                # The native check covers this exact arc. Scale both components
+                # together so speed limits cannot steer it into an unchecked turn.
+                v, w = linear, run.velocity.turn
+                cap = self.config.reverse_linear_mps if v < 0 else self.config.high_linear_mps
+                scale = min(1.0, cap / abs(v)) if v else 1.0
+                if w:
+                    scale = min(scale, self.config.high_angular_rps / abs(w))
+                if v:
+                    limited = limit_linear(v, self.config.high_linear_mps, *run.ranges)
+                    scale = min(scale, abs(limited / v))
+                return Velocity(v * scale, w * scale)
             turn_limit = self.config.high_angular_rps
             return Velocity(
                 max(linear, -self.config.reverse_linear_mps),
@@ -229,6 +263,10 @@ class Drive:
     def refresh(self) -> None:
         """Publish the held velocity using the current directional limit."""
         requested = self._requested_velocity()
+        if self.navigation is not None and self.navigation.projected:
+            self.velocity = requested
+            self.publish(requested)
+            return
         limited_linear = limit_linear(
             requested.linear,
             self.config.high_linear_mps,

@@ -12,7 +12,7 @@ namespace minimal_vehicle::native {
 namespace {
 
 constexpr std::string_view magic{"MVFIXED\0", 8};
-constexpr std::uint32_t version = 4;
+constexpr std::uint32_t version = 5;
 constexpr std::size_t length_offset = 12;
 static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
 
@@ -142,7 +142,72 @@ struct Reader {
     }
 };
 
+using Pixels = std::vector<std::uint8_t>;
+
+std::uint64_t raster_hash(const Pixels& cells, std::uint8_t projection = 0) {
+    std::uint64_t hash = 14695981039346656037ull;
+    if (projection) {
+        hash = (hash ^ 5u) * 1099511628211ull;
+        hash = (hash ^ projection) * 1099511628211ull;
+    }
+    for (auto cell : cells) hash = (hash ^ cell) * 1099511628211ull;
+    return hash;
+}
+
+Pixels pack_layers(const Pixels& lidar, const Pixels& depth) {
+    if (lidar.size() != depth.size()) throw std::invalid_argument("depth extent mismatch");
+    Pixels packed(lidar.size());
+    for (std::size_t i = 0; i < lidar.size(); ++i) {
+        if (lidar[i] > 4 || depth[i] > 3) throw std::invalid_argument("invalid layer class");
+        packed[i] = lidar[i] | (depth[i] << 4);
+    }
+    return packed;
+}
+
+void validate_layers(const StableCheckpoint& cut) {
+    const auto& cells = cut.packed_cells;
+    if (cut.format_version != 5) {
+        if (!cells.empty() || cut.lidar_format) throw std::invalid_argument("unexpected depth layer");
+        return;
+    }
+    const auto lo = cut.extent.lower, hi = cut.extent.upper;
+    const auto width = static_cast<std::uint64_t>(hi.x) - lo.x;
+    const auto height = static_cast<std::uint64_t>(hi.y) - lo.y;
+    if ((cut.lidar_format != 3 && cut.lidar_format != 4)
+        || hi.x <= lo.x || hi.y <= lo.y || width > cells.size() / height || width * height != cells.size()
+        || std::any_of(cells.begin(), cells.end(), [](auto c) {
+            return (c >> 4) > 3 || (c & 15) > 4 || (c & 15) == 3;
+        }) || raster_hash(cells, cut.lidar_format) != cut.raster_checksum)
+        throw std::invalid_argument("invalid stable dual-layer raster");
+}
+
 }  // namespace
+
+StableCheckpoint bind_depth(StableCheckpoint cut, const Pixels& lidar, const Pixels& depth) {
+    if (!cut.cell_format() || cut.resolution_m != .03 || raster_hash(lidar) != cut.raster_checksum)
+        throw std::invalid_argument("depth requires matching lidar cut");
+    cut.packed_cells = pack_layers(lidar, depth);
+    cut.lidar_format = static_cast<std::uint8_t>(cut.format_version);
+    cut.format_version = 5;
+    cut.raster_checksum = raster_hash(cut.packed_cells, cut.lidar_format);
+    validate_layers(cut);
+    return cut;
+}
+
+std::pair<StableCheckpoint, Pixels> split_checkpoint(StableCheckpoint cut) {
+    validate_layers(cut);
+    if (cut.format_version != 5) throw std::invalid_argument("expected dual-layer cut");
+    Pixels depth(cut.packed_cells.size());
+    for (std::size_t i = 0; i < depth.size(); ++i) {
+        depth[i] = cut.packed_cells[i] >> 4;
+        cut.packed_cells[i] &= 15;
+    }
+    cut.raster_checksum = raster_hash(cut.packed_cells);
+    cut.packed_cells.clear();
+    cut.format_version = cut.lidar_format;
+    cut.lidar_format = 0;
+    return {std::move(cut), std::move(depth)};
+}
 
 std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) {
     Writer out;
@@ -155,7 +220,7 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
     out.integer(checkpoint.graph.sequence);
     out.text(checkpoint.graph.reference_generation);
     out.text(checkpoint.graph.anchor_digest);
-    const double resolution = checkpoint.cell_format() ? .03 : free_cell_size_m;
+    const double resolution = checkpoint.cell_layout() ? .03 : free_cell_size_m;
     if (checkpoint.resolution_m != resolution) throw std::invalid_argument("checkpoint version/resolution mismatch");
     out.real(resolution);
     out.point(checkpoint.lattice_origin);
@@ -184,7 +249,7 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
             out.cell(cell);
         }
         out.points(geometry.local_endpoints);
-        if (checkpoint.cell_format()) {
+        if (checkpoint.cell_layout()) {
             out.text(support.profile_id);
             out.text(support.evidence_digest);
             continue;
@@ -202,7 +267,7 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
         out.text(tile.anchor_id);
         out.cell(tile.tile_index);
         out.bytes.insert(out.bytes.end(), tile.mask.begin(), tile.mask.end());
-        if (checkpoint.cell_format()) {
+        if (checkpoint.cell_layout()) {
             if ((tile.layer != FreeLayer::measured && tile.layer != FreeLayer::inferred) || !tile.source.empty())
                 throw std::invalid_argument("cell checkpoint requires source-free masks");
             out.integer(static_cast<std::uint8_t>(tile.layer), 1);
@@ -224,6 +289,9 @@ std::vector<std::uint8_t> encode_checkpoint(const StableCheckpoint& checkpoint) 
             out.point(ray.ray.endpoint);
         }
     } else if (!checkpoint.inferred_rays.empty()) throw std::invalid_argument("cell/v1 cannot encode inferred rays");
+    validate_layers(checkpoint);
+    if (checkpoint.format_version == 5) out.integer(checkpoint.lidar_format, 1);
+    out.bytes.insert(out.bytes.end(), checkpoint.packed_cells.begin(), checkpoint.packed_cells.end());
     for (unsigned i = 0; i < 8; ++i) {
         out.bytes[length_offset + i] = static_cast<std::uint8_t>(
             static_cast<std::uint64_t>(out.bytes.size()) >> (i * 8));
@@ -248,7 +316,7 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
     checkpoint.graph.reference_generation = in.text();
     checkpoint.graph.anchor_digest = in.text();
     checkpoint.resolution_m = in.real();
-    if (checkpoint.resolution_m != (checkpoint.cell_format() ? .03 : free_cell_size_m)) {
+    if (checkpoint.resolution_m != (checkpoint.cell_layout() ? .03 : free_cell_size_m)) {
         throw std::invalid_argument("checkpoint resolution is unsupported");
     }
     checkpoint.lattice_origin = in.point();
@@ -279,7 +347,7 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
         geometry.local_endpoints = in.points();
         StableSupport support{};
         support.member = {std::move(anchor_id), std::move(geometry)};
-        if (checkpoint.cell_format()) {
+        if (checkpoint.cell_layout()) {
             support.profile_id = in.text();
             support.evidence_digest = in.text();
         } else {
@@ -304,7 +372,7 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
             const auto layer = in.integer(1);
             if (layer > static_cast<std::uint8_t>(FreeLayer::inferred)) throw std::invalid_argument("invalid free layer");
             tile.layer = static_cast<FreeLayer>(layer);
-            if (checkpoint.cell_format()) {
+            if (checkpoint.cell_layout()) {
                 if (tile.layer == FreeLayer::legacy) throw std::invalid_argument("unclassified cell mask");
             } else {
                 const auto size = in.count(1);
@@ -321,13 +389,20 @@ StableCheckpoint decode_checkpoint(const std::vector<std::uint8_t>& bytes) {
             checkpoint.inferred_rays.push_back({in.text(), in.text(), {in.point(), in.point()}});
         }
     }
+    if (saved_version == 5) {
+        checkpoint.lidar_format = static_cast<std::uint8_t>(in.integer(1));
+        checkpoint.packed_cells.assign(bytes.begin() + in.offset, bytes.end());
+        validate_layers(checkpoint);
+        in.offset = bytes.size();
+    }
     if (in.offset != bytes.size()) {
         throw std::invalid_argument("trailing bytes in stable checkpoint");
     }
     return checkpoint;
 }
 
-std::vector<std::uint8_t> encode_cell_display(const FixedGrid& grid, double resolution, std::uint64_t graph_sequence) {
+std::vector<std::uint8_t> encode_cell_display(const FixedGrid& grid, double resolution,
+                                              std::uint64_t graph_sequence, const Pixels* depth) {
     const auto width = grid.extent.upper.x - grid.extent.lower.x;
     const auto height = grid.extent.upper.y - grid.extent.lower.y;
     if (resolution != .03 || !graph_sequence || !grid.version || width <= 0 || height <= 0
@@ -338,13 +413,19 @@ std::vector<std::uint8_t> encode_cell_display(const FixedGrid& grid, double reso
     Writer out;
     constexpr std::string_view display_magic{"MVCELLS\0", 8};
     out.bytes.insert(out.bytes.end(), display_magic.begin(), display_magic.end());
-    out.integer(1, 4);
+    out.integer(depth ? 2 : 1, 4);
     out.integer(graph_sequence);
     out.integer(grid.version);
     out.integer(width, 4);
     out.integer(height, 4);
     out.real(resolution); out.point(grid.origin); out.real(0);
-    out.bytes.insert(out.bytes.end(), grid.pixels.begin(), grid.pixels.end());
+    if (depth) {
+        const auto packed = pack_layers(grid.pixels, *depth);
+        out.bytes.insert(out.bytes.end(), packed.begin(), packed.end());
+    } else {
+        //Compatible Schema 1 carries lidar classes alone.
+        out.bytes.insert(out.bytes.end(), grid.pixels.begin(), grid.pixels.end());
+    }
     return std::move(out.bytes);
 }
 

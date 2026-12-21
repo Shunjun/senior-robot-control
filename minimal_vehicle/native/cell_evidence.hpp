@@ -7,7 +7,9 @@ namespace minimal_vehicle::native {
 
 enum class CellClass { unknown = 0, measured_free = 1, inferred_free = 2, candidate_obstacle = 3, stable_obstacle = 4 };
 
-std::vector<std::uint8_t> encode_cell_display(const FixedGrid& grid, double resolution, std::uint64_t graph_sequence);
+std::vector<std::uint8_t> encode_cell_display(const FixedGrid& grid, double resolution,
+                                              std::uint64_t graph_sequence,
+                                              const std::vector<std::uint8_t>* depth = nullptr);
 
 // Core-only classifications. These are evidence bits, never ROS occupancy values.
 struct CellEvidenceBits {
@@ -92,6 +94,7 @@ public:
     std::uint64_t evidence_revision() const noexcept;
     const std::shared_ptr<const FixedGrid>& display_grid() const;
     std::vector<std::uint8_t> persistent_pixels() const;
+    std::optional<std::vector<std::uint8_t>> depth_pixels() const;
     StableCheckpoint capture_checkpoint() const;
     void interrupt_confirmation();
     void begin_epoch();
@@ -119,6 +122,7 @@ public:
     const RasterCommit& raster() const;
     const std::shared_ptr<const FixedGrid>& preview_grid() const;
     std::vector<std::uint8_t> persistent_pixels() const;
+    std::optional<std::vector<std::uint8_t>> depth_pixels() const;
     StableCheckpoint capture_checkpoint() const;
     void interrupt_confirmation();
     void begin_epoch();
